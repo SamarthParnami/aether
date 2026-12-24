@@ -56,10 +56,15 @@ export interface MediaSnapshot {
   readonly remoteParticipants: readonly RemoteParticipant[];
 }
 
-/** Derived from consecutive snapshots, so events and {@link MediaProvider.getSnapshot} agree. */
+/**
+ * Derived from consecutive snapshots, so events and {@link MediaProvider.getSnapshot} agree. The
+ * exception is `muted`: the vendor turned our source off without us asking (a host's mute, or a lost
+ * device). A snapshot cannot tell that from a vendor that is only republishing after a drop.
+ */
 export type MediaEvent =
   | { type: 'state'; state: MediaConnectionState; endReason: EndReason | undefined }
   | { type: 'localMedia'; source: MediaSource; enabled: boolean }
+  | { type: 'muted'; source: MediaSource }
   | { type: 'participantJoined'; participant: RemoteParticipant }
   | { type: 'participantLeft'; participant: RemoteParticipant }
   | { type: 'trackAdded'; participant: RemoteParticipant; track: MediaTrack }
@@ -86,6 +91,7 @@ export interface MediaProvider {
   publish(source: MediaSource): Promise<void>;
   /**
    * Stop sending, at once, even while a publish is pending or the vendor is reconnecting. Idempotent.
+   * Tries a few times before it rejects.
    * The vendor may keep a muted publication open underneath.
    */
   unpublish(source: MediaSource): Promise<void>;

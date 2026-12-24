@@ -41,6 +41,8 @@ export interface VendorSession {
 export interface SessionHooks {
   /** Something in the {@link VendorView} may have changed. */
   changed(): void;
+  /** The vendor says our source went off. Report every case; ones we asked for are ignored. */
+  muted(source: MediaSource): void;
   /** While connecting: whether a host has yet to let us in. */
   waiting(waiting: boolean): void;
   /** The vendor ended the session for good. */
@@ -63,6 +65,36 @@ export interface SessionOptions {
 const TEARDOWN_TRIES = 3;
 const TEARDOWN_RETRY_MS = 1000;
 
+/**
+ * One rule: `wanted` is the truth, and vendor calls follow until the vendor agrees. "Off" is always
+ * sent, whatever the vendor reports, because it may be about to republish the source.
+ */
+interface SourceState {
+  wanted: boolean;
+  /** Counts requests, so a late failure cannot overwrite a newer one. */
+  request: number;
+  /** We told the vendor "on" at least once in this session. */
+  used: boolean;
+  /** As of the last vendor event. */
+  wasLocal: boolean;
+  /** {@link SessionProvider.turnOff} runs in progress. */
+  stopping: number;
+  /** Vendor "off" calls in flight, including ones we stopped waiting for. */
+  offCalls: number;
+  /** Settles when every earlier operation has. */
+  queue: Promise<unknown>;
+}
+
+const newSource = (): SourceState => ({
+  wanted: false,
+  request: 0,
+  used: false,
+  wasLocal: false,
+  stopping: 0,
+  offCalls: 0,
+  queue: Promise.resolve(),
+});
+
 interface Session {
   phase: 'connecting' | 'connected' | 'ended';
   vendor: VendorSession | undefined;
@@ -70,12 +102,7 @@ interface Session {
   /** Rejects when the session ends, releasing anyone waiting on a vendor call that may hang. */
   ended: Promise<never>;
   rejectEnded: (error: Error) => void;
-  /** The last thing asked for, per source. */
-  wanted: Record<MediaSource, boolean>;
-  /** A vendor "on" call is in flight; it may be waiting for a permission prompt. */
-  starting: Record<MediaSource, boolean>;
-  /** Settles when every earlier operation on the source has. */
-  queue: Record<MediaSource, Promise<unknown>>;
+  readonly sources: Record<MediaSource, SourceState>;
   refreshQueued: boolean;
 }
 
@@ -145,9 +172,7 @@ export class SessionProvider implements MediaProvider {
       connecting: Promise.resolve(),
       ended,
       rejectEnded,
-      wanted: { microphone: false, camera: false },
-      starting: { microphone: false, camera: false },
-      queue: { microphone: Promise.resolve(), camera: Promise.resolve() },
+      sources: { microphone: newSource(), camera: newSource() },
       refreshQueued: false,
     };
     this.session = session;
@@ -191,6 +216,7 @@ export class SessionProvider implements MediaProvider {
     try {
       const vendor = await this.open(credentials, {
         changed: () => this.queueRefresh(session),
+        muted: (source) => this.onMuted(session, source),
         waiting: (waiting) => {
           if (session.phase !== 'connecting') return;
           this.commit({ ...EMPTY_SNAPSHOT, state: waiting ? 'waiting' : 'connecting' });
@@ -217,6 +243,7 @@ export class SessionProvider implements MediaProvider {
   private end(session: Session, endReason: EndReason | undefined, error: Error): Promise<void> {
     if (session.phase === 'ended') return Promise.resolve();
     session.phase = 'ended';
+    for (const source of MEDIA_SOURCES) session.sources[source].wanted = false;
     this.session = undefined;
     session.rejectEnded(error);
     const released = session.vendor ? this.release(session, session.vendor) : Promise.resolve();
@@ -230,40 +257,54 @@ export class SessionProvider implements MediaProvider {
       return Promise.reject(new Error(`media: ${this.name} is not connected`));
     }
     const { vendor } = session;
-    session.wanted[source] = enabled;
+    const s = session.sources[source];
+    s.wanted = enabled;
+    const request = ++s.request;
     // "On" waits its turn: a vendor given overlapping calls may publish the source twice. "Off" does
     // not, because the call ahead of it may be waiting on a permission prompt or a dead connection.
-    const before = session.queue[source];
-    const done = enabled
-      ? before.then(() => this.turnOn(session, vendor, source))
-      : this.turnOff(session, vendor, source);
-    session.queue[source] = Promise.allSettled([before, done]);
-    return Promise.race([done, session.ended]);
+    return Promise.race([
+      enabled
+        ? this.queueOn(session, vendor, source, request)
+        : this.enqueue(s, this.turnOff(session, vendor, source)),
+      session.ended,
+    ]);
+  }
+
+  private enqueue(s: SourceState, done: Promise<void>): Promise<void> {
+    s.queue = Promise.allSettled([s.queue, done]);
+    return done;
+  }
+
+  private queueOn(
+    session: Session,
+    vendor: VendorSession,
+    source: MediaSource,
+    request: number,
+  ): Promise<void> {
+    const s = session.sources[source];
+    return this.enqueue(
+      s,
+      s.queue.then(() => this.turnOn(session, vendor, source, request)),
+    );
   }
 
   private async turnOn(
     session: Session,
     vendor: VendorSession,
     source: MediaSource,
+    request: number,
   ): Promise<void> {
-    const unwanted = (): boolean => session.phase === 'ended' || !session.wanted[source];
-    if (unwanted() || vendor.read().local[source]) return;
-    session.starting[source] = true;
+    const s = session.sources[source];
+    if (!s.wanted || vendor.read().local[source]) return;
+    s.used = true;
     try {
       await vendor.setEnabled(source, true);
-    } finally {
-      session.starting[source] = false;
-    }
-    try {
-      // The device started after we turned it off or left, so the "off" sent then came too early.
-      if (unwanted())
-        await this.persist(`turn off ${source}`, () => vendor.setEnabled(source, false));
     } catch (e) {
-      if (session.phase !== 'ended') throw e;
-      this.report(e); // the caller was already told the session ended
-    } finally {
-      this.refresh(session);
+      if (s.request === request) s.wanted = false;
+      throw e;
     }
+    // If we turned it off, or left, while the device was starting, this turns it off again.
+    this.refresh(session);
   }
 
   private async turnOff(
@@ -271,24 +312,73 @@ export class SessionProvider implements MediaProvider {
     vendor: VendorSession,
     source: MediaSource,
   ): Promise<void> {
-    if (!session.starting[source] && !vendor.read().local[source]) return;
-    await vendor.setEnabled(source, false);
-    this.refresh(session);
+    const s = session.sources[source];
+    if (!s.used && !vendor.read().local[source]) return;
+    s.stopping++;
+    try {
+      await this.persist(
+        `turn off ${source}`,
+        async () => {
+          await this.callOff(session, vendor, source);
+          if (!s.wanted && vendor.read().local[source]) {
+            throw new Error(`media: ${this.name} is still sending ${source}`);
+          }
+        },
+        () => s.wanted,
+      );
+    } catch (e) {
+      // Stuck behind a permission prompt, say. If the source does start, refresh() turns it off.
+      if (vendor.read().local[source]) throw e;
+    } finally {
+      s.stopping--;
+      this.show(session);
+    }
   }
 
-  /** Stop sending first, without waiting for the leave: a vendor that cannot leave must go quiet. */
+  private async callOff(
+    session: Session,
+    vendor: VendorSession,
+    source: MediaSource,
+  ): Promise<void> {
+    const s = session.sources[source];
+    s.offCalls++;
+    try {
+      await vendor.setEnabled(source, false);
+    } finally {
+      s.offCalls--;
+      // The user turned it on again while this call was stuck, so it landed on top of the "on".
+      if (s.wanted) this.queueOn(session, vendor, source, s.request).catch(this.report);
+    }
+  }
+
+  private onMuted(session: Session, source: MediaSource): void {
+    const s = session.sources[source];
+    if (session.phase !== 'connected' || !s.wanted || s.offCalls > 0) return; // our own doing
+    s.wanted = false;
+    this.eventQueue.push({ type: 'muted', source });
+    this.drainEvents();
+  }
+
+  /**
+   * Stop sending first, without waiting for the leave: a vendor that cannot leave must go quiet. We
+   * keep listening until it has left, so a source it republishes meanwhile is turned off too.
+   */
   private async release(session: Session, vendor: VendorSession): Promise<void> {
-    vendor.detach();
-    const { local } = vendor.read();
-    const live = MEDIA_SOURCES.filter((s) => local[s] || session.starting[s]);
     await Promise.all([
-      ...live.map((s) => this.persist(`turn off ${s}`, () => vendor.setEnabled(s, false))),
-      this.persist('leave', () => vendor.disconnect()),
+      ...MEDIA_SOURCES.map((source) => this.turnOff(session, vendor, source)),
+      this.persist('leave', () => vendor.disconnect()).then(() => vendor.detach()),
     ]);
   }
 
-  /** Try a few times, giving up on each try after `leaveTimeoutMs`. The first call is synchronous. */
-  private async persist(what: string, call: () => Promise<unknown>): Promise<void> {
+  /**
+   * Try a few times, giving up on each try after `leaveTimeoutMs`, or for good once `moot`. The first
+   * call is synchronous.
+   */
+  private async persist(
+    what: string,
+    call: () => Promise<unknown>,
+    moot = (): boolean => false,
+  ): Promise<void> {
     const { schedule, leaveTimeoutMs } = this.opts;
     for (let tries = 1; ; tries++) {
       let cancel = noop;
@@ -300,11 +390,13 @@ export class SessionProvider implements MediaProvider {
         });
         return;
       } catch (e) {
+        if (moot()) return;
         if (tries === TEARDOWN_TRIES) throw e;
       } finally {
         cancel();
       }
       await new Promise<void>((resolve) => schedule(resolve, TEARDOWN_RETRY_MS));
+      if (moot()) return;
     }
   }
 
@@ -325,6 +417,22 @@ export class SessionProvider implements MediaProvider {
   }
 
   private refresh(session: Session): void {
+    const { vendor } = session;
+    if (!vendor || session.phase === 'connecting') return;
+    const { local } = vendor.read();
+    for (const source of MEDIA_SOURCES) {
+      const s = session.sources[source];
+      const cameOn = local[source] && !s.wasLocal;
+      s.wasLocal = local[source];
+      // E.g. republished by the vendor after we turned it off.
+      if (local[source] && !s.wanted && (cameOn || s.stopping === 0)) {
+        this.turnOff(session, vendor, source).catch(this.report);
+      }
+    }
+    this.show(session);
+  }
+
+  private show(session: Session): void {
     if (session.phase !== 'connected' || !session.vendor) return;
     this.commit({ ...session.vendor.read(), endReason: undefined });
   }
@@ -336,6 +444,10 @@ export class SessionProvider implements MediaProvider {
     this.snapshot = shared;
     this.eventQueue.push(...diffSnapshots(prev, shared));
     this.changes.emit();
+    this.drainEvents();
+  }
+
+  private drainEvents(): void {
     // A listener may cause another commit; the outer loop drains its events, keeping them in order.
     if (this.emitting) return;
     this.emitting = true;

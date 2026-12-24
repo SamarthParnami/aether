@@ -83,6 +83,13 @@ export interface RedundantMediaSnapshot {
   readonly remoteParticipants: readonly RemoteParticipant[];
 }
 
+/** `getUserMedia` errors that mean "no" however good the connection is. */
+const DEVICE_REFUSALS: ReadonlySet<string> = new Set([
+  'NotAllowedError',
+  'NotFoundError',
+  'NotReadableError',
+]);
+
 type TimerKind = 'connect' | 'reconnect' | 'retry' | 'stable';
 
 /** One period on one provider. Replaced, never reused, so stale callbacks are easy to spot. */
@@ -96,17 +103,18 @@ interface Run {
   unsubscribe: () => void;
   online: boolean;
   wasOnline: boolean;
-  /** Identity of the vendor session, from when it first connects until it ends. */
-  session: object | undefined;
-  /** The local media when last connected. */
-  lastLocal: LocalMedia;
-  /** Sources the user turned on during a drop, to be applied on recovery. */
-  readonly asked: Record<MediaSource, boolean>;
-  /** Our own calls in flight. */
-  readonly pending: Record<MediaSource, number>;
+  /** How many times it went offline. */
+  drops: number;
+  /** The request being applied to each source, if any. */
+  readonly applying: Record<MediaSource, number | undefined>;
 }
 
 const NOTHING_ON: LocalMedia = EMPTY_SNAPSHOT.local;
+
+const hasSession = ({ provider }: Run): boolean => {
+  const { state } = provider.getSnapshot();
+  return state === 'connected' || state === 'reconnecting';
+};
 
 export class RedundantMedia {
   private readonly opts: Required<RedundantMediaOptions>;
@@ -189,7 +197,8 @@ export class RedundantMedia {
 
   /**
    * Turn a source on, now and after any reconnect or failover. If not connected, it resolves at once
-   * and is applied on connect. Rejects, and drops the intent, if the vendor or the user refuses.
+   * and is applied on connect. Rejects, and drops the intent, if the vendor or the user refuses; a
+   * failure caused by a drop is not a refusal, and is tried again on recovery.
    */
   publish(source: MediaSource): Promise<void> {
     return this.setIntent(source, true);
@@ -212,18 +221,23 @@ export class RedundantMedia {
   private begin(): void {
     const { primary, standby } = this.opts;
     const provider = this.active === primary.name ? primary : standby;
+    const offChange = provider.subscribe(() => this.onProviderChange(run));
+    const offEvent = provider.on((e) => {
+      if (this.run === run && e.type === 'muted') this.onMuted(e.source);
+    });
     const run: Run = {
       provider,
       attempt: undefined,
       failures: 0,
       timer: undefined,
-      unsubscribe: provider.subscribe(() => this.onProviderChange(run)),
+      unsubscribe: () => {
+        offChange();
+        offEvent();
+      },
       online: false,
       wasOnline: false,
-      session: undefined,
-      lastLocal: NOTHING_ON,
-      asked: { microphone: false, camera: false },
-      pending: { microphone: 0, camera: 0 },
+      drops: 0,
+      applying: { microphone: undefined, camera: undefined },
     };
     this.run = run;
     this.armGrace();
@@ -265,18 +279,19 @@ export class RedundantMedia {
 
   private onProviderChange(run: Run): void {
     if (this.run !== run) return;
-    const { state, endReason, local } = run.provider.getSnapshot();
+    const { state, endReason } = run.provider.getSnapshot();
     if (endReason === 'removed') {
       this.removed = true;
       this.endRun().catch(this.report);
     } else {
       if (state === 'connected') {
         this.clearGrace();
-        this.reconcile(run, local);
+        const recovered = !run.online;
         run.online = run.wasOnline = true;
+        if (recovered) this.applyIntent(run);
       } else {
+        if (run.online) run.drops++;
         run.online = false;
-        if (state !== 'reconnecting') run.session = undefined;
         if (state === 'waiting') this.clearGrace();
         else this.armGrace();
       }
@@ -329,25 +344,20 @@ export class RedundantMedia {
     };
   }
 
-  /** Connected: settle any difference between what the user wants and what is being sent. */
-  private reconcile(run: Run, local: LocalMedia): void {
-    const fresh = !run.session;
-    const recovered = !run.online;
-    run.session ??= {};
+  /** Back online: say again what the user wants. The provider skips what is already so. */
+  private applyIntent(run: Run): void {
     for (const source of MEDIA_SOURCES) {
-      const asked = run.asked[source];
-      run.asked[source] = false;
-      if (local[source] === this.intent[source]) continue;
-      const idle = run.pending[source] === 0;
-      if (local[source] ? recovered || idle : fresh || asked) {
-        this.apply(run, source).catch(this.report);
-      } else if (!local[source] && idle && (recovered || run.lastLocal[source])) {
-        // It went off without us asking: a host's mute, or the device went away. Drop the intent, or
-        // the next failover would undo a teacher's mute.
-        this.setIntentValue(source, false);
-      }
+      // Still in flight: a second call would show a refused user a second prompt.
+      if (run.applying[source] === this.requests[source]) continue;
+      this.apply(run, source).catch(this.report);
     }
-    run.lastLocal = local;
+  }
+
+  /** Drop the intent, or the next session would undo a teacher's mute. */
+  private onMuted(source: MediaSource): void {
+    this.requests[source]++;
+    this.setIntentValue(source, false);
+    this.update();
   }
 
   private setIntentValue(source: MediaSource, on: boolean): void {
@@ -355,35 +365,37 @@ export class RedundantMedia {
   }
 
   private async setIntent(source: MediaSource, wanted: boolean): Promise<void> {
-    const { run } = this;
-    const changed = this.intent[source] !== wanted;
     this.requests[source]++;
     this.setIntentValue(source, wanted);
-    if (run && !run.online) {
-      // Already on and still sending: nothing to redo, and a host may mute it before we recover.
-      if (!wanted) run.asked[source] = false;
-      else if (changed || !run.provider.getSnapshot().local[source]) run.asked[source] = true;
-    }
     this.update();
+    const { run } = this;
     // Only "on" waits for a drop to end.
-    if (run && (wanted ? run.online : run.session)) await this.apply(run, source);
+    if (run && (wanted ? run.online : hasSession(run))) await this.apply(run, source);
   }
 
   private async apply(run: Run, source: MediaSource): Promise<void> {
-    const wanted = this.intent[source];
     const request = this.requests[source];
-    const { session } = run;
-    run.pending[source]++;
+    const wanted = this.intent[source];
+    const { drops } = run;
+    run.applying[source] = request;
     try {
       await (wanted ? run.provider.publish(source) : run.provider.unpublish(source));
     } catch (e) {
-      // The session ended, so this was not a refusal: the intent is applied to the next one.
-      if (this.run !== run || run.session !== session) return;
-      if (wanted && this.requests[source] === request) this.setIntentValue(source, false);
+      if (this.run !== run) return;
+      const dropped = !run.online || run.drops !== drops;
+      const refused = e instanceof Error && DEVICE_REFUSALS.has(e.name);
+      const current = this.requests[source] === request;
+      if (wanted && dropped && !refused) {
+        // If still down, recovery does it. If back already, it skipped this one as in flight.
+        if (run.online && current) await this.apply(run, source);
+        return;
+      }
+      if (!wanted && !hasSession(run)) return; // nothing is sent any more
+      if (wanted && current) this.setIntentValue(source, false);
       this.update();
       throw e;
     } finally {
-      run.pending[source]--;
+      if (run.applying[source] === request) run.applying[source] = undefined;
     }
   }
 

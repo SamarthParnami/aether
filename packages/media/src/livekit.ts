@@ -111,6 +111,9 @@ export function liveKitProvider({ createRoom, ...options }: LiveKitProviderOptio
     const local = room.localParticipant;
     const { listen, detach } = listenerBag();
     for (const event of CHANGE_EVENTS) listen(room, event, () => hooks.changed());
+    listen(room, 'trackMuted', ({ source }: LiveKitPublication, by: unknown) => {
+      if (by === local && isMediaSource(source)) hooks.muted(source);
+    });
     listen(room, 'disconnected', (reason?: number) =>
       hooks.ended(REMOVED_REASONS.has(reason) ? 'removed' : 'failed'),
     );

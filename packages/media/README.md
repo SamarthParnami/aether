@@ -48,11 +48,16 @@ must not move by itself.
 
 ## Microphone and camera
 
-- What the user had on is published again on a new session, after a retry or a switch. If the vendor
-  recovers its own session, only what the user turned on during the drop is published.
+- The controller keeps what the user wants per source, and says it again after every recovery, retry
+  or switch, until the vendor agrees.
 - Turning a source off reaches the vendor at once, even during a drop or while a permission prompt is
-  open. Turning one on during a drop waits for recovery.
-- If a host mutes the user, or the user refuses the device, that source stays off.
+  open, and is tried again if it fails. If the vendor republishes the source later, it is turned off
+  again. Turning one on during a drop waits for recovery.
+- If a host mutes the user, that source stays off, also in the next session or on the other provider,
+  until the user turns it on. This relies on the vendor's own mute event, not on the source going
+  quiet, which a reconnect also causes.
+- If the user or the browser refuses the device, that source stays off. A publish that fails because
+  of a drop is tried again on recovery.
 - On a switch or `stop()`, both sources are turned off first. Leaving then gets three tries of
   `leaveTimeoutMs` each. A failure goes to `onError`, or rejects `stop()`. Each provider also takes an
   `onError`, for a client that joins or starts a device after we have left and will not stop.
@@ -71,4 +76,10 @@ controller then stays out until `start()` is called again.
 - Dyte: does `enableAudio()` reject when permission is denied? The adapter assumes it does. If it
   resolves, a refusal leaves the intent on.
 - Dyte: does `waitlisted` fire on entering the waiting room? If not, waiting there times out.
+- Dyte: does `audioUpdate` or `videoUpdate` report our own source as off during a reconnect? The
+  adapter would take that for a host's mute, and leave the source off.
+- Dyte: does the SDK rejoin by itself after a `roomLeft` with state `disconnected`? If not, recovery
+  waits for `reconnectTimeoutMs`.
+- LiveKit: a host who revokes the right to publish makes the SDK unpublish the source. That is not
+  treated as a mute, because a full reconnect also unpublishes.
 - Both: is it safe to turn a source off while turning it on is still pending?

@@ -65,6 +65,8 @@ export class VendorGates {
   readonly leave = new Gate();
   readonly publish = new Gate();
   readonly unpublish = new Gate();
+  /** Between a source being sent and the vendor's publish promise resolving. */
+  readonly published = new Gate();
 }
 
 /** What a test can do to, and see of, one vendor client. */
@@ -112,6 +114,7 @@ abstract class FakeBase {
     await (on ? this.gates.publish : this.gates.unpublish).pass();
     this.sending[source] = on ? this.sending[source] + 1 : 0;
     changed();
+    if (on) await this.gates.published.pass();
   }
 }
 
@@ -127,8 +130,8 @@ export class FakeLiveKitRoom extends FakeBase implements LiveKitRoom, FakeClient
   constructor(gates: VendorGates) {
     super(gates);
     const { sending } = this;
-    const changed = (on: boolean) => () =>
-      this.emitter.emit(on ? 'localTrackPublished' : 'localTrackUnpublished');
+    const changed = (source: MediaSource, on: boolean) => () =>
+      on ? this.emitter.emit('localTrackPublished') : this.emitMuted(source);
     this.localParticipant = {
       get isMicrophoneEnabled() {
         return sending.microphone > 0;
@@ -136,8 +139,8 @@ export class FakeLiveKitRoom extends FakeBase implements LiveKitRoom, FakeClient
       get isCameraEnabled() {
         return sending.camera > 0;
       },
-      setMicrophoneEnabled: (on) => this.doSet('microphone', on, changed(on)),
-      setCameraEnabled: (on) => this.doSet('camera', on, changed(on)),
+      setMicrophoneEnabled: (on) => this.doSet('microphone', on, changed('microphone', on)),
+      setCameraEnabled: (on) => this.doSet('camera', on, changed('camera', on)),
     };
   }
 
@@ -190,7 +193,23 @@ export class FakeLiveKitRoom extends FakeBase implements LiveKitRoom, FakeClient
 
   muteLocal(source: MediaSource): void {
     this.sending[source] = 0;
-    this.emitter.emit('trackMuted');
+    this.emitMuted(source);
+  }
+
+  /** The start of a full reconnect: the SDK takes our own track down... */
+  unpublishForReconnect(source: MediaSource): void {
+    this.sending[source] = 0;
+    this.emitter.emit('localTrackUnpublished');
+  }
+
+  /** ...and puts it back, knowing nothing of an "off" that found no track. */
+  republish(source: MediaSource): void {
+    this.sending[source] = 1;
+    this.emitter.emit('localTrackPublished');
+  }
+
+  private emitMuted(source: MediaSource): void {
+    this.emitter.emit('trackMuted', { source, isMuted: true }, this.localParticipant);
   }
 
   addRemote(identity: string, name?: string): void {
@@ -212,7 +231,11 @@ export class FakeLiveKitRoom extends FakeBase implements LiveKitRoom, FakeClient
       isMuted: !track,
       track: track ? { mediaStreamTrack: track } : known,
     });
-    this.emitter.emit(track ? 'trackSubscribed' : 'trackMuted');
+    this.emitter.emit(
+      track ? 'trackSubscribed' : 'trackMuted',
+      { source, isMuted: !track },
+      this.remoteParticipants.get(identity),
+    );
   }
 
   private setState(state: string): void {
@@ -226,6 +249,7 @@ type Writable<T> = { -readonly [K in keyof T]: T[K] };
 export class FakeDyteClient extends FakeBase implements DyteClient, FakeClient {
   /** While true, join() resolves into the waiting room; see {@link admit}. */
   waitingRoom = false;
+  private waiting = false;
   readonly self: DyteClient['self'];
   readonly participants: DyteClient['participants'];
   readonly meta = new FakeEmitter();
@@ -274,17 +298,21 @@ export class FakeDyteClient extends FakeBase implements DyteClient, FakeClient {
   async join(): Promise<void> {
     this.calls.push(`connect:${this.authToken}`);
     await this.gates.join.pass();
+    this.waiting = true;
     if (this.waitingRoom) this.selfEvents.emit('waitlisted');
     else this.admit();
   }
 
+  /** Let in from the waiting room, unless we left it; or back in after a temporary loss. */
   admit(): void {
+    if (!this.waiting && !this.inRoom) return;
     this.inRoom = true;
     this.selfEvents.emit('roomJoined', { reconnected: false });
   }
 
   async leave(): Promise<void> {
     await this.doLeave();
+    this.waiting = false;
     this.selfEvents.emit('roomLeft', { state: 'left' });
   }
 

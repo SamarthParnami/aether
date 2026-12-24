@@ -35,7 +35,7 @@ import {
   SessionProvider,
   type VendorEmitter,
 } from './provider.js';
-import type { MediaProvider, MediaTrack, RemoteParticipant } from './types.js';
+import type { MediaProvider, MediaSource, MediaTrack, RemoteParticipant } from './types.js';
 
 /** The members of a Dyte participant this adapter reads. */
 export interface DyteParticipant {
@@ -97,6 +97,10 @@ export function dyteProvider({ createClient, ...options }: DyteProviderOptions):
     const { listen, detach } = listenerBag();
     const downTransports = new Set<string>();
     let away = false;
+    const isOn = (source: MediaSource): boolean =>
+      source === 'microphone' ? self.audioEnabled : self.videoEnabled;
+    /** To tell a source going off from any other update about it. */
+    const known = { microphone: false, camera: false };
     let onJoined = (): void => {};
     const roomJoined = new Promise<void>((resolve) => (onJoined = resolve));
 
@@ -110,7 +114,8 @@ export function dyteProvider({ createClient, ...options }: DyteProviderOptions):
     listen(self, 'waitlisted', () => hooks.waiting(true));
     listen(self, 'roomLeft', ({ state }: { state: string }) => {
       if (state === 'disconnected') {
-        // Documented as a temporary network loss: the SDK is still trying.
+        // Documented as a temporary network loss. That the SDK then rejoins by itself is our guess;
+        // if it does not, the controller's `reconnectTimeoutMs` replaces the session.
         away = true;
         hooks.waiting(false); // if we were in the waiting room, we cannot tell that we still are
         hooks.changed();
@@ -126,7 +131,13 @@ export function dyteProvider({ createClient, ...options }: DyteProviderOptions):
       hooks.changed();
     });
     for (const event of ['audioUpdate', 'videoUpdate'] as const) {
-      listen(self, event, () => hooks.changed());
+      const source = event === 'audioUpdate' ? 'microphone' : 'camera';
+      listen(self, event, () => {
+        const was = known[source];
+        known[source] = isOn(source);
+        if (was && !known[source]) hooks.muted(source);
+        hooks.changed();
+      });
       listen(joined, event, () => hooks.changed());
     }
     listen(joined, 'participantJoined', () => hooks.changed());
@@ -139,16 +150,20 @@ export function dyteProvider({ createClient, ...options }: DyteProviderOptions):
         if (!self.roomJoined) await roomJoined;
       },
       disconnect: () => client.leave(),
-      setEnabled: (source, enabled) => {
-        if (source === 'microphone') return enabled ? self.enableAudio() : self.disableAudio();
-        return enabled ? self.enableVideo() : self.disableVideo();
+      setEnabled: async (source, enabled) => {
+        if (source === 'microphone') await (enabled ? self.enableAudio() : self.disableAudio());
+        else await (enabled ? self.enableVideo() : self.disableVideo());
+        known[source] = isOn(source); // so a late event about our own call is not a mute
       },
       read: () => ({
         state: away || downTransports.size > 0 ? 'reconnecting' : 'connected',
-        local: { microphone: self.audioEnabled, camera: self.videoEnabled },
+        local: { microphone: isOn('microphone'), camera: isOn('camera') },
         remoteParticipants: joined.toArray().map(toParticipant),
       }),
-      detach,
+      detach: () => {
+        detach();
+        onJoined(); // nothing else can end the wait in connect() now
+      },
     };
   };
   return new SessionProvider('dyte', open, options);

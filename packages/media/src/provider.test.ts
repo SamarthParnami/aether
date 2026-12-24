@@ -182,6 +182,7 @@ describe.each([
     const { provider, client } = await connected(rig());
     client.end(reason);
     expect(provider.getSnapshot()).toMatchObject({ state: 'disconnected', endReason: reason });
+    await flush();
     expect(client.listenerCount).toBe(0);
   });
 
@@ -242,6 +243,76 @@ describe.each([
     gates.publish.open();
     await Promise.all([first, ...rest]);
     expect(client.sending.microphone).toBe(1);
+  });
+
+  it('reports a mute it did not cause, and only that', async () => {
+    const { provider, client } = await connected(rig());
+    const muted: string[] = [];
+    provider.on((e) => e.type === 'muted' && muted.push(e.source));
+    await provider.publish('microphone');
+    await provider.publish('camera');
+    await provider.unpublish('camera');
+    expect(muted).toEqual([]);
+    client.muteLocal('microphone');
+    expect(muted).toEqual(['microphone']);
+    expect(client.sending).toEqual({ microphone: 0, camera: 0 });
+  });
+
+  it('obeys a mute that lands before publish resolves', async () => {
+    const { provider, client, gates } = await connected(rig());
+    const muted: string[] = [];
+    provider.on((e) => e.type === 'muted' && muted.push(e.source));
+    gates.published.close();
+    const publishing = provider.publish('microphone');
+    await flush();
+    expect(client.sending.microphone).toBe(1);
+    client.muteLocal('microphone');
+    gates.published.open();
+    await publishing;
+    expect(muted).toEqual(['microphone']);
+    expect(client.sending.microphone).toBe(0);
+  });
+
+  it('drops a publish that was still queued when the mute landed', async () => {
+    const { provider, client, gates } = await connected(rig());
+    gates.published.close();
+    const first = provider.publish('microphone');
+    await flush();
+    const second = provider.publish('microphone');
+    client.muteLocal('microphone');
+    gates.published.open();
+    await Promise.all([first, second]);
+    await flush();
+    expect(client.sending.microphone).toBe(0);
+  });
+
+  it('ends on when a stuck "off" lands after a newer "on"', async () => {
+    const { provider, client, gates, clock } = await connected(rig());
+    await provider.publish('microphone');
+    gates.unpublish.close();
+    void provider.unpublish('microphone');
+    const on = provider.publish('microphone');
+    await clock.advance(20_000); // long enough to stop waiting for the "off"
+    await on;
+    gates.unpublish.open();
+    await flush();
+    expect(client.sending.microphone).toBe(1);
+    expect(provider.getSnapshot().local.microphone).toBe(true);
+  });
+
+  it('does not fail an "off" stuck behind a prompt when nothing is being sent', async () => {
+    const { provider, client, gates, clock } = await connected(rig());
+    gates.publish.close();
+    gates.unpublish.close();
+    const on = provider.publish('microphone');
+    await flush();
+    const off = provider.unpublish('microphone');
+    await clock.advance(20_000);
+    await off;
+    gates.unpublish.open();
+    gates.publish.open();
+    await on;
+    expect(client.sending.microphone).toBe(0);
   });
 
   it('stops sending before leaving, and tries a stuck leave again', async () => {
@@ -465,6 +536,22 @@ describe('dyte adapter', () => {
     clients[0]?.admit();
     await connecting;
     expect(provider.getSnapshot().state).toBe('connected');
+  });
+
+  it('leaves the waiting room if it gets there after disconnect', async () => {
+    const { provider, clients, gates } = dyteRig((c) => (c.waitingRoom = true));
+    gates.join.close();
+    const rejected = expect(provider.connect(CREDENTIALS)).rejects.toThrow('disconnected');
+    await flush();
+    await provider.disconnect();
+    await rejected;
+    gates.join.open();
+    await flush();
+    clients[0]?.admit();
+    await flush();
+    expect(clients[0]?.inRoom).toBe(false);
+    expect(clients[0]?.sending).toEqual({ microphone: 0, camera: 0 });
+    expect(clients[0]?.listenerCount).toBe(0);
   });
 
   it('rejects the connect when the waiting room turns us away', async () => {
