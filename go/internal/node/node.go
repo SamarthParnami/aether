@@ -1,0 +1,361 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/pprof"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"connectrpc.com/connect"
+
+	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
+	"github.com/SamarthParnami/aether/go/internal/buildinfo"
+	"github.com/SamarthParnami/aether/go/internal/gateway"
+	"github.com/SamarthParnami/aether/go/internal/membership"
+	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
+	"github.com/SamarthParnami/aether/go/internal/roomruntime"
+)
+
+// chaosClockSkewEnv names the chaos-build clock offset (see chaos_on.go). The name lives here so the
+// default build can warn when it is set.
+const chaosClockSkewEnv = "AETHER_CHAOS_CLOCK_SKEW"
+
+// Paths on the client HTTP listener.
+const (
+	PathWS      = "/v1/ws"
+	PathHealthz = "/healthz"
+	PathReadyz  = "/readyz"
+	PathMetrics = "/metrics"
+)
+
+// Option customises Start (tests).
+type Option func(*options)
+
+type options struct {
+	backends *Backends
+	log      *slog.Logger
+	clock    func() time.Time
+	getenv   Getenv
+}
+
+// WithBackends injects the store and buses instead of opening the configured ones. Several nodes
+// given the same Backends form an in-process cluster.
+func WithBackends(b Backends) Option { return func(o *options) { o.backends = &b } }
+
+// WithLogger sets the logger (default: slog.Default()).
+func WithLogger(l *slog.Logger) Option { return func(o *options) { o.log = l } }
+
+// WithClock sets the base clock for lease and membership math (default time.Now). Chaos builds
+// offset it further by AETHER_CHAOS_CLOCK_SKEW.
+func WithClock(now func() time.Time) Option { return func(o *options) { o.clock = now } }
+
+// WithGetenv sets where test-only hooks read the environment (default: none set).
+func WithGetenv(g Getenv) Option { return func(o *options) { o.getenv = g } }
+
+// Node is one running aether-node: gateway + owner + listeners. Build it with Start; end it with
+// Drain (graceful) or Close (abrupt).
+type Node struct {
+	cfg     Config
+	log     *slog.Logger
+	now     func() time.Time
+	self    membership.Node
+	m       *metrics
+	b       Backends
+	rt      *roomruntime.Runtime
+	ws      *wsTracker
+	hb      *heartbeater
+	httpSrv *http.Server
+	rpcSrv  *http.Server
+	admin   *http.Server
+
+	rpcStreamsCancel context.CancelFunc // ends every owner RPC request context (streams included)
+	rpcStopping      atomic.Bool        // set by stopRPC: refuse new RPCs, even on open connections
+
+	httpAddr, rpcAddr, adminAddr net.Addr
+
+	serveErr  chan error // first fatal listener error
+	drainOnce sync.Once
+	drainErr  error
+	closeOnce sync.Once
+}
+
+// Start binds the listeners, wires the node and begins serving. It returns once the node is ready;
+// /readyz reports ready from then until Drain begins.
+func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
+	o := options{log: slog.Default(), clock: time.Now, getenv: func(string) (string, bool) { return "", false }}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	log := o.log.With("node_id", cfg.NodeID)
+
+	now, err := chaosClock(o.clock, o.getenv, log)
+	if err != nil {
+		return nil, err
+	}
+
+	auth, secret, err := buildAuth(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	var b Backends
+	if o.backends != nil {
+		b = *o.backends
+	} else if b, err = openBackends(ctx, cfg); err != nil {
+		return nil, err
+	}
+
+	n := &Node{cfg: cfg, log: log, now: now, b: b, serveErr: make(chan error, 3)}
+	n.m = newMetrics(cfg.NodeID, now)
+
+	// Bind every listener before wiring anything that publishes an address: the advertised RPC
+	// address goes into every lease this node claims, so it has to be known — and, with port 0,
+	// resolved — first.
+	var lnHTTP, lnRPC, lnAdmin net.Listener
+	closeAll := func() {
+		for _, ln := range []net.Listener{lnHTTP, lnRPC, lnAdmin} {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+		if b.Close != nil {
+			_ = b.Close(context.Background())
+		}
+	}
+	listen := func(what, addr string) (net.Listener, error) {
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+		if err != nil {
+			return nil, fmt.Errorf("%s listen on %s: %w", what, addr, err)
+		}
+		return ln, nil
+	}
+	if lnHTTP, err = listen("AETHER_HTTP_ADDR", cfg.HTTPAddr); err != nil {
+		closeAll()
+		return nil, err
+	}
+	if lnRPC, err = listen("AETHER_RPC_ADDR", cfg.RPCAddr); err != nil {
+		closeAll()
+		return nil, err
+	}
+	if cfg.AdminAddr != "" {
+		if lnAdmin, err = listen("AETHER_ADMIN_ADDR", cfg.AdminAddr); err != nil {
+			closeAll()
+			return nil, err
+		}
+		n.adminAddr = lnAdmin.Addr()
+	}
+	n.httpAddr, n.rpcAddr = lnHTTP.Addr(), lnRPC.Addr()
+
+	advertise := cfg.AdvertiseRPC
+	if advertise == "" {
+		advertise = dialableAddr(lnRPC.Addr())
+	}
+	n.self = membership.Node{ID: cfg.NodeID, Addr: advertise}
+
+	// The owner. Its coordinator is wrapped for the rooms-owned gauge and lease counters, its log for
+	// commit counters; both decorators embed the interface, so adapters slot in underneath unchanged.
+	leaseCoord := countingCoord{Coordinator: b.Coord, self: cfg.NodeID, m: n.m}
+	rtOpts := []roomruntime.Option{
+		roomruntime.WithNodeID(cfg.NodeID),
+		roomruntime.WithAddr(advertise),
+		roomruntime.WithCoordinator(leaseCoord),
+		roomruntime.WithClock(now),
+		roomruntime.WithLeaseTTL(cfg.LeaseTTL),
+		roomruntime.WithMaxRooms(cfg.MaxRooms),
+		// Tail's log poll keeps roomruntime's default (3s) and is deliberately not tightened. It runs
+		// per SUBSCRIBER stream, so against DynamoDB it is the largest read cost in the system: a
+		// quiet room's subscriber issues one Query (≥0.5 RCU) per poll, so 1,000 rooms × 30 watchers
+		// ≈ 5,000 RCU/s ≈ $540/mo in class hours ($1.6k/mo 24/7). Buys: ≤3s staleness when wakes are
+		// lost (no Redis, a re-home). The fix is structural — one log reader per (node, room) shared
+		// by its local subscribers — not a longer interval.
+	}
+	if b.Ephemeral != nil {
+		rtOpts = append(rtOpts, roomruntime.WithEphemeralFanout(b.Ephemeral))
+	}
+	n.rt = roomruntime.New(countingLog{LogStore: b.Log, m: n.m}, b.Fanout, rtOpts...)
+
+	// The gateway. Its directory is the lease directory with local placement until
+	// gateway.WithPlacement lands (see localPlacement).
+	locator := gateway.NewOwnerLocator(
+		localPlacement{Coordinator: leaseCoord, claim: claimVia(n.rt), now: now},
+		gateway.WithLocatorClock(now),
+		gateway.WithLocatorHTTPClient(newOwnerHTTPClient(cfg.LeaseTTL, cfg.RPCTimeout)),
+	)
+	gwOpts := []gateway.ServerOption{gateway.WithObserver(gateway.Observer{
+		RoomStatus: n.m.observeRoomStatus,
+		SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
+	})}
+	if secret != nil {
+		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
+	}
+	n.ws = newWSTracker(gateway.NewServer(auth, locator, gwOpts...), n.m)
+
+	n.httpSrv = n.newHTTPServer()
+	n.rpcSrv = n.newRPCServer()
+	if lnAdmin != nil {
+		n.admin = n.newAdminServer()
+	}
+
+	n.serve("http", n.httpSrv, lnHTTP)
+	n.serve("rpc", n.rpcSrv, lnRPC)
+	if n.admin != nil {
+		n.serve("admin", n.admin, lnAdmin)
+	}
+
+	n.hb = startHeartbeat(b.Members, n.self, cfg.HeartbeatInterval, cfg.MembershipTTL, now, log, n.m)
+	n.m.ready.Store(true)
+
+	log.Info("aether-node serving",
+		"version", buildinfo.Version, "dev", cfg.Dev, "zone", cfg.Zone, "store", cfg.Store, "auth", cfg.AuthMode,
+		"http", n.httpAddr.String(), "rpc", n.rpcAddr.String(), "advertise_rpc", advertise,
+		"admin", addrString(n.adminAddr), "lease_ttl", cfg.LeaseTTL, "drain_timeout", cfg.DrainTimeout,
+		"chaos_build", chaosBuild)
+	if cfg.Store == StoreMemory && !cfg.Dev {
+		log.Warn("AETHER_STORE=memory: state is lost on exit and not shared with other nodes; single-node use only")
+	}
+	if cfg.DrainTimeout < cfg.drainFloor() {
+		log.Warn("AETHER_DRAIN_TIMEOUT is shorter than 2×AETHER_VIEW_REFRESH + AETHER_DRAIN_CLOSE_SPREAD; the drain will be cut short",
+			"drain_timeout", cfg.DrainTimeout, "floor", cfg.drainFloor())
+	}
+	return n, nil
+}
+
+func (n *Node) newHTTPServer() *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle(PathWS, n.ws)
+	mux.HandleFunc(PathHealthz, func(w http.ResponseWriter, _ *http.Request) {
+		// Liveness: the process is serving HTTP. Deliberately NOT gated on the store or membership — a
+		// store blip must not make the kubelet restart every pod at once.
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc(PathReadyz, func(w http.ResponseWriter, _ *http.Request) {
+		if !n.m.ready.Load() {
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ready\n"))
+	})
+	mux.Handle(PathMetrics, n.m)
+	return &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+}
+
+func (n *Node) newRPCServer() *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(n.rt),
+		connect.WithInterceptors(rpcInterceptor{m: n.m})))
+
+	var protocols http.Protocols
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	ping := max(n.cfg.LeaseTTL/3, 500*time.Millisecond)
+
+	// Every RPC request context descends from this one, so cancelling it ends the long-lived
+	// Subscribe streams that http.Server.Shutdown would otherwise wait on forever.
+	base, cancel := context.WithCancel(context.Background())
+	n.rpcStreamsCancel = cancel
+	return &http.Server{
+		Handler:           n.refuseWhileStopping(mux),
+		Protocols:         &protocols,
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return base },
+		HTTP2: &http.HTTP2Config{
+			MaxConcurrentStreams: int(n.cfg.RPCMaxStreams),
+			SendPingTimeout:      ping, // a gateway that vanished stops pinning its streams' goroutines
+			PingTimeout:          ping,
+			WriteByteTimeout:     ping,
+		},
+	}
+}
+
+func (n *Node) newAdminServer() *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	registerChaosHandlers(mux, n.log)
+	return &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+}
+
+func (n *Node) serve(name string, srv *http.Server, ln net.Listener) {
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			n.log.Error("listener failed", "listener", name, "err", err)
+			n.serveErr <- fmt.Errorf("%s listener: %w", name, err)
+		}
+	}()
+}
+
+// HTTPAddr is the bound client listener (WebSocket, health, metrics).
+func (n *Node) HTTPAddr() net.Addr { return n.httpAddr }
+
+// RPCAddr is the bound owner RPC listener.
+func (n *Node) RPCAddr() net.Addr { return n.rpcAddr }
+
+// AdminAddr is the bound admin listener, or nil when disabled.
+func (n *Node) AdminAddr() net.Addr { return n.adminAddr }
+
+// AdvertisedRPC is the host:port this node publishes in leases and membership.
+func (n *Node) AdvertisedRPC() string { return n.self.Addr }
+
+// ID is the node id.
+func (n *Node) ID() string { return n.cfg.NodeID }
+
+// Failed delivers the first fatal listener error.
+func (n *Node) Failed() <-chan error { return n.serveErr }
+
+// Close stops everything immediately without draining: no deregistration, no lease release — the
+// shape of a crash, for tests that want one. Idempotent.
+func (n *Node) Close() {
+	n.closeOnce.Do(func() {
+		n.m.ready.Store(false)
+		n.hb.stop()
+		n.rpcStopping.Store(true)
+		n.rpcStreamsCancel()
+		for _, srv := range []*http.Server{n.httpSrv, n.rpcSrv, n.admin} {
+			if srv != nil {
+				_ = srv.Close()
+			}
+		}
+		_ = n.ws.drain(closedContext(), 0)
+		if n.b.Close != nil {
+			_ = n.b.Close(context.Background())
+		}
+	})
+}
+
+func closedContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+// dialableAddr turns a bound listener address into one a peer can dial: a wildcard bind becomes
+// loopback (only reached in dev, or with a concrete host — Validate refuses a wildcard otherwise).
+func dialableAddr(a net.Addr) string {
+	tcp, ok := a.(*net.TCPAddr)
+	if !ok {
+		return a.String()
+	}
+	if tcp.IP == nil || tcp.IP.IsUnspecified() {
+		return net.JoinHostPort("127.0.0.1", fmt.Sprint(tcp.Port))
+	}
+	return tcp.String()
+}
+
+func addrString(a net.Addr) string {
+	if a == nil {
+		return ""
+	}
+	return a.String()
+}

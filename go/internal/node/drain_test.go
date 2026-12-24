@@ -1,0 +1,146 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+// recordingPlan is a drainPlan whose every step appends its name to a shared log, so a test reads
+// the order the drain actually ran in.
+type recordingPlan struct {
+	mu    sync.Mutex
+	calls []string
+	ctxOK map[string]bool // whether the step's context was still live when it ran
+}
+
+func (r *recordingPlan) record(name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, name)
+}
+
+// recordCtx also notes whether the step's context was still live when it ran.
+func (r *recordingPlan) recordCtx(ctx context.Context, name string) {
+	r.record(name)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ctxOK[name] = ctx.Err() == nil
+}
+
+func newRecordingPlan() (*recordingPlan, drainPlan) {
+	r := &recordingPlan{ctxOK: map[string]bool{}}
+	return r, drainPlan{
+		stopHeartbeat: func() { r.record(stepStopHeartbeat) },
+		deregister:    func(ctx context.Context) error { r.recordCtx(ctx, stepDeregister); return nil },
+		setNotReady:   func() { r.record(stepNotReady) },
+		viewWait:      4 * time.Second,
+		sleep: func(ctx context.Context, _ time.Duration) error {
+			r.recordCtx(ctx, stepViewWait)
+			return nil
+		},
+		setDraining: func() { r.record(stepSetDraining) },
+		closeClients: func(ctx context.Context, _ time.Duration) error {
+			r.recordCtx(ctx, stepCloseClients)
+			return nil
+		},
+		spread:        time.Second,
+		stopRPC:       func(ctx context.Context) error { r.recordCtx(ctx, stepStopRPC); return nil },
+		releaseLeases: func(ctx context.Context) error { r.recordCtx(ctx, stepReleaseLeases); return nil },
+	}
+}
+
+var drainOrder = []string{
+	stepStopHeartbeat, stepDeregister, stepNotReady, stepViewWait, stepSetDraining,
+	stepCloseClients, stepStopRPC, stepReleaseLeases,
+}
+
+// The drain runs its steps in the one documented order. Each adjacent pair is load-bearing — see
+// runDrain — so the assertion is the whole sequence, not a few landmarks.
+func TestDrainOrder(t *testing.T) {
+	rec, plan := newRecordingPlan()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := runDrain(ctx, plan, testLogger(t)); err != nil {
+		t.Fatalf("runDrain: %v", err)
+	}
+	if !slices.Equal(rec.calls, drainOrder) {
+		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
+	}
+	for step, live := range rec.ctxOK {
+		if !live {
+			t.Errorf("%s ran with an already-dead context", step)
+		}
+	}
+}
+
+// A failing step does not abort the drain: a Deregister that cannot reach the store, or a client
+// close that overran, must still be followed by releasing the leases — skipping that is the costly
+// failure (every room unroutable for a TTL). The failures are all reported.
+func TestDrainRunsEveryStepDespiteFailures(t *testing.T) {
+	rec, plan := newRecordingPlan()
+	errDereg, errClose, errRelease := errors.New("store down"), errors.New("stuck socket"), errors.New("release failed")
+	plan.deregister = func(context.Context) error { rec.record(stepDeregister); return errDereg }
+	plan.closeClients = func(context.Context, time.Duration) error { rec.record(stepCloseClients); return errClose }
+	plan.releaseLeases = func(context.Context) error { rec.record(stepReleaseLeases); return errRelease }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := runDrain(ctx, plan, testLogger(t))
+	if !slices.Equal(rec.calls, drainOrder) {
+		t.Fatalf("drain order with failures:\n got %v\nwant %v", rec.calls, drainOrder)
+	}
+	for _, want := range []error{errDereg, errClose, errRelease} {
+		if !errors.Is(err, want) {
+			t.Errorf("drain error %v does not carry %v", err, want)
+		}
+	}
+	if errors.Is(err, ErrDrainTimeout) {
+		t.Errorf("failures within budget reported as a timeout: %v", err)
+	}
+}
+
+// When the early steps eat the whole budget, the reserved tail still gives the lease release a live
+// context. Without the reserve a wedged client close would leave every lease to lapse on its TTL.
+func TestDrainReservesBudgetForLeaseRelease(t *testing.T) {
+	rec, plan := newRecordingPlan()
+	plan.leaseReserve = 300 * time.Millisecond
+	plan.sleep = sleepCtx
+	plan.viewWait = time.Hour // a view wait that would blow the budget on its own
+	plan.closeClients = func(ctx context.Context, _ time.Duration) error {
+		rec.recordCtx(ctx, stepCloseClients)
+		<-ctx.Done() // a client close that never finishes on its own
+		return ctx.Err()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := runDrain(ctx, plan, testLogger(t))
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("drain took %v; the early-phase deadline did not bound it", took)
+	}
+	if !rec.ctxOK[stepReleaseLeases] {
+		t.Fatal("release-leases ran with a dead context: the reserve did not protect it")
+	}
+	if !rec.ctxOK[stepStopRPC] {
+		t.Fatal("stop-rpc ran with a dead context: the reserve did not protect it")
+	}
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("drain err = %v, want the early-phase deadline reported", err)
+	}
+}
+
+// Running out of the whole budget is a timeout, and Run turns it into a non-zero exit.
+func TestDrainReportsTimeout(t *testing.T) {
+	_, plan := newRecordingPlan()
+	plan.releaseLeases = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := runDrain(ctx, plan, testLogger(t)); !errors.Is(err, ErrDrainTimeout) {
+		t.Fatalf("err = %v, want ErrDrainTimeout", err)
+	}
+}

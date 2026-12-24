@@ -63,6 +63,32 @@ tasks:
     cmds:
       - golangci-lint fmt --diff
 
+  # --- aether-node (go/cmd/aether-node) ---
+  node:
+    desc: Build the aether-node binary into bin/aether-node (generates protobuf first)
+    cmds:
+      - task: proto:gen
+      - mkdir -p bin
+      - cd go && go build -trimpath -o ../bin/aether-node ./cmd/aether-node
+
+  node:dev:
+    desc: "Run one dev node: in-memory store, dev auth (?principal=<id>), ws://127.0.0.1:8080/v1/ws"
+    deps: [node]
+    cmds:
+      - ./bin/aether-node -dev
+
+  node:chaos:
+    desc: Build the chaos-instrumented binary (AETHER_CHAOS_CLOCK_SKEW, /chaos/*) into bin/aether-node-chaos — tests only
+    cmds:
+      - task: proto:gen
+      - mkdir -p bin
+      - cd go && go build -tags chaos -trimpath -o ../bin/aether-node-chaos ./cmd/aether-node
+
+  node:image:
+    desc: Build the aether-node container image (needs docker with BuildKit)
+    cmds:
+      - docker build -f go/cmd/aether-node/Dockerfile -t aether-node:dev .
+
   # --- Protobuf (buf) ---
   proto:gen:
     desc: Generate Go + TS from Protobuf
