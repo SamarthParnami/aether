@@ -282,7 +282,7 @@ func TestDynamoCloseEndsHungRequests(t *testing.T) {
 	go func() { _ = p.Close(); close(closed) }()
 	select {
 	case <-closed:
-	case <-time.After(3 * time.Second):
+	case <-time.After(soon):
 		t.Fatal("Close blocked on a hung request")
 	}
 	<-done

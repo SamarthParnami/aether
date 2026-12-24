@@ -23,6 +23,13 @@ type echoServer struct {
 	errs  []error // read errors other than EOF, as seen by the server side
 }
 
+// soon bounds how long something that must happen may take. It is deliberately generous: these
+// tests run with -race on shared, overloaded machines (load ~100 on 8 cores), where a loopback
+// round trip or a goroutine wake-up can take seconds, and how fast the proxy is is never what they
+// check. "Must not happen" windows stay short: slowness can only make those miss a bug, never fail
+// a correct proxy.
+const soon = 30 * time.Second
+
 func newEchoServer(t *testing.T) *echoServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -77,7 +84,7 @@ func (s *echoServer) serverErrors() []error {
 
 func dial(t *testing.T, addr string) net.Conn {
 	t.Helper()
-	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	c, err := net.DialTimeout("tcp", addr, soon)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +132,7 @@ func noLeak(t *testing.T) {
 	t.Helper()
 	before := runtime.NumGoroutine()
 	t.Cleanup(func() {
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(soon)
 		for {
 			n := runtime.NumGoroutine()
 			if n <= before {

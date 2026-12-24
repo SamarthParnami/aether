@@ -107,7 +107,7 @@ func (u *wsUpstream) count() int {
 
 func (u *wsUpstream) session(t *testing.T, i int) *upSession {
 	t.Helper()
-	eventually(t, 2*time.Second, "upstream session "+strconv.Itoa(i), func() bool { return u.count() > i })
+	eventually(t, soon, "upstream session "+strconv.Itoa(i), func() bool { return u.count() > i })
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	return u.sessions[i]
@@ -137,7 +137,7 @@ func newWSProxy(t *testing.T, upstream string, seed uint64) *WSProxy {
 
 func wsDial(t *testing.T, url string, hdr http.Header) *websocket.Conn {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
 	defer cancel()
 	c, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: hdr, Subprotocols: []string{"aether.v1"}})
 	if resp != nil && resp.Body != nil {
@@ -209,7 +209,7 @@ func TestWSRelaysMessagesHeadersAndSubprotocol(t *testing.T) {
 	if err := c.Write(context.Background(), websocket.MessageText, []byte("text")); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
 	defer cancel()
 	var got []string
 	for range 3 {
@@ -228,7 +228,7 @@ func TestWSRelaysMessagesHeadersAndSubprotocol(t *testing.T) {
 		t.Fatalf("upstream handshake: header=%v query=%q", s.header, s.query)
 	}
 	// A delivery is counted after its Write returns, which can be just after the peer read it.
-	eventually(t, 2*time.Second, "delivery counters", func() bool {
+	eventually(t, soon, "delivery counters", func() bool {
 		st := p.Stats()
 		return st.Sessions == 1 && st.Dir[ClientToServer].Delivered == 3 && st.Dir[ServerToClient].Delivered == 3
 	})
@@ -240,7 +240,7 @@ func TestWSRelaysUpstreamRefusal(t *testing.T) {
 	up := newWSUpstream(t)
 	up.setRefuse(http.StatusUnauthorized)
 	p := newWSProxy(t, up.url(), 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
 	defer cancel()
 	_, resp, err := websocket.Dial(ctx, p.URL()+"/v1/ws", nil)
 	if resp != nil && resp.Body != nil {
@@ -270,8 +270,8 @@ func TestWSDropOneDirection(t *testing.T) {
 	c := wsDial(t, p.URL(), nil)
 	send(t, c, seq(10)...)
 	s := up.session(t, 0)
-	eventually(t, 2*time.Second, "all 10 frames upstream", func() bool { return len(s.received()) == 10 })
-	eventually(t, 2*time.Second, "10 echoes dropped", func() bool { return p.Stats().Dir[ServerToClient].Dropped == 10 })
+	eventually(t, soon, "all 10 frames upstream", func() bool { return len(s.received()) == 10 })
+	eventually(t, soon, "10 echoes dropped", func() bool { return p.Stats().Dir[ServerToClient].Dropped == 10 })
 	quiet(t, c, 100*time.Millisecond)
 	if d := p.Stats().Dir[ClientToServer].Dropped; d != 0 {
 		t.Fatalf("dropped %d client frames, want 0", d)
@@ -285,7 +285,7 @@ func TestWSDuplicate(t *testing.T) {
 	p.SetFaults(ClientToServer, FrameFaults{Duplicate: 1})
 	c := wsDial(t, p.URL(), nil)
 	send(t, c, "x", "y")
-	got := recvN(t, c, 4, 2*time.Second)
+	got := recvN(t, c, 4, soon)
 	if want := []string{"x", "x", "y", "y"}; !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -299,14 +299,14 @@ func TestWSReorderSwapsNeighbours(t *testing.T) {
 	c := wsDial(t, p.URL(), nil)
 	send(t, c, "1", "2", "3", "4")
 	s := up.session(t, 0)
-	eventually(t, 2*time.Second, "4 frames upstream", func() bool { return len(s.received()) == 4 })
+	eventually(t, soon, "4 frames upstream", func() bool { return len(s.received()) == 4 })
 	if got, want := s.received(), []string{"2", "1", "4", "3"}; !slices.Equal(got, want) {
 		t.Fatalf("upstream got %v, want %v", got, want)
 	}
 	// A held frame with no successor is flushed after the window.
 	p.SetFaults(ClientToServer, FrameFaults{Reorder: 1, ReorderWindow: 30 * time.Millisecond})
 	send(t, c, "lonely")
-	eventually(t, 2*time.Second, "the lonely frame", func() bool { return len(s.received()) == 5 })
+	eventually(t, soon, "the lonely frame", func() bool { return len(s.received()) == 5 })
 }
 
 func TestWSDelayReordersButLosesNothing(t *testing.T) {
@@ -318,7 +318,7 @@ func TestWSDelayReordersButLosesNothing(t *testing.T) {
 	msgs := seq(60)
 	send(t, c, msgs...)
 	s := up.session(t, 0)
-	eventually(t, 3*time.Second, "all delayed frames", func() bool { return len(s.received()) == len(msgs) })
+	eventually(t, soon, "all delayed frames", func() bool { return len(s.received()) == len(msgs) })
 	got := s.received()
 	if slices.Equal(got, msgs) {
 		t.Fatal("delays reordered nothing")
@@ -349,13 +349,13 @@ func TestWSDecisionsReplayFromSeed(t *testing.T) {
 		defer func() { _ = c.CloseNow() }()
 		send(t, c, seq(100)...)
 		// Every frame must have drawn its faults before they are switched off.
-		eventually(t, 3*time.Second, "100 frames through the reader", func() bool {
+		eventually(t, soon, "100 frames through the reader", func() bool {
 			return p.Stats().Dir[ClientToServer].Frames == 100
 		})
 		p.SetFaults(ClientToServer, FrameFaults{}) // the marker passes untouched
 		send(t, c, "end")
 		s := up.session(t, n)
-		eventually(t, 3*time.Second, "the end marker", func() bool { return slices.Contains(s.received(), "end") })
+		eventually(t, soon, "the end marker", func() bool { return slices.Contains(s.received(), "end") })
 		got := s.received()
 		return got[:slices.Index(got, "end")]
 	}
@@ -377,11 +377,11 @@ func TestWSCutSeversBothSidesAbruptly(t *testing.T) {
 	p := newWSProxy(t, up.url(), 1)
 	c := wsDial(t, p.URL(), nil)
 	send(t, c, "hi")
-	recvN(t, c, 1, 2*time.Second)
+	recvN(t, c, 1, soon)
 	if n := p.Cut(); n != 1 {
 		t.Fatalf("Cut cut %d sessions", n)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
 	defer cancel()
 	_, _, err := c.Read(ctx)
 	if err == nil || websocket.CloseStatus(err) != -1 {
@@ -392,7 +392,7 @@ func TestWSCutSeversBothSidesAbruptly(t *testing.T) {
 	if websocket.CloseStatus(s.err()) != -1 {
 		t.Fatalf("upstream after Cut: %v, want an abrupt close", s.err())
 	}
-	eventually(t, 2*time.Second, "no live sessions", func() bool { return p.Stats().Live == 0 })
+	eventually(t, soon, "no live sessions", func() bool { return p.Stats().Live == 0 })
 }
 
 // Close codes are protocol: e.g. 4401 "token expired" must reach the client from the gateway.
@@ -403,7 +403,7 @@ func TestWSRelaysCloseCodes(t *testing.T) {
 
 	c := wsDial(t, p.URL(), nil)
 	send(t, c, "x")
-	recvN(t, c, 1, 2*time.Second)
+	recvN(t, c, 1, soon)
 	_ = c.Close(websocket.StatusCode(4001), "bye")
 	s := up.session(t, 0)
 	<-s.done
@@ -413,11 +413,11 @@ func TestWSRelaysCloseCodes(t *testing.T) {
 
 	c2 := wsDial(t, p.URL(), nil)
 	send(t, c2, "x")
-	recvN(t, c2, 1, 2*time.Second)
+	recvN(t, c2, 1, soon)
 	s2 := up.session(t, 1)
 	closed := make(chan struct{})
 	go func() { defer close(closed); _ = s2.conn.Close(websocket.StatusCode(4401), "token expired") }()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
 	defer cancel()
 	_, _, err := c2.Read(ctx)
 	var ce websocket.CloseError
@@ -451,7 +451,7 @@ func TestWSPartitionStallsSessionsAndHandshakes(t *testing.T) {
 	p := newWSProxy(t, up.url(), 1)
 	c := wsDial(t, p.URL(), nil)
 	send(t, c, "before")
-	recvN(t, c, 1, 2*time.Second)
+	recvN(t, c, 1, soon)
 	s := up.session(t, 0)
 
 	p.Partition()
@@ -468,7 +468,7 @@ func TestWSPartitionStallsSessionsAndHandshakes(t *testing.T) {
 	}
 	res := make(chan dialResult, 1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), soon)
 		defer cancel()
 		c, resp, err := websocket.Dial(ctx, p.URL(), nil)
 		if resp != nil && resp.Body != nil {
@@ -488,8 +488,8 @@ func TestWSPartitionStallsSessionsAndHandshakes(t *testing.T) {
 		t.Fatalf("held handshake after Heal: %v", r.err)
 	}
 	_ = r.c.CloseNow()
-	eventually(t, 2*time.Second, "the held frame upstream", func() bool { return len(s.received()) == 2 })
-	if got := recvN(t, c, 1, 2*time.Second); got[0] != "during" {
+	eventually(t, soon, "the held frame upstream", func() bool { return len(s.received()) == 2 })
+	if got := recvN(t, c, 1, soon); got[0] != "during" {
 		t.Fatalf("after Heal got %v", got)
 	}
 }
@@ -504,7 +504,7 @@ func TestWSPartitionLeavesPingsUnanswered(t *testing.T) {
 	// coder/websocket only answers pongs while a Read is in progress; keep one running.
 	readDone := make(chan struct{})
 	go func() { defer close(readDone); _, _, _ = c.Read(context.Background()) }()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
 	if err := c.Ping(ctx); err != nil {
 		t.Fatalf("ping before the partition: %v", err)
 	}
@@ -526,11 +526,11 @@ func TestWSSetUpstreamRedirectsNewSessions(t *testing.T) {
 	p := newWSProxy(t, a.url(), 1)
 	c1 := wsDial(t, p.URL(), nil)
 	send(t, c1, "1")
-	recvN(t, c1, 1, 2*time.Second)
+	recvN(t, c1, 1, soon)
 	p.SetUpstream(b.url())
 	c2 := wsDial(t, p.URL(), nil)
 	send(t, c2, "2")
-	recvN(t, c2, 1, 2*time.Second)
+	recvN(t, c2, 1, soon)
 	if got := a.session(t, 0).received(); !slices.Equal(got, []string{"1"}) {
 		t.Fatalf("a got %v", got)
 	}
@@ -548,12 +548,12 @@ func TestWSCloseSeversSessions(t *testing.T) {
 	}
 	c := wsDial(t, p.URL(), nil)
 	send(t, c, "x")
-	recvN(t, c, 1, 2*time.Second)
+	recvN(t, c, 1, soon)
 	p.Partition() // a session stuck in a partition must not block Close
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
 	defer cancel()
 	if _, _, err := c.Read(ctx); err == nil {
 		t.Fatal("session survived Close")
