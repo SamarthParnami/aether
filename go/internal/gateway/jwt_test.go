@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v5"
@@ -213,10 +216,10 @@ func TestJWTVerify(t *testing.T) {
 		}, gateway.ErrUnauthenticated},
 		{"non-string role", ed, func() string {
 			return sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(func(c jwt.MapClaims) { c["role"] = 7 }))
-		}, jwt.ErrTokenMalformed},
+		}, gateway.ErrUnauthenticated},
 		{"rooms not a string array", ed, func() string {
 			return sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(func(c jwt.MapClaims) { c["rooms"] = "class-a" }))
-		}, jwt.ErrTokenMalformed},
+		}, gateway.ErrUnauthenticated},
 		{"garbage", ed, func() string { return "not.a.jwt" }, jwt.ErrTokenMalformed},
 		{"oversized (validly signed)", ed, func() string {
 			return sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(func(c jwt.MapClaims) { c["pad"] = strings.Repeat("a", 8<<10) }))
@@ -247,34 +250,319 @@ func TestJWTVerify(t *testing.T) {
 	}
 }
 
-// twoAlgSource advertises two RSA algorithms but binds its one key to RS256 — the shape of a
-// multi-key source (JWKS). The library would happily verify an RS512 signature with the RSA key;
-// only the per-key pin (token alg must equal the key's Alg) refuses it.
-type twoAlgSource struct{ key gateway.VerificationKey }
+// fixedSource is a KeySource returning one arbitrary (possibly wrong) key under an arbitrary
+// allow-list — the shape of a buggy dynamic source (a naive JWKS).
+type fixedSource struct {
+	algs []string
+	key  gateway.VerificationKey
+}
 
-func (s twoAlgSource) Algorithms() []string { return []string{gateway.AlgRS256, "RS512"} }
+func (s fixedSource) Algorithms() []string { return s.algs }
 
-func (s twoAlgSource) VerificationKey(context.Context, string) (gateway.VerificationKey, error) {
+func (s fixedSource) VerificationKey(context.Context, string) (gateway.VerificationKey, error) {
 	return s.key, nil
 }
 
-func TestJWTAlgorithmPinnedPerKey(t *testing.T) {
+// A KeySource's allow-list must be non-empty, a subset of {HS256, EdDSA, RS256}, and never mix
+// HS256 with public-key algorithms (WithValidMethods(nil) would otherwise disable the allow-list).
+func TestJWTKeySourceAllowList(t *testing.T) {
 	k := mustKeys(t)
-	a := newAuth(t, twoAlgSource{key: gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &k.rsaPriv.PublicKey}})
-	if _, err := a.Verify(context.Background(), sign(t, jwt.SigningMethodRS256, k.rsaPriv, baseClaims())); err != nil {
-		t.Fatalf("RS256 for an RS256 key refused: %v", err)
+	ed := gateway.VerificationKey{Alg: gateway.AlgEdDSA, Key: k.edPub}
+	for name, algs := range map[string][]string{
+		"nil":          nil,
+		"empty":        {},
+		"none":         {"none"},
+		"HS1":          {"HS1"},
+		"RS512":        {gateway.AlgRS256, "RS512"},
+		"HS256+RS256":  {gateway.AlgHS256, gateway.AlgRS256},
+		"EdDSA+HS256":  {gateway.AlgEdDSA, gateway.AlgHS256},
+		"lowercase rs": {"rs256"},
+	} {
+		if _, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
+			Issuer: testIssuer, Audience: testAudience, Keys: fixedSource{algs: algs, key: ed},
+		}); err == nil {
+			t.Fatalf("%s: allow-list %v accepted", name, algs)
+		}
 	}
-	if _, err := a.Verify(context.Background(), sign(t, jwt.SigningMethodRS512, k.rsaPriv, baseClaims())); !errors.Is(err, gateway.ErrUnauthenticated) {
-		t.Fatalf("RS512 token accepted by an RS256-bound key: %v", err)
+	if _, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
+		Issuer: testIssuer, Audience: testAudience, Keys: fixedSource{algs: []string{gateway.AlgEdDSA, gateway.AlgRS256}, key: ed},
+	}); err != nil {
+		t.Fatalf("EdDSA+RS256 (a JWKS with both key types) refused: %v", err)
 	}
-	withKid := jwt.NewWithClaims(jwt.SigningMethodRS256, baseClaims())
-	withKid.Header["kid"] = 7
-	tok, err := withKid.SignedString(k.rsaPriv)
+}
+
+// The keyfunc checks the Go type and strength of every key a source hands out — the review's
+// demonstrated attack was a source returning {Alg: HS256, Key: <RSA public key PEM>}, which then
+// accepted an HS256 token "signed" with the public PEM (the classic naive-JWKS bug).
+func TestJWTKeyTypeCheckedPerToken(t *testing.T) {
+	k := mustKeys(t)
+	rsaDER, err := x509.MarshalPKIXPublicKey(&k.rsaPriv.PublicKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Verify(context.Background(), tok); !errors.Is(err, gateway.ErrUnauthenticated) {
+	small, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs := func(key []byte) string { return sign(t, jwt.SigningMethodHS256, key, baseClaims()) }
+	for _, tc := range []struct {
+		name  string
+		src   fixedSource
+		token string
+	}{
+		{"HS256 key = RSA public PEM", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgHS256, Key: k.rsaPubPEM}}, hs(k.rsaPubPEM)},
+		{"HS256 key = Ed25519 public PEM", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgHS256, Key: k.edPubPEM}}, hs(k.edPubPEM)},
+		{"HS256 key = RSA public DER", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgHS256, Key: rsaDER}}, hs(rsaDER)},
+		{"HS256 key too short", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgHS256, Key: []byte("short")}}, hs([]byte("short"))},
+		{"HS256 key not []byte", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgHS256, Key: string(k.hsSecret)}}, hs(k.hsSecret)},
+		{"RS256 key is PEM bytes", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: k.rsaPubPEM}}, sign(t, jwt.SigningMethodRS256, k.rsaPriv, baseClaims())},
+		{"RS256 key is 1024-bit", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &small.PublicKey}}, sign(t, jwt.SigningMethodRS256, small, baseClaims())},
+		{"EdDSA key is RSA", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgEdDSA, Key: &k.rsaPriv.PublicKey}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
+		{"key Alg outside allow-list", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &k.rsaPriv.PublicKey}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := newAuth(t, tc.src).Verify(context.Background(), tc.token)
+			if !errors.Is(err, gateway.ErrUnauthenticated) {
+				t.Fatalf("accepted (%+v) with err %v", p, err)
+			}
+		})
+	}
+	// The same checks guard the constructors.
+	if _, err := gateway.NewHS256Key(k.rsaPubPEM); err == nil {
+		t.Fatal("NewHS256Key accepted a public key PEM as the secret")
+	}
+	if _, err := gateway.NewHS256Key(rsaDER); err == nil {
+		t.Fatal("NewHS256Key accepted a DER public key as the secret")
+	}
+	// A non-string kid is refused.
+	withKid := jwt.NewWithClaims(jwt.SigningMethodEdDSA, baseClaims())
+	withKid.Header["kid"] = 7
+	tok, err := withKid.SignedString(k.edPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := edAuth(t).Verify(context.Background(), tok); !errors.Is(err, gateway.ErrUnauthenticated) {
 		t.Fatalf("non-string kid accepted: %v", err)
+	}
+}
+
+// signRaw builds a compact JWS from raw header/payload JSON text (so a test can send exactly the
+// bytes an attacker would: duplicate keys, escaped key names, odd types) and signs it with method.
+func signRaw(t *testing.T, method jwt.SigningMethod, key any, header, payload string) string {
+	t.Helper()
+	enc := base64.RawURLEncoding
+	signing := enc.EncodeToString([]byte(header)) + "." + enc.EncodeToString([]byte(payload))
+	sig, err := method.Sign(signing, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signing + "." + enc.EncodeToString(sig)
+}
+
+// rawClaims is a valid payload prefix at testNow; tests append extra members (JSON text).
+func rawClaims(extra string) string {
+	return fmt.Sprintf(`{"iss":%q,"aud":%q,"iat":%d,"nbf":%d,"exp":%d%s}`,
+		testIssuer, testAudience, testNow.Add(-time.Minute).Unix(), testNow.Add(-time.Minute).Unix(), testNow.Add(time.Hour).Unix(), extra)
+}
+
+const edHeader = `{"alg":"EdDSA","typ":"JWT"}`
+
+// Claims bind by EXACT key. encoding/json struct tags match case-insensitively, so "ROLE", "Role",
+// "R\u004fLE", "Rooms" or "SUB" would otherwise bind — a parser differential with JS/Python
+// verifiers. Duplicate keys (in either segment, even spelled with escapes) are refused outright.
+func TestJWTClaimsExactKeys(t *testing.T) {
+	k := mustKeys(t)
+	a := edAuth(t)
+	type want struct {
+		ok    bool
+		role  string
+		rooms int
+	}
+	for _, tc := range []struct {
+		name, header, extra string
+		want                want
+	}{
+		{"ROLE is not role", edHeader, `,"sub":"u","ROLE":"admin"`, want{true, gateway.RoleStudent, 0}},
+		{"Role beside role", edHeader, `,"sub":"u","role":"student","Role":"admin"`, want{true, gateway.RoleStudent, 0}},
+		{"escaped ROLE", edHeader, `,"sub":"u","R\u004fLE":"admin"`, want{true, gateway.RoleStudent, 0}},
+		{"escaped role is role", edHeader, `,"sub":"u","r\u006fle":"admin"`, want{true, gateway.RoleAdmin, 0}},
+		{"Rooms is not rooms", edHeader, `,"sub":"u","role":"admin","Rooms":["*"]`, want{true, gateway.RoleAdmin, 0}},
+		{"SUB is not sub", edHeader, `,"SUB":"u"`, want{}},
+		{"duplicate sub", edHeader, `,"sub":"a","sub":"b"`, want{}},
+		{"duplicate role", edHeader, `,"sub":"u","role":"student","role":"admin"`, want{}},
+		{"duplicate role via escape", edHeader, `,"sub":"u","role":"student","r\u006fle":"admin"`, want{}},
+		{"duplicate header alg", `{"alg":"EdDSA","alg":"none"}`, `,"sub":"u"`, want{}},
+		{"crit header", `{"alg":"EdDSA","crit":["exp"]}`, `,"sub":"u"`, want{}},
+		{"typ at+jwt", `{"alg":"EdDSA","typ":"at+jwt"}`, `,"sub":"u"`, want{true, gateway.RoleStudent, 0}},
+		{"typ absent", `{"alg":"EdDSA"}`, `,"sub":"u"`, want{true, gateway.RoleStudent, 0}},
+		{"typ dpop+jwt", `{"alg":"EdDSA","typ":"dpop+jwt"}`, `,"sub":"u"`, want{}},
+		{"typ not a string", `{"alg":"EdDSA","typ":1}`, `,"sub":"u"`, want{}},
+		{"string exp", edHeader, `,"sub":"u","exp":"9999999999"`, want{}},
+		{"huge exp", edHeader, `,"sub":"u","exp":1e300`, want{}},
+		{"payload not an object", edHeader, `]`, want{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := rawClaims(tc.extra)
+			if tc.name == "string exp" || tc.name == "huge exp" {
+				payload = fmt.Sprintf(`{"iss":%q,"aud":%q%s}`, testIssuer, testAudience, tc.extra)
+			}
+			if tc.name == "payload not an object" {
+				payload = `["sub"]`
+			}
+			p, err := a.Verify(context.Background(), signRaw(t, jwt.SigningMethodEdDSA, k.edPriv, tc.header, payload))
+			if !tc.want.ok {
+				if !errors.Is(err, gateway.ErrUnauthenticated) {
+					t.Fatalf("accepted: %+v (err %v)", p, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("rejected: %v", err)
+			}
+			if p.Role != tc.want.role || len(p.Rooms) != tc.want.rooms {
+				t.Fatalf("principal = %+v, want role %s and %d rooms", p, tc.want.role, tc.want.rooms)
+			}
+		})
+	}
+}
+
+// Strict base64: a token re-encoded with different trailing (unused) bits — same bytes, different
+// string — is refused, so one signature can't be replayed under many token strings.
+func TestJWTStrictBase64(t *testing.T) {
+	k := mustKeys(t)
+	a := edAuth(t)
+	tok := sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())
+	if _, err := a.Verify(context.Background(), tok); err != nil {
+		t.Fatal(err)
+	}
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	// A 64-byte Ed25519 signature is 86 base64url chars: the last char carries 4 unused bits.
+	last := tok[len(tok)-1]
+	malleated := tok[:len(tok)-1] + string(alphabet[strings.IndexByte(alphabet, last)^1])
+	sigs := strings.Split(malleated, ".")[2]
+	if raw, err := base64.RawURLEncoding.DecodeString(sigs); err != nil || len(raw) != 64 {
+		t.Fatalf("malleation changed the signature bytes: %v", err)
+	}
+	if _, err := a.Verify(context.Background(), malleated); !errors.Is(err, gateway.ErrUnauthenticated) {
+		t.Fatalf("non-canonical base64 signature accepted: %v", err)
+	}
+}
+
+// Token lifetime and leeway are bounded: exp−iat and exp−now ≤ MaxLifetime (default 24h), and the
+// configured leeway may not exceed MaxJWTLeeway.
+func TestJWTLifetimeBounds(t *testing.T) {
+	k := mustKeys(t)
+	a := edAuth(t)
+	for name, claims := range map[string]jwt.MapClaims{
+		"exp-iat 25h": with(func(c jwt.MapClaims) {
+			c["iat"], c["nbf"], c["exp"] = testNow.Unix(), testNow.Unix(), testNow.Add(25*time.Hour).Unix()
+		}),
+		"no iat, exp in 25h": with(func(c jwt.MapClaims) {
+			delete(c, "iat")
+			c["exp"] = testNow.Add(25 * time.Hour).Unix()
+		}),
+		"exp in year 3000": with(func(c jwt.MapClaims) { c["exp"] = int64(32503680000) }),
+		// exp−now is 23h (inside the bound) but exp−iat is 25h: only the lifetime check catches it.
+		"issued 2h ago for 25h": with(func(c jwt.MapClaims) {
+			c["iat"], c["nbf"], c["exp"] = testNow.Add(-2*time.Hour).Unix(), testNow.Add(-2*time.Hour).Unix(), testNow.Add(23*time.Hour).Unix()
+		}),
+	} {
+		if _, err := a.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, k.edPriv, claims)); !errors.Is(err, gateway.ErrUnauthenticated) {
+			t.Fatalf("%s: accepted (%v)", name, err)
+		}
+	}
+	ks, _ := gateway.ParsePublicKeyPEM(k.edPubPEM)
+	short, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
+		Issuer: testIssuer, Audience: testAudience, Keys: ks, MaxLifetime: 30 * time.Minute, Now: func() time.Time { return testNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := short.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())); err == nil {
+		t.Fatal("a 61-minute token passed a 30-minute MaxLifetime")
+	}
+	for _, cfg := range []gateway.JWTConfig{
+		{Issuer: testIssuer, Audience: testAudience, Keys: ks, Leeway: gateway.MaxJWTLeeway + time.Second},
+		{Issuer: testIssuer, Audience: testAudience, Keys: ks, MaxLifetime: -time.Hour},
+	} {
+		if _, err := gateway.NewJWTAuthenticator(cfg); err == nil {
+			t.Fatalf("config %+v accepted", cfg)
+		}
+	}
+	if _, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{Issuer: testIssuer, Audience: testAudience, Keys: ks, Leeway: gateway.MaxJWTLeeway}); err != nil {
+		t.Fatalf("leeway at the cap refused: %v", err)
+	}
+}
+
+// sub, name and rooms are validated: a blank or oversized sub is refused; name is cleaned and
+// bounded; "*" requires role admin; null and "" room entries are dropped; non-string entries refuse.
+func TestJWTClaimShapes(t *testing.T) {
+	k := mustKeys(t)
+	a := edAuth(t)
+	verify := func(mut func(jwt.MapClaims)) (gateway.Principal, error) {
+		return a.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(mut)))
+	}
+	for name, mut := range map[string]func(jwt.MapClaims){
+		"blank sub":           func(c jwt.MapClaims) { c["sub"] = " \t " },
+		"numeric sub":         func(c jwt.MapClaims) { c["sub"] = 42 },
+		"257-byte sub":        func(c jwt.MapClaims) { c["sub"] = strings.Repeat("s", 257) },
+		"tutor with *":        func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", "*"} },
+		"student with *":      func(c jwt.MapClaims) { c["role"], c["rooms"] = "student", []any{"*"} },
+		"no role (student) *": func(c jwt.MapClaims) { delete(c, "role"); c["rooms"] = []any{"*"} },
+		"numeric room":        func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", 7} },
+		"nested room":         func(c jwt.MapClaims) { c["rooms"] = []any{[]any{"class-a"}} },
+		"numeric name":        func(c jwt.MapClaims) { c["name"] = 1 },
+	} {
+		if p, err := verify(mut); !errors.Is(err, gateway.ErrUnauthenticated) {
+			t.Fatalf("%s: accepted %+v (%v)", name, p, err)
+		}
+	}
+
+	p, err := verify(func(c jwt.MapClaims) { c["role"], c["rooms"] = "admin", []any{"*"} })
+	if err != nil || len(p.Rooms) != 1 || p.Rooms[0] != gateway.AllRooms {
+		t.Fatalf("admin *: %+v %v", p, err)
+	}
+	p, err = verify(func(c jwt.MapClaims) { c["rooms"] = []any{nil, "", "class-a", nil} })
+	if err != nil || strings.Join(p.Rooms, ",") != "class-a" {
+		t.Fatalf("null/empty entries: %+v %v", p, err)
+	}
+	p, err = verify(func(c jwt.MapClaims) { c["rooms"] = nil })
+	if err != nil || p.Rooms == nil || len(p.Rooms) != 0 {
+		t.Fatalf("rooms null: %+v %v", p, err)
+	}
+	p, err = verify(func(c jwt.MapClaims) { c["name"] = "Ada\x00\x1b[31m Love\u0085lace\n" })
+	if err != nil || p.Name != "Ada[31m Lovelace" {
+		t.Fatalf("name = %q (%v), want control characters stripped", p.Name, err)
+	}
+	p, err = verify(func(c jwt.MapClaims) { c["name"] = strings.Repeat("é", 200) }) // 400 bytes
+	if err != nil || len(p.Name) > 256 || !utf8.ValidString(p.Name) || len(p.Name) < 254 {
+		t.Fatalf("long name: %d bytes valid=%v (%v)", len(p.Name), utf8.ValidString(p.Name), err)
+	}
+	p, err = verify(func(c jwt.MapClaims) { c["name"] = nil })
+	if err != nil || p.Name != "" {
+		t.Fatalf("null name: %+v %v", p, err)
+	}
+}
+
+// Authenticate strips access_token from the request URL (accepted or not), so a later access log
+// never records it; other query parameters survive.
+func TestJWTRedactsAccessToken(t *testing.T) {
+	k := mustKeys(t)
+	a := edAuth(t)
+	for name, tok := range map[string]string{
+		"valid":  sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims()),
+		"forged": sign(t, jwt.SigningMethodEdDSA, k.edOther, baseClaims()),
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/v1/ws?room=r1&access_token="+url.QueryEscape(tok), nil)
+		_, _ = a.Authenticate(context.Background(), r)
+		for _, part := range strings.Split(tok, ".") {
+			if strings.Contains(r.URL.String(), part) || strings.Contains(r.RequestURI, part) {
+				t.Fatalf("%s: token still in URL %q / RequestURI %q", name, r.URL, r.RequestURI)
+			}
+		}
+		if r.URL.Query().Get("room") != "r1" {
+			t.Fatalf("%s: other parameters lost: %q", name, r.URL.RawQuery)
+		}
 	}
 }
 
@@ -367,6 +655,10 @@ func TestJWTTokenSources(t *testing.T) {
 		{"query parameter", req(q), true},
 		{"no token", req(""), false},
 		{"Basic scheme", req("", "Basic dXNlcjpwYXNz"), false},
+		{"valid JWT under Basic", req("", "Basic "+tok), false},
+		{"valid JWT under DPoP", req("", "DPoP "+tok), false},
+		{"valid JWT under Token", req("", "Token "+tok), false},
+		{"valid JWT, no scheme", req("", tok), false},
 		{"Bearer without a token", req("", "Bearer "), false},
 		{"header and query both", req(q, "Bearer "+tok), false},
 		{"two Authorization headers", req("", "Bearer "+tok, "Bearer "+tok), false},
@@ -445,7 +737,8 @@ func TestDevAuthenticatorRoleHeader(t *testing.T) {
 	d := gateway.DevAuthenticator{Header: authHeader, RoleHeader: "X-Aether-Role"}
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r.Header.Set(authHeader, "u1")
-	if p, err := d.Authenticate(context.Background(), r); err != nil || p.Role != gateway.RoleStudent || p.Rooms != nil {
+	if p, err := d.Authenticate(context.Background(), r); err != nil || p.Role != gateway.RoleStudent ||
+		len(p.Rooms) != 1 || p.Rooms[0] != gateway.AllRooms {
 		t.Fatalf("no role header: %+v %v", p, err)
 	}
 	r.Header.Set("X-Aether-Role", "admin")
@@ -484,10 +777,13 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 	defer devGW.Close()
 
 	now := time.Now()
-	live := func(mut func(jwt.MapClaims)) string {
-		c := with(func(c jwt.MapClaims) {
+	liveClaims := func() jwt.MapClaims {
+		return with(func(c jwt.MapClaims) {
 			c["iat"], c["nbf"], c["exp"] = now.Unix(), now.Unix(), now.Add(time.Hour).Unix()
 		})
+	}
+	live := func(mut func(jwt.MapClaims)) string {
+		c := liveClaims()
 		if mut != nil {
 			mut(c)
 		}
@@ -548,11 +844,12 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 	// Refused before the upgrade.
 	for name, tok := range map[string]string{
 		"expired":        live(func(c jwt.MapClaims) { c["exp"] = now.Add(-time.Hour).Unix() }),
-		"forged":         sign(t, jwt.SigningMethodEdDSA, k.edOther, with(func(jwt.MapClaims) {})),
+		"forged":         sign(t, jwt.SigningMethodEdDSA, k.edOther, liveClaims()),
 		"wrong issuer":   live(func(c jwt.MapClaims) { c["iss"] = "https://evil.example.com" }),
 		"wrong audience": live(func(c jwt.MapClaims) { c["aud"] = "another-service" }),
 		"not yet valid":  live(func(c jwt.MapClaims) { c["nbf"] = now.Add(time.Hour).Unix() }),
-		"alg none":       noneToken(t, baseClaims()),
+		"alg none":       noneToken(t, liveClaims()),
+		"HS256 with PEM": sign(t, jwt.SigningMethodHS256, k.edPubPEM, liveClaims()),
 		"none":           "",
 	} {
 		u := wsURL(jwtGW)
