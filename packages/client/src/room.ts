@@ -20,7 +20,7 @@
  *    of FROZEN/LIVE. That "don't gate resends on LIVE" rule is load-bearing: the gateway relay only
  *    signals LIVE after it sees an event past the cursor, and that event may be our own commit — so
  *    waiting for LIVE before resending would deadlock (the property the Go DST commit-chaos gate
- *    proves). The timer breaks it. Only an explicit `close()` stops recovery and rejects what's live.
+ *    proves). The timer breaks it. Only `close()`, or a Join or sign-in refused for good, stops recovery.
  *  - **Failed Join:** the gateway can reject a Join with an `Error` frame while leaving the socket
  *    OPEN (its no-owner path), so no drop is observed. A transient code re-dials through the backoff;
  *    `INVALID` and `PERMISSION_DENIED` are terminal and fail `connect()`.
@@ -41,8 +41,10 @@ import {
   emptyClassroom,
   emptyState,
   type EphemeralBody,
+  EphemeralBodySchema,
   type Event,
   type EventBody,
+  EventBodySchema,
   fold,
   foldClassroom,
   type Joined,
@@ -53,10 +55,11 @@ import {
   RoomStatus_Status,
   type ServerMessage,
 } from '@aether/protocol';
+import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
-import type { Dialer, Transport } from './transport.js';
+import { type Dialer, isSignInRefused, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
 type ClientBody = NonNullable<MessageInitShape<typeof ClientMessageSchema>['body']>;
@@ -120,7 +123,7 @@ export type StateListener = () => void;
  *    until there is an owner again. Keep accepting writes: a quiet room can stay `frozen` after the
  *    failover is over, until the next event, and that event may be the user's own write.
  *  - `reconnecting` — was joined, lost the connection, and is getting it back on its own.
- *  - `closed` — terminal: `close()`, or a Join the server refused for good ({@link Room.closeError}).
+ *  - `closed` — terminal: `close()`, or a Join or sign-in refused for good ({@link Room.closeError}).
  */
 export type ConnectionStatus =
   | 'idle'
@@ -139,6 +142,27 @@ export class NackError extends Error {
     super(`commit rejected: ${NackReason[reason] ?? String(reason)}`);
     this.name = 'NackError';
   }
+}
+
+/**
+ * The largest event or broadcast body the SDK sends. The gateway hangs up on a frame over 1 MiB, and
+ * a commit is re-sent after every reconnect, so one such write would keep a client reconnecting for
+ * good. This is lower because the durable log has its own limit (400 KB per DynamoDB item) and every
+ * body is delivered to everyone in the room. Store big content elsewhere and commit its address.
+ */
+export const MAX_BODY_BYTES = 256 * 1024;
+
+/** Encode a body, or throw if it can never be delivered: too large, or not encodable at all. */
+function encodeBody<S extends DescMessage>(schema: S, body: MessageShape<S>): Uint8Array {
+  let bytes: Uint8Array;
+  try {
+    bytes = toBinary(schema, body);
+  } catch (cause) {
+    throw new TypeError('body cannot be encoded', { cause });
+  }
+  if (bytes.length > MAX_BODY_BYTES)
+    throw new RangeError(`body is ${bytes.length} bytes; the limit is ${MAX_BODY_BYTES}`);
+  return bytes;
 }
 
 interface Waiter {
@@ -317,7 +341,7 @@ export class Room {
     return this.outstanding.size;
   }
 
-  /** Why the server refused this Room for good; undefined unless that is what closed it. */
+  /** Why the server or the sign-in refused this Room for good; undefined unless that is what closed it. */
   closeError(): Error | undefined {
     return this.closeErrorValue;
   }
@@ -345,7 +369,8 @@ export class Room {
   /**
    * Commit a durable event. Resolves when the committed Event fans back to us (fan-out is the ack);
    * rejects with a {@link NackError} if the server refuses it (except `UNAVAILABLE`, which is
-   * transient — the commit stays buffered and is re-driven by recovery). Assigns the next per-client
+   * transient — the commit stays buffered and is re-driven by recovery), or at once if the body is
+   * over {@link MAX_BODY_BYTES}. Assigns the next per-client
    * `client_seq`, which together with `client_id` is the server's exactly-once dedup key.
    */
   commit(body: EventBody): Promise<void> {
@@ -354,18 +379,34 @@ export class Room {
     // before burning a client_seq. Note `closedByUser` is also set by a terminal INVALID Join, so
     // this covers an app whose connect() failed and which never called close() itself.
     if (this.closedByUser) return Promise.reject(new Error('room closed'));
+    // Also before burning a client_seq: once queued, it would block every later commit.
+    // Queue a copy: the caller may change its object before this is sent, or re-sent.
+    let copy: EventBody;
+    try {
+      copy = fromBinary(EventBodySchema, encodeBody(EventBodySchema, body));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     this.clientSeq += 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
-      this.outstanding.set(seq, { body, resolve, reject, attempts: 0 });
+      this.outstanding.set(seq, { body: copy, resolve, reject, attempts: 0 });
       this.sendHead(); // queued behind any earlier un-acked commit — see sendHead
       this.armRetry();
       this.connectionListeners.emit();
     });
   }
 
-  /** Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. */
+  /**
+   * Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. One
+   * over {@link MAX_BODY_BYTES} is dropped and reported to `onError`.
+   */
   broadcast(body: EphemeralBody): void {
+    try {
+      encodeBody(EphemeralBodySchema, body);
+    } catch (error) {
+      return this.reportError('bad_broadcast', (error as Error).message);
+    }
     this.send({ case: 'broadcast', value: { roomId: this.roomId, body } });
   }
 
@@ -415,7 +456,13 @@ export class Room {
     this.shutDown(new Error('room closed'));
   }
 
-  /** The one way to `closed`: here, and when a Join is refused for good. */
+  /** The server or the sign-in said no for good. */
+  private refuse(err: Error): void {
+    this.closeErrorValue = err;
+    this.shutDown(err);
+  }
+
+  /** The one way to `closed`. */
   private shutDown(err: Error): void {
     if (this.closedByUser) return;
     this.closedByUser = true;
@@ -462,8 +509,9 @@ export class Room {
         },
       });
       if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
-    } catch {
+    } catch (err) {
       if (t && !isCurrent()) return;
+      if (isSignInRefused(err)) return this.refuse(err);
       this.dropTransport(); // a failed dial must not leave a dead transport behind
       this.scheduleReconnect();
     }
@@ -648,8 +696,7 @@ export class Room {
 
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       // Terminal: this session can never join.
-      this.closeErrorValue = new Error(`join rejected: ${code}: ${message}`);
-      this.shutDown(this.closeErrorValue);
+      this.refuse(new Error(`join rejected: ${code}: ${message}`));
       return;
     }
 
