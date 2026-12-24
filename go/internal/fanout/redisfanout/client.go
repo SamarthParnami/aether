@@ -309,8 +309,8 @@ func (c *Client) Close() error {
 		c.closed.Store(true)
 		c.cancel()
 		close(c.done)
+		err = c.rdb.Close() // first: closing the sockets unblocks any goroutine stuck in a read
 		c.wg.Wait()
-		err = c.rdb.Close()
 	})
 	return err
 }
