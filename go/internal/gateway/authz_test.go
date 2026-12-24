@@ -300,7 +300,7 @@ func TestAuthzCustomAuthorizerHook(t *testing.T) {
 		return nil
 	}}
 	f := newAuthzFixture(ctx, t, 0, gateway.WithAuthorizer(rec))
-	ws := f.dial(f.token("student-1", "student", []string{gateway.AllRooms}, time.Hour))
+	ws := f.dial(f.token("student-1", "student", []string{"class-a", "class-b"}, time.Hour))
 
 	writeFrame(ctx, t, ws, joinMsg("class-b", "n"))
 	wantError(ctx, t, ws, "UNAVAILABLE")
@@ -345,14 +345,14 @@ func TestAuthzCustomAuthorizerHook(t *testing.T) {
 	}
 }
 
-// Principal.MayAccess: nil Rooms is unrestricted (dev), an empty list grants nothing, "*" grants all.
+// Principal.MayAccess fails closed: nil or empty Rooms grants nothing; "*" grants all.
 func TestPrincipalMayAccess(t *testing.T) {
 	for _, tc := range []struct {
 		rooms []string
 		room  string
 		want  bool
 	}{
-		{nil, "x", true},
+		{nil, "x", false},
 		{[]string{}, "x", false},
 		{[]string{"a", "b"}, "b", true},
 		{[]string{"a", "b"}, "c", false},
@@ -502,4 +502,36 @@ func TestOriginPatterns(t *testing.T) {
 	if status, err := dialFrom(open, "http://evil.example.com"); err == nil || status != http.StatusForbidden {
 		t.Fatalf("unlisted origin: err=%v status=%d, want 403", err, status)
 	}
+}
+
+// bareAuthenticator authenticates everyone as a principal that names no rooms (Rooms nil) — the
+// shape of a custom authenticator that forgot to scope its principals.
+type bareAuthenticator struct{}
+
+func (bareAuthenticator) Authenticate(context.Context, *http.Request) (gateway.Principal, error) {
+	return gateway.Principal{ID: "forgetful"}, nil
+}
+
+// Fail closed end to end: a principal with nil Rooms joins nothing through the real gateway (the
+// review's S1 — nil used to mean unrestricted).
+func TestAuthzNilRoomsFailClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	co := coord.NewMemory()
+	owner, _ := startOwner(t, co, "owner")
+	if _, applied, err := owner.Commit(context.Background(), "class-a", "seed", 1, kvBody("slide", "1")); err != nil || !applied {
+		t.Fatalf("seed: applied=%v err=%v", applied, err)
+	}
+	gw := httptest.NewServer(gateway.NewServer(bareAuthenticator{}, gateway.NewOwnerLocator(co)))
+	defer gw.Close()
+	ws, resp, err := websocket.Dial(ctx, wsURL(gw), nil)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ws.CloseNow() }()
+	writeFrame(ctx, t, ws, joinMsg("class-a", "n"))
+	wantError(ctx, t, ws, "PERMISSION_DENIED")
 }

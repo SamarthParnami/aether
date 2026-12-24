@@ -48,11 +48,8 @@ func (RoomScopeAuthorizer) Authorize(_ context.Context, p Principal, roomID stri
 }
 
 // MayAccess reports whether the principal's credentials cover roomID: Rooms names it or holds
-// AllRooms, or Rooms is nil (an unrestricted dev/in-process principal — see Principal.Rooms).
+// AllRooms. Nil or empty Rooms covers nothing (fail closed — see Principal.Rooms).
 func (p Principal) MayAccess(roomID string) bool {
-	if p.Rooms == nil {
-		return true
-	}
 	for _, r := range p.Rooms {
 		if r == AllRooms || r == roomID {
 			return true

@@ -29,10 +29,9 @@ type Principal struct {
 	Name string // display name; may be empty
 	Role string // RoleStudent | RoleTutor | RoleAdmin ("" only for principals built in-process)
 
-	// Rooms are the room ids this principal may access; an AllRooms entry grants every room. A nil
-	// slice means the authenticator imposes NO room restriction — only DevAuthenticator and
-	// in-process tests produce that. Every real authenticator must set it: JWTAuthenticator always
-	// returns a non-nil slice (empty when the token names no rooms, which grants none).
+	// Rooms are the room ids this principal may access; an AllRooms entry grants every room. Nil or
+	// empty grants NO room (fail closed): an authenticator must name rooms explicitly. Unrestricted
+	// access is the explicit []string{AllRooms} — what DevAuthenticator returns.
 	Rooms []string
 
 	// ExpiresAt is when this authentication stops being valid (the token's exp plus the verifier's
@@ -61,8 +60,8 @@ type Authenticator interface {
 }
 
 // DevAuthenticator is the dev/test stub: it trusts a principal id passed in a request header. It
-// does NO signature verification and must never be used in production. Its principals are
-// unrestricted (every room) and never expire.
+// does NO signature verification and must never be used in production. Its principals may access
+// every room (Rooms = [AllRooms]) and never expire.
 type DevAuthenticator struct {
 	Header string // request header carrying the principal id (e.g. "X-Aether-Principal")
 	// RoleHeader, if set, names a request header carrying the principal's role (validated by
@@ -76,7 +75,7 @@ func (d DevAuthenticator) Authenticate(_ context.Context, r *http.Request) (Prin
 	if id == "" {
 		return Principal{}, ErrUnauthenticated
 	}
-	p := Principal{ID: id}
+	p := Principal{ID: id, Rooms: []string{AllRooms}}
 	if d.RoleHeader != "" {
 		role, err := ParseRole(r.Header.Get(d.RoleHeader))
 		if err != nil {
