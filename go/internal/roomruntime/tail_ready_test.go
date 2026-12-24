@@ -134,3 +134,46 @@ func TestTailReadyErrorEndsTheTail(t *testing.T) {
 		t.Fatalf("Tail sent %d events after ready failed, want 0", sent)
 	}
 }
+
+// failingReads is a log whose Reads can be made to fail (a throttled or unreachable store) while
+// appends and the coordinator stay healthy.
+type failingReads struct {
+	logstore.LogStore
+	mu   sync.Mutex
+	fail bool
+}
+
+func (f *failingReads) Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error) {
+	f.mu.Lock()
+	fail := f.fail
+	f.mu.Unlock()
+	if fail {
+		return nil, errors.New("failingReads: read throttled")
+	}
+	return f.LogStore.Read(ctx, roomID, fromSeq)
+}
+
+// An owner that holds the room but cannot read its log is not serving it: Tail fails on its first
+// read and must not have said ready first (W11-W13 — the store throttling reads; the gateway would
+// signal LIVE and end the stream on every attempt).
+func TestTailReadyNotCalledWhenTheFirstReadFails(t *testing.T) {
+	ctx := context.Background()
+	log := &failingReads{LogStore: logstore.NewMemory()}
+	rt := roomruntime.New(log, fanout.NewMemory())
+	if _, applied, err := rt.Commit(ctx, "room", "A", 1, kvBody("k", "v")); err != nil || !applied {
+		t.Fatalf("commit: applied=%v err=%v", applied, err)
+	}
+	log.mu.Lock()
+	log.fail = true
+	log.mu.Unlock()
+
+	called := false
+	err := rt.Tail(ctx, "room", 0, func(*aetherv1.Event) error { return nil },
+		roomruntime.WithTailReady(func() error { called = true; return nil }))
+	if err == nil {
+		t.Fatal("Tail with a failing log returned nil, want the read error")
+	}
+	if called {
+		t.Fatal("ready fired although the first log read failed")
+	}
+}

@@ -182,9 +182,18 @@ realized end to end:
 ## 7. FROZEN / LIVE (`RoomStatus`) — and a commit's terminal outcome during a freeze
 
 When durable commits can't proceed (quorum loss / re-homing — no resolvable owner), the gateway
-sends `RoomStatus{FROZEN}` to affected clients; once an owner resolves again, `RoomStatus{LIVE}`.
-Phase-1 trigger: `coord.Current` returns no live owner *and* a claim hasn't yet succeeded; cleared on
-the next successful resolve.
+sends `RoomStatus{FROZEN}` to affected clients; `RoomStatus{LIVE}` follows only after the owner
+**confirms** the subscription, never merely because an owner resolved or `Subscribe` returned.
+Phase-1 trigger: `coord.Current` returns no live owner *and* a claim hasn't yet succeeded, or the
+resolved node refuses, cannot be dialled, or cannot read the room.
+
+The confirmation is the owner's ready marker (`SubscribeResponse{ready: true}`, sent once the room is
+held, subscribed, and read from `from_seq`, when the gateway asked with `want_ready`) or, from an
+owner too old to send one, the first event. A Connect server stream reports a refusal or a failed dial
+only on its first `Receive`, so signalling LIVE when `Subscribe` returns made every refused attempt of
+a re-home flap FROZEN→LIVE→FROZEN, and the SDK re-submits its pending commits on each LIVE. The relay's
+backoff likewise resets only on a confirmation, so a node that keeps refusing is retried at the 5 s
+cap, not every 200 ms.
 
 **Reconciling with §6's retry — the gateway never buffers a durable commit.** §1 keeps the gateway
 stateless, so it must not hold in-flight commits (they'd be lost if it died, breaking the recovery
