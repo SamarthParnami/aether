@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -55,3 +56,20 @@ func TestFreePortIsBindable(t *testing.T) {
 	_ = ln.Close()
 }
 
+// DynamoDB Local must never report telemetry to AWS (nothing in the harness leaves the machine),
+// and must not drop its metadata file into the repo or the shared SDK directory.
+func TestDynamoDBLocalCommandIsOffline(t *testing.T) {
+	cmd := DynamoDBLocalCommand("/usr/bin/java", "/opt/ddb", "/tmp/work", 8123)
+	args := strings.Join(cmd.Args, " ")
+	for _, want := range []string{"-disableTelemetry", "-inMemory", "-sharedDb", "-port 8123", "-jar /opt/ddb/DynamoDBLocal.jar"} {
+		if !strings.Contains(args, want) {
+			t.Errorf("command %q lacks %q", args, want)
+		}
+	}
+	if !slices.Contains(cmd.Env, "DDB_LOCAL_TELEMETRY=0") {
+		t.Error("command env lacks DDB_LOCAL_TELEMETRY=0")
+	}
+	if cmd.Dir != "/tmp/work" {
+		t.Errorf("working dir = %q, want the scratch dir", cmd.Dir)
+	}
+}

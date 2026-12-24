@@ -1,0 +1,142 @@
+name: chaos
+
+# The real-services chaos harness (test/chaos): fault proxies, history checker, client drivers and,
+# once the aether-node binary lands, the scenario suite. Not a required check: `chaos-smoke` runs
+# on PRs that touch the backbone, `chaos-nightly` runs the wider sweep on a schedule.
+on:
+  pull_request:
+    paths:
+      - "test/chaos/**"
+      - "go/**"
+      - "proto/**"
+      - "packages/client/**"
+      - "packages/protocol/**"
+      - "go.work"
+      - ".github/workflows/chaos.yml"
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 20 * * *" # 02:11 IST
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  chaos-smoke:
+    name: chaos-smoke
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Real services. The harness finds them through AETHER_TEST_*; AETHER_REQUIRE_INTEGRATION
+    # turns "service missing" into a failure, so a broken container can't make this green.
+    # This DynamoDB Local container runs without -sharedDb (a service container's command can't be
+    # changed): every client in one test must sign with the same access key and region, which the
+    # harness does. Telemetry is off through DDB_LOCAL_TELEMETRY.
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports: ["8000:8000"]
+        env:
+          DDB_LOCAL_TELEMETRY: "0" # nothing leaves the machine (testenv also passes -disableTelemetry)
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
+      AETHER_TEST_REDIS_ADDR: localhost:6379
+      AETHER_REQUIRE_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            test/chaos/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      - name: Wait for DynamoDB Local
+        run: |
+          for i in $(seq 1 60); do
+            curl -s -o /dev/null http://localhost:8000 && exit 0
+            sleep 1
+          done
+          echo "DynamoDB Local did not come up" >&2
+          exit 1
+      - name: Build + vet
+        working-directory: test/chaos
+        run: go build ./... && go vet ./...
+      - name: Test (race)
+        working-directory: test/chaos
+        run: go test -race -count=1 ./...
+      - name: Lint
+        working-directory: test/chaos
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
+          golangci-lint run
+
+  chaos-nightly:
+    name: chaos-nightly
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports: ["8000:8000"]
+        env:
+          DDB_LOCAL_TELEMETRY: "0" # nothing leaves the machine (testenv also passes -disableTelemetry)
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
+      AETHER_TEST_REDIS_ADDR: localhost:6379
+      AETHER_REQUIRE_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: |
+            go/go.sum
+            test/chaos/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      - name: Wait for DynamoDB Local
+        run: |
+          for i in $(seq 1 60); do
+            curl -s -o /dev/null http://localhost:8000 && exit 0
+            sleep 1
+          done
+          echo "DynamoDB Local did not come up" >&2
+          exit 1
+      # Flaky = bug: repeat every test so an intermittent failure shows up here, not on a PR.
+      - name: Test (race, repeated)
+        working-directory: test/chaos
+        run: go test -race -count=20 -timeout=100m ./...

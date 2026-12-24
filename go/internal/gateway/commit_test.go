@@ -47,6 +47,11 @@ func TestCommitEchoesViaRelay(t *testing.T) {
 	if ev == nil || ev.GetOriginClientSeq() != 1 || ev.GetRoomSeq() != 2 {
 		t.Fatalf("relayed ack = %v, want Event room_seq 2 origin_client_seq 1", ev)
 	}
+	// A connection may join several rooms, so every delivered Event must name its room (the TS SDK
+	// drops an Event whose room_id doesn't match a joined room).
+	if ev.GetRoomId() != "room" {
+		t.Fatalf("relayed ack room_id = %q, want %q", ev.GetRoomId(), "room")
+	}
 }
 
 // A commit to a room the client never joined is refused with NOT_JOINED (checked before routing,
