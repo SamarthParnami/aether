@@ -90,3 +90,17 @@ jobs:
       - uses: amannn/action-semantic-pull-request@v5
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Terraform + Kubernetes files under infra/ are written and validated only, never applied. This
+  # job is informational (not a required check). See infra/README.md.
+  infra:
+    name: infra
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+      - name: Validate infra (offline; no plan, no apply)
+        run: infra/validate.sh
