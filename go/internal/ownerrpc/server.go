@@ -36,8 +36,10 @@ func (s *Server) Commit(
 	m := req.Msg
 	ev, applied, err := s.rt.Commit(ctx, m.GetRoomId(), m.GetClientId(), m.GetClientSeq(), m.GetBody())
 	switch {
-	case errors.Is(err, roomruntime.ErrNotOwner), errors.Is(err, logstore.ErrConflict):
-		// Not (or no longer) the owner — the gateway re-resolves and retries.
+	case errors.Is(err, roomruntime.ErrNotOwner), errors.Is(err, logstore.ErrConflict),
+		errors.Is(err, logstore.ErrFenced):
+		// Not (or no longer) the owner — the gateway re-resolves and retries. ErrFenced is the log
+		// saying a newer owner has taken over, the same fact as a lost lease.
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
