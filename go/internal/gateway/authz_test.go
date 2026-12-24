@@ -89,6 +89,8 @@ func (f *authzFixture) dial(token string) *websocket.Conn {
 		f.t.Fatalf("dial: %v", err)
 	}
 	f.t.Cleanup(func() { _ = ws.CloseNow() })
+	// Read up to 1 MiB: a Go client's own default (32 KiB) would refuse a legal 64 KiB event.
+	ws.SetReadLimit(1 << 20)
 	return ws
 }
 

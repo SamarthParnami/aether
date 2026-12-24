@@ -52,10 +52,10 @@ func (c *conn) admit(m *aetherv1.ClientMessage) bool {
 	return true
 }
 
-// validRoomID: 1..maxRoomIDBytes bytes, no control characters (room ids become store keys and
-// Redis channel names). Proto3 already guarantees valid UTF-8.
+// validRoomID: 1..maxRoomIDBytes bytes, not the AllRooms wildcard, no control characters (room ids
+// become store keys and Redis channel names). Proto3 already guarantees valid UTF-8.
 func validRoomID(id string) bool {
-	if id == "" || len(id) > maxRoomIDBytes {
+	if id == "" || id == AllRooms || len(id) > maxRoomIDBytes {
 		return false
 	}
 	for i := 0; i < len(id); i++ {
