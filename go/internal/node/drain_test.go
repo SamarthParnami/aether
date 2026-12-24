@@ -34,9 +34,10 @@ func (r *recordingPlan) recordCtx(ctx context.Context, name string) {
 func newRecordingPlan() (*recordingPlan, drainPlan) {
 	r := &recordingPlan{ctxOK: map[string]bool{}}
 	return r, drainPlan{
-		stopHeartbeat: func() { r.record(stepStopHeartbeat) },
-		deregister:    func(ctx context.Context) error { r.recordCtx(ctx, stepDeregister); return nil },
 		setNotReady:   func() { r.record(stepNotReady) },
+		stopHeartbeat: func(ctx context.Context) error { r.recordCtx(ctx, stepStopHeartbeat); return nil },
+		deregister:    func(ctx context.Context) error { r.recordCtx(ctx, stepDeregister); return nil },
+		storeBound:    time.Second,
 		viewWait:      4 * time.Second,
 		sleep: func(ctx context.Context, _ time.Duration) error {
 			r.recordCtx(ctx, stepViewWait)
@@ -54,7 +55,7 @@ func newRecordingPlan() (*recordingPlan, drainPlan) {
 }
 
 var drainOrder = []string{
-	stepStopHeartbeat, stepDeregister, stepNotReady, stepViewWait, stepSetDraining,
+	stepNotReady, stepStopHeartbeat, stepDeregister, stepViewWait, stepSetDraining,
 	stepCloseClients, stepStopRPC, stepReleaseLeases,
 }
 
@@ -142,5 +143,33 @@ func TestDrainReportsTimeout(t *testing.T) {
 	defer cancel()
 	if err := runDrain(ctx, plan, testLogger(t)); !errors.Is(err, ErrDrainTimeout) {
 		t.Fatalf("err = %v, want ErrDrainTimeout", err)
+	}
+}
+
+// A membership call that never returns — it ignores its context, as a wedged store client can —
+// costs the drain at most storeBound per call, never the rest of the sequence.
+func TestDrainAbandonsAWedgedMembershipCall(t *testing.T) {
+	rec, plan := newRecordingPlan()
+	wedged := make(chan struct{})
+	defer close(wedged)
+	plan.storeBound = 100 * time.Millisecond
+	plan.stopHeartbeat = func(context.Context) error { rec.record(stepStopHeartbeat); <-wedged; return nil }
+	plan.deregister = func(context.Context) error { rec.record(stepDeregister); <-wedged; return nil }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := time.Now()
+	err := runDrain(ctx, plan, testLogger(t))
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("drain took %v behind two wedged membership calls", took)
+	}
+	if !slices.Equal(rec.calls, drainOrder) {
+		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
+	}
+	if !rec.ctxOK[stepReleaseLeases] {
+		t.Fatal("release-leases ran with a dead context")
+	}
+	if err == nil || errors.Is(err, ErrDrainTimeout) {
+		t.Fatalf("err = %v, want the two abandoned calls reported (and no timeout)", err)
 	}
 }

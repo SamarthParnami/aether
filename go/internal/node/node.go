@@ -120,6 +120,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 
 	n := &Node{cfg: cfg, log: log, now: now, b: b, serveErr: make(chan error, 3)}
 	n.m = newMetrics(cfg.NodeID, now)
+	n.m.redisEnabled = cfg.RedisAddr != ""
 
 	// Bind every listener before wiring anything that publishes an address: the advertised RPC
 	// address goes into every lease this node claims, so it has to be known — and, with port 0,
@@ -353,7 +354,7 @@ func (n *Node) Failed() <-chan error { return n.serveErr }
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		n.m.ready.Store(false)
-		n.hb.stop()
+		_, _ = n.hb.stop(closedContext()) // abrupt: do not wait for a call in flight
 		n.rpcStopping.Store(true)
 		n.rpcStreamsCancel()
 		for _, srv := range []*http.Server{n.httpSrv, n.rpcSrv, n.metrics, n.admin} {

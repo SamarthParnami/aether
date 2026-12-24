@@ -3,11 +3,13 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -65,14 +67,19 @@ type recordingRegistry struct {
 	log *eventLog
 }
 
-func (r recordingRegistry) Heartbeat(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) error {
-	r.log.add("heartbeat " + n.ID)
-	return r.Registry.Heartbeat(ctx, n, now, ttl)
+func (r recordingRegistry) Register(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) (uint64, error) {
+	r.log.add("register " + n.ID)
+	return r.Registry.Register(ctx, n, now, ttl)
 }
 
-func (r recordingRegistry) Deregister(ctx context.Context, id string, now time.Time) error {
+func (r recordingRegistry) Heartbeat(ctx context.Context, id string, epoch uint64, now time.Time, ttl time.Duration) error {
+	r.log.add("heartbeat " + id)
+	return r.Registry.Heartbeat(ctx, id, epoch, now, ttl)
+}
+
+func (r recordingRegistry) Deregister(ctx context.Context, id string, epoch uint64, now time.Time) error {
 	r.log.add("deregister " + id)
-	return r.Registry.Deregister(ctx, id, now)
+	return r.Registry.Deregister(ctx, id, epoch, now)
 }
 
 type recordingCoord struct {
@@ -519,4 +526,136 @@ func TestBroadcastNeverPlacesARoom(t *testing.T) {
 		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
 		return err == nil && held
 	})
+}
+
+// wedgedRegistry stalls membership calls the way a wedged store client can: ignoring their context.
+type wedgedRegistry struct {
+	membership.Registry
+	wedgeBeats atomic.Bool   // Heartbeat blocks until release
+	deregDelay time.Duration // Deregister takes this long
+	inFlight   atomic.Int32
+	release    chan struct{}
+}
+
+func (w *wedgedRegistry) Heartbeat(ctx context.Context, id string, epoch uint64, now time.Time, ttl time.Duration) error {
+	if w.wedgeBeats.Load() {
+		w.inFlight.Add(1)
+		<-w.release
+	}
+	return w.Registry.Heartbeat(context.WithoutCancel(ctx), id, epoch, now, ttl)
+}
+
+func (w *wedgedRegistry) Deregister(ctx context.Context, id string, epoch uint64, now time.Time) error {
+	select {
+	case <-time.After(w.deregDelay):
+	case <-w.release:
+	}
+	return w.Registry.Deregister(context.WithoutCancel(ctx), id, epoch, now)
+}
+
+func newWedgedRegistry(t *testing.T, b *Backends) *wedgedRegistry {
+	w := &wedgedRegistry{Registry: b.Members, release: make(chan struct{})}
+	t.Cleanup(func() { close(w.release) })
+	b.Members = w
+	return w
+}
+
+// S1 (W21): a Heartbeat that never returns must not wedge the drain. It used to stop the heartbeat
+// first and wait for the call with no bound: no Deregister, /readyz still 200, the lease still held,
+// and Close hung too.
+func TestDrainSurvivesAWedgedHeartbeat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	reg := newWedgedRegistry(t, &b)
+	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_DRAIN_TIMEOUT": "2s"}), WithBackends(b))
+	c := dialNode(ctx, t, n, "alice")
+	c.join(ctx, "room-1", "n", 0)
+	c.mustRecv(ctx)
+	reg.wedgeBeats.Store(true)
+	eventually(t, 2*time.Second, "a heartbeat wedged in flight", func() bool { return reg.inFlight.Load() > 0 })
+
+	dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dcancel()
+	start := time.Now()
+	_ = n.Drain(dctx) // reports the abandoned call; what matters is what it still did
+	if took := time.Since(start); took > 2500*time.Millisecond {
+		t.Fatalf("drain took %v on a 2s budget", took)
+	}
+	if code := httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz); code == http.StatusOK {
+		t.Fatal("/readyz still 200 after the drain")
+	}
+	if _, held, err := b.Coord.Current(ctx, "room-1", time.Now()); err != nil || held {
+		t.Fatalf("lease after the drain: held=%v err=%v, want released", held, err)
+	}
+	closed := make(chan struct{})
+	go func() { n.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close hung behind the wedged heartbeat")
+	}
+}
+
+// S2 (W21): a slow Deregister must neither keep /readyz at 200 (the load balancer would keep sending
+// clients) nor eat the close spread (a drained node's clients would reconnect as a burst).
+func TestSlowDeregisterDelaysNeitherReadyzNorTheCloseSpread(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	reg := newWedgedRegistry(t, &b)
+	reg.deregDelay = 15 * time.Second
+	n := startNode(t, testConfig(t, "node-1", map[string]string{
+		"AETHER_DRAIN_TIMEOUT": "10s", "AETHER_DRAIN_CLOSE_SPREAD": "1s",
+	}), WithBackends(b))
+
+	const clients = 5
+	closedAt := make(chan time.Time, clients)
+	for i := range clients {
+		c := dialNode(ctx, t, n, fmt.Sprintf("p%d", i))
+		c.join(ctx, "room-1", "n", 0)
+		c.mustRecv(ctx)
+		go func() {
+			for {
+				if _, _, err := c.ws.Read(ctx); err != nil {
+					closedAt <- time.Now()
+					return
+				}
+			}
+		}()
+	}
+
+	sigs := make(chan os.Signal, 1)
+	exited := make(chan int, 1)
+	sigs <- syscall.SIGTERM
+	signalled := time.Now()
+	go func() { exited <- Run(n, sigs) }()
+	for httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz) == http.StatusOK {
+		if time.Since(signalled) > 100*time.Millisecond {
+			t.Fatal("/readyz still 200 100ms after SIGTERM, behind a slow Deregister")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	var times []time.Time
+	for range clients {
+		select {
+		case at := <-closedAt:
+			times = append(times, at)
+		case <-ctx.Done():
+			t.Fatal("not every client was closed")
+		}
+	}
+	slices.SortFunc(times, func(a, b time.Time) int { return a.Compare(b) })
+	if spread := times[clients-1].Sub(times[0]); spread < 500*time.Millisecond {
+		t.Fatalf("closes spread over %v, want most of AETHER_DRAIN_CLOSE_SPREAD (1s): the slow Deregister ate it", spread)
+	}
+	select {
+	case <-exited:
+	case <-ctx.Done():
+		t.Fatal("Run never returned")
+	}
+	if took := time.Since(signalled); took > 10*time.Second {
+		t.Fatalf("drain took %v, over its 10s budget", took)
+	}
 }

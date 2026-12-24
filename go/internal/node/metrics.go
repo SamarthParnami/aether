@@ -62,6 +62,9 @@ type metrics struct {
 
 	heartbeats      atomic.Uint64
 	heartbeatErrors atomic.Uint64
+	registrations   atomic.Uint64
+
+	redisEnabled bool // set once at Start
 
 	rpcActiveStreams atomic.Int64
 
@@ -203,6 +206,11 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		m.releaseErrors.Load())
 	counter("aether_membership_heartbeats_total", "Membership heartbeats written.", m.heartbeats.Load())
 	counter("aether_membership_heartbeat_errors_total", "Membership heartbeats that failed.", m.heartbeatErrors.Load())
+	counter("aether_membership_registrations_total",
+		"Membership registrations (one at start, one more each time a lapsed registration rejoins).",
+		m.registrations.Load())
+	gauge("aether_redis_enabled", "1 when the Redis fan-out is configured (AETHER_REDIS_ADDR); 0 = direct push only.",
+		boolGauge(m.redisEnabled))
 
 	gauge("aether_rpc_streams_active", "Owner RPC server streams (Subscribe, SubscribeEphemeral) in flight.",
 		float64(m.rpcActiveStreams.Load()))

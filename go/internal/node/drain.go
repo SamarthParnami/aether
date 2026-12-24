@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -14,9 +15,9 @@ import (
 // Drain step names, in order. Exported through the step log so tests and operators read the same
 // vocabulary.
 const (
+	stepNotReady      = "readyz-false"
 	stepStopHeartbeat = "stop-heartbeat"
 	stepDeregister    = "deregister"
-	stepNotReady      = "readyz-false"
 	stepViewWait      = "wait-view-refresh"
 	stepSetDraining   = "set-draining"
 	stepCloseClients  = "close-clients"
@@ -30,9 +31,10 @@ var ErrDrainTimeout = errors.New("drain: timed out")
 // drainPlan is the drain as data: one function per step, so the order is a single readable sequence
 // and a test can substitute recording fakes for any step.
 type drainPlan struct {
-	stopHeartbeat  func()
-	deregister     func(context.Context) error
 	setNotReady    func()
+	stopHeartbeat  func(context.Context) error
+	deregister     func(context.Context) error
+	storeBound     time.Duration // cap on each of stop-heartbeat and deregister (0 = only the budget)
 	viewWait       time.Duration
 	setDraining    func()
 	closeClients   func(ctx context.Context, spread time.Duration) error
@@ -46,10 +48,13 @@ type drainPlan struct {
 
 // runDrain executes the drain in its one correct order (NODE-CONTRACT.md, 01-design-backbone §6.5):
 //
-//  1. stop the membership heartbeat — synchronously, so no beat can land after step 2 and revive
-//     the node in the registry;
-//  2. Deregister — peers' next view refresh stops ranking this node for new rooms;
-//  3. readyz=false — the load balancer stops sending new client connections;
+//  1. readyz=false — the load balancer stops sending new client connections at once. First, so no
+//     store call below can delay it (a slow Deregister used to hold /readyz at 200);
+//  2. stop the membership loop — cancel the Heartbeat or Register in flight and wait for it, so
+//     nothing lands after step 3 (a late Register would put the node back in the fleet);
+//  3. Deregister the registration's epoch — peers' next view refresh stops ranking this node for
+//     new rooms. Steps 2 and 3 are each capped at storeBound and abandoned rather than waited out,
+//     so a wedged registry costs at most that, never the view wait or the close spread;
 //  4. wait 2× the view refresh — every gateway's view has caught up, so nothing places rooms here;
 //  5. SetDraining — whatever slipped through 4 is refused (RESOURCE_EXHAUSTED → next candidate),
 //     while rooms already owned keep being served;
@@ -88,11 +93,10 @@ func runDrain(ctx context.Context, p drainPlan, log *slog.Logger) error {
 		}
 	}
 
-	p.stopHeartbeat()
-	step(stepStopHeartbeat, nil)
-	step(stepDeregister, p.deregister(early))
 	p.setNotReady()
 	step(stepNotReady, nil)
+	step(stepStopHeartbeat, callBounded(early, p.storeBound, p.stopHeartbeat))
+	step(stepDeregister, callBounded(early, p.storeBound, p.deregister))
 	step(stepViewWait, p.sleep(early, p.viewWait))
 	p.setDraining()
 	step(stepSetDraining, nil)
@@ -128,12 +132,22 @@ func (n *Node) Drain(ctx context.Context) error {
 }
 
 func (n *Node) plan() drainPlan {
+	var epoch atomic.Uint64 // the registration stop-heartbeat leaves for deregister to drain
 	return drainPlan{
-		stopHeartbeat: n.hb.stop,
-		deregister: func(ctx context.Context) error {
-			return n.b.Members.Deregister(ctx, n.cfg.NodeID, n.now())
+		setNotReady: func() { n.m.ready.Store(false) },
+		stopHeartbeat: func(ctx context.Context) error {
+			e, err := n.hb.stop(ctx)
+			epoch.Store(e)
+			return err
 		},
-		setNotReady:   func() { n.m.ready.Store(false) },
+		deregister: func(ctx context.Context) error {
+			e := epoch.Load()
+			if e == 0 {
+				return nil // no live registration (it lapsed, or never landed): nothing to drain
+			}
+			return n.b.Members.Deregister(ctx, n.cfg.NodeID, e, n.now())
+		},
+		storeBound:    drainStoreBound,
 		viewWait:      2 * n.cfg.ViewRefresh,
 		setDraining:   func() { n.rt.SetDraining(true) },
 		closeClients:  n.ws.drain,
@@ -144,6 +158,30 @@ func (n *Node) plan() drainPlan {
 		// Releases are serial round-trips to the store, one per owned room, so the reserve scales
 		// with the budget up to a ceiling rather than being a fixed sliver.
 		leaseReserve: min(5*time.Second, n.cfg.DrainTimeout/4),
+	}
+}
+
+// drainStoreBound caps each membership call in the drain. A healthy store answers in milliseconds;
+// past 2s it is down or wedged, and the drain is better off without the call — a missed Deregister
+// only means peers drop this node when its registration lapses (one membership TTL) instead.
+const drainStoreBound = 2 * time.Second
+
+// callBounded runs fn under ctx capped at d (d <= 0: ctx alone) and returns when fn does or when
+// that context ends, whichever is first. A fn that ignores its context keeps running in the
+// background; the caller does not wait for it.
+func callBounded(ctx context.Context, d time.Duration, fn func(context.Context) error) error {
+	if d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	done := make(chan error, 1)
+	go func() { done <- fn(ctx) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return fmt.Errorf("abandoned after %v: %w", d, ctx.Err())
 	}
 }
 

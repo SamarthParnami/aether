@@ -3,6 +3,9 @@ package node
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"os"
+	"strings"
 
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
@@ -55,10 +58,37 @@ func openBackends(_ context.Context, cfg Config) (Backends, error) {
 		return Backends{}, fmt.Errorf("AETHER_STORE: unknown store %q", cfg.Store)
 	}
 	if cfg.RedisAddr != "" {
-		// Seam: the Redis fan-out (fanout.Resilient over redisfanout) replaces b.Fanout/b.Ephemeral.
-		// Refused rather than ignored, so an operator who configured Redis learns it is not in use.
+		if _, err := redisURL(cfg); err != nil {
+			return Backends{}, err
+		}
+		// Seam: redisfanout.NewURL(url) replaces b.Fanout/b.Ephemeral (#73/#83). Refused rather than
+		// ignored, so an operator who configured Redis learns it is not in use.
 		return Backends{}, fmt.Errorf("AETHER_REDIS_ADDR=%s: Redis fan-out is %w; unset it to run with local push + log poll",
 			cfg.RedisAddr, errNotWired)
 	}
 	return b, nil
+}
+
+// redisURL builds the URL redisfanout.NewURL takes from AETHER_REDIS_ADDR, _TLS and _PASSWORD_FILE.
+// The password is read here, at start, and lives only in the returned URL — callers must never log
+// it (log cfg.RedisAddr instead). A configured password file that is missing or empty is an
+// ErrInvalidConfig: starting without AUTH against a server that requires it would fail every
+// publish later instead of failing now.
+func redisURL(cfg Config) (string, error) {
+	u := url.URL{Scheme: "redis", Host: cfg.RedisAddr}
+	if cfg.RedisTLS {
+		u.Scheme = "rediss"
+	}
+	if cfg.RedisPasswordFile != "" {
+		raw, err := os.ReadFile(cfg.RedisPasswordFile) //nolint:gosec // the path is operator configuration
+		if err != nil {
+			return "", fmt.Errorf("%w: AETHER_REDIS_PASSWORD_FILE: %w", ErrInvalidConfig, err)
+		}
+		pw := strings.TrimRight(string(raw), "\r\n")
+		if pw == "" {
+			return "", fmt.Errorf("%w: AETHER_REDIS_PASSWORD_FILE: %s is empty", ErrInvalidConfig, cfg.RedisPasswordFile)
+		}
+		u.User = url.UserPassword("", pw)
+	}
+	return u.String(), nil
 }

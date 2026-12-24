@@ -18,24 +18,30 @@ can run all of it in-process.
 
 | listener | env (default) | serves |
 |---|---|---|
-| client | `AETHER_HTTP_ADDR` (`:8080`; dev `127.0.0.1:8080`) | `/v1/ws` (WebSocket), `/healthz`, `/readyz`, `/metrics` |
+| client | `AETHER_HTTP_ADDR` (`:8080`; dev `127.0.0.1:8080`) | `/v1/ws` (WebSocket), `/healthz`, `/readyz`. The only listener the client load balancer targets. |
 | owner RPC | `AETHER_RPC_ADDR` (`:9090`; dev `127.0.0.1:9090`) | Connect `RoomService` over h2c (HTTP/1.1 also accepted) |
-| admin | `AETHER_ADMIN_ADDR` (`127.0.0.1:6060`, `off` disables) | `/debug/pprof/*`; `/chaos/*` in chaos builds only |
+| metrics | `AETHER_METRICS_ADDR` (`:9091`; dev `127.0.0.1:9091`; `off` disables) | `/metrics`. Every interface outside dev so Prometheus can scrape the pod IP; admit only the scraper with a NetworkPolicy. |
+| admin | `AETHER_ADMIN_ADDR` (`127.0.0.1:6060`, `off` disables) | `/debug/pprof/*`, `/metrics`; `/chaos/*` in chaos builds only |
 
 - `/healthz` reports only that the process is alive. It never checks the store, so a store outage
   does not make the kubelet restart every pod at once.
 - `/readyz` returns 200 while serving and 503 from the moment a drain starts.
-- `/metrics` uses the Prometheus text format: `go_goroutines`, `go_memstats_heap_*`,
-  `process_open_fds`, `aether_ws_connections`, `aether_rooms_owned`, `aether_commits_total`,
-  `aether_log_append_conflicts_total`, `aether_lease_*`, `aether_relay_frozen_total`/`_live_total`,
-  `aether_ws_slow_disconnects_total`, `aether_rpc_handled_total{procedure,code}`,
-  `aether_rpc_streams_active`, `aether_ready`, `aether_draining`.
+- `/metrics` is not on the client listener: it names the node and its load. It uses the Prometheus
+  text format: `go_goroutines`, `go_memstats_heap_*`, `process_open_fds`, `aether_ws_connections`,
+  `aether_rooms_owned`, `aether_commits_total`, `aether_log_append_conflicts_total`, `aether_lease_*`,
+  `aether_membership_*` (including `_registrations_total`, which counts rejoins), `aether_redis_enabled`,
+  `aether_relay_frozen_total`/`_live_total`, `aether_ws_slow_disconnects_total`,
+  `aether_rpc_handled_total{procedure,code}`, `aether_rpc_streams_active`, `aether_ready`,
+  `aether_draining`. Memory figures come from `runtime/metrics`, which does not stop the world
+  (`runtime.ReadMemStats` does).
 
 ## Configuration
 
 Configuration comes from the environment. `NODE-CONTRACT.md` is the shared contract; the table
-below is what this binary implements. Every problem is reported at startup in one go, each one naming
-its variable (exit code 2).
+below is what this binary implements. Every problem is reported at startup in one go, sorted, each
+one naming its variable (exit code 2). Problems only found while starting — a secret file that is
+missing or too short, a bad chaos clock skew, a seam this build has not wired — also exit 2. Exit 1
+means the machine failed (a port in use, a store that does not answer).
 
 | env | default | notes |
 |---|---|---|
@@ -45,14 +51,16 @@ its variable (exit code 2).
 | `AETHER_ADVERTISE_RPC_URL` | derived | `http://host:port` or `host:port`, and it must be dialable by peers. **Published in leases as bare `host:port`**, because the locator dials `http://`+Addr. `https` is refused: owner RPC is plaintext h2c. If unset, the node uses `POD_IP`:rpc-port, then the bound RPC address when that address names a concrete host or the node runs in dev. A wildcard bind with nothing to advertise refuses to start. |
 | `AETHER_STORE` | `memory` | `memory` or `dynamodb`. |
 | `AWS_REGION`, `AETHER_DYNAMODB_*` | see contract | `AETHER_DYNAMODB_ENDPOINT` must be an absolute URL (DynamoDB Local). |
-| `AETHER_REDIS_ADDR` | `""` | Empty means no Redis: the node pushes events locally and polls the log. |
+| `AETHER_REDIS_ADDR` | `""` | `host:port`. Unset means no Redis (the default): the owner pushes to its own subscribers and every reader also polls the log. |
+| `AETHER_REDIS_TLS` | off | `1` connects with `rediss://`. An error without `AETHER_REDIS_ADDR`. |
+| `AETHER_REDIS_PASSWORD_FILE` | — | File holding the Redis AUTH token (mounted from the Secrets Manager secret). Read at start, never logged. An error without `AETHER_REDIS_ADDR`, and when missing or empty. |
 | `AETHER_AUTH_MODE` | `jwt` (dev: `dev`) | `dev` refuses to start unless `AETHER_ALLOW_DEV_AUTH=1` or `-dev`. Dev auth takes the principal from the `X-Aether-Principal` header **or the `?principal=` query parameter**, because browsers cannot set headers on a WebSocket. |
 | `AETHER_JWT_ISSUER`, `AETHER_JWT_AUDIENCE` | — | Required in jwt mode. |
 | `AETHER_JWT_HS256_SECRET_FILE` / `_PUBLIC_KEY_FILE` / `_JWKS_URL` | — | Exactly one must be set. |
 | `AETHER_CLIENT_ID_SECRET_FILE` | — | Cluster HMAC key, at least 32 bytes; a trailing newline is trimmed. Required unless auth is `dev`. |
-| `AETHER_LEASE_TTL` | `6s` | Room lease lifetime. |
+| `AETHER_LEASE_TTL` | `6s` | Room lease lifetime, renewed every TTL/3. At least `3s` (`300ms` in dev), so the renew tick stays above one slow store write. |
 | `AETHER_DRAIN_TIMEOUT` | `25s` | Must be less than `terminationGracePeriodSeconds`. |
-| `AETHER_HEARTBEAT_INTERVAL` | `2s` | Membership heartbeat period. |
+| `AETHER_HEARTBEAT_INTERVAL` | `2s` | Membership heartbeat period. A registration that lapsed (a store outage longer than the TTL, a frozen process) is re-registered automatically, except while draining. |
 | `AETHER_MEMBERSHIP_TTL` | 3× heartbeat | Must exceed the heartbeat interval. |
 | `AETHER_VIEW_REFRESH` | `2s` (dev `500ms`) | Gateway fleet-view refresh. The drain waits 2× this. |
 | `AETHER_DRAIN_CLOSE_SPREAD` | `5s` (dev `1s`) | Window over which the drain spaces out client socket closes. |
@@ -66,17 +74,21 @@ Seams that are not wired yet: `AETHER_STORE=dynamodb`, `AETHER_REDIS_ADDR` and
 build yet". The node never quietly falls back to memory. Each one becomes a single constructor call
 in `internal/node/{backends,auth}.go` once its adapter lands.
 
-### Cost of the timing defaults
+### Running cost
 
-DynamoDB on-demand list prices: $0.625 per million writes and $0.125 per million reads (us-east-1;
-ap-south-1 is within about 15%). "Class hours" means rooms are live about 8 hours a day.
+The cost model is [docs/09-cost.md](../../../docs/09-cost.md) (PR #70): one basis (ap-south-1
+prices, the class-hour workload, strongly consistent Tail reads at 1 RRU). The per-knob notes:
 
-| knob | load | ≈ monthly cost | buys |
-|---|---|---|---|
-| lease 6s, renew every 2s | 0.5 writes/s per owned room | 1k rooms: $270 in class hours ($810 if live 24/7); a 15s TTL would cost ~$110 | A dead owner's rooms re-home in about 6s. |
-| heartbeat 2s | 0.5 writes/s per node | $0.80 per node | A crashed node leaves every fleet view within about 6s. |
-| view refresh 2s | ~0.25 reads/s per node | $0.10 per node | New or departing nodes are seen within 2s. |
-| Tail poll 3s (runtime default) | 1 Query per **subscriber** per 3s in a quiet room | 1k rooms × 30 watchers: $540 in class hours | At most 3s staleness when wakes are lost. **This is the largest read cost.** The fix is one log reader per (node, room) shared by its subscribers; a longer interval is not the fix. |
+- `AETHER_LEASE_TTL` 6s / renew 2s: ≈ $230/mo in renewal writes at 1,000 classes once the runtime's
+  per-room renewal loop lands ($138 at 10s, $92 at 15s; doc 09 §4 #3, §6). It buys a 6s freeze
+  instead of 10–15s when an owner crashes. **Today** the runtime also claims per Subscribe stream on
+  each idle 3s Tail tick and per Commit/Broadcast — measured 10 claims/s per room with 30 quiet
+  watchers — about $5.4k/mo at 1,000 classes × 30 watchers (doc 09 §5 risk 1). That is runtime
+  behaviour, fixed by the renewal loop and a coalesced Claim, not by this knob.
+- `AETHER_HEARTBEAT_INTERVAL` 2s, `AETHER_VIEW_REFRESH` 2s: heartbeat + view ≈ $1.1 per node-month
+  (doc 09 §3.1). A crashed node leaves every view within 6s.
+- The Tail poll (3s, a runtime constant) is the largest read line today, once per subscriber per
+  tick (doc 09 §5 risk 2). The fix is one shared log reader per (node, room), not a longer poll.
 
 ## Drain (SIGTERM / SIGINT)
 
@@ -84,9 +96,11 @@ ap-south-1 is within about 15%). "Class hours" means rooms are live about 8 hour
 context, which is already cancelled when the signal arrives; passing it would fail every lease
 release (PR #51). The steps are:
 
-1. stop the membership heartbeat, synchronously, so no heartbeat can land after step 2 and revive the node;
-2. `Deregister` the node from membership;
-3. `/readyz` → 503;
+1. `/readyz` → 503 at once, so the load balancer stops sending clients before any store call;
+2. stop the membership loop: cancel the Heartbeat or Register in flight and wait for it (a
+   Register that lands later deregisters itself, so it cannot put the node back);
+3. `Deregister` the registration's epoch. Steps 2 and 3 are capped at 2s each and abandoned, not
+   waited out, if the store does not answer — a wedged store costs the drain at most that;
 4. wait 2 × `AETHER_VIEW_REFRESH`;
 5. `Runtime.SetDraining`: new rooms are refused, rooms already owned keep being served;
 6. refuse new WebSockets with 503 + `Retry-After`, and close existing ones one at a time, spaced
@@ -114,9 +128,10 @@ checks that the default build ignores the env var and serves no `/chaos/*` endpo
 
 ## Placement (temporary)
 
-Until membership-based placement (`gateway.WithPlacement`) is wired, the gateway resolves owners
-through a *local placement* directory. When the directory answers with a definite "no live lease",
-the co-located runtime claims the room. A directory error never places a room: the node freezes
-instead (#51). This is correct with several nodes as well, because the lease decides between racing
+Until membership-based placement (07-design-placement's `OwnerOrPlace`) is wired, the gateway
+resolves owners through a *local placement* directory. When the directory answers with a definite
+"no live lease", the co-located runtime claims the room. A directory error never places a room: the
+node freezes instead (#51). Only Join, the relay and Commit may place; a Broadcast lookup never does
+(07 §3.3). This is correct with several nodes as well, because the lease decides between racing
 claimants. The difference is that a room lands where its first client connected, not where
 rendezvous hashing would put it.
