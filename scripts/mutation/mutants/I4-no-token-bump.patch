@@ -1,4 +1,4 @@
-# guarantee: I3 one owner: a takeover bumps the fencing token
+# guarantee: I4 one owner writing: a takeover bumps the fencing token
 # run: TestDST_Matrix
 diff --git a/go/internal/coord/memory.go b/go/internal/coord/memory.go
 index c9318b3..5b7b727 100644

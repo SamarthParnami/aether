@@ -1,4 +1,4 @@
-# guarantee: I4 every client catches up: Tail polls the log when no wake comes (fan-out dropped or wiped)
+# guarantee: I5 every client catches up: Tail polls the log when no wake comes (fan-out dropped or wiped)
 # run: TestDST_Matrix
 diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
 index 3da4c9e..089aa87 100644
