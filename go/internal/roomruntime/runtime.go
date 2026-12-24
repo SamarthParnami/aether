@@ -384,7 +384,7 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 		if rec := r.owned[roomID]; rec != nil {
 			rec.releasing = true
 		}
-		return fmt.Errorf("%w: release %q: %w", ErrCoordUnavailable, roomID, err)
+		return coordErr(ctx, "release", roomID, err)
 	}
 	delete(r.owned, roomID)
 	return nil
@@ -483,9 +483,21 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 		if rec := r.owned[roomID]; rec != nil {
 			rec.releasing = true // keep it: the next Shutdown retries it
 		}
-		failed = append(failed, fmt.Errorf("%w: release %q: %w", ErrCoordUnavailable, roomID, errs[i]))
+		failed = append(failed, coordErr(ctx, "release", roomID, errs[i]))
 	}
 	return errors.Join(failed...)
+}
+
+// coordErr labels a failed coord call. If the CALLER's context is done, the failure is the
+// caller giving up, not the store failing: it is returned without ErrCoordUnavailable so it keeps
+// its own meaning (Canceled / DeadlineExceeded) on the wire, instead of being reported — and
+// possibly retried — as a coordinator outage. Anything else, including an adapter's own per-call
+// timeout firing under a still-live caller context, is the store not answering.
+func coordErr(ctx context.Context, op, roomID string, err error) error {
+	if ctx.Err() != nil {
+		return fmt.Errorf("coord %s %q: %w", op, roomID, err)
+	}
+	return fmt.Errorf("%w: %s %q: %w", ErrCoordUnavailable, op, roomID, err)
 }
 
 // holdsLocked reports whether this node holds a LIVE, CONFIRMED lease on the room. A lapsed record
@@ -566,7 +578,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// lost. So the room is recorded as possibly ours until now+ttl (not held: nothing is served
 		// on it), which is what makes Shutdown release it rather than strand it for a full TTL.
 		r.recordLocked(roomID).extendMaybe(now.Add(r.ttl))
-		return fmt.Errorf("%w: claim %q: %w", ErrCoordUnavailable, roomID, err)
+		return coordErr(ctx, "claim", roomID, err)
 	}
 	if !ok {
 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy

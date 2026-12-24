@@ -55,7 +55,11 @@ func WithLeaseParallelism(n int) Option {
 }
 
 // RenewStats reports what one RenewOwned pass did — for tests, the simulator's teeth checks, and the
-// counters observability will want (a renewal that never succeeds is otherwise invisible).
+// counters observability will want.
+//
+// TODO(observability): export these. A renewal that never succeeds (coord down, or every answer
+// unknown) is otherwise invisible: its only symptom is rooms lapsing and re-homing, i.e. a graph that
+// stopped moving — the same shape as membership's "no rows" vs "rows, all expired" note.
 type RenewStats struct {
 	Renewed int // leases the store extended
 	Lost    int // the store said we do not hold it: the room was dropped
