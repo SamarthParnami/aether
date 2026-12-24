@@ -446,6 +446,20 @@ describe('cursors', () => {
     expect(renders - before).toBeLessThanOrEqual(2);
   });
 
+  it('a pointer that stays put under a new id moves to that id', async () => {
+    const s = renderHook(() => useCursors(), { wrapper: inRoom });
+    const t = renderHook(({ id }) => useCursorSender(id), {
+      wrapper: inRoom,
+      initialProps: { id: 'old' },
+    });
+    await settle();
+    act(() => t.result.current.move(0.5, 0.5, 0));
+    t.rerender({ id: 'new' });
+    act(() => t.result.current.move(0.5, 0.5, 0));
+    await settle(200);
+    expect([...s.result.current.keys()]).toEqual(['new']);
+  });
+
   it('a pointer goes when its sender does or its tab is hidden, and a late call changes nothing', async () => {
     const s = renderHook(() => useCursors(), { wrapper: inRoom });
     const Tool = (): ReactNode => {
@@ -469,11 +483,16 @@ describe('cursors', () => {
     await settle();
     expect(s.result.current.size).toBe(1);
 
-    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     act(() => void document.dispatchEvent(new Event('visibilitychange')));
     await settle(100);
     expect(s.result.current.size).toBe(0);
 
+    act(() => tool?.move(0.5, 0.5, 0)); // a handler that fires late
+    await settle(100);
+    expect(s.result.current.size).toBe(0);
+
+    visibility.mockReturnValue('visible');
     act(() => tool?.move(0.5, 0.5, 0));
     await settle(100);
     expect(s.result.current.size).toBe(1);
