@@ -6,6 +6,7 @@
  * the transport seam, the wire codec, the Room (Join → state → commit → recovery), and the
  * `useSyncExternalStore` adapter.
  */
+export * from './browser.js';
 export * from './codec.js';
 export * from './room.js';
 export * from './store.js';

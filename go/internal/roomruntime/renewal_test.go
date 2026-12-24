@@ -704,6 +704,18 @@ func TestShutdownReleasesInParallelWithinTheBound(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Errorf("never saw %d releases in flight together — Shutdown releases serially", bound)
 	}
+	// Give any release beyond the bound the chance to start before the gate opens. Within the bound
+	// none can start until one returns, so this wait can only ever expose an excess, never invent
+	// one — without it the gate opened the instant the bound was reached and an unbounded fan-out
+	// passed whenever its extra goroutines had not been scheduled yet.
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		br.mu.Lock()
+		over := br.peak > bound
+		br.mu.Unlock()
+		if over {
+			break
+		}
+	}
 	close(br.gate)
 	if err := <-shutdownDone; err != nil {
 		t.Fatalf("Shutdown: %v", err)

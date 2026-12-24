@@ -9,6 +9,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
@@ -237,4 +238,32 @@ func TestNonPositiveLeaseTTLIsIgnored(t *testing.T) {
 			t.Fatalf("WithLeaseTTL(%v): lease %+v (held=%v err=%v), want the default 6s", ttl, l, ok, err)
 		}
 	}
+}
+
+// A room whose Release did not answer is being handed back, so the fresh-lease fast path must not
+// serve it from memory: a request that arrives anyway (the directory still names this node) has to
+// take the lease again first. Served on the record it was releasing, the room would be read but
+// never renewed — the renewal loop skips a room being released — and its readers would lose it one
+// TTL later on a perfectly healthy node.
+func TestARoomWhoseReleaseFailedIsReclaimedBeforeItIsServed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	faulty := coordtest.New(coord.NewMemory())
+	c := newCluster(faulty)
+	a := c.node("A")
+
+	mustCommit(t, a, "room", "x", 1)
+	faulty.FailRelease(errStore)
+	if err := a.Release(ctx, "room"); err == nil {
+		t.Fatal("Release succeeded while the store was failing")
+	}
+	faulty.FailRelease(nil)
+
+	done := startReader(ctx, t, a, "room") // a request arrives anyway
+	c.passTime(ctx, 3*testTTL, a)
+	if !a.HoldsLease("room") || c.owner(t, "room") != "A" {
+		t.Fatalf("after three lease lifetimes with a reader: A holds=%v, owner=%q — the room was "+
+			"served on the record it was releasing and never renewed", a.HoldsLease("room"), c.owner(t, "room"))
+	}
+	stillStreaming(t, done, "serving a room whose release had failed")
 }

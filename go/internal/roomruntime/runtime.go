@@ -332,6 +332,11 @@ func (r *Runtime) commitLocked(
 	if !ok {
 		return nil, false, nil // duplicate — already applied
 	}
+	// roomcore is room-agnostic, so the Event it builds has no room_id. Stamp it here, before the
+	// append, so the stored event — and therefore every replay, Tail and client delivery — names its
+	// room. A connection may join several rooms; a client must not have to guess. (~room-id bytes
+	// per stored event; negligible next to the 1 KB write-unit rounding.)
+	ev.RoomId = roomID
 
 	// Ack-after-persist: the event is real only once the durable, conditional append wins. It is
 	// written at this term's token, so a successor that has fenced the log refuses it.
