@@ -19,6 +19,12 @@ mock_provider "aws" {
 }
 
 override_resource {
+  target          = module.fanout_redis[0].aws_secretsmanager_secret.auth[0]
+  override_during = plan
+  values          = { arn = "arn:aws:secretsmanager:ap-south-1:123456789012:secret:aether-fanout/valkey-auth-token-AbCdEf" }
+}
+
+override_resource {
   target          = module.dynamodb.aws_dynamodb_table.this["log"]
   override_during = plan
   values          = { arn = "arn:aws:dynamodb:ap-south-1:123456789012:table/aether-log" }
@@ -77,20 +83,24 @@ run "redis_is_off_by_default" {
   command = plan
 
   assert {
+    condition     = output.redis_auth_secret_arn == null && !strcontains(output.node_role_policy, "secretsmanager")
+    error_message = "With the cache off there is no AUTH secret and no Secrets Manager grant."
+  }
+
+  assert {
     condition     = output.redis_addr == "" && output.redis_security_group_id == null
-    error_message = "With enable_redis unset there must be no cache (the node is correct without it, and today it buys nothing)."
+    error_message = "With redis_enabled unset there must be no cache (the node is correct without it, and today it buys nothing)."
   }
 }
 
-run "enable_redis_feeds_the_node_config" {
+run "redis_enabled_feeds_the_node_config" {
   command = plan
 
   variables {
-    enable_redis            = true
+    redis_enabled           = true
     vpc_id                  = "vpc-0123456789abcdef0"
     private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
     node_security_group_ids = ["sg-0123456789abcdef0"]
-    redis_auth_token        = "placeholder-token-not-a-secret-0123"
   }
 
   assert {
@@ -99,17 +109,44 @@ run "enable_redis_feeds_the_node_config" {
   }
 }
 
-run "enable_redis_needs_a_token" {
+run "redis_auth_secret_reaches_the_node_role" {
   command = plan
 
   variables {
-    enable_redis            = true
+    redis_enabled           = true
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+    vpc_id                  = "vpc-0123456789abcdef0"
+  }
+
+  assert {
+    condition     = output.redis_auth_secret_arn == "arn:aws:secretsmanager:ap-south-1:123456789012:secret:aether-fanout/valkey-auth-token-AbCdEf"
+    error_message = "redis_auth_secret_arn must be the module's Secrets Manager secret."
+  }
+
+  assert {
+    condition = jsonencode([for st in jsondecode(output.node_role_policy).Statement : st if st.Sid == "AetherRedisAuthSecret"]) == jsonencode([{
+      Action   = ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"]
+      Effect   = "Allow"
+      Resource = ["arn:aws:secretsmanager:ap-south-1:123456789012:secret:aether-fanout/valkey-auth-token-AbCdEf"]
+      Sid      = "AetherRedisAuthSecret"
+    }])
+    error_message = "With the cache on, the pods may read exactly its AUTH secret, and nothing else in Secrets Manager."
+  }
+}
+
+run "serverless_redis_is_refused_with_the_current_client" {
+  command = plan
+
+  variables {
+    redis_enabled           = true
+    redis_deployment        = "serverless"
     vpc_id                  = "vpc-0123456789abcdef0"
     private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
     node_security_group_ids = ["sg-0123456789abcdef0"]
   }
 
-  expect_failures = [var.redis_auth_token]
+  expect_failures = [var.redis_serverless_client_verified]
 }
 
 run "requires_a_vpc" {
@@ -122,20 +159,26 @@ run "requires_a_vpc" {
   expect_failures = [var.vpc_id]
 }
 
-run "serverless_redis_needs_no_token" {
+run "serverless_redis_has_no_token" {
   command = plan
 
   variables {
-    enable_redis            = true
-    redis_deployment        = "serverless"
-    vpc_id                  = "vpc-0123456789abcdef0"
-    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
-    node_security_group_ids = ["sg-0123456789abcdef0"]
+    redis_enabled                    = true
+    redis_deployment                 = "serverless"
+    redis_serverless_client_verified = true
+    vpc_id                           = "vpc-0123456789abcdef0"
+    private_subnet_ids               = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids          = ["sg-0123456789abcdef0"]
   }
 
   assert {
     condition     = output.node_config["AETHER_REDIS_ADDR"] == "aether-fanout.serverless.example.aps1.cache.amazonaws.com:6379"
     error_message = "With Serverless, AETHER_REDIS_ADDR must be the Serverless endpoint host:port."
+  }
+
+  assert {
+    condition     = output.redis_auth_secret_arn == null && !strcontains(output.node_role_policy, "secretsmanager")
+    error_message = "Serverless has no AUTH token, so no secret and no Secrets Manager grant."
   }
 }
 

@@ -1,5 +1,5 @@
 # Example inputs, placeholders only. Copy to <env>.tfvars (gitignored) and fill in the owner's
-# real values. Pass the Redis token separately: export TF_VAR_redis_auth_token=...
+# real values. Nothing secret goes here: the Valkey AUTH token is generated into Secrets Manager.
 
 environment         = "prod"
 allowed_account_ids = ["123456789012"]
@@ -15,8 +15,9 @@ eks_auth_mode         = "irsa"
 eks_oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/oidc.eks.ap-south-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE"
 
 # Fan-out Valkey: off by default; the node is correct without it and today it buys nothing
-# (infra/README.md). Enabled at this size: cache.t4g.small primary + replica ≈ $48/mo.
-enable_redis     = false
+# (infra/README.md). Enabled at this size: cache.m7g.large primary + replica ≈ $192/mo. The AUTH
+# token is generated in Secrets Manager; there is nothing to pass in.
+redis_enabled    = false
 redis_deployment = "node"
-redis_node_type  = "cache.t4g.small"
+redis_node_type  = "cache.m7g.large"
 redis_replicas   = 1

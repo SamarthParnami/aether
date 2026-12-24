@@ -46,7 +46,7 @@ variable "tags" {
 # --- Existing network and cluster (inputs, never created here) ---
 
 variable "vpc_id" {
-  description = "VPC of the existing EKS cluster (for the DynamoDB gateway endpoint, and the fan-out cache when enable_redis)."
+  description = "VPC of the existing EKS cluster (for the DynamoDB gateway endpoint, and the fan-out cache when redis_enabled)."
   type        = string
 
   validation {
@@ -78,13 +78,13 @@ variable "existing_dynamodb_vpc_endpoint_id" {
 }
 
 variable "private_subnet_ids" {
-  description = "Private subnets, one per AZ (3 AZs), for the fan-out cache. Required when enable_redis."
+  description = "Private subnets, one per AZ (3 AZs), for the fan-out cache. Required when redis_enabled."
   type        = list(string)
   default     = []
 }
 
 variable "node_security_group_ids" {
-  description = "Security groups the aether-node pods use (EKS node SG, or the pod SG with security groups for pods). They are granted access to the fan-out cache. Required when enable_redis."
+  description = "Security groups the aether-node pods use (EKS node SG, or the pod SG with security groups for pods). They are granted access to the fan-out cache. Required when redis_enabled."
   type        = list(string)
   default     = []
 }
@@ -135,22 +135,33 @@ variable "dynamodb_pitr_recovery_period_days" {
 
 # --- Redis ---
 
-variable "enable_redis" {
-  description = "Create the fan-out Valkey cache. Off by default: the node is correct without it (direct push + log poll), and today it buys nothing (main.tf). Enabled, the default costs ≈ $48/mo."
+variable "redis_enabled" {
+  description = "Create the fan-out Valkey cache. Off by default: the node is correct without it (direct push + log poll), and today it buys nothing (main.tf). Enabled, the default costs ≈ $192/mo."
   type        = bool
   default     = false
 }
 
 variable "redis_deployment" {
-  description = "\"node\": cache.t4g.small-class primary + replica, cluster mode off (≈ $48/mo; matches the node's non-cluster client). \"serverless\": ElastiCache Serverless Valkey (≈ $5-29/mo; cluster-mode endpoint, check the client first)."
+  description = "\"node\": Valkey primary + replica, cluster mode off (≈ $192/mo on cache.m7g.large; matches the node's non-cluster client). \"serverless\": ElastiCache Serverless Valkey (≈ $5-29/mo), refused until the client is cluster-aware (redis_serverless_client_verified)."
   type        = string
   default     = "node"
 }
 
+variable "redis_serverless_client_verified" {
+  description = "Set true only once the node's Redis client is verified against a Serverless (cluster-mode) endpoint; until then redis_deployment = \"serverless\" is refused (the #73/#83 client has no cluster-mode slot routing)."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.redis_enabled || var.redis_deployment != "serverless" || var.redis_serverless_client_verified
+    error_message = "redis_deployment = \"serverless\" needs a cluster-aware client, which the redisfanout client (#73/#83) is not yet. Use \"node\", or set redis_serverless_client_verified = true after verifying the client."
+  }
+}
+
 variable "redis_node_type" {
-  description = "Cache node type (redis_deployment = node). cache.t4g.small ≈ $24/mo per node in Mumbai; pub/sub needs CPU and network, not RAM."
+  description = "Cache node type (redis_deployment = node). cache.m7g.large ≈ $96/mo per node in Mumbai. cache.t4g.small ≈ $24 is for dev/staging: its CPU credits run out under sustained class-hour pub/sub."
   type        = string
-  default     = "cache.t4g.small"
+  default     = "cache.m7g.large"
 }
 
 variable "redis_engine_version" {
@@ -160,19 +171,13 @@ variable "redis_engine_version" {
 }
 
 variable "redis_replicas" {
-  description = "Replicas of the primary (redis_deployment = node); 1 is the minimum for Multi-AZ automatic failover. Each adds one node (≈ $24/mo on t4g.small)."
+  description = "Replicas of the primary (redis_deployment = node); 1 is the minimum for Multi-AZ automatic failover. Each adds one node (≈ $96/mo on m7g.large)."
   type        = number
   default     = 1
 }
 
-variable "redis_auth_token" {
-  description = "Valkey AUTH token (16-128 chars), required when enable_redis with redis_deployment = node. Supply it from a secret store, e.g. TF_VAR_redis_auth_token; never commit it. The same value goes into the aether-node Secret."
-  type        = string
-  default     = null
-  sensitive   = true
-
-  validation {
-    condition     = !var.enable_redis || var.redis_deployment != "node" || var.redis_auth_token != null
-    error_message = "enable_redis with redis_deployment = node needs redis_auth_token (e.g. TF_VAR_redis_auth_token)."
-  }
+variable "redis_auth_token_version" {
+  description = "Version of the Valkey AUTH token (redis_deployment = node). Terraform generates the token ephemeral and writes it write-only to Secrets Manager and the cache, so it is never in plan or state; bump this to rotate it."
+  type        = number
+  default     = 1
 }

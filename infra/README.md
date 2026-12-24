@@ -67,31 +67,40 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
 ### ElastiCache Valkey — fan-out accelerator ([modules/redis](terraform/modules/redis/))
 
 One cache, `aether-fanout`, for the durable wake channel (`aether:{room}:ev`) and the ephemeral
-channel (`aether:{room}:eph`). **It is off by default (`enable_redis = false`).** The cache is only
+channel (`aether:{room}:eph`). **It is off by default (`redis_enabled = false`).** The cache is only
 an accelerator: with `AETHER_REDIS_ADDR` empty the node runs on direct push plus log poll, which is
 correct, just slower for a reader on a non-owner node (≤ 3 s instead of sub-second). Today every
 Subscribe stream ends at the room's owner, whose in-process bus already wakes it, so the cache buys
 nothing until gateway-side subscriptions land (docs/09-cost.md §4 #2). Two shapes
 (`redis_deployment`):
 
-- **`node`** (default when on): **Valkey 8, cluster mode off**, `cache.t4g.small` primary + 1
-  replica (`redis_replicas`), **Multi-AZ with automatic failover**, on at least 3 private subnets.
-  One primary endpoint, which is what the node's go-redis client (a non-cluster `redis.NewClient`)
-  dials. ≈ $48/mo. See [Cost](#cost).
+- **`node`** (default when on): **Valkey 8, cluster mode off**, a primary + 1 replica
+  (`redis_replicas`) of **`cache.m7g.large`**, **Multi-AZ with automatic failover**, on at least 3
+  private subnets. One primary endpoint, which is what the redisfanout client (#73/#83) dials: it
+  has no cluster-mode slot routing. ≈ $192/mo. `cache.t4g.small` (≈ $48/mo for the pair) is a
+  documented choice for dev and staging only: the cache is turned on at the scale where class-hour
+  pub/sub load is sustained, which is exactly when T-class CPU credits run out. See [Cost](#cost).
 - **`serverless`**: ElastiCache Serverless Valkey 8, with hard caps on data (1 GB) and ECPU/s
-  (5,000) so the bill is bounded; past the caps it throttles and the node degrades to direct push.
-  ≈ $5 / $9 / $29 a month at 200 / 1,000 / 5,000 classes. Its endpoint is cluster-mode, so check the
-  client before choosing it. TLS is always on; it has no AUTH token (an RBAC user group is optional).
+  (5,000) so the bill is bounded. ≈ $5 / $9 / $29 a month at 200 / 1,000 / 5,000 classes. **Not
+  usable with the current client:** its endpoint is cluster-mode, so the plan refuses it unless
+  `redis_serverless_client_verified = true`, to be set only once the client is cluster-aware or
+  verified against it. TLS is always on; it has no AUTH token (an RBAC user group is optional).
 
 For both:
 
 - **`maxmemory-policy noeviction`** (node shape, its own `valkey8` parameter group; design Q10): a
   full instance fails writes loudly — which trips the node's degrade-to-direct-push path — instead
   of silently evicting.
-- **TLS required** (`transit_encryption_mode = required`), at-rest encryption, and for the node
-  shape an **AUTH token** from the sensitive variable `redis_auth_token` (feed it with
-  `TF_VAR_redis_auth_token` from a secret store; it is stored in state, so the state bucket must be
-  encrypted).
+- **TLS required** (`transit_encryption_mode = required`) and at-rest encryption. For the node
+  shape, an **AUTH token in Secrets Manager**: Terraform generates it as an *ephemeral* value
+  (`random_password`, 64 alphanumerics, nothing to escape in a URL) and writes it through
+  write-only attributes to the secret `aether-fanout/valkey-auth-token` and to the replication
+  group, so it is **never in plan or state**. Rotate by bumping `redis_auth_token_version`: both
+  get the new token in one apply, and `auth_token_update_strategy = ROTATE` keeps the old token
+  valid until the pods have the new one (switch to `SET` in a later apply to retire it). The node
+  role may `GetSecretValue`/`DescribeSecret` on that one secret, for the pod itself or a Secrets
+  Store CSI / External Secrets sync acting as the pod; the node then dials
+  `rediss://:<token>@<AETHER_REDIS_ADDR>` (`redisfanout.NewURL`).
 - **No public access**: VPC-only, a dedicated security group whose only rules admit TCP 6379 from
   `node_security_group_ids` — no CIDR rules, no egress.
 - **No backups** (`snapshot_retention_limit = 0`): the cache is an accelerator, never truth (design
@@ -149,14 +158,16 @@ doc's reference load.
 
 | choice | default | ≈ monthly cost | what it buys / why this one |
 | --- | --- | --- | --- |
-| DynamoDB billing | `PAY_PER_REQUEST` | $0.71/M WRU, $0.1425/M RRU, $0.285/GB (25 GB free) | No throttle-induced FROZEN at the :00 join storm or a reconnect storm (Q11). Provisioned with autoscaling would save ≈ $256/mo at 1,000 classes, 7% of the bill (09-cost §4 #1); revisit past ~$2k/mo of DynamoDB. |
+| DynamoDB billing | `PAY_PER_REQUEST` | $0.71/M WRU, $0.1425/M RRU, $0.285/GB (25 GB free) | No throttle-induced FROZEN at the :00 join storm or a reconnect storm (Q11). Provisioned with autoscaling would save ≈ $238/mo at 1,000 classes, 7% of the bill (09-cost §4 #1); revisit past ~$2k/mo of DynamoDB. |
 | PITR | log + snapshots only | $0.228/GB-month of those tables; storage + PITR ≈ $19/mo at 1,000 classes with 30-day retention | 35-day restore of the only data that can't be rebuilt. The window does not change the price (priced by table size). Members are soft state. On leases a restore would rewind the fencing tokens, so no PITR there. |
 | log retention (`expires_at` TTL) | inert | $0 until set; unbounded growth ≈ +$26/mo each month at 1,000 classes | Retention is a product decision. Deletion must never remove events not covered by a retained snapshot. TTL deletes are free. |
 | lease rows kept forever (no TTL) | on | ~100 B per room ever leased: 10M rooms ≈ 1 GB ≈ $0.25 | The fencing token never resets, so safety never depends on clocks. Deletion protection is free. |
 | Valkey on/off | **off** | $0 | The node is correct without it, and every Subscribe stream ends at the owner today. Turn it on when gateway-side subscriptions land (05 §12). |
-| Valkey shape when on | `node`: `cache.t4g.small`, cluster mode off | 2 × $0.0328/h ≈ **$48** | Matches the non-cluster client as written. Pub/sub stores nothing, so it needs CPU and network, not RAM. Burstable: move to `cache.m7g.large` (pair ≈ $192) only when fan-out load is sustained. |
-| Valkey replica | 1 | +$24 of the $48 | Multi-AZ automatic failover in seconds instead of a node replacement in minutes spent on the slower degrade path. A 2nd replica (+$24) only adds tolerance of a double failure of a non-truth cache. |
-| Valkey alternative | `serverless` | ≈ $5 / $9 / $29 at 200 / 1,000 / 5,000 classes | Cheapest managed option ($0.054/GB-h with a 100 MB minimum ≈ $3.94, + $0.0015/M ECPU). Cluster-mode endpoint: verify the client first. Usage caps bound the bill. |
+| Valkey node type when on | `cache.m7g.large`, cluster mode off | 2 × $0.1312/h ≈ **$192** | Pub/sub needs CPU and network, not RAM; no CPU credits to run out when class-hour load is sustained. Valkey is ≈ $48/mo cheaper than the Redis OSS pair ($239) for the same protocol. |
+| dev/staging node type | `cache.t4g.small` (set it) | 2 × $0.0328/h ≈ $48 | Fine for bursty, low traffic; a trap in prod because its credits drain under sustained pub/sub. |
+| Valkey replica | 1 | +$96 of the $192 | Multi-AZ automatic failover in seconds instead of a node replacement in minutes spent on the slower degrade path. A 2nd replica (+$96) only adds tolerance of a double failure of a non-truth cache. |
+| AUTH token store | Secrets Manager | $0.40 + $0.05 per 10,000 reads | Token never in state or a tfvars file; rotation without downtime. |
+| Valkey alternative | `serverless` (refused until the client is cluster-aware) | ≈ $5 / $9 / $29 at 200 / 1,000 / 5,000 classes | Cheapest managed option ($0.054/GB-h with a 100 MB minimum ≈ $3.94, + $0.0015/M ECPU). Usage caps bound the bill. |
 | rejected | 2 shards × 3 nodes `cache.r7g.large` Redis OSS | ≈ $981 | The first version of this PR. Memory-optimised nodes for a cache that holds no keys, and it needs a cluster client. |
 
 Watch item at scale: pub/sub between AZs is billed as cross-AZ traffic ($0.01/GB each way). That
@@ -177,17 +188,18 @@ It runs, offline, with AWS credentials stripped from the environment:
 3. `terraform test` — 37 runs in `terraform/tests/` against a **mock provider** (plan only; no
    credentials, no AWS calls). Module runs assert the table names, keys, billing, PITR and its
    window, deletion protection and TTL; Valkey with cluster mode off, Multi-AZ failover, TLS, AUTH,
-   `noeviction`, no backups and security-group-only ingress, and the Serverless shape with its usage
-   caps; the IRSA and Pod Identity trusts, the
+   `noeviction`, no backups, security-group-only ingress, the write-only AUTH token in Secrets
+   Manager and its rotation, and the Serverless shape with its usage caps (and its refusal with the
+   current client); the IRSA and Pod Identity trusts, the
    exact per-table grants and the KMS scoping. Root runs override the table ARNs at plan time. They
    assert that the root wires every table, the KMS key, the namespace, the service account and the
    auth mode into the role, and that the cache is off by default and feeds `AETHER_REDIS_ADDR` when
-   on (primary endpoint, or the Serverless endpoint). They pin the costed defaults (when on, a
-   `cache.t4g.small` primary + 1 replica). Bad inputs
+   on (primary endpoint, or the Serverless endpoint), and that the pods may read exactly the AUTH
+   secret. They pin the costed defaults (when on, a `cache.m7g.large` primary + 1 replica). Bad inputs
    are rejected: wildcard or missing table ARNs, IRSA without an OIDC provider, Pod Identity without
    a cluster, an out-of-range PITR window, missing or malformed `allowed_account_ids`, fewer than 3
-   subnets, no VPC, zero replicas, a Redis 7 engine, an unknown shape, a short or illegal AUTH
-   token, the node shape without a token, the cache on without a VPC.
+   subnets, no VPC, zero replicas, a Redis 7 engine, an unknown shape, a fractional token version,
+   Serverless with the current client, the cache on without a VPC.
 
 CI runs the same script in the `infra` job (informational, not a required check).
 
@@ -198,11 +210,11 @@ None of this has been done; each step needs the owner's AWS access.
 1. Pick the account and set `allowed_account_ids` (required) so the provider refuses any other.
 2. Create a private, encrypted, versioned S3 state bucket; uncomment and fill
    [terraform/backend.tf](terraform/backend.tf).
-   (State holds the Redis AUTH token.)
 3. Copy `terraform.tfvars.example` to `<env>.tfvars` (gitignored) and fill in the real VPC,
    subnets, node security group and OIDC provider ARN (or cluster name for Pod Identity).
-4. Only when turning the cache on (`enable_redis = true`, `redis_deployment = "node"`): generate
-   the AUTH token into a secret store and export it as `TF_VAR_redis_auth_token`.
+4. Only when turning the cache on (`redis_enabled = true`): nothing to generate by hand. The
+   AUTH token is created in Secrets Manager by the apply; give the pods a way to read it (they
+   have the IAM grant) and the binary the TLS/AUTH settings below.
 5. `terraform init` → `terraform plan -var-file=<env>.tfvars` → review → `apply`.
 6. Not included, recommended before production: CloudWatch alarms on Redis `Evictions`,
    `DatabaseMemoryUsagePercentage` and `CurrConnections`, and on DynamoDB throttled requests and
@@ -210,10 +222,9 @@ None of this has been done; each step needs the owner's AWS access.
 
 ### Contract gap to close in the binary
 
-ElastiCache here requires TLS (and AUTH on the node shape), but the runtime contract has only
-`AETHER_REDIS_ADDR`. The redisfanout client already takes TLS and credentials through
-`WithRedisOptions`; the binary needs env to set them (proposed names) `AETHER_REDIS_TLS=true` and
-`AETHER_REDIS_PASSWORD_FILE=<path to the AUTH token>`. Until it has them, run with
-`AETHER_REDIS_ADDR` empty (direct push + log poll), which the contract already supports and the cost
-model recommends. The Serverless shape additionally needs a check that the non-cluster client works
-against its cluster-mode endpoint.
+ElastiCache here requires TLS and, on the node shape, AUTH, but the runtime contract has only
+`AETHER_REDIS_ADDR`. The redisfanout client already has `NewURL("rediss://…")`; the binary needs
+a way to build that URL without putting the token in an env var, e.g. (proposed names)
+`AETHER_REDIS_TLS=true` and `AETHER_REDIS_PASSWORD_FILE=<file synced from the Secrets Manager
+secret>`. Until it has them, run with `AETHER_REDIS_ADDR` empty (direct push + log poll), which the
+contract already supports and the cost model recommends.

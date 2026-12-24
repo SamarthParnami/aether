@@ -4,6 +4,8 @@
 # NAT gateways) and the EKS cluster are inputs: this configuration never creates them.
 
 locals {
+  redis_auth_secret_arn = var.redis_enabled ? module.fanout_redis[0].auth_secret_arn : null
+
   tags = merge(
     {
       "app"                = "aether"
@@ -56,12 +58,13 @@ data "aws_vpc_endpoint" "existing_dynamodb" {
 # Off by default (docs/09-cost.md §4 #2). Valkey is an accelerator: with AETHER_REDIS_ADDR empty
 # the node runs on direct push + log poll, correct but with more DynamoDB poll reads. Today every
 # Subscribe stream ends at the room's owner, whose in-process bus already wakes it, so the cache
-# buys nothing until gateway-side subscriptions land. When enabled, the default is the cheapest
-# shape that keeps a failover: cache.t4g.small primary + replica, cluster mode off ≈ $48/mo
-# (Serverless ≈ $5-29/mo is the alternative). The r7g cluster first proposed cost ≈ $981/mo.
+# buys nothing until gateway-side subscriptions land. When enabled, the default is a Valkey
+# cache.m7g.large primary + replica, cluster mode off ≈ $192/mo (t4g.small ≈ $48 runs out of CPU
+# credits under sustained load; Serverless ≈ $5-29/mo is the alternative). The r7g cluster first
+# proposed cost ≈ $981/mo.
 module "fanout_redis" {
   source = "./modules/redis"
-  count  = var.enable_redis ? 1 : 0
+  count  = var.redis_enabled ? 1 : 0
 
   name                       = "${var.name_prefix}-fanout"
   deployment                 = var.redis_deployment
@@ -71,7 +74,8 @@ module "fanout_redis" {
   node_type                  = var.redis_node_type
   engine_version             = var.redis_engine_version
   replicas                   = var.redis_replicas
-  auth_token                 = var.redis_auth_token
+  serverless_client_verified = var.redis_serverless_client_verified
+  auth_token_version         = var.redis_auth_token_version
 }
 
 module "node_iam" {
@@ -84,5 +88,6 @@ module "node_iam" {
   namespace         = var.k8s_namespace
   service_account   = var.k8s_service_account
   table_arns        = module.dynamodb.table_arns
+  secret_arns       = local.redis_auth_secret_arn == null ? [] : [local.redis_auth_secret_arn]
   kms_key_arns      = var.dynamodb_kms_key_arn == null ? [] : [var.dynamodb_kms_key_arn]
 }
