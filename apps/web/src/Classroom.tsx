@@ -1,4 +1,4 @@
-import { NackError } from '@aether/client';
+import { NackError, SignInRefusedError } from '@aether/client';
 import { NackReason, Role } from '@aether/protocol';
 import {
   type Participant,
@@ -41,9 +41,11 @@ export function Classroom({ session, onLeave }: Props): ReactNode {
       <main className="notice" data-status={status}>
         <h1>You can’t join this class</h1>
         <p>
-          {error?.message.includes('PERMISSION_DENIED')
-            ? 'Your account has no access to it.'
-            : 'The server would not open it.'}
+          {error instanceof SignInRefusedError
+            ? 'Your sign-in was refused.'
+            : error?.message.includes('PERMISSION_DENIED')
+              ? 'Your account has no access to it.'
+              : 'The server would not open it.'}
         </p>
         <button onClick={onLeave}>Choose another class</button>
       </main>
