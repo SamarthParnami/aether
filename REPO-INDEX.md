@@ -58,7 +58,7 @@ aether/
 │
 ├── proto/aether/v1/              # THE contract. buf lint + buf breaking gate every change.
 │   ├── aether.proto              #   client↔gateway WebSocket envelope (ClientMessage/ServerMessage)
-│   ├── events.proto              #   EventBody/EphemeralBody/RoomState catalog (Phase-1: generic KV)
+│   ├── events.proto              #   EventBody/EphemeralBody/RoomState catalog (generic KV + classroom)
 │   └── owner.proto               #   internal gateway↔owner RPC (RoomService), Go-only
 │
 ├── go/                           # Go workspace (go.work → ./go), one module
@@ -81,7 +81,7 @@ aether/
 │       └── src/gen/              #   generated protobuf-es (gitignored)
 ├── apps/                         # (Phase 2) React app — EMPTY (.gitkeep)
 ├── test/chaos/                   # (Phase-1 exit) full-stack DST — EMPTY (.gitkeep); owner DST is in-package
-├── testdata/golden/roomcore.json # cross-language golden vectors (Go fold == TS reducer)
+├── testdata/golden/              # cross-language golden vectors (Go fold == TS reducer): roomcore, classroom
 ├── infra/                        # (later) Terraform + Devtron — EMPTY (.gitkeep)
 │
 ├── Taskfile.yml                  # unified entrypoint (go + buf + yarn)
@@ -113,10 +113,12 @@ its sender). `NackReason` includes `NACK_REASON_UNAVAILABLE` (transient freeze �
 `RoomStatus{LIVE}`).
 
 ### [events.proto](proto/aether/v1/events.proto) — the event catalog
-Phase 1 carries **one generic event**, `KeyValueSet` (set key = value), inside `EventBody` (durable)
-and `EphemeralBody` (ephemeral) oneofs, folded into `RoomState` (a `map<string,bytes>`) as
-last-write-wins. Real feature events (SlideSet, Mute, HandRaise, AdminOverride, Cursor, Presence…)
-are Phase 2, added as **additive** oneof members so `buf breaking` stays green.
+`EventBody` (durable) carries the generic `KeyValueSet` and the classroom events `SlideSet`, `MuteSet`,
+`HandRaise` and `AdminOverride`; `EphemeralBody` carries `KeyValueSet`, `Cursor` and `Presence`. Durable
+events fold into `RoomState`: `entries`, `slide`, `mutes`, `raised_hands`, and `overrides`, an overlay of
+admin pins that wins on read while the base keeps folding underneath. `participant_id` is the
+application's identity for a person, not `client_id`. The reducers do **not** check permission: reject an
+unauthorised commit before it is appended. New kinds are **additive** oneof members (`buf breaking`).
 
 ### [owner.proto](proto/aether/v1/owner.proto) — the internal gateway → owner RPC (`RoomService`)
 Go-only (both sides are Go); generated with the Connect-Go plugin. Reuses the envelope's
@@ -150,6 +152,7 @@ Everything correctness-critical, testable in isolation.
   dedups on `(clientID, clientSeq)` high-water, assigns the next `room_seq`, folds the body, returns
   the `Event` (or `(nil,false)` for a duplicate → exactly-once). `Replay(snapshot, events)` rebuilds
   state purely. `fold` is last-write-wins for `KeyValueSet` (copies the value bytes).
+- [classroom.go](go/internal/roomcore/classroom.go): the fold rules for the classroom events.
 - [cursor.go](go/internal/roomcore/cursor.go): `Cursor` + `Decision{Apply|Skip|Gap}` — the gap-detection the
   SDK/gateway use to apply, ignore a dup, or trigger a resume.
 - [recovery.go](go/internal/roomcore/recovery.go): `Snapshot{RoomSeq, State, Dedup}`, `Restore`,
@@ -257,8 +260,11 @@ Only `packages/protocol` exists today (`client-sdk`, `react`, `apps/web` are not
 - [packages/protocol/src/reducer.ts](packages/protocol/src/reducer.ts): the **client-side mirror** of Go's
   `roomcore` fold — `MaterializedState = Map<string, Uint8Array>`, `fold`, `replay`. It is an independent
   implementation kept in lockstep with Go by the shared golden vectors (`.slice()` mirrors Go's defensive copy).
+- [packages/protocol/src/classroom.ts](packages/protocol/src/classroom.ts): the mirror of the classroom fold —
+  an **immutable** `ClassroomState`, `foldClassroom` (same reference when nothing changed), conversion to and
+  from `RoomState`, and `effectiveSlide`/`isMuted`, which read through the override overlay.
 - [packages/protocol/src/index.ts](packages/protocol/src/index.ts): re-exports generated types + `PROTOCOL_VERSION`.
-- Tests: `reducer.test.ts`, `envelope.test.ts`, `index.test.ts` (vitest).
+- Tests: `reducer.test.ts`, `classroom.test.ts`, `envelope.test.ts`, `index.test.ts` (vitest).
 
 ---
 
@@ -269,7 +275,8 @@ static → unit → property → integration → contract → **deterministic si
 
 - **Unit + property (Go, `rapid`):** `roomcore` idempotency, replay/permutation determinism, snapshot
   equivalence; `logstore`/`coord`/`fanout` conditional-append, lease lifecycle, bus behavior.
-- **Golden vectors:** [testdata/golden/roomcore.json](testdata/golden/roomcore.json) — the same
+- **Golden vectors:** [roomcore.json](testdata/golden/roomcore.json) (key/value) and
+  [classroom.json](testdata/golden/classroom.json) (protobuf JSON) — the same
   `(events → expectedState)` fixtures run against **both** the Go fold and the TS reducer, so client and
   server can't silently diverge.
 - **DST / chaos:** [go/internal/roomruntime/dst_failover_test.go](go/internal/roomruntime/dst_failover_test.go)

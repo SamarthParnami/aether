@@ -115,3 +115,33 @@ func TestCallerGivingUpIsNotCoordUnavailable(t *testing.T) {
 		t.Fatalf("store timeout under a live caller: err=%v; want ErrCoordUnavailable", err)
 	}
 }
+
+// plainErrCoord is a coordinator whose Claim ignores ctx and fails with a store error that carries
+// no context error in its chain — what a real SDK can return when a throttle races the caller's
+// cancel. (Memory and coordtest.Faulty check ctx first, so they cannot reach this case.)
+type plainErrCoord struct{ coord.Coordinator }
+
+func (plainErrCoord) Claim(context.Context, string, string, string, time.Time, time.Duration) (coord.Lease, bool, error) {
+	return coord.Lease{}, false, errors.New("dynamodb: throttled")
+}
+
+// Regression (re-review of #53, Should-2): a cancelled caller plus a plain store error must still
+// carry the caller's context error, so ownerrpc maps it to CANCELED rather than INTERNAL.
+func TestCallerGivingUpKeepsItsCtxErrorOverAPlainStoreError(t *testing.T) {
+	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
+		roomruntime.WithNodeID("A"), roomruntime.WithAddr("a:1"),
+		roomruntime.WithCoordinator(plainErrCoord{coord.NewMemory()}))
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err := rt.Commit(cancelled, "room", "x", 1, kvBody("k", "v"))
+	if !errors.Is(err, context.Canceled) || errors.Is(err, roomruntime.ErrCoordUnavailable) {
+		t.Fatalf("cancelled caller + plain store error: err=%v; want context.Canceled, not ErrCoordUnavailable", err)
+	}
+
+	// The same store error under a live caller is a coordinator outage.
+	_, _, err = rt.Commit(context.Background(), "room", "x", 1, kvBody("k", "v"))
+	if !errors.Is(err, roomruntime.ErrCoordUnavailable) {
+		t.Fatalf("plain store error under a live caller: err=%v; want ErrCoordUnavailable", err)
+	}
+}

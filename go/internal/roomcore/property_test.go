@@ -13,14 +13,12 @@ import (
 // genuinely exercising last-write-wins ordering.
 var keySpace = []string{"a", "b", "c"}
 
-// genEvents produces a random ordered event stream of KeyValueSet bodies.
+// genEvents produces a random ordered event stream of every durable kind (see genBody).
 func genEvents(t *rapid.T) []*aetherv1.Event {
 	n := rapid.IntRange(0, 30).Draw(t, "n")
 	events := make([]*aetherv1.Event, n)
 	for i := range events {
-		key := rapid.SampledFrom(keySpace).Draw(t, "key")
-		val := rapid.StringN(0, 8, -1).Draw(t, "val")
-		events[i] = kvEvent(uint64(i+1), key, val)
+		events[i] = &aetherv1.Event{RoomSeq: uint64(i + 1), Body: genBody(t)}
 	}
 	return events
 }
@@ -66,7 +64,7 @@ func TestProp_DedupIdempotent(t *testing.T) {
 		type commit struct {
 			clientID  string
 			clientSeq uint64
-			key, val  string
+			body      *aetherv1.EventBody
 		}
 		n := rapid.IntRange(0, 30).Draw(t, "n")
 		commits := make([]commit, n)
@@ -76,21 +74,22 @@ func TestProp_DedupIdempotent(t *testing.T) {
 			commits[i] = commit{
 				clientID:  c,
 				clientSeq: seqs[c],
-				key:       rapid.SampledFrom(keySpace).Draw(t, "key"),
-				val:       rapid.StringN(0, 8, -1).Draw(t, "val"),
+				body:      genBody(t),
 			}
 		}
 
 		r := New()
 		for _, c := range commits {
-			r.Apply(c.clientID, c.clientSeq, kvBody(c.key, c.val))
+			r.Apply(c.clientID, c.clientSeq, c.body)
 		}
 		stateBefore := proto.Clone(r.State()).(*aetherv1.RoomState)
 		seqBefore := r.Seq()
 
-		for _, c := range commits { // replay them all
-			if ev, ok := r.Apply(c.clientID, c.clientSeq, kvBody(c.key, "MUTATED")); ok || ev != nil {
-				t.Fatalf("replay of (%s,%d) was applied", c.clientID, c.clientSeq)
+		for _, c := range commits { // replay them all, both as sent and with a different body
+			for _, body := range []*aetherv1.EventBody{c.body, kvBody("a", "MUTATED"), slideBody("MUTATED", 99)} {
+				if ev, ok := r.Apply(c.clientID, c.clientSeq, body); ok || ev != nil {
+					t.Fatalf("replay of (%s,%d) was applied", c.clientID, c.clientSeq)
+				}
 			}
 		}
 		if !proto.Equal(stateBefore, r.State()) {

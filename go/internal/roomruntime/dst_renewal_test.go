@@ -281,8 +281,12 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 			}
 		}
 		for r := range open {
-			if r.node.frozen || !r.node.disturbed.Before(r.opened) {
-				continue // disturbed since it opened: losing the room is allowed, not a renewal bug
+			if r.node.frozen || r.node.link.down || !r.node.disturbed.Before(r.opened) {
+				// Frozen, cut off, or disturbed since it opened: losing the room is allowed, not a
+				// renewal bug. Cut off counts even for a reader opened DURING the split — a request
+				// on a room whose confirmed lease has more than TTL/2 left is served without asking
+				// the store, so a reader can open on a node whose renewals are already failing.
+				continue
 			}
 			teeth.livenessChecks++
 			if !r.node.rt.HoldsLease(r.room) {

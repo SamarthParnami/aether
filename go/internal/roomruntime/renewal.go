@@ -76,7 +76,8 @@ type RenewStats struct {
 // Start; a simulator calls RenewOwned on its own schedule instead.
 //
 // TTL/3 leaves room for two missed renewals before a held lease lapses, and the ticker reads the
-// monotonic clock, as the coord package note asks of renewal scheduling.
+// monotonic clock, as the coord package note asks of renewal scheduling. It costs one coord write per
+// read-held room per interval: see defaultLeaseTTL for the numbers and the trade against failover.
 func (r *Runtime) Start() {
 	r.loopMu.Lock()
 	defer r.loopMu.Unlock()
@@ -90,10 +91,7 @@ func (r *Runtime) Start() {
 		return
 	}
 
-	interval := r.ttl / 3
-	if interval <= 0 {
-		interval = r.ttl
-	}
+	interval := max(r.ttl/3, 1) // ttl > 0: WithLeaseTTL ignores anything else
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	tick := r.newTicker(interval)
