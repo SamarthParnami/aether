@@ -223,4 +223,49 @@ describe('webSocketTransport', () => {
     ws.onclose?.(); // …and the trailing close must NOT also fire onClose
     expect(closes).toBe(0);
   });
+
+  it('asks a url function for a fresh url on every dial', async () => {
+    let n = 0;
+    const dial = () =>
+      webSocketTransport(() => Promise.resolve(`ws://x?token=${++n}`), { WebSocketCtor: fakeCtor });
+    for (const expected of ['ws://x?token=1', 'ws://x?token=2']) {
+      const opening = dial().open({ onMessage: () => {}, onClose: () => {} });
+      await vi.waitFor(() => expect(FakeWebSocket.last?.url).toBe(expected));
+      FakeWebSocket.last?.onopen?.();
+      await opening;
+    }
+  });
+
+  it('rejects open() when no url can be had, and opens nothing', async () => {
+    FakeWebSocket.last = undefined;
+    const t = webSocketTransport(() => Promise.reject(new Error('sign-in is down')), {
+      WebSocketCtor: fakeCtor,
+    });
+    await expect(t.open({ onMessage: () => {}, onClose: () => {} })).rejects.toThrow(
+      'sign-in is down',
+    );
+    expect(FakeWebSocket.last).toBeUndefined();
+  });
+
+  it('opens nothing if closed while the url was being fetched', async () => {
+    FakeWebSocket.last = undefined;
+    let give: (url: string) => void = () => undefined;
+    const t = webSocketTransport(() => new Promise<string>((r) => (give = r)), {
+      WebSocketCtor: fakeCtor,
+    });
+    const opening = t.open({ onMessage: () => {}, onClose: () => {} });
+    t.close();
+    give('ws://x');
+    await expect(opening).rejects.toThrow('closed before open');
+    expect(FakeWebSocket.last).toBeUndefined();
+  });
+
+  it('settles open() when closed mid-connect, without firing onClose', async () => {
+    let closes = 0;
+    const t = webSocketTransport('ws://x', { WebSocketCtor: fakeCtor });
+    const opening = t.open({ onMessage: () => {}, onClose: () => closes++ });
+    t.close();
+    await expect(opening).rejects.toThrow('closed before open');
+    expect(closes).toBe(0);
+  });
 });
