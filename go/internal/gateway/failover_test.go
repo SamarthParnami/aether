@@ -48,9 +48,9 @@ func TestRelayRecoversAfterFailover(t *testing.T) {
 		t.Fatalf("joined = %v, want current_seq 1", joined)
 	}
 
-	// Warm up the relay: deliver one live event so its Tail has definitely subscribed (and thus
-	// acquired A's lease) BEFORE the handoff. Otherwise Release could race the relay's claim-on-serve
-	// Tail re-acquiring A's lease afterwards, leaving A the owner so B can't take over.
+	// Deliver one live event so the relay's Tail has definitely subscribed to A before the handoff.
+	// This is what makes the test exercise RE-subscription rather than a first subscription that
+	// happens to land on B — it is setup, not a workaround, so it stays.
 	if _, applied, err := a.Commit(bg, "room", "x", 2, kvBody("k", "2")); err != nil || !applied {
 		t.Fatalf("A warm-up commit: applied=%v err=%v", applied, err)
 	}
@@ -59,6 +59,11 @@ func TestRelayRecoversAfterFailover(t *testing.T) {
 	}
 
 	// Failover: A hands off and dies; B takes over with a post-failover commit (same shared log).
+	//
+	// Drain before releasing, as preStop does. (Not load-bearing for the handoff any more: Tail's
+	// poll renews only a lease this node still holds, so A's still-running relay Tail cannot re-take
+	// the room Release just handed back — see TestTailTickDoesNotRetakeAReleasedRoom.)
+	a.SetDraining(true)
 	if err := a.Release(bg, "room"); err != nil {
 		t.Fatalf("A Release: %v", err)
 	}
