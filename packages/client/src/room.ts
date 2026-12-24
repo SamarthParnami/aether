@@ -41,8 +41,10 @@ import {
   emptyClassroom,
   emptyState,
   type EphemeralBody,
+  EphemeralBodySchema,
   type Event,
   type EventBody,
+  EventBodySchema,
   fold,
   foldClassroom,
   type Joined,
@@ -53,6 +55,7 @@ import {
   RoomStatus_Status,
   type ServerMessage,
 } from '@aether/protocol';
+import { toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
@@ -138,6 +141,25 @@ export class NackError extends Error {
   constructor(readonly reason: NackReason) {
     super(`commit rejected: ${NackReason[reason] ?? String(reason)}`);
     this.name = 'NackError';
+  }
+}
+
+/**
+ * The largest event or broadcast body the SDK sends. The gateway hangs up on a frame over 1 MiB, and
+ * a commit is re-sent after every reconnect, so one such write would keep a client reconnecting for
+ * good. This is lower because the durable log has its own limit (400 KB per DynamoDB item) and every
+ * body is delivered to everyone in the room. Store big content elsewhere and commit its address.
+ */
+export const MAX_BODY_BYTES = 256 * 1024;
+
+/** Why this body can never be delivered, if so: it is too large, or not encodable at all. */
+function undeliverable(encode: () => Uint8Array): Error | undefined {
+  try {
+    const { length } = encode();
+    if (length <= MAX_BODY_BYTES) return undefined;
+    return new RangeError(`body is ${length} bytes; the limit is ${MAX_BODY_BYTES}`);
+  } catch (cause) {
+    return new TypeError('body cannot be encoded', { cause });
   }
 }
 
@@ -345,7 +367,8 @@ export class Room {
   /**
    * Commit a durable event. Resolves when the committed Event fans back to us (fan-out is the ack);
    * rejects with a {@link NackError} if the server refuses it (except `UNAVAILABLE`, which is
-   * transient — the commit stays buffered and is re-driven by recovery). Assigns the next per-client
+   * transient — the commit stays buffered and is re-driven by recovery), or at once if the body is
+   * over {@link MAX_BODY_BYTES}. Assigns the next per-client
    * `client_seq`, which together with `client_id` is the server's exactly-once dedup key.
    */
   commit(body: EventBody): Promise<void> {
@@ -354,6 +377,9 @@ export class Room {
     // before burning a client_seq. Note `closedByUser` is also set by a terminal INVALID Join, so
     // this covers an app whose connect() failed and which never called close() itself.
     if (this.closedByUser) return Promise.reject(new Error('room closed'));
+    // Also before burning a client_seq: once queued, it would block every later commit.
+    const reason = undeliverable(() => toBinary(EventBodySchema, body));
+    if (reason) return Promise.reject(reason);
     this.clientSeq += 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
@@ -364,8 +390,13 @@ export class Room {
     });
   }
 
-  /** Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. */
+  /**
+   * Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. One
+   * over {@link MAX_BODY_BYTES} is dropped and reported to `onError`.
+   */
   broadcast(body: EphemeralBody): void {
+    const reason = undeliverable(() => toBinary(EphemeralBodySchema, body));
+    if (reason) return this.reportError('bad_broadcast', reason.message);
     this.send({ case: 'broadcast', value: { roomId: this.roomId, body } });
   }
 
