@@ -7,13 +7,16 @@ import (
 	"errors"
 	"math/rand/v2"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"google.golang.org/protobuf/proto"
 
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/logstore/dynamolog"
 	"github.com/SamarthParnami/aether/go/internal/logstore/logstoretest"
@@ -73,6 +76,28 @@ func (r *faultRig) assertHead(t *testing.T, room string, want uint64) {
 	}
 }
 
+// assertLog checks, through the clean store, that room holds exactly want, in order.
+func (r *faultRig) assertLog(t *testing.T, room string, want ...*aetherv1.Event) {
+	t.Helper()
+	r.assertHead(t, room, uint64(len(want)))
+	got, err := r.clean.Read(bg(t), room, 0)
+	if err != nil {
+		t.Fatalf("clean Read(%q): %v", room, err)
+	}
+	for i := range want {
+		if !proto.Equal(got[i], want[i]) {
+			t.Fatalf("room %q: event %d = %v, want %v", room, i+1, got[i], want[i])
+		}
+	}
+}
+
+func mustOK(t *testing.T, err error, what string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+}
+
 func notSentinel(t *testing.T, err error, what string) {
 	t.Helper()
 	if err == nil {
@@ -94,10 +119,12 @@ func TestSlowStoreIsBoundedByCallTimeout(t *testing.T) {
 	rig.fh.setPlan(func(string, int, []byte) fault { return fault{delay: time.Hour} })
 
 	calls := map[string]func(context.Context) error{
-		"Fence":  func(ctx context.Context) error { return rig.store.Fence(ctx, "r", 1) },
-		"Append": func(ctx context.Context) error { return rig.store.Append(ctx, "r", 1, 1, logstoretest.Event("r", 1, "w")) },
-		"Read":   func(ctx context.Context) error { _, err := rig.store.Read(ctx, "r", 0); return err },
-		"Head":   func(ctx context.Context) error { _, err := rig.store.Head(ctx, "r"); return err },
+		"Fence": func(ctx context.Context) error { return rig.store.Fence(ctx, "r", 1) },
+		"Append": func(ctx context.Context) error {
+			return rig.store.Append(ctx, "r", 1, 1, logstoretest.Event("r", 1, "w"))
+		},
+		"Read": func(ctx context.Context) error { _, err := rig.store.Read(ctx, "r", 0); return err },
+		"Head": func(ctx context.Context) error { _, err := rig.store.Head(ctx, "r"); return err },
 		"WriteSnapshot": func(ctx context.Context) error {
 			return rig.store.WriteSnapshot(ctx, "r", 1, 1, []byte("s"))
 		},
@@ -306,42 +333,71 @@ func TestRefusedWritesWriteNothing(t *testing.T) {
 // ---- Ambiguous outcome: the write landed, the answer was lost ---------------------------------
 
 // With the SDK's retries off, a lost answer surfaces as an error that is neither ErrConflict nor
-// ErrFenced (outcome unknown). The log is the answer: the event is there exactly once, the same
-// seq now conflicts, and the next seq succeeds — no double write, no gap.
+// ErrFenced (outcome unknown). The log is the answer: the event is there exactly once. A resend of
+// the very same event is "already written" (nil), even after a new owner has fenced the room; a
+// different event at that seq conflicts; the next seq succeeds (or is fenced, once deposed). No
+// double write, no gap, no lost ack.
 func TestLostAnswerIsAnUnknownOutcome(t *testing.T) {
 	t.Parallel()
 	noRetry := []func(*dynamodb.Options){func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{} }}
-	for name, flt := range map[string]fault{
-		"connection reset after the write": {lost: true},
-		"answer later than the timeout":    {lost: true, lostDelay: time.Hour},
+	for name, tc := range map[string]struct {
+		flt     fault
+		fenceTo uint64 // a new owner fences the room before the resend; 0: nobody does
+	}{
+		"connection reset after the write":          {flt: fault{lost: true}},
+		"answer later than the timeout":             {flt: fault{lost: true, lostDelay: time.Hour}},
+		"connection reset, then a new owner fences": {flt: fault{lost: true}, fenceTo: 5},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			rig := newFaultRig(t, noRetry, dynamolog.WithCallTimeout(2*time.Second))
 			rig.fh.setPlan(func(op string, n int, _ []byte) fault {
 				if op == "TransactWriteItems" && n == 1 {
-					return flt
+					return tc.flt
 				}
 				return fault{}
 			})
 			ctx := bg(t)
-			notSentinel(t, rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w")), "Append with a lost answer")
+			first := logstoretest.Event("r", 1, "w")
+			notSentinel(t, rig.store.Append(ctx, "r", 1, 0, first), "Append with a lost answer")
 			rig.assertHead(t, "r", 1) // it landed
-			err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w"))
-			if !errors.Is(err, logstore.ErrConflict) {
-				t.Fatalf("re-Append of the landed seq = %v, want ErrConflict", err)
+			if tc.fenceTo > 0 {
+				if err := rig.clean.Fence(ctx, "r", tc.fenceTo); err != nil {
+					t.Fatalf("new owner's Fence: %v", err)
+				}
 			}
-			if err := rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w")); err != nil {
-				t.Fatalf("Append of the next seq: %v", err)
+			if err := rig.store.Append(ctx, "r", 1, 0, proto.Clone(first).(*aetherv1.Event)); err != nil {
+				t.Fatalf("resend of the landed event = %v, want nil (already written)", err)
 			}
-			rig.assertHead(t, "r", 2)
+			err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "someone-else"))
+			if want := logstore.ErrConflict; tc.fenceTo > 0 {
+				want = logstore.ErrFenced
+				if !errors.Is(err, want) {
+					t.Fatalf("a different event at the landed seq = %v, want %v", err, want)
+				}
+			} else if !errors.Is(err, want) {
+				t.Fatalf("a different event at the landed seq = %v, want %v", err, want)
+			}
+			next := rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w"))
+			if tc.fenceTo > 0 {
+				if !errors.Is(next, logstore.ErrFenced) {
+					t.Fatalf("Append of the next seq after the fence = %v, want ErrFenced", next)
+				}
+				rig.assertLog(t, "r", first)
+				return
+			}
+			if next != nil {
+				t.Fatalf("Append of the next seq: %v", next)
+			}
+			rig.assertLog(t, "r", first, logstoretest.Event("r", 2, "w"))
 		})
 	}
 }
 
 // With the SDK's default retries, a lost answer is resent with the same idempotency token. Real
-// DynamoDB then answers success; DynamoDB Local may instead cancel it (the item exists). Either
-// way the event is stored once and the caller sees success or ErrConflict — never a double write.
+// DynamoDB answers a repeated token with the first attempt's success; if DynamoDB Local instead
+// runs the resend as a new transaction, the store recognises its own landed event. Either way the
+// caller is told the truth (success) and the event is stored once.
 func TestLostAnswerRetriedBySDK(t *testing.T) {
 	t.Parallel()
 	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second))
@@ -351,15 +407,105 @@ func TestLostAnswerRetriedBySDK(t *testing.T) {
 		}
 		return fault{}
 	})
-	err := rig.store.Append(bg(t), "r", 1, 0, logstoretest.Event("r", 1, "w"))
-	if err != nil && !errors.Is(err, logstore.ErrConflict) {
-		t.Fatalf("Append with a lost answer, SDK retrying = %v, want nil or ErrConflict", err)
+	ev := logstoretest.Event("r", 1, "w")
+	if err := rig.store.Append(bg(t), "r", 1, 0, ev); err != nil {
+		t.Fatalf("Append with a lost answer, SDK retrying = %v, want nil", err)
 	}
-	t.Logf("DynamoDB Local answered the SDK's resend with: %v", err)
 	if got := rig.fh.count("TransactWriteItems"); got < 2 {
 		t.Fatalf("%d transaction requests, want the SDK to have resent", got)
 	}
-	rig.assertHead(t, "r", 1)
+	rig.assertLog(t, "r", ev)
+}
+
+// replayAPI makes a write land and then runs it again as a brand-new transaction (no idempotency
+// token), returning the second answer: what a retry from above the SDK, or an emulator that
+// ignores tokens, would do. Before the replay it can let a new owner fence the room.
+type replayAPI struct {
+	dynamolog.API
+	before   func()
+	replayed atomic.Bool
+	gets     atomic.Int32
+}
+
+func (r *replayAPI) TransactWriteItems(
+	ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options),
+) (*dynamodb.TransactWriteItemsOutput, error) {
+	out, err := r.API.TransactWriteItems(ctx, in, opts...)
+	if err != nil || !r.replayed.CompareAndSwap(false, true) {
+		return out, err
+	}
+	if r.before != nil {
+		r.before()
+	}
+	in.ClientRequestToken = nil // a new token: DynamoDB runs it as a second transaction
+	return r.API.TransactWriteItems(ctx, in, opts...)
+}
+
+func (r *replayAPI) GetItem(
+	ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options),
+) (*dynamodb.GetItemOutput, error) {
+	r.gets.Add(1)
+	return r.API.GetItem(ctx, in, opts...)
+}
+
+// A landed write that is run again as a new transaction fails the seq condition on its own event.
+// The store must recognise that event and report success, not a rejection — with or without a new
+// owner's fence in between (the event was written while this writer held the epoch).
+func TestLandedWriteRunAgainIsSuccess(t *testing.T) {
+	t.Parallel()
+	for name, fenceTo := range map[string]uint64{"no fence": 0, "fenced in between": 7} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout))
+			ctx := bg(t)
+			mustOK(t, rig.clean.Append(ctx, "r", 1, 2, logstoretest.Event("r", 1, "w")), "Append(1)")
+			api := &replayAPI{API: rig.raw}
+			if fenceTo > 0 {
+				api.before = func() { mustOK(t, rig.clean.Fence(ctx, "r", fenceTo), "new owner's Fence") }
+			}
+			store := dynamolog.New(api, rig.tables, dynamolog.WithCallTimeout(suiteTimeout))
+			ev := logstoretest.Event("r", 2, "w")
+			if err := store.Append(ctx, "r", 2, 2, ev); err != nil {
+				t.Fatalf("Append whose landed write was run again = %v, want nil", err)
+			}
+			if !api.replayed.Load() {
+				t.Fatal("the write was not run again")
+			}
+			t.Logf("consistent GetItem calls to recognise the own write: %d", api.gets.Load())
+			rig.assertLog(t, "r", logstoretest.Event("r", 1, "w"), ev)
+		})
+	}
+}
+
+// With default paging (no Limit), DynamoDB pages a Query at 1 MB. A log of 14 × 100 KiB events
+// must take more than one page, and Read must follow LastEvaluatedKey to the end: this pins that
+// the 1 MiB conformance case really crosses a page boundary rather than passing on one page.
+func TestDefaultPagingCrossesTheOneMBPage(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout))
+	ctx := bg(t)
+	var want []*aetherv1.Event
+	for seq := uint64(1); seq <= 14; seq++ {
+		ev := logstoretest.Event("r", seq, "w")
+		ev.GetBody().GetKvSet().Value = bytes.Repeat([]byte{byte(seq)}, 100<<10)
+		mustOK(t, rig.clean.Append(ctx, "r", seq, 0, ev), "Append")
+		want = append(want, ev)
+	}
+	got, err := rig.store.Read(ctx, "r", 0)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if pages := rig.fh.count("Query"); pages < 2 {
+		t.Fatalf("Read took %d Query page(s), want >= 2 (the log is over 1 MB)", pages)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("Read returned %d events, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !proto.Equal(got[i], want[i]) {
+			t.Fatalf("event %d differs after paging", i+1)
+		}
+	}
 }
 
 // ---- Defence in depth and request audit ----------------------------------------------------

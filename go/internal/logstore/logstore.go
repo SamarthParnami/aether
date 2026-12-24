@@ -48,7 +48,9 @@ var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expect
 // log, not the snapshot, not the fencing epoch.
 //
 // Precedence when several checks fail: a dead context first, then ErrInvalidEvent, then
-// ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
+// ErrFenced (being deposed is the more fundamental fact), then ErrConflict. One case is not a
+// failure at all: an Append that repeats exactly the event already stored at expectedSeq, at the
+// epoch it was stored under, succeeds without writing anything (see Append).
 //
 // Every method honours ctx: a cancelled or expired context yields an error wrapping ctx.Err(),
 // never ErrConflict or ErrFenced. An error from a write other than ErrConflict/ErrFenced means
@@ -64,6 +66,13 @@ type LogStore interface {
 	// with ErrFenced if epoch is below the room's fencing epoch, otherwise with ErrConflict
 	// unless expectedSeq is exactly one past the current head (no gaps, no overwrite). The
 	// event's own room_seq must equal expectedSeq, or ErrInvalidEvent.
+	//
+	// An exact repeat succeeds: if the event stored at expectedSeq is equal to event and was
+	// written at this same epoch, Append returns nil and changes nothing, even if the room has
+	// been fenced since. A store cannot tell such a repeat from a retry of its own write whose
+	// answer was lost, and that write did land while the writer still held the epoch, so
+	// "already written" is the true answer; refusing it would tell the writer an event that is
+	// in the log was not written.
 	Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error
 
 	// Read returns events with room_seq > fromSeq, in ascending order.

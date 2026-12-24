@@ -66,6 +66,11 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
 	defer m.mu.Unlock()
 
 	r := m.room(roomID)
+	if expectedSeq >= 1 && expectedSeq <= uint64(len(r.events)) {
+		if e := r.events[expectedSeq-1]; e.Epoch == epoch && proto.Equal(e.Event, event) {
+			return nil // an exact repeat of a write that landed: already in the log
+		}
+	}
 	if epoch < r.epoch {
 		return ErrFenced // checked before the seq: being deposed outranks a seq mismatch
 	}

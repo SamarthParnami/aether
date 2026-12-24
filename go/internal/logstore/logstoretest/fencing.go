@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
@@ -30,6 +32,7 @@ func fencingCases() []suiteCase {
 		{"AppendIsAnImplicitFence", plain(testAppendIsAnImplicitFence)},
 		{"RejectedAppendDoesNotRaiseEpoch", plain(testRejectedAppendDoesNotRaiseEpoch)},
 		{"InvalidEventOutranksFence", plain(testInvalidEventOutranksFence)},
+		{"ExactRepeatIsAlreadyWritten", plain(testExactRepeatIsAlreadyWritten)},
 		{"SnapshotIsFenced", plain(testSnapshotIsFenced)},
 		{"MaxEpoch", plain(testMaxEpoch)},
 		{"EpochsRecordedPerEvent", plain(testEpochsRecordedPerEvent)},
@@ -215,6 +218,41 @@ func testInvalidEventOutranksFence(t *testing.T, s logstore.LogStore) {
 	b := mustAppendAt(t, s, "r", 2, 5) // epoch 5 is still current: the epoch-9 attempt raised nothing
 	assertLog(t, s, "r", []*aetherv1.Event{a, b})
 	mustEpochs(t, s, "r", 5, 5)
+}
+
+// An Append that repeats, exactly and at the same epoch, the event stored at its seq is a retry of
+// a write that already landed (its answer was lost), so it succeeds and writes nothing — even
+// after a fence. Anything less than an exact repeat is still a rejection.
+func testExactRepeatIsAlreadyWritten(t *testing.T, s logstore.LogStore) {
+	ctx := ctxT(t)
+	a := mustAppendAt(t, s, "r", 1, 3)
+	b := mustAppendAt(t, s, "r", 2, 3)
+
+	if err := appendAt(ctx, s, "r", 1, 3, proto.Clone(a).(*aetherv1.Event)); err != nil {
+		t.Fatalf("exact repeat of seq 1 at epoch 3 = %v, want nil (already written)", err)
+	}
+	// Not exact: another epoch, or another event.
+	wantConflict(t, appendAt(ctx, s, "r", 1, 4, proto.Clone(a).(*aetherv1.Event)), "repeat of seq 1 at epoch 4")
+	wantConflict(t, appendAt(ctx, s, "r", 2, 3, Event("r", 2, "someone-else")), "other event at seq 2, epoch 3")
+	// A dead context is still a context error, never "already written".
+	dead, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := appendAt(dead, s, "r", 1, 3, proto.Clone(a).(*aetherv1.Event)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("exact repeat with a dead context = %v, want context.Canceled", err)
+	}
+
+	// After a new owner fences, the old writer's exact repeat is still "already written": the
+	// event is in the log, and the new owner reads it. Anything new from that writer is fenced.
+	mustFence(t, s, "r", 9)
+	if err := appendAt(ctx, s, "r", 2, 3, proto.Clone(b).(*aetherv1.Event)); err != nil {
+		t.Fatalf("exact repeat of seq 2 at epoch 3 after Fence(9) = %v, want nil (already written)", err)
+	}
+	wantFenced(t, appendAt(ctx, s, "r", 2, 3, Event("r", 2, "changed")), "changed event at seq 2, epoch 3, after Fence(9)")
+	wantFenced(t, appendAt(ctx, s, "r", 3, 3, Event("r", 3, "next")), "seq 3 at epoch 3 after Fence(9)")
+
+	c := mustAppendAt(t, s, "r", 3, 9) // the repeats wrote nothing and raised nothing
+	assertLog(t, s, "r", []*aetherv1.Event{a, b, c})
+	mustEpochs(t, s, "r", 3, 3, 9)
 }
 
 func testSnapshotIsFenced(t *testing.T, s logstore.LogStore) {

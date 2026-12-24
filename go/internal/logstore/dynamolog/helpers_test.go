@@ -3,6 +3,7 @@ package dynamolog_test
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,9 +39,32 @@ func newClient(t *testing.T, httpc aws.HTTPClient, opts ...func(*dynamodb.Option
 
 var tableSeq atomic.Int64
 
+// localSlots bounds how many tests in this package use DynamoDB Local at once. Local is one JVM
+// that serialises much of its work. With every parallel test (and the racing cases' own
+// goroutines) on it together, a single call can queue for tens of seconds on a loaded machine, and
+// a semantic test then fails on a timeout that says nothing about the store. Timeouts have their
+// own deterministic tests (faultHTTP). A test waits for its slot before it builds a store, so no
+// call timeout covers the wait.
+var localSlots = make(chan struct{}, 4)
+
+var holdingSlot sync.Map // *testing.T -> struct{}: one slot per test, however many tables it makes
+
+func useLocal(t *testing.T) {
+	t.Helper()
+	if _, held := holdingSlot.LoadOrStore(t, struct{}{}); held {
+		return
+	}
+	localSlots <- struct{}{}
+	t.Cleanup(func() { // registered first, so it runs after the test's table cleanup
+		holdingSlot.Delete(t)
+		<-localSlots
+	})
+}
+
 // newTables creates a fresh, uniquely named pair of tables for one test and deletes them after.
 func newTables(t *testing.T, db dynamolog.TableAdmin) dynamolog.Tables {
 	t.Helper()
+	useLocal(t)
 	suffix := fmt.Sprintf("%d-%d", time.Now().UnixNano(), tableSeq.Add(1))
 	tables := dynamolog.Tables{Log: "test-log-" + suffix, Snapshots: "test-snap-" + suffix}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
