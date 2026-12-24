@@ -4,6 +4,7 @@
  * Generated code lives under ./gen (produced by `buf generate` / `task proto:gen`)
  * and is not checked in; CI generates it before building.
  */
+export * from './classroom.js';
 export * from './gen/aether/v1/aether_pb.js';
 export * from './gen/aether/v1/events_pb.js';
 export * from './reducer.js';
