@@ -77,6 +77,7 @@ message GetSnapshotRequest {
   string room_id = 1;
   // client_id is the joining connection's gateway-derived (HMAC) id, never a value taken from the
   // client's frames. When set, the response carries that client's dedup mark (last_client_seq).
+  // Field 2 is taken: the may_place flag planned in 07-design-placement.md must use 3 or later.
   string client_id = 2;
 }
 

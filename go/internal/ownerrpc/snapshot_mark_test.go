@@ -60,10 +60,11 @@ func TestGetSnapshotReportsTheClientsDedupMark(t *testing.T) {
 // The mark and the snapshot describe the SAME instant. Two clients commit in tight loops on the
 // owner while snapshots are taken over the RPC; for every snapshot, the mark must equal the client's
 // highest client_seq among the logged events at or below the snapshot's room_seq. A mark read
-// outside the snapshot's critical section (a second lock, a second call) runs ahead of room_seq,
-// and the client would then drop a commit that the snapshot does not hold and the relay will never
-// send. Commits go straight to the runtime so they land microseconds apart: any such window between
-// state and mark is hit within a few snapshots.
+// outside the snapshot's critical section (a second lock, a second call) disagrees with it. Ahead
+// is harmless (the relay still streams that commit's Event, after room_seq). Behind is the original
+// hang: a commit the snapshot holds is never confirmed. The test demands equality, so it catches
+// either. Commits go straight to the runtime so they land microseconds apart: any such window
+// between state and mark is hit within a few snapshots.
 func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 	ctx := context.Background()
 	log := logstore.NewMemory()

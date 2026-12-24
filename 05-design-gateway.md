@@ -92,7 +92,8 @@ service RoomService {
 - `Commit(room_id, client_id, client_seq, EventBody)` → `Event` **or** `Nack`. The committed
   `Event` is *not* returned as the success payload that the client waits on — **fan-out is the
   ack**: the event arrives at the client via its `Subscribe` stream (matched by
-  `origin_client_seq`). The unary response just tells the gateway "persisted / rejected / not-owner".
+  `origin_client_seq`) — or, for commits a snapshot Join already holds, `Joined.last_client_seq`.
+  The unary response just tells the gateway "persisted / rejected / not-owner".
 - `Subscribe(room_id, from_seq)` is the heart of the relay. It MUST deliver **every event in strict
   `room_seq` order, gap-free, starting at `from_seq+1`** — history from the log, the live tail from
   `fanout`, and the log used to *repair* fanout. The owner publishes outside the commit lock (see
@@ -129,7 +130,12 @@ events because the durable log + recovery fills any gap.
    - *fresh* (`from_seq=0`): `GetSnapshot` → send `Joined{client_id, current_seq=S, snapshot,
      last_client_seq}`, then `Subscribe(room, S)` and relay `Event`s `S+1…`. The snapshot may already
      hold commits whose ack Event was lost (owner died after the append); the relay never re-sends
-     events ≤ S, so `last_client_seq` is how the client learns those commits are durable.
+     events ≤ S, so `last_client_seq` is how the client learns those commits are durable. Client
+     rule: on a Room's **first** snapshot `Joined`, raise its `client_seq` counter to at least
+     `last_client_seq` and renumber queued, not-yet-sent commits above it (a reused
+     `session_nonce` means the same `client_id`, whose mark can be ahead of a counter that
+     restarted); then settle as durable only commits this Room has actually **sent** with
+     `client_seq <= last_client_seq`.
    - *shallow resume* (`from_seq>0`, still above the log floor): send `Joined{client_id,
      current_seq}` (snapshot omitted), `Subscribe(room, from_seq)` → owner replays `from_seq+1…head`
      then goes live. No snapshot, no reload — pure cursor catch-up.

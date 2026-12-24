@@ -96,12 +96,14 @@ func TestRejoinSnapshotReportsTheLostAckCommit(t *testing.T) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	openGate := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(openGate) // runs before the owners' cleanups (LIFO), so A's held handler can exit
 
 	// A never fans the commit out (the held bus) and its Tail never polls, so A produces no live ack.
 	a, stopA := startOwnerOn(t, co, log, "A", heldFanout{Fanout: fanout.NewMemory(), release: release},
 		roomruntime.WithTailPollInterval(time.Hour))
 	b, _ := startOwnerWithLog(t, co, log, "B")
+	// Registered AFTER the owners so it runs BEFORE their cleanups (LIFO): A's held handler is
+	// released before its server stops, so a server stop that waits for handlers cannot hang.
+	t.Cleanup(openGate)
 	if _, err := a.Join(bg, "room"); err != nil { // A claims the still-empty room
 		t.Fatal(err)
 	}
