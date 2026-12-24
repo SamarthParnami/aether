@@ -88,7 +88,7 @@ for overlay in base overlays/dev overlays/prod; do
     kconform -kubernetes-version "$v" "$rendered/$name.yaml"
   done
   echo "== policy_check.py $name"
-  python3 -I k8s/policy_check.py "$name" "$rendered/$name.yaml"
+  python3 -I -B k8s/policy_check.py "$name" "$rendered/$name.yaml"
 done
 
 for v in $K8S_VERSIONS; do
@@ -97,6 +97,6 @@ for v in $K8S_VERSIONS; do
 done
 
 echo "== policy_check_test.py (the policy check can fail)"
-python3 -I k8s/policy_check_test.py "$rendered/prod.yaml"
+python3 -I -B k8s/policy_check_test.py "$rendered/prod.yaml"
 
 echo "infra: all checks passed"

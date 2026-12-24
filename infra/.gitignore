@@ -12,3 +12,5 @@ override.tf.json
 *_override.tf.json
 # Only the root module's lock file is committed; modules are validated with throwaway locks.
 terraform/modules/*/.terraform.lock.hcl
+# Python bytecode from policy_check_test.py
+__pycache__/
