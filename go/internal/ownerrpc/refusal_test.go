@@ -131,10 +131,16 @@ func TestCoordUnavailableIsUnavailableOnEveryRPC(t *testing.T) {
 // coordinator being UNAVAILABLE — which retry policies would retry.
 func TestCallerCancellationIsCanceledNotUnavailable(t *testing.T) {
 	err := ownerrpc.RoutingError(fmt.Errorf("coord claim %q: %w", "room", context.Canceled))
+	if err == nil {
+		t.Fatal("RoutingError(cancelled) = nil, want a CANCELED connect error")
+	}
 	if got := connect.CodeOf(err); got != connect.CodeCanceled {
 		t.Fatalf("code = %v, want %v", got, connect.CodeCanceled)
 	}
 	err = ownerrpc.RoutingError(fmt.Errorf("%w: claim: %w", roomruntime.ErrCoordUnavailable, context.DeadlineExceeded))
+	if err == nil {
+		t.Fatal("RoutingError(adapter timeout) = nil, want an UNAVAILABLE connect error")
+	}
 	if got := connect.CodeOf(err); got != connect.CodeUnavailable {
 		t.Fatalf("adapter timeout code = %v, want %v (unavailability outranks the deadline in its chain)", got, connect.CodeUnavailable)
 	}
