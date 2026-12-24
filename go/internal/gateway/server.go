@@ -50,6 +50,7 @@ var (
 // room protocol against owners resolved through the locator.
 type Server struct {
 	auth    Authenticator
+	authz   Authorizer // per-room Join/Commit/Broadcast permission (default RoomScopeAuthorizer)
 	locator *OwnerLocator
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
@@ -77,6 +78,9 @@ type ServerOption func(*Server)
 // gateway. Defaults to a dev-only key.
 func WithClientIDSecret(secret []byte) ServerOption { return func(s *Server) { s.secret = secret } }
 
+// WithAuthorizer replaces the default RoomScopeAuthorizer (rooms named by the credentials).
+func WithAuthorizer(a Authorizer) ServerOption { return func(s *Server) { s.authz = a } }
+
 // WithRand injects the source for the relay backoff jitter. Defaults to the global math/rand/v2
 // pool; DST passes a seeded source so relay retry timing is reproducible under a chaos seed.
 func WithRand(r jitterRand) ServerOption { return func(s *Server) { s.rng = r } }
@@ -90,6 +94,9 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 	}
 	if s.rng == nil {
 		s.rng = globalRand{}
+	}
+	if s.authz == nil {
+		s.authz = RoomScopeAuthorizer{}
 	}
 	if s.secret == nil {
 		// Fail loud, not silent: a prod gateway that forgot WithClientIDSecret would otherwise
@@ -165,6 +172,10 @@ func (c *conn) run(ctx context.Context) {
 	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer cancel(); c.opsLoop(ctx) }()
+	if !c.principal.ExpiresAt.IsZero() {
+		c.wg.Add(1)
+		go func() { defer c.wg.Done(); c.closeAtExpiry(ctx) }()
+	}
 
 	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled
 	cancel()        // stop the loops and every per-room relay (their ctxs descend from this one)
@@ -257,6 +268,11 @@ func (c *conn) dispatch(ctx context.Context, m *aetherv1.ClientMessage) {
 //
 // FROZEN/retry on no-owner lands with routing (G10).
 func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
+	// Authorize first: a denied Join must not pin the connection's client_id or reach the owner.
+	if code := c.authorize(ctx, join.GetRoomId(), ActionJoin); code != "" {
+		c.send(errorFrame(code, "join not permitted"))
+		return
+	}
 	if join.GetSessionNonce() == "" {
 		// Without a nonce, all of a principal's sessions collapse onto one client_id and their
 		// client_seq counters collide in the owner's dedup space — silently dropping commits. Make
@@ -499,6 +515,10 @@ func (c *conn) handleLeave(leave *aetherv1.Leave) {
 // failure produces a frame. A commit to a room the client hasn't joined is refused NOT_JOINED.
 func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	room := commit.GetRoomId()
+	if code := c.authorize(ctx, room, ActionCommit); code != "" {
+		c.send(nackFrame(room, commit.GetClientSeq(), nackReasonFor(code)))
+		return
+	}
 	if _, joined := c.rooms[room]; !joined {
 		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_NOT_JOINED))
 		return
@@ -538,6 +558,12 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 // ephemeral relay (set up at Join), like any other subscriber.
 func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	room := b.GetRoomId()
+	if code := c.authorize(ctx, room, ActionBroadcast); code != "" {
+		if code == codePermissionDenied {
+			c.send(errorFrame(code, "broadcast not permitted"))
+		} // a transient authorization failure just drops the ephemeral (best-effort tier)
+		return
+	}
 	if _, joined := c.rooms[room]; !joined {
 		c.send(errorFrame("INVALID", "broadcast to a room the client has not joined"))
 		return
