@@ -1,4 +1,4 @@
-import { type Transport, webSocketTransport } from '@aether/client';
+import { SignInRefusedError, type Transport, webSocketTransport } from '@aether/client';
 import { Role } from '@aether/protocol';
 
 export type RoleName = 'student' | 'tutor' | 'admin';
@@ -68,6 +68,8 @@ export function createDialer(session: Session): () => Transport {
           ttl_seconds: ttlSeconds,
         }),
       });
+      // Signed out, or no longer allowed: asking again cannot help. Anything else may pass.
+      if (res.status === 401 || res.status === 403) throw new SignInRefusedError();
       if (!res.ok) throw new Error(`sign-in failed: ${res.status}`);
       const { token: value } = (await res.json()) as { token: string };
       token = { value, reuseUntil: Date.now() + (ttlSeconds * 1000) / 2 };
