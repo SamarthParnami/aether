@@ -408,9 +408,24 @@ func (r *Runtime) releaseLocked(ctx context.Context, roomID string) error {
 	delete(r.rooms, roomID)
 	delete(r.owned, roomID)
 	if err != nil {
-		return fmt.Errorf("%w: release %q: %w", ErrCoordUnavailable, roomID, err)
+		return coordErr(ctx, "release", roomID, err)
 	}
 	return nil
+}
+
+// coordErr labels a failed coord call. If the CALLER's context is done, the failure is the
+// caller giving up, not the store failing: it is returned without ErrCoordUnavailable so it keeps
+// its own meaning (Canceled / DeadlineExceeded) on the wire, instead of being reported — and
+// possibly retried — as a coordinator outage. Anything else, including an adapter's own per-call
+// timeout firing under a still-live caller context, is the store not answering.
+func coordErr(ctx context.Context, op, roomID string, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		// Wrap the caller's own ctx error too: an adapter that returns a plain store error after the
+		// caller gave up (an SDK throttle racing the cancel) must still read as CANCELED /
+		// DEADLINE_EXCEEDED on the wire, not fall through to INTERNAL.
+		return fmt.Errorf("coord %s %q: %w: %w", op, roomID, cerr, err)
+	}
+	return fmt.Errorf("%w: %s %q: %w", ErrCoordUnavailable, op, roomID, err)
 }
 
 // holdsLocked reports whether this node holds a LIVE lease on the room. A lapsed entry is not
@@ -473,7 +488,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// and surface the failure as itself: returning ErrNotOwner here would tell the gateway to
 		// go find the "real" owner, turning a coord brownout into a re-home storm aimed at the
 		// store that is already failing. Ambiguity freezes.
-		return fmt.Errorf("%w: claim %q: %w", ErrCoordUnavailable, roomID, err)
+		return coordErr(ctx, "claim", roomID, err)
 	}
 	if !ok {
 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
