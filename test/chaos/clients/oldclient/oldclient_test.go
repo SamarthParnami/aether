@@ -127,7 +127,8 @@ func TestMixedClientsConverge(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _, _ = c.Close() })
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		// Start-up speed is not under test: a cold node start took 11.5s at load ~100.
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		if err := c.WaitReady(ctx); err != nil {
 			cancel()
 			t.Fatal(err)

@@ -74,6 +74,11 @@ func start(t *testing.T, root, name string, seed uint64, urls []string, mut func
 	return c
 }
 
+// readyTimeout bounds a driver's start: a node process, the SDK's module load and the first Joined.
+// How fast that happens is not what these tests check, and on a loaded machine (load ~100 on 8
+// cores) a cold first start took 11.5s, past the 10s bound this used to be.
+const readyTimeout = 60 * time.Second
+
 func ctxT(t *testing.T, d time.Duration) context.Context {
 	ctx, cancel := context.WithTimeout(context.Background(), d)
 	t.Cleanup(cancel)
@@ -111,7 +116,7 @@ func TestTSJoinCommitConfirm(t *testing.T) {
 	url := gw.Start()
 	t.Cleanup(gw.Close)
 	c := start(t, root, "ts-a", 1, []string{url}, nil)
-	if err := c.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+	if err := c.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	if err := commitN(c, "k", 5); err != nil {
@@ -137,7 +142,7 @@ func TestTSResumeAfterDropAll(t *testing.T) {
 	a := start(t, root, "ts-a", 1, []string{url}, nil)
 	b := start(t, root, "ts-b", 2, []string{url}, nil)
 	for _, c := range []*tsclient.Client{a, b} {
-		if err := c.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+		if err := c.WaitReady(ctxT(t, readyTimeout)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -180,7 +185,7 @@ func TestTSUnauthorizedThenFreshToken(t *testing.T) {
 	if err := c.SetHeader(http.Header{"Authorization": {"Bearer " + gw.IssueToken("alice", room)}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.WaitReady(ctxT(t, 15*time.Second)); err != nil {
+	if err := c.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	if err := commitN(c, "k", 2); err != nil {
@@ -198,7 +203,7 @@ func TestTSTokenExpiryResumes(t *testing.T) {
 	c := start(t, root, "ts-a", 1, []string{url}, func(cfg *tsclient.Config) {
 		cfg.Header = http.Header{"Authorization": {"Bearer " + gw.IssueToken("alice", room)}}
 	})
-	if err := c.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+	if err := c.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	if err := commitN(c, "k", 2); err != nil {
@@ -262,7 +267,7 @@ func TestTSGapIsNotAppliedAndRejoinFillsIt(t *testing.T) {
 	url := gw.Start()
 	t.Cleanup(gw.Close)
 	reader := start(t, root, "ts-reader", 1, []string{url}, nil)
-	if err := reader.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+	if err := reader.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	// The writer is the Go driver, which resumes after unanswered resends; the SDK's resend of a
@@ -318,7 +323,7 @@ func TestTSKillHasNoFinal(t *testing.T) {
 	url := gw.Start()
 	t.Cleanup(gw.Close)
 	c := start(t, root, "ts-a", 1, []string{url}, nil)
-	if err := c.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+	if err := c.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	h := c.Kill()
@@ -337,7 +342,7 @@ func TestTSConcurrentConverge(t *testing.T) {
 	url := gw.Start()
 	t.Cleanup(gw.Close)
 	seed := start(t, root, "ts-seed", 100, []string{url}, nil)
-	if err := seed.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+	if err := seed.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	if err := commitN(seed, "seed", 1); err != nil {
@@ -347,7 +352,7 @@ func TestTSConcurrentConverge(t *testing.T) {
 	cs := make([]*tsclient.Client, n)
 	for i := range cs {
 		cs[i] = start(t, root, fmt.Sprintf("ts-%d", i), uint64(i+1), []string{url}, nil)
-		if err := cs[i].WaitReady(ctxT(t, 10*time.Second)); err != nil {
+		if err := cs[i].WaitReady(ctxT(t, readyTimeout)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -398,7 +403,7 @@ func TestTSFinalCarriesRoomState(t *testing.T) {
 	url := gw.Start()
 	t.Cleanup(gw.Close)
 	c := start(t, root, "ts-a", 1, []string{url}, nil)
-	if err := c.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+	if err := c.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	bodies := []*aetherv1.EventBody{
@@ -445,7 +450,7 @@ func TestTSFinalCarriesRoomState(t *testing.T) {
 	// A fresh joiner adopts the server's snapshot; its rs is that snapshot (fakegw folds key/values
 	// only, so the classroom part is empty here — the point is the field is filled from the frame).
 	late := start(t, root, "ts-late", 2, []string{url}, nil)
-	if err := late.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+	if err := late.WaitReady(ctxT(t, readyTimeout)); err != nil {
 		t.Fatal(err)
 	}
 	lh := closeAndCheck(t, late, gw)
