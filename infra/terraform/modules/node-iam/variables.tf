@@ -49,33 +49,17 @@ variable "service_account" {
 }
 
 variable "table_arns" {
-  description = "ARNs of the tables the pods may read and write."
-  type        = list(string)
+  description = "ARN of each aether table, by role: log, snapshots, leases, members. Each role gets its own least-privilege statement."
+  type        = map(string)
 
   validation {
-    condition     = length(var.table_arns) > 0 && alltrue([for a in var.table_arns : !strcontains(a, "*")])
-    error_message = "table_arns must name tables exactly: at least one, and no wildcards."
+    condition     = toset(keys(var.table_arns)) == toset(["log", "snapshots", "leases", "members"])
+    error_message = "table_arns must have exactly the keys log, snapshots, leases and members."
   }
-}
-
-variable "dynamodb_actions" {
-  description = "Item-level DynamoDB actions granted on table_arns. The default is what the logstore, coord and membership adapters call."
-  type        = list(string)
-  default = [
-    "dynamodb:BatchWriteItem",
-    "dynamodb:ConditionCheckItem",
-    "dynamodb:DeleteItem",
-    "dynamodb:GetItem",
-    "dynamodb:PutItem",
-    "dynamodb:Query",
-    "dynamodb:Scan",
-    "dynamodb:TransactWriteItems",
-    "dynamodb:UpdateItem",
-  ]
 
   validation {
-    condition     = alltrue([for a in var.dynamodb_actions : can(regex("^dynamodb:[A-Za-z]+$", a))])
-    error_message = "dynamodb_actions must be exact dynamodb:<Action> names, no wildcards."
+    condition     = alltrue([for a in values(var.table_arns) : can(regex("^arn:aws[a-z-]*:dynamodb:[a-z0-9-]+:[0-9]{12}:table/[A-Za-z0-9_.-]+$", a))])
+    error_message = "table_arns must be exact DynamoDB table ARNs (no wildcards, no index or stream paths)."
   }
 }
 

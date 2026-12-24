@@ -54,6 +54,6 @@ module "node_iam" {
   cluster_name      = var.eks_cluster_name
   namespace         = var.k8s_namespace
   service_account   = var.k8s_service_account
-  table_arns        = values(module.dynamodb.table_arns)
+  table_arns        = module.dynamodb.table_arns
   kms_key_arns      = var.dynamodb_kms_key_arn == null ? [] : [var.dynamodb_kms_key_arn]
 }

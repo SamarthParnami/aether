@@ -18,6 +18,16 @@ output "redis_security_group_id" {
   value       = var.redis_enabled ? module.fanout_redis[0].security_group_id : null
 }
 
+output "node_role_policy" {
+  description = "The node role's inline policy document (per-table DynamoDB grants, and KMS when used)."
+  value       = module.node_iam.policy_json
+}
+
+output "node_role_trust" {
+  description = "The node role's trust policy document."
+  value       = module.node_iam.trust_json
+}
+
 output "node_role_arn" {
   description = "IAM role for the aether-node pods. With irsa it goes in the service account annotation eks.amazonaws.com/role-arn."
   value       = module.node_iam.role_arn

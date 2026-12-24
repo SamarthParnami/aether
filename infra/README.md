@@ -36,15 +36,21 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
 | ---------------- | -------------- | --------------- | ---- | ------------------- | -------- |
 | aether-log       | `room_id` (S)  | `room_seq` (N)  | on   | on                  | —        |
 | aether-snapshots | `room_id` (S)  | `snap_seq` (N)  | on   | on                  | —        |
-| aether-leases    | `room_id` (S)  | —               | off  | off                 | `ttl`    |
+| aether-leases    | `room_id` (S)  | —               | off  | on                  | — (never deleted) |
 | aether-members   | `node_id` (S)  | —               | off  | off                 | `ttl`    |
 
 - **log + snapshots are the truth** (design D2) — the only rows that cannot be rebuilt. Both get
   PITR (35 days by default) and deletion protection. Snapshots are protected like the log because
   once compaction raises the log floor, the newest snapshot is the only record of the state below it.
-- **leases + members are soft state.** The adapters decide liveness from `expiry_ms`; the DynamoDB
-  TTL on `ttl` only garbage-collects long-dead rows (TTL deletion is lazy, often hours late), so it
-  never affects correctness.
+- **leases are never deleted, so they have no TTL.** A lease row's `token` is the room's fencing
+  epoch on the log and must rise forever. If a TTL reaped the row, the next claim would re-seed the
+  token, and safety would then rest on the clock instead of on the stored value. Keeping every row
+  costs ~100 B per room ever leased (10M rooms ≈ 1 GB ≈ $0.25/month). Deletion protection, which is
+  free, guards the tokens against a mistaken table delete. There is no PITR, because restoring old
+  leases would move tokens back. If the coord adapter writes a `ttl` attribute, it has no effect here.
+- **members are soft state.** Liveness comes from `expiry_ms`. The DynamoDB TTL on `ttl` only
+  garbage-collects rows of long-dead nodes (TTL deletion is lazy, often hours late), so it never
+  decides membership.
 - Encrypted at rest with the AWS-owned key, or a customer-managed key via `dynamodb_kms_key_arn`.
 - `name_prefix` (default `aether`) gives the contract names; `aether-dev` would give `aether-dev-log`…
   for a shared account. The root output `node_config` carries the resulting `AETHER_DYNAMODB_*_TABLE`
@@ -84,10 +90,24 @@ module, keeping blast radii apart.
   `sts.amazonaws.com`. The role ARN goes in the service account's `eks.amazonaws.com/role-arn`.
 - `eks_auth_mode = "pod_identity"`: trust is `pods.eks.amazonaws.com`, plus an
   `aws_eks_pod_identity_association` for the same namespace and service account.
-- **Least privilege**: one inline policy granting only `BatchWriteItem`, `ConditionCheckItem`,
-  `DeleteItem`, `GetItem`, `PutItem`, `Query`, `Scan`, `TransactWriteItems`, `UpdateItem` on exactly
-  the four table ARNs — no table management, no streams, no wildcards (variable validation rejects
-  them). With a CMK the role also gets the key, only via `kms:ViaService = dynamodb.*`.
+- `eks_auth_mode = "pod_identity"` trust is further conditioned on the session tags
+  `eks-cluster-name`, `kubernetes-namespace` and `kubernetes-service-account`. Without them, any
+  Pod Identity association in the account could assume the role.
+- **Least privilege, per table**: one statement per table with exactly the item actions its adapter
+  calls, on that table's ARN only:
+
+  | table     | actions | why (adapter call) |
+  | --------- | ------- | ------------------ |
+  | log       | `GetItem` `PutItem` `Query` `UpdateItem` | `Append` = one `TransactWriteItems` of an Update of the room's META row (`room_seq` 0) + a Put of the event; `Fence` updates META; `Head` gets META; reads are Queries |
+  | snapshots | `PutItem` `Query` | `WriteSnapshot` = `TransactWriteItems` (Update META on the log + Put here); `ReadSnapshot` is a Query. `DeleteItem` comes with pruning. |
+  | leases    | `GetItem` `UpdateItem` | `Claim`/`Renew`/`Release` are conditional UpdateItems; `Current` is a GetItem. No Put/Delete: the token must never be reset. |
+  | members   | `DeleteItem` `GetItem` `PutItem` `Scan` `UpdateItem` | heartbeat, deregister, fleet view |
+
+  There is no `dynamodb:TransactWriteItems` IAM action: a transaction is authorised item by item,
+  as the Put, Update, Delete or ConditionCheck it contains. There is no table management, no streams
+  and no wildcards; validation only accepts exact table ARNs for the four roles. With a CMK, the role
+  can use the key only via `kms:ViaService = dynamodb.<region>.amazonaws.com` from the tables'
+  account (`kms:CallerAccount`). Change a list in the same PR that makes an adapter call a new API.
 
 ## How it maps to the design
 
@@ -96,7 +116,8 @@ module, keeping blast radii apart.
 | Mumbai `ap-south-1`, 3 AZs (§6.5, D6)           | `region` default; DynamoDB is regional; ≥3 subnets enforced for Redis |
 | per-room log is the only truth (D2), PITR       | `aether-log` + `aether-snapshots`: PITR + deletion protection   |
 | conditional append = split-brain guard (§6.4)   | conditional `PutItem` granted on the log; no extra schema needed |
-| lease/membership liveness                       | `expiry_ms` in the adapters; `ttl` only reaps                   |
+| fencing token rises forever (§6.4)              | lease rows never deleted: no TTL, no Put/Delete grant, deletion protection |
+| lease/membership liveness                       | `expiry_ms` in the adapters; `ttl` only reaps member rows       |
 | Redis is an accelerator (D4), Multi-AZ (Q6)     | Multi-AZ + failover, no backups, nothing unrecoverable          |
 | eviction disabled on the stream instance (Q10)  | `noeviction` parameter group (tested)                           |
 | sharded pub/sub (§6.5)                          | cluster mode enabled (tested)                                   |
@@ -110,7 +131,8 @@ with `docs/09-cost.md`.
 | choice | default | ≈ monthly cost | what it buys / why this one |
 | --- | --- | --- | --- |
 | DynamoDB billing | `PAY_PER_REQUEST` | $0.625/M writes, $0.125/M reads, $0.25/GB | Durable events are low-frequency (~1 per 10 s per room), well under the ~15–20% steady utilisation where provisioned capacity wins. There is also no throttling cliff in a reconnect storm (Q11). |
-| PITR | log + snapshots only | ~$0.20/GB-month of those tables | 35-day restore of the only data that can't be rebuilt. Leases and members are soft state, so PITR there buys nothing. |
+| PITR | log + snapshots only | ~$0.20/GB-month of those tables | 35-day restore of the only data that can't be rebuilt. Members are soft state, so PITR would buy nothing there. On leases it would be harmful, because a restore would rewind the fencing tokens. |
+| lease rows kept forever (no TTL) | on | ~100 B/room ever leased: 10M rooms ≈ 1 GB ≈ $0.25 | The fencing token never resets, so safety never depends on clocks. |
 | Redis on/off | **off** | $0 | The node is correct without it. Turn it on when DynamoDB poll/wake reads cost more than the cluster, roughly a few thousand concurrent rooms, and once the binary speaks TLS + AUTH + cluster mode. |
 | Redis node type | `cache.m7g.large` | ~$115 per node | Pub/sub stores nothing, so it needs CPU and network, not RAM. It has the same 2 vCPU as `r7g.large` (~$160) for ~28% less. `t4g` is burstable, so dev only. |
 | Redis shards | 1 | ×1 | ~100k msgs/s per shard is far above Phase 1. Cluster mode reshards online, so starting small costs no flexibility. |
@@ -132,15 +154,17 @@ It runs, offline, with AWS credentials stripped from the environment:
 1. `terraform fmt -check -recursive`
 2. `terraform init -backend=false` + `terraform validate` in the root (against the committed lock
    file, read-only) and in each module on its own
-3. `terraform test` — 25 runs in `terraform/tests/` against a **mock provider** (plan only; no
-   credentials, no AWS calls). They assert the table names, keys, billing, PITR, deletion protection
-   and TTL; Redis cluster mode, Multi-AZ failover, TLS, AUTH, `noeviction`, no backups and
-   security-group-only ingress; the IRSA trust, the exact DynamoDB actions and table ARNs, the KMS
-   scoping and the Pod Identity association; the `node_config` output; and that bad inputs (fewer
-   than 3 subnets, no VPC, zero replicas, a short or illegal AUTH token, Redis on without a token
-   or VPC, wildcard actions or tables, IRSA without an OIDC provider, Pod Identity without a
-   cluster, an out-of-range PITR window) are rejected. They also pin the costed Redis defaults
-   (off; when on, 1 shard × 2 nodes of `cache.m7g.large`).
+3. `terraform test` — 32 runs in `terraform/tests/` against a **mock provider** (plan only; no
+   credentials, no AWS calls). Module runs assert the table names, keys, billing, PITR and its
+   window, deletion protection and TTL; Redis cluster mode, Multi-AZ failover, TLS, AUTH,
+   `noeviction`, no backups and security-group-only ingress; the IRSA and Pod Identity trusts, the
+   exact per-table grants and the KMS scoping. Root runs override the table ARNs at plan time. They
+   assert that the root wires every table, the KMS key, the namespace, the service account and the
+   auth mode into the role, and that Redis is off by default and feeds `AETHER_REDIS_ADDR` when on.
+   They pin the costed Redis defaults (when on, 1 shard × 2 nodes of `cache.m7g.large`). Bad inputs
+   are rejected: wildcard or missing table ARNs, IRSA without an OIDC provider, Pod Identity without
+   a cluster, an out-of-range PITR window, missing or malformed `allowed_account_ids`, fewer than 3
+   subnets, no VPC, zero replicas, a short or illegal AUTH token, Redis on without a token or VPC.
 
 CI runs the same script in the `infra` job (informational, not a required check).
 
@@ -148,7 +172,7 @@ CI runs the same script in the `infra` job (informational, not a required check)
 
 None of this has been done; each step needs the owner's AWS access.
 
-1. Pick the account and set `allowed_account_ids` so the provider refuses any other.
+1. Pick the account and set `allowed_account_ids` (required) so the provider refuses any other.
 2. Create a private, encrypted, versioned S3 state bucket; uncomment and fill
    [terraform/backend.tf](terraform/backend.tf).
    (State holds the Redis AUTH token.)
