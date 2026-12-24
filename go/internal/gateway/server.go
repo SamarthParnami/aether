@@ -286,7 +286,7 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 		// acquire takes the lease (withOwner re-resolves onto the winner if another gateway's
 		// placement got there first).
 		var resp *connect.Response[aetherv1.GetSnapshotResponse]
-		if err := c.withOwner(ctx, room, func(owner aetherv1connect.RoomServiceClient) (err error) {
+		if err := c.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) (err error) {
 			resp, err = owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: room}))
 			return err
 		}); err != nil {
@@ -308,7 +308,9 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor
 		// (its Subscribe is what claims an unowned room). Resolving here only refuses a Join that has
 		// nowhere to go, so the client retries instead of sitting on a relay that cannot start.
-		if _, _, err := c.srv.locator.OwnerOrPlace(ctx, room); err != nil {
+		if err := c.withOwner(ctx, room, rideOutGap, func(aetherv1connect.RoomServiceClient) error {
+			return nil
+		}); err != nil {
 			c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
 			return
 		}
@@ -522,7 +524,7 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	// permanent rejection and buffer + resubmit this commit when the room's relay signals LIVE again.
 	// The write-side mirror of the relay's read-side FROZEN/LIVE recovery.
 	var resp *connect.Response[aetherv1.CommitResponse]
-	if err := c.withOwner(ctx, room, func(owner aetherv1connect.RoomServiceClient) (err error) {
+	if err := c.withOwner(ctx, room, failFast, func(owner aetherv1connect.RoomServiceClient) (err error) {
 		resp, err = owner.Commit(ctx, connect.NewRequest(&aetherv1.CommitRequest{
 			RoomId:    room,
 			ClientId:  c.clientID,
@@ -552,16 +554,21 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 		return
 	}
 
-	// Any failure drops the ephemeral (best-effort); withOwner has already dropped a dead pooled
-	// client so the next broadcast re-dials.
-	_ = c.withOwner(ctx, room, func(owner aetherv1connect.RoomServiceClient) error {
-		_, err := owner.Broadcast(ctx, connect.NewRequest(&aetherv1.BroadcastRequest{
-			RoomId:         room,
-			OriginClientId: c.clientID,
-			Body:           b.GetBody(),
-		}))
-		return err
-	})
+	// Owner, never OwnerOrPlace: the lossy tier must not drive durable-tier work (invariant 6), and
+	// the cheapest frame in the protocol to send must not be the one that creates rooms and writes to
+	// coord (07-design-placement §3.2). A broadcast to an unowned room is dropped, as before; the
+	// sender's relay is what places the room.
+	owner, addr, err := c.srv.locator.Owner(ctx, room)
+	if err != nil {
+		return // no reachable owner — drop the ephemeral (best-effort)
+	}
+	if _, err := owner.Broadcast(ctx, connect.NewRequest(&aetherv1.BroadcastRequest{
+		RoomId:         room,
+		OriginClientId: c.clientID,
+		Body:           b.GetBody(),
+	})); err != nil {
+		c.srv.locator.Invalidate(addr) // stale owner — drop the ephemeral, re-resolve next time
+	}
 }
 
 // writeLoop is the sole writer: it drains the outbound queue to the socket.

@@ -1,0 +1,939 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	mathrand "math/rand/v2"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
+	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/fanout"
+	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/membership"
+	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
+	"github.com/SamarthParnami/aether/go/internal/roomruntime"
+)
+
+// Deterministic simulation of failover THROUGH PLACEMENT (worst-case rows W1–W5, W17, W21).
+//
+// The older chaos sweeps place rooms out of band: a test commits straight to owner-0 so it holds the
+// lease, and after a kill commits to owner-1 so it takes over, because before placement nothing
+// else could. Here nothing does. Owners heartbeat into a membership registry, every gateway runs
+// RunPlacement on its interval, and every claim in a run is a node being ASKED by a gateway
+// (GetSnapshot for a fresh Join, Subscribe for a relay, Commit for a write). A killed owner stops
+// heartbeating rather than leaving the view at once, so the view converges on the registration TTL
+// the way production's does, and its lease lapses on the lease TTL.
+//
+// Everything runs in one synctest bubble over in-memory pipes. Time is fake and every random choice
+// comes from the seed; the interleaving of goroutines within one instant is the Go scheduler's, which
+// is what -count=N explores. After each run the oracle checks the invariants from WORST-CASES.md
+// against the shared log, the single source of truth:
+//
+//	I1 no acked commit lost              I2 nothing applied twice
+//	I3 one order for everyone            I4 at most one owner writing (the writer of each room_seq)
+//	I5 every client converges on the log's head by cursor resume alone — no reload, no snapshot
+//
+// and the placement-specific one: every node ever asked to claim the room was the fleet's primary
+// for it at some point. A thundering herd of claims, or a split that moves a live room, fails it.
+
+const (
+	placedRegTTL    = 3 * time.Second // membership registration TTL (heartbeat every TTL/3)
+	placedHeartbeat = time.Second
+	placedRefresh   = time.Second // gateway fleet-view refresh
+	placedTick      = 200 * time.Millisecond
+	placedResend    = time.Second // a client re-sends a commit that has had no answer for this long
+	placedBudget    = 2 * time.Minute
+	placedSeeds     = 60
+)
+
+// partNet is the in-memory network for a placement cluster. Like dstNet, but every gateway dials
+// through its own client, so one gateway↔owner link can be cut: new dials are refused and every
+// open connection on the link is closed, as a real partition would break them. It also records each
+// RPC an owner receives.
+type partNet struct {
+	mu        sync.Mutex
+	listeners map[string]*memListener
+	cut       map[[2]string]bool
+	conns     map[[2]string][]net.Conn
+	rpcs      []rpcRecord
+}
+
+type rpcRecord struct {
+	addr, path string
+	at         time.Time
+}
+
+func newPartNet() *partNet {
+	return &partNet{listeners: map[string]*memListener{}, cut: map[[2]string]bool{}, conns: map[[2]string][]net.Conn{}}
+}
+
+func (n *partNet) serve(addr string, rt *roomruntime.Runtime) func() {
+	ln := newMemListener()
+	mux := http.NewServeMux()
+	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.mu.Lock()
+		n.rpcs = append(n.rpcs, rpcRecord{addr: addr, path: r.URL.Path, at: time.Now()})
+		n.mu.Unlock()
+		mux.ServeHTTP(w, r)
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	n.mu.Lock()
+	n.listeners[addr] = ln
+	n.mu.Unlock()
+	return func() { _ = srv.Close(); _ = ln.Close() }
+}
+
+func (n *partNet) client(gw string) *http.Client {
+	return &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, hostport string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(hostport)
+			if err != nil {
+				host = hostport
+			}
+			link := [2]string{gw, host}
+			n.mu.Lock()
+			ln, cut := n.listeners[host], n.cut[link]
+			n.mu.Unlock()
+			if ln == nil || cut {
+				return nil, fmt.Errorf("partNet: %s cannot reach %s", gw, host)
+			}
+			conn, err := ln.dial(ctx)
+			if err != nil {
+				return nil, err
+			}
+			n.mu.Lock()
+			n.conns[link] = append(n.conns[link], conn)
+			n.mu.Unlock()
+			return conn, nil
+		},
+	}}
+}
+
+// partition cuts gw↔owner: it refuses new dials and closes every connection already open on the link.
+func (n *partNet) partition(gw, owner string) {
+	link := [2]string{gw, owner}
+	n.mu.Lock()
+	n.cut[link] = true
+	open := n.conns[link]
+	n.conns[link] = nil
+	n.mu.Unlock()
+	for _, conn := range open {
+		_ = conn.Close()
+	}
+}
+
+func (n *partNet) heal(gw, owner string) {
+	n.mu.Lock()
+	delete(n.cut, [2]string{gw, owner})
+	n.mu.Unlock()
+}
+
+// rpcsTo lists the RPC paths owner addr received at or after since.
+func (n *partNet) rpcsTo(addr string, since time.Time) []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []string
+	for _, r := range n.rpcs {
+		if r.addr == addr && !r.at.Before(since) {
+			out = append(out, r.path)
+		}
+	}
+	return out
+}
+
+// claimRecorder records which nodes asked the store to claim which rooms.
+type claimRecorder struct {
+	coord.Coordinator
+	mu  sync.Mutex
+	log map[string][]string // room -> claimant per Claim call that the store answered
+}
+
+func (r *claimRecorder) Claim(
+	ctx context.Context, roomID, owner, addr string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	l, ok, err := r.Coordinator.Claim(ctx, roomID, owner, addr, now, ttl)
+	if err == nil {
+		r.mu.Lock()
+		r.log[roomID] = append(r.log[roomID], owner)
+		r.mu.Unlock()
+	}
+	return l, ok, err
+}
+
+// claimants returns the distinct nodes that ever asked to claim room, sorted.
+func (r *claimRecorder) claimants(room string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := slices.Clone(r.log[room])
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// appendRecorder records which node wrote each room_seq (I4) and every append the log refused.
+type appendRecorder struct {
+	mu      sync.Mutex
+	writers map[string]map[uint64]string // room -> room_seq -> the node whose append succeeded
+	refused map[string]int               // node -> appends lost to ErrConflict
+}
+
+// writerLog is one owner's handle on the shared log, tagging its appends with the owner's id.
+type writerLog struct {
+	logstore.LogStore
+	node string
+	rec  *appendRecorder
+}
+
+func (w *writerLog) Append(ctx context.Context, roomID string, expectedSeq uint64, ev *aetherv1.Event) error {
+	err := w.LogStore.Append(ctx, roomID, expectedSeq, ev)
+	w.rec.mu.Lock()
+	defer w.rec.mu.Unlock()
+	switch {
+	case err == nil:
+		if w.rec.writers[roomID] == nil {
+			w.rec.writers[roomID] = map[uint64]string{}
+		}
+		w.rec.writers[roomID][expectedSeq] = w.node
+	case errors.Is(err, logstore.ErrConflict):
+		w.rec.refused[w.node]++
+	}
+	return err
+}
+
+type placedOwner struct {
+	id       string
+	rt       *roomruntime.Runtime
+	stop     func()
+	stopBeat context.CancelFunc
+	dead     bool
+}
+
+type placedGateway struct {
+	name string
+	srv  *Server
+	stop context.CancelFunc
+	dead bool
+}
+
+// placedCluster is the placement DST harness: owners heartbeating into one registry, placing
+// gateways refreshing from it, one shared coordinator and one shared log.
+type placedCluster struct {
+	t       *testing.T
+	store   coord.Coordinator
+	claims  *claimRecorder
+	log     logstore.LogStore
+	appends *appendRecorder
+	reg     *membership.Memory
+	net     *partNet
+	owners  []*placedOwner
+	gws     []*placedGateway
+}
+
+func newPlacedCluster(ctx context.Context, t *testing.T, seed uint64, owners, gateways int) *placedCluster {
+	store := coord.NewMemory()
+	c := &placedCluster{
+		t: t, store: store, claims: &claimRecorder{Coordinator: store, log: map[string][]string{}},
+		log:     logstore.NewMemory(),
+		appends: &appendRecorder{writers: map[string]map[uint64]string{}, refused: map[string]int{}},
+		reg:     membership.NewMemory(), net: newPartNet(),
+	}
+	for i := range owners {
+		id := fmt.Sprintf("owner-%d", i)
+		rt := roomruntime.New(&writerLog{LogStore: c.log, node: id, rec: c.appends}, fanout.NewMemory(),
+			roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(c.claims))
+		o := &placedOwner{id: id, rt: rt, stop: c.net.serve(id, rt)}
+		if err := c.reg.Heartbeat(ctx, membership.Node{ID: id, Addr: id}, time.Now(), placedRegTTL); err != nil {
+			t.Fatal(err)
+		}
+		beatCtx, stopBeat := context.WithCancel(ctx)
+		o.stopBeat = stopBeat
+		go c.heartbeat(beatCtx, o)
+		c.owners = append(c.owners, o)
+	}
+	for i := range gateways {
+		name := fmt.Sprintf("gw-%d", i)
+		loc := NewOwnerLocator(store, WithLocatorHTTPClient(c.net.client(name)), WithPlacement(c.reg, placedRefresh))
+		gwCtx, stop := context.WithCancel(ctx)
+		go loc.RunPlacement(gwCtx)
+		srv := NewServer(DevAuthenticator{Header: "X"}, loc, WithRand(newLockedRand(seed^uint64(i)+1)))
+		c.gws = append(c.gws, &placedGateway{name: name, srv: srv, stop: stop})
+	}
+	synctest.Wait() // every gateway has read the fleet once
+	return c
+}
+
+func (c *placedCluster) heartbeat(ctx context.Context, o *placedOwner) {
+	tick := time.NewTicker(placedHeartbeat)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			_ = c.reg.Heartbeat(ctx, membership.Node{ID: o.id, Addr: o.id}, time.Now(), placedRegTTL)
+		}
+	}
+}
+
+// shutdown stops everything still running so the bubble can exit.
+func (c *placedCluster) shutdown() {
+	for _, o := range c.owners {
+		o.stopBeat()
+		o.stop()
+	}
+	for _, g := range c.gws {
+		g.stop()
+	}
+}
+
+func (c *placedCluster) owner(id string) *placedOwner {
+	for _, o := range c.owners {
+		if o.id == id {
+			return o
+		}
+	}
+	c.t.Fatalf("no owner %q", id)
+	return nil
+}
+
+// kill crashes an owner: its RPC server stops and it stops heartbeating, with no Deregister and no
+// Release, so its registration and its leases lapse on their own TTLs.
+func (c *placedCluster) kill(id string) {
+	o := c.owner(id)
+	o.dead = true
+	o.stopBeat()
+	o.stop()
+}
+
+// primary is room's top-ranked node among the owners still alive: where placement must put it.
+func (c *placedCluster) primary(room string) string {
+	var live []membership.Node
+	for _, o := range c.owners {
+		if !o.dead {
+			live = append(live, membership.Node{ID: o.id, Addr: o.id})
+		}
+	}
+	n, _ := membership.NewView(live).Primary(room)
+	return n.ID
+}
+
+func (c *placedCluster) ownerOf(room string) string {
+	l, ok, err := c.store.Current(context.Background(), room, time.Now())
+	if err != nil || !ok {
+		return ""
+	}
+	return l.Owner
+}
+
+func (c *placedCluster) head(room string) uint64 {
+	h, err := c.log.Head(context.Background(), room)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return h
+}
+
+type joinState int
+
+const (
+	joinPending joinState = iota
+	joinJoined
+	joinFailed
+)
+
+// dstClient is a gateway client modelled on the SDK. It keeps a room_seq cursor and resumes from it
+// on every reconnect (never reloading), re-drives an un-acked commit when it is Nacked or unanswered
+// for placedResend regardless of FROZEN/LIVE, retries a refused Join, and records every event it
+// applies so the oracle can check it. Frames from a connection it has left are discarded, as a real
+// client drops a closed socket's frames.
+type dstClient struct {
+	name, nonce, room string
+
+	mu         sync.Mutex
+	gen        int // bumped on every (dis)connect
+	id         string
+	state      joinState
+	start      uint64 // cursor at the first Joined; the snapshot covers everything up to it
+	cursor     uint64
+	applied    []uint64
+	acked      map[uint64]bool
+	sentAt     map[uint64]time.Time
+	problems   []string
+	reconnects int
+	lives      int  // RoomStatus LIVE frames received
+	frozen     bool // the last RoomStatus was FROZEN
+	pipe       *framePipe
+	stop       func()
+	gw         int
+}
+
+func newDSTClient(name, room string) *dstClient {
+	return &dstClient{
+		name: name, nonce: "nonce-" + name, room: room,
+		acked: map[uint64]bool{}, sentAt: map[uint64]time.Time{}, gw: -1,
+	}
+}
+
+func (cl *dstClient) problem(format string, args ...any) {
+	cl.problems = append(cl.problems, fmt.Sprintf(format, args...))
+}
+
+// connect (re)connects through gateway gw and Joins: fresh the first time, a cursor resume after.
+func (cl *dstClient) connect(ctx context.Context, c *placedCluster, gw int) {
+	cl.disconnect()
+	client, server := newFramePipe()
+	connCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	srv := c.gws[gw].srv
+	go func() { defer close(done); newConn(srv, Principal{ID: cl.name}, server).run(connCtx) }()
+	cl.mu.Lock()
+	cl.gen++
+	gen := cl.gen
+	if cl.gw >= 0 {
+		cl.reconnects++
+	}
+	cl.pipe, cl.gw, cl.state = client, gw, joinPending
+	cl.stop = func() { cancel(); <-done }
+	clear(cl.sentAt) // a new connection re-sends everything outstanding once it has joined
+	cursor := cl.cursor
+	cl.mu.Unlock()
+	go cl.read(connCtx, client, gen)
+	cl.write(ctx, joinMsg(cl.room, cursor, cl.nonce))
+}
+
+func joinMsg(room string, cursor uint64, nonce string) *aetherv1.ClientMessage {
+	return &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
+		RoomId: room, FromSeq: cursor, SessionNonce: nonce,
+	}}}
+}
+
+func (cl *dstClient) disconnect() {
+	cl.mu.Lock()
+	stop := cl.stop
+	cl.gen++
+	cl.stop, cl.pipe = nil, nil
+	cl.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
+
+func (cl *dstClient) connected() bool {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return cl.pipe != nil
+}
+
+// write sends one frame; a write to a connection the gateway has closed drops the connection, and
+// the next tick reconnects.
+func (cl *dstClient) write(ctx context.Context, m *aetherv1.ClientMessage) {
+	data, err := proto.Marshal(m)
+	if err != nil {
+		panic(err)
+	}
+	cl.mu.Lock()
+	pipe := cl.pipe
+	cl.mu.Unlock()
+	if pipe == nil {
+		return
+	}
+	if pipe.WriteFrame(ctx, data) != nil {
+		cl.mu.Lock()
+		if cl.pipe == pipe {
+			cl.gen++
+			cl.pipe = nil
+		}
+		cl.mu.Unlock()
+	}
+}
+
+func (cl *dstClient) read(ctx context.Context, pipe *framePipe, gen int) {
+	for {
+		data, err := pipe.ReadFrame(ctx)
+		if err != nil {
+			return
+		}
+		var m aetherv1.ServerMessage
+		if proto.Unmarshal(data, &m) != nil {
+			continue
+		}
+		cl.mu.Lock()
+		if cl.gen == gen {
+			cl.apply(&m)
+		}
+		cl.mu.Unlock()
+	}
+}
+
+func (cl *dstClient) apply(m *aetherv1.ServerMessage) {
+	switch {
+	case m.GetJoined() != nil:
+		j := m.GetJoined()
+		cl.id, cl.state = j.GetClientId(), joinJoined
+		switch {
+		case cl.cursor == 0 && len(cl.applied) == 0:
+			// A fresh join (the first, or a rejoin before any event): the snapshot is the state.
+			cl.start, cl.cursor = j.GetCurrentSeq(), j.GetCurrentSeq()
+		case j.GetSnapshot() != nil:
+			cl.problem("reload: a resume from %d came back with a snapshot", cl.cursor)
+		case j.GetCurrentSeq() != cl.cursor:
+			cl.problem("resumed from %d but Joined says %d", cl.cursor, j.GetCurrentSeq())
+		}
+	case m.GetError() != nil:
+		if cl.state == joinPending && m.GetError().GetCode() == "UNAVAILABLE" {
+			cl.state = joinFailed // nowhere to go yet: retry the Join
+			return
+		}
+		cl.problem("error %s: %s", m.GetError().GetCode(), m.GetError().GetMessage())
+	case m.GetNack() != nil:
+		delete(cl.sentAt, m.GetNack().GetClientSeq()) // answered: re-send on the next tick
+	case m.GetRoomStatus() != nil:
+		cl.frozen = m.GetRoomStatus().GetStatus() == aetherv1.RoomStatus_STATUS_FROZEN
+		if !cl.frozen {
+			cl.lives++
+		}
+	case m.GetEvent() != nil:
+		ev := m.GetEvent()
+		if ev.GetRoomSeq() != cl.cursor+1 {
+			cl.problem("event %d after cursor %d", ev.GetRoomSeq(), cl.cursor)
+			return
+		}
+		cl.cursor = ev.GetRoomSeq()
+		cl.applied = append(cl.applied, ev.GetRoomSeq())
+		if ev.GetOriginClientId() == cl.id {
+			cl.acked[ev.GetOriginClientSeq()] = true
+		}
+	}
+}
+
+// tick re-Joins after a refused Join, and (re)sends every un-acked client_seq in [1, upTo] that is
+// unsent on this connection, Nacked, or unanswered for placedResend.
+func (cl *dstClient) tick(ctx context.Context, upTo uint64) {
+	cl.mu.Lock()
+	state, cursor := cl.state, cl.cursor
+	now := time.Now()
+	var send []uint64
+	if state == joinJoined {
+		for s := uint64(1); s <= upTo; s++ {
+			if at, sent := cl.sentAt[s]; !cl.acked[s] && (!sent || now.Sub(at) >= placedResend) {
+				cl.sentAt[s] = now
+				send = append(send, s)
+			}
+		}
+	}
+	if state == joinFailed {
+		cl.state = joinPending
+	}
+	cl.mu.Unlock()
+	if state == joinFailed {
+		cl.write(ctx, joinMsg(cl.room, cursor, cl.nonce))
+	}
+	for _, s := range send {
+		cl.write(ctx, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
+			RoomId: cl.room, ClientSeq: s, Body: eventBody(cl.name, fmt.Sprint(s)),
+		}}})
+	}
+}
+
+func (cl *dstClient) numAcked() int {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return len(cl.acked)
+}
+
+func (cl *dstClient) at() uint64 {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return cl.cursor
+}
+
+// placedRun is one seeded scenario: a presenter and watchers in one class, on a placement cluster.
+type placedRun struct {
+	t         *testing.T
+	ctx       context.Context
+	c         *placedCluster
+	rng       *mathrand.Rand
+	room      string
+	clients   []*dstClient
+	presenter *dstClient
+	limit     uint64   // the presenter commits client_seq 1..limit
+	primaries []string // the room's expected primary after each fleet change, oldest first
+}
+
+func (r *placedRun) upTo(cl *dstClient) uint64 {
+	if cl == r.presenter {
+		return r.limit
+	}
+	return 0
+}
+
+// liveGateway returns the first live gateway at or after i, wrapping.
+func (r *placedRun) liveGateway(i int) int {
+	for k := range len(r.c.gws) {
+		if g := (i + k) % len(r.c.gws); !r.c.gws[g].dead {
+			return g
+		}
+	}
+	r.t.Fatal("no live gateway")
+	return -1
+}
+
+// step advances fake time tick by tick, letting every client act (reconnecting a dropped one to a
+// live gateway), until cond holds (true) or budget is spent (false).
+func (r *placedRun) step(budget time.Duration, cond func() bool) bool {
+	for deadline := time.Now().Add(budget); time.Now().Before(deadline); {
+		synctest.Wait()
+		if cond() {
+			return true
+		}
+		for _, cl := range r.clients {
+			if !cl.connected() {
+				cl.connect(r.ctx, r.c, r.liveGateway(cl.gw+1))
+			}
+			cl.tick(r.ctx, r.upTo(cl))
+		}
+		time.Sleep(placedTick)
+	}
+	synctest.Wait()
+	return cond()
+}
+
+func (r *placedRun) idle(d time.Duration) { r.step(d, func() bool { return false }) }
+
+// killOwner crashes the room's current owner and records the primary the fleet now owes it.
+func (r *placedRun) killOwner() string {
+	o := r.c.ownerOf(r.room)
+	if o == "" {
+		r.t.Fatal("room has no owner to kill")
+	}
+	r.c.kill(o)
+	r.primaries = append(r.primaries, r.c.primary(r.room))
+	return o
+}
+
+// killGateway crashes gateway g: every connection on it drops at once, with whatever it was doing
+// in flight; its clients reconnect to another gateway on their next tick.
+func (r *placedRun) killGateway(g int) {
+	r.c.gws[g].dead = true
+	r.c.gws[g].stop()
+	for _, cl := range r.clients {
+		if cl.gw == g {
+			cl.disconnect()
+		}
+	}
+}
+
+// drain runs the preStop sequence on the room's owner (NODE-CONTRACT): stop heartbeating →
+// Deregister → wait 2× view refresh → SetDraining → release every room → keep answering for a grace
+// period → exit. It returns the drained node and the instant its rooms were released.
+func (r *placedRun) drain(grace time.Duration) (string, time.Time) {
+	id := r.c.ownerOf(r.room)
+	o := r.c.owner(id)
+	o.stopBeat()
+	if err := r.c.reg.Deregister(r.ctx, id, time.Now()); err != nil {
+		r.t.Fatal(err)
+	}
+	r.idle(2 * placedRefresh)
+	o.rt.SetDraining(true)
+	if err := o.rt.Shutdown(r.ctx); err != nil {
+		r.t.Fatalf("Shutdown %s: %v", id, err)
+	}
+	released := time.Now()
+	o.dead = true
+	r.primaries = append(r.primaries, r.c.primary(r.room))
+	r.idle(grace)
+	o.stop()
+	return id, released
+}
+
+type placedConfig struct {
+	owners, gateways int
+	watchers         int // 0: 2–4, seeded
+}
+
+// placedScenario runs one seed: a setup client opens a never-claimed room through the gateways
+// (placement claims it), the class joins, the presenter commits a first burst, and fault(r) lands
+// with the second burst still in flight. The run must then converge, and the oracle must hold.
+func placedScenario(t *testing.T, seed uint64, cfg placedConfig, fault func(r *placedRun)) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := newPlacedCluster(ctx, t, seed, cfg.owners, cfg.gateways)
+		defer c.shutdown()
+		r := &placedRun{
+			t: t, ctx: ctx, c: c, rng: mathrand.New(mathrand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+			room: fmt.Sprintf("class-%d", seed),
+		}
+		r.primaries = []string{c.primary(r.room)}
+
+		// Open the room with one event, through the gateways, so every member of the class joins at
+		// a cursor > 0 and every later reconnect is a resume (from_seq 0 means "fresh join").
+		setup := newDSTClient("setup", r.room)
+		r.presenter, r.limit, r.clients = setup, 1, []*dstClient{setup}
+		setup.connect(ctx, c, 0)
+		if !r.step(time.Minute, func() bool { return setup.numAcked() == 1 }) {
+			t.Fatal("the room's first commit never landed")
+		}
+		setup.disconnect()
+		if got := c.ownerOf(r.room); got != r.primaries[0] {
+			t.Fatalf("placement put the room on %q, want its primary %q", got, r.primaries[0])
+		}
+
+		watchers := cfg.watchers
+		if watchers == 0 {
+			watchers = 2 + int(r.rng.Int64N(3))
+		}
+		r.presenter = newDSTClient("presenter", r.room)
+		r.clients = []*dstClient{r.presenter}
+		for i := range watchers {
+			r.clients = append(r.clients, newDSTClient(fmt.Sprintf("watcher-%d", i), r.room))
+		}
+		for i, cl := range r.clients {
+			cl.connect(ctx, c, i%cfg.gateways)
+		}
+		n1 := uint64(1 + r.rng.Int64N(4))
+		n2 := n1 + uint64(1+r.rng.Int64N(4))
+		r.limit = n1
+		r.idle(time.Duration(1+r.rng.Int64N(4)) * placedTick) // the first burst, not waited on
+
+		r.limit = n2
+		synctest.Wait()
+		for _, cl := range r.clients {
+			cl.tick(ctx, r.upTo(cl)) // the second burst goes out ...
+		}
+		fault(r) // ... and the fault lands with it in flight
+
+		// Converged: every commit acked, every client at the log's head, and the room claimed again
+		// by the fleet's primary. The last part matters when the fault lands after the class has
+		// already caught up: the room is live again only once a relay has re-placed it.
+		converged := func() bool {
+			if uint64(r.presenter.numAcked()) < n2 || c.ownerOf(r.room) != r.primaries[len(r.primaries)-1] {
+				return false
+			}
+			head := c.head(r.room)
+			for _, cl := range r.clients {
+				if cl.at() != head {
+					return false
+				}
+			}
+			return true
+		}
+		if !r.step(placedBudget, converged) {
+			t.Fatalf("seed %d did not converge in %v: presenter acked %d/%d, head %d, cursors %v, owner %q, claimants %v",
+				seed, placedBudget, r.presenter.numAcked(), n2, c.head(r.room), cursors(r.clients),
+				c.ownerOf(r.room), c.claims.claimants(r.room))
+		}
+		for _, cl := range r.clients {
+			cl.disconnect()
+		}
+		synctest.Wait()
+		r.check(map[*dstClient]uint64{r.presenter: n2})
+		t.Logf("LIVE frames per client %v, ends frozen %v, reconnects %v",
+			r.count(func(cl *dstClient) int { return cl.lives }),
+			r.count(func(cl *dstClient) int { return map[bool]int{true: 1}[cl.frozen] }),
+			r.count(func(cl *dstClient) int { return cl.reconnects }))
+	})
+}
+
+func (r *placedRun) count(f func(*dstClient) int) []int {
+	out := make([]int, len(r.clients))
+	for i, cl := range r.clients {
+		cl.mu.Lock()
+		out[i] = f(cl)
+		cl.mu.Unlock()
+	}
+	return out
+}
+
+func cursors(clients []*dstClient) []uint64 {
+	out := make([]uint64, len(clients))
+	for i, cl := range clients {
+		out[i] = cl.at()
+	}
+	return out
+}
+
+// check is the oracle: I1–I5 against the shared log for every client, I4 against the writer of each
+// room_seq, and the claimant set against the room's primaries.
+func (r *placedRun) check(committed map[*dstClient]uint64) {
+	t, c := r.t, r.c
+	t.Helper()
+	events, err := c.log.Read(context.Background(), r.room, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, ev := range events {
+		if ev.GetRoomSeq() != uint64(i+1) {
+			t.Fatalf("log position %d holds room_seq %d: the log is not contiguous", i, ev.GetRoomSeq())
+		}
+	}
+	head := uint64(len(events))
+
+	for _, cl := range r.clients {
+		cl.mu.Lock()
+		problems, applied, start, id := slices.Clone(cl.problems), slices.Clone(cl.applied), cl.start, cl.id
+		cl.mu.Unlock()
+		if len(problems) > 0 {
+			t.Fatalf("%s: %s", cl.name, strings.Join(problems, "; ")) // I3/I5: a gap, a duplicate, a reload
+		}
+		want := make([]uint64, 0, head-start)
+		for s := start + 1; s <= head; s++ {
+			want = append(want, s)
+		}
+		if !slices.Equal(applied, want) { // I3 + I5: exactly start+1..head, in order, by resume alone
+			t.Fatalf("%s applied %v, want %v (head %d)", cl.name, applied, want, head)
+		}
+		if n := committed[cl]; n > 0 { // I1 + I2: every commit in the log exactly once
+			seen := map[uint64]int{}
+			for _, ev := range events {
+				if ev.GetOriginClientId() == id {
+					seen[ev.GetOriginClientSeq()]++
+				}
+			}
+			for s := uint64(1); s <= n; s++ {
+				if seen[s] != 1 {
+					t.Fatalf("%s client_seq %d is in the log %d times, want exactly once", cl.name, s, seen[s])
+				}
+			}
+			if len(seen) != int(n) {
+				t.Fatalf("%s has %d distinct commits in the log, want %d", cl.name, len(seen), n)
+			}
+		}
+	}
+
+	// I4: the writer of the room changes only by handover. Each node writes one contiguous run of
+	// room_seqs; a node that writes, loses the room, and writes again was a second owner writing.
+	c.appends.mu.Lock()
+	byWriter := c.appends.writers[r.room]
+	refused := fmt.Sprint(c.appends.refused)
+	c.appends.mu.Unlock()
+	var runs []string
+	for s := uint64(1); s <= head; s++ {
+		w := byWriter[s]
+		if w == "" {
+			t.Fatalf("room_seq %d has no recorded writer", s)
+		}
+		if len(runs) == 0 || runs[len(runs)-1] != w {
+			runs = append(runs, w)
+		}
+	}
+	if sorted := slices.Sorted(slices.Values(runs)); len(slices.Compact(sorted)) != len(runs) {
+		t.Fatalf("writers by room_seq run %v: a node wrote again after another took over (refused appends %s)", runs, refused)
+	}
+
+	// No herd: every node asked to claim the room was its primary at some point.
+	for _, n := range c.claims.claimants(r.room) {
+		if !slices.Contains(r.primaries, n) {
+			t.Fatalf("%s was asked to claim the room, but its primaries were only %v", n, r.primaries)
+		}
+	}
+	if got, want := c.ownerOf(r.room), r.primaries[len(r.primaries)-1]; got != want {
+		t.Fatalf("the room ends owned by %q, want the surviving fleet's primary %q", got, want)
+	}
+}
+
+func sweep(t *testing.T, seeds uint64, run func(t *testing.T, seed uint64)) {
+	for seed := uint64(1); seed <= seeds; seed++ {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) { run(t, seed) })
+	}
+}
+
+// W1: the placed owner is killed mid-write. Its lease lapses, the view drops it on the registration
+// TTL, and the gateways alone re-place the room on the surviving fleet's primary.
+func TestDST_PlacementOwnerKilledMidWrite(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2}, func(r *placedRun) {
+			r.killOwner()
+		})
+	})
+}
+
+// W2: killed again while recovering. The node that takes the room over is killed a seeded moment
+// after its claim, before every client has caught up, and the room moves a second time.
+func TestDST_PlacementOwnerKilledAgainWhileRecovering(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2}, func(r *placedRun) {
+			first := r.killOwner()
+			if !r.step(time.Minute, func() bool {
+				o := r.c.ownerOf(r.room)
+				return o != "" && o != first
+			}) {
+				r.t.Fatalf("no survivor took the room after %s died", first)
+			}
+			r.idle(time.Duration(r.rng.Int64N(4)) * placedTick)
+			r.killOwner()
+		})
+	})
+}
+
+// W3/W4: the gateway the presenter is on is killed mid-write, and the gateway its clients fail over
+// to is killed while they are still recovering. Every client resumes from its cursor on a third
+// gateway (no reload) and re-sends what was not acked; dedup keeps it exactly once.
+func TestDST_PlacementGatewayKilledMidWriteAndAgain(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		placedScenario(t, seed, placedConfig{owners: 3, gateways: 3}, func(r *placedRun) {
+			r.killGateway(r.presenter.gw)
+			r.idle(time.Duration(1+r.rng.Int64N(3)) * placedTick)
+			r.killGateway(r.liveGateway(r.presenter.gw))
+		})
+	})
+}
+
+// W5: a split hides the owner from ONE gateway while the rest of the fleet still reaches it. The
+// owner is healthy and its lease is live, so placement must not fire: no other node is asked to
+// claim the room (the oracle's claimant check, with a single primary). The cut-off gateway's clients
+// ride it out (their commits Nack, their relays freeze) and converge when the link heals.
+func TestDST_PlacementSplitHidesTheOwnerDoesNotPlace(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2}, func(r *placedRun) {
+			owner := r.c.ownerOf(r.room)
+			r.c.net.partition(r.c.gws[0].name, owner)
+			r.idle(time.Duration(5+r.rng.Int64N(20)) * time.Second)
+			r.c.net.heal(r.c.gws[0].name, owner)
+		})
+	})
+}
+
+// W17: everyone reconnects at once. Thirty clients over three gateways all drop and resume in the
+// same instant, into a room whose owner has just died. Only the surviving fleet's primary is ever
+// asked to claim it: one view, one answer, no thundering herd of claims.
+func TestDST_PlacementReconnectStormClaimsOnce(t *testing.T) {
+	sweep(t, placedSeeds/2, func(t *testing.T, seed uint64) {
+		placedScenario(t, seed, placedConfig{owners: 4, gateways: 3, watchers: 29}, func(r *placedRun) {
+			r.killOwner()
+			for i, cl := range r.clients { // the same instant, onto shuffled gateways
+				cl.connect(r.ctx, r.c, (i+int(seed))%len(r.c.gws))
+			}
+		})
+	})
+}
+
+// W21: a rolling deploy mid-class. The owner drains, and the room is re-placed on the surviving
+// primary with no client reload; once its rooms are released and a view refresh has passed, the
+// departing pod, still answering during its grace period, is sent no further work.
+func TestDST_PlacementRollingDeployDrainsThenRePlaces(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		var drained string
+		var released time.Time
+		var late []string
+		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2}, func(r *placedRun) {
+			drained, released = r.drain(5 * time.Second)
+			late = r.c.net.rpcsTo(drained, released.Add(placedRefresh))
+		})
+		if len(late) > 0 {
+			t.Fatalf("%s was sent %v after it released its rooms and left the view", drained, late)
+		}
+	})
+}

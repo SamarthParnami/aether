@@ -20,29 +20,48 @@ import (
 // spare for a lease that lapsed or moved in between.
 const maxResolveAttempts = 3
 
+// resolvePolicy says what withOwner does when the room resolves to NO node at all.
+type resolvePolicy int
+
+const (
+	// failFast answers a resolve error at once. Commit uses it: the SDK re-drives an un-acked commit
+	// on its own timer (07-design-placement §3.3), and the ops worker should not sleep on a write.
+	failFast resolvePolicy = iota
+	// rideOutGap waits a short jittered interval and resolves again on ErrNoOwner / ErrNoPlacement —
+	// the bounded Join retry 05-design-gateway §7 specifies, for a room caught between owners. Never
+	// on ErrDirectoryUnavailable: the store is failing, and re-reading it at once only adds load to
+	// it; the client's own reconnect backoff is the right pace for that.
+	rideOutGap
+)
+
 // withOwner resolves roomID (OwnerOrPlace: its lease holder, or the node placement would ask) and
-// runs call against that node, re-resolving when the node answers "not the owner".
+// runs call against that node, within maxResolveAttempts.
 //
 // FAILED_PRECONDITION (the runtime's ErrNotOwner, or a lost conditional append) is the expected
 // answer from a placement loser: another node's claim landed first, so the directory now names the
-// winner and the very next resolve routes there — no backoff needed, the information is already in
-// coord. Retrying a Commit on it is safe: neither cause appended anything, and dedup on
-// (client_id, client_seq) makes a resubmission a no-op even if it had.
+// winner and the very next resolve routes there — no wait needed, the answer is already in coord
+// (05-design-gateway §6: on not-owner, re-resolve and retry). Retrying a Commit on it is safe:
+// neither cause appended anything, and dedup on (client_id, client_seq) makes a resubmission a no-op
+// even if it had.
 //
-// Any other failure is returned as is. A transport failure (the error was synthesized by the client,
-// not sent by the node) drops the pooled client so the next resolve re-dials, rather than reusing a
-// dead connection; an error the node itself sent leaves the healthy connection pooled.
+// Any other failure from the node is returned as is. A transport failure (the error was synthesized
+// by the client, not sent by the node) drops the pooled client so the next resolve re-dials, rather
+// than reusing a dead connection; an error the node itself sent leaves the healthy connection pooled.
 //
 // Resolve errors (ErrDirectoryUnavailable, ErrNoOwner, ErrNoPlacement) are returned unwrapped so
 // callers can tell "could not find a node" from "the node failed the request" (isResolveError).
 func (c *conn) withOwner(
-	ctx context.Context, roomID string, call func(aetherv1connect.RoomServiceClient) error,
+	ctx context.Context, roomID string, policy resolvePolicy, call func(aetherv1connect.RoomServiceClient) error,
 ) error {
 	var err error
-	for range maxResolveAttempts {
+	for attempt := 1; attempt <= maxResolveAttempts; attempt++ {
 		owner, addr, rerr := c.srv.locator.OwnerOrPlace(ctx, roomID)
 		if rerr != nil {
-			return rerr
+			gap := errors.Is(rerr, ErrNoOwner) || errors.Is(rerr, ErrNoPlacement)
+			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.waitRetry(ctx, relayRetryBase) {
+				return rerr
+			}
+			continue
 		}
 		if err = call(owner); err == nil {
 			return nil
