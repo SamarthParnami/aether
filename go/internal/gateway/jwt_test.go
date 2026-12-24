@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -319,6 +320,12 @@ func TestJWTKeyTypeCheckedPerToken(t *testing.T) {
 		{"RS256 key is 1024-bit", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &small.PublicKey}}, sign(t, jwt.SigningMethodRS256, small, baseClaims())},
 		{"EdDSA key is RSA", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgEdDSA, Key: &k.rsaPriv.PublicKey}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
 		{"key Alg outside allow-list", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &k.rsaPriv.PublicKey}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
+		// An HS256-only source that hands out public PEM bytes labelled EdDSA or RS256. The parser's
+		// allow-list passes the HS256 token and the library's HS256 method takes any []byte, so the
+		// alg pin (token alg == key.Alg) and checkKey (key.Alg ⇒ Go type) are what refuse it; each
+		// is enough alone, and dropping both lets the token verify.
+		{"HS256-only source, PEM labelled EdDSA", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgEdDSA, Key: k.rsaPubPEM}}, hs(k.rsaPubPEM)},
+		{"HS256-only source, PEM labelled RS256", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: k.rsaPubPEM}}, hs(k.rsaPubPEM)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := newAuth(t, tc.src).Verify(context.Background(), tc.token)
@@ -392,8 +399,18 @@ func TestJWTClaimsExactKeys(t *testing.T) {
 		{"duplicate role", edHeader, `,"sub":"u","role":"student","role":"admin"`, want{}},
 		{"duplicate role via escape", edHeader, `,"sub":"u","role":"student","r\u006fle":"admin"`, want{}},
 		{"duplicate header alg", `{"alg":"EdDSA","alg":"none"}`, `,"sub":"u"`, want{}},
+		// Valid value LAST: encoding/json keeps the last duplicate, so the library alone would
+		// verify these; only the duplicate-key scan of the HEADER segment refuses them.
+		{"duplicate header alg, valid last", `{"alg":"none","alg":"EdDSA"}`, `,"sub":"u"`, want{}},
+		{"duplicate header typ, valid last", `{"alg":"EdDSA","typ":"dpop+jwt","typ":"JWT"}`, `,"sub":"u"`, want{}},
+		{"duplicate header alg via escape, valid last", `{"\u0061lg":"none","alg":"EdDSA"}`, `,"sub":"u"`, want{}},
 		{"crit header", `{"alg":"EdDSA","crit":["exp"]}`, `,"sub":"u"`, want{}},
 		{"typ at+jwt", `{"alg":"EdDSA","typ":"at+jwt"}`, `,"sub":"u"`, want{true, gateway.RoleStudent, 0}},
+		{"typ application/jwt", `{"alg":"EdDSA","typ":"application/jwt"}`, `,"sub":"u"`, want{true, gateway.RoleStudent, 0}},
+		{"typ application/at+jwt", `{"alg":"EdDSA","typ":"application/AT+JWT"}`, `,"sub":"u"`, want{true, gateway.RoleStudent, 0}},
+		{"typ application/dpop+jwt", `{"alg":"EdDSA","typ":"application/dpop+jwt"}`, `,"sub":"u"`, want{}},
+		{"typ jwt with a suffix", `{"alg":"EdDSA","typ":"JWTx"}`, `,"sub":"u"`, want{}},
+		{"typ application/ twice", `{"alg":"EdDSA","typ":"application/application/jwt"}`, `,"sub":"u"`, want{}},
 		{"typ absent", `{"alg":"EdDSA"}`, `,"sub":"u"`, want{true, gateway.RoleStudent, 0}},
 		{"typ dpop+jwt", `{"alg":"EdDSA","typ":"dpop+jwt"}`, `,"sub":"u"`, want{}},
 		{"typ not a string", `{"alg":"EdDSA","typ":1}`, `,"sub":"u"`, want{}},
@@ -472,6 +489,20 @@ func TestJWTLifetimeBounds(t *testing.T) {
 		}
 	}
 	ks, _ := gateway.ParsePublicKeyPEM(k.edPubPEM)
+	lifetimeBoundaries(t, a, gateway.DefaultMaxTokenLifetime, gateway.DefaultJWTLeeway)
+	for _, b := range []struct{ maxLifetime, leeway time.Duration }{
+		{time.Hour, time.Minute},
+		{gateway.MaxTokenLifetimeCap, gateway.MaxJWTLeeway},
+	} {
+		wide, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
+			Issuer: testIssuer, Audience: testAudience, Keys: ks, MaxLifetime: b.maxLifetime, Leeway: b.leeway,
+			Now: func() time.Time { return testNow },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lifetimeBoundaries(t, wide, b.maxLifetime, b.leeway)
+	}
 	short, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
 		Issuer: testIssuer, Audience: testAudience, Keys: ks, MaxLifetime: 30 * time.Minute, Now: func() time.Time { return testNow },
 	})
@@ -484,6 +515,7 @@ func TestJWTLifetimeBounds(t *testing.T) {
 	for _, cfg := range []gateway.JWTConfig{
 		{Issuer: testIssuer, Audience: testAudience, Keys: ks, Leeway: gateway.MaxJWTLeeway + time.Second},
 		{Issuer: testIssuer, Audience: testAudience, Keys: ks, MaxLifetime: -time.Hour},
+		{Issuer: testIssuer, Audience: testAudience, Keys: ks, MaxLifetime: gateway.MaxTokenLifetimeCap + time.Second},
 	} {
 		if _, err := gateway.NewJWTAuthenticator(cfg); err == nil {
 			t.Fatalf("config %+v accepted", cfg)
@@ -494,8 +526,48 @@ func TestJWTLifetimeBounds(t *testing.T) {
 	}
 }
 
+// lifetimeBoundaries pins both lifetime bounds at their edges for an authenticator with the given
+// MaxLifetime and leeway: exp−now may reach MaxLifetime+leeway (a token with no iat), exp−iat may
+// reach MaxLifetime exactly, and one second past either is refused.
+func lifetimeBoundaries(t *testing.T, a *gateway.JWTAuthenticator, maxLifetime, leeway time.Duration) {
+	t.Helper()
+	k := mustKeys(t)
+	noIat := func(expIn time.Duration) jwt.MapClaims {
+		return with(func(c jwt.MapClaims) {
+			delete(c, "iat")
+			c["exp"] = testNow.Add(expIn).Unix()
+		})
+	}
+	issued := func(ago, lifetime time.Duration) jwt.MapClaims {
+		return with(func(c jwt.MapClaims) {
+			iat := testNow.Add(-ago)
+			c["iat"], c["nbf"], c["exp"] = iat.Unix(), iat.Unix(), iat.Add(lifetime).Unix()
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		claims jwt.MapClaims
+		ok     bool
+	}{
+		{"no iat, exp−now = MaxLifetime", noIat(maxLifetime), true},
+		{"no iat, exp−now = MaxLifetime+leeway", noIat(maxLifetime + leeway), true},
+		{"no iat, exp−now = MaxLifetime+leeway+1s", noIat(maxLifetime + leeway + time.Second), false},
+		{"iat now, exp−iat = MaxLifetime", issued(0, maxLifetime), true},
+		// exp−now is MaxLifetime+1s, inside the leeway: only the exp−iat bound refuses it.
+		{"iat now, exp−iat = MaxLifetime+1s", issued(0, maxLifetime+time.Second), false},
+		{"iat 30m ago, exp−iat = MaxLifetime", issued(30*time.Minute, maxLifetime), true},
+		{"iat 30m ago, exp−iat = MaxLifetime+1s", issued(30*time.Minute, maxLifetime+time.Second), false},
+	} {
+		_, err := a.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, k.edPriv, tc.claims))
+		if tc.ok != (err == nil) {
+			t.Fatalf("MaxLifetime %v leeway %v, %s: ok = %v, err = %v", maxLifetime, leeway, tc.name, tc.ok, err)
+		}
+	}
+}
+
 // sub, name and rooms are validated: a blank or oversized sub is refused; name is cleaned and
-// bounded; "*" requires role admin; null and "" room entries are dropped; non-string entries refuse.
+// bounded; "*" requires role admin; null and "" room entries are dropped; non-string entries and
+// entries not shaped like a room id (whitespace, control characters, U+FFFD, > 128 bytes) refuse.
 func TestJWTClaimShapes(t *testing.T) {
 	k := mustKeys(t)
 	a := edAuth(t)
@@ -512,6 +584,18 @@ func TestJWTClaimShapes(t *testing.T) {
 		"numeric room":        func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", 7} },
 		"nested room":         func(c jwt.MapClaims) { c["rooms"] = []any{[]any{"class-a"}} },
 		"numeric name":        func(c jwt.MapClaims) { c["name"] = 1 },
+		"room with a space":   func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", "class b"} },
+		"room with a tab":     func(c jwt.MapClaims) { c["rooms"] = []any{"class\tb"} },
+		"room with a newline": func(c jwt.MapClaims) { c["rooms"] = []any{"class-a\n"} },
+		"room with NUL":       func(c jwt.MapClaims) { c["rooms"] = []any{"class-a\x00"} },
+		"room with ESC":       func(c jwt.MapClaims) { c["rooms"] = []any{"class\x1ba"} },
+		"room with DEL":       func(c jwt.MapClaims) { c["rooms"] = []any{"class\x7fa"} },
+		"room with NBSP":      func(c jwt.MapClaims) { c["rooms"] = []any{"class\u00a0a"} },
+		"room with U+2028":    func(c jwt.MapClaims) { c["rooms"] = []any{"class\u2028a"} },
+		"room with U+FFFD":    func(c jwt.MapClaims) { c["rooms"] = []any{"class\ufffda"} },
+		"room invalid UTF-8":  func(c jwt.MapClaims) { c["rooms"] = []any{"class\xffa"} }, // json writes U+FFFD
+		"whitespace room":     func(c jwt.MapClaims) { c["rooms"] = []any{" "} },
+		"129-byte room":       func(c jwt.MapClaims) { c["rooms"] = []any{strings.Repeat("r", 129)} },
 	} {
 		if p, err := verify(mut); !errors.Is(err, gateway.ErrUnauthenticated) {
 			t.Fatalf("%s: accepted %+v (%v)", name, p, err)
@@ -525,6 +609,11 @@ func TestJWTClaimShapes(t *testing.T) {
 	p, err = verify(func(c jwt.MapClaims) { c["rooms"] = []any{nil, "", "class-a", nil} })
 	if err != nil || strings.Join(p.Rooms, ",") != "class-a" {
 		t.Fatalf("null/empty entries: %+v %v", p, err)
+	}
+	long := strings.Repeat("r", 128)
+	p, err = verify(func(c jwt.MapClaims) { c["rooms"] = []any{long, "कक्षा-७", "class_a.b:c"} })
+	if err != nil || strings.Join(p.Rooms, ",") != long+",कक्षा-७,class_a.b:c" {
+		t.Fatalf("well-formed rooms: %+v %v", p, err)
 	}
 	p, err = verify(func(c jwt.MapClaims) { c["rooms"] = nil })
 	if err != nil || p.Rooms == nil || len(p.Rooms) != 0 {
@@ -545,7 +634,44 @@ func TestJWTClaimShapes(t *testing.T) {
 }
 
 // Authenticate strips access_token from the request URL (accepted or not), so a later access log
-// never records it; other query parameters survive.
+// never records it; other query parameters survive. That includes pairs url.ParseQuery skips (a
+// ';' in the pair, a bad escape) and other spellings of the key — those are also refused.
+func TestJWTRedactsAccessTokenRawPairs(t *testing.T) {
+	k := mustKeys(t)
+	a := edAuth(t)
+	tok := sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())
+	for _, tc := range []struct {
+		name, query string
+		ok          bool
+		keep        string // a pair that must survive, byte-for-byte
+	}{
+		{"semicolon after", "room=r1&access_token=" + tok + ";room=r2", false, "room=r1"},
+		{"semicolon before", "room=r1&x=1;access_token=" + tok, false, "room=r1"},
+		{"bad escape", "access_token=" + tok + "%zz&room=r1", false, "room=r1"},
+		{"upper-case key", "ACCESS_TOKEN=" + tok + "&room=r1", false, "room=r1"},
+		{"mixed-case key", "room=r1&Access_Token=" + tok, false, "room=r1"},
+		{"escaped key", "access%5Ftoken=" + tok + "&room=r1", true, "room=r1"},
+		{"escaped key, bad escape in value", "access%5ftoken=" + tok + "%z&room=%41", false, "room=%41"},
+		{"key without value", "access_token&room=r1", false, "room=r1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/v1/ws?"+tc.query, nil)
+			_, err := a.Authenticate(context.Background(), r)
+			if tc.ok != (err == nil) {
+				t.Fatalf("ok = %v, err = %v", tc.ok, err)
+			}
+			for _, part := range strings.Split(tok, ".") {
+				if strings.Contains(r.URL.String(), part) || strings.Contains(r.RequestURI, part) {
+					t.Fatalf("token still in URL %q / RequestURI %q", r.URL, r.RequestURI)
+				}
+			}
+			if !slices.Contains(strings.Split(r.URL.RawQuery, "&"), tc.keep) || !strings.Contains(r.RequestURI, tc.keep) {
+				t.Fatalf("pair %q lost: RawQuery %q, RequestURI %q", tc.keep, r.URL.RawQuery, r.RequestURI)
+			}
+		})
+	}
+}
+
 func TestJWTRedactsAccessToken(t *testing.T) {
 	k := mustKeys(t)
 	a := edAuth(t)
@@ -664,6 +790,13 @@ func TestJWTTokenSources(t *testing.T) {
 		{"two Authorization headers", req("", "Bearer "+tok, "Bearer "+tok), false},
 		{"query parameter twice", req(q + "&access_token=" + url.QueryEscape(tok)), false},
 		{"empty query parameter", req("?access_token="), false},
+		// A second token-like pair that url.ParseQuery skips or doesn't match is a second credential
+		// as far as a proxy is concerned: refused rather than resolved one way.
+		{"header and ACCESS_TOKEN", req("?ACCESS_TOKEN="+url.QueryEscape(tok), "Bearer "+tok), false},
+		{"query and a skipped access_token", req(q + "&access_token=" + tok + "%zz"), false},
+		{"query and a ;-joined access_token", req(q + "&x=1;access_token=" + tok), false},
+		{"header and a ;-joined access_token", req("?x=1;access_token="+tok, "Bearer "+tok), false},
+		{"header and an unrelated query", req("?room=r1&access=1&token=2", "Bearer "+tok), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, err := a.Authenticate(context.Background(), tc.r)

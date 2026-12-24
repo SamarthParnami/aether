@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -37,10 +38,14 @@ const (
 	// DefaultMaxTokenLifetime is the longest exp−iat (and exp−now) accepted when
 	// JWTConfig.MaxLifetime is zero.
 	DefaultMaxTokenLifetime = 24 * time.Hour
+	// MaxTokenLifetimeCap caps JWTConfig.MaxLifetime. A week is already far longer than an access
+	// token should live, and the cap keeps maxLifetime+leeway far from time.Duration overflow.
+	MaxTokenLifetimeCap = 7 * 24 * time.Hour
 
 	maxTokenBytes       = 8 << 10 // a compact JWS this big is abuse; checked before any parsing
 	maxSubjectBytes     = 256
 	maxNameBytes        = 256
+	maxRoomClaimBytes   = 128
 	minHS256SecretBytes = 32   // RFC 7518 §3.2: key ≥ hash size
 	minRSABits          = 2048 // smallest accepted RSA modulus
 	// accessTokenParam is the query parameter carrying the token for browser WebSockets, which cannot
@@ -118,9 +123,11 @@ func verificationKeyFor(pub any) (VerificationKey, error) {
 }
 
 // checkKey verifies that a key's Go type (and strength) is the one its Alg requires. It runs on
-// every key a KeySource hands out, so a buggy source — e.g. one mapping HS256 to a public key's PEM
-// bytes, the classic naive-JWKS bug — cannot make the verifier accept a token "signed" with public
-// material.
+// every key a KeySource hands out, as one of two independent guards (with the alg pin in keyFunc)
+// against a buggy source — e.g. one mapping HS256 to a public key's PEM bytes, the classic
+// naive-JWKS bug. The HS256 public-material check is a heuristic: it recognises PEM text and DER
+// public keys or certificates, not every encoding of public material (a JWK's JSON, a bare RSA
+// modulus, …), so a source must still hand out real secrets.
 func checkKey(k VerificationKey) error {
 	switch k.Alg {
 	case AlgHS256:
@@ -191,8 +198,9 @@ type JWTConfig struct {
 	// Leeway is the clock-skew allowance on exp/nbf/iat: 0 → DefaultJWTLeeway; negative → none;
 	// at most MaxJWTLeeway.
 	Leeway time.Duration
-	// MaxLifetime bounds exp−iat and exp−now (0 → DefaultMaxTokenLifetime), so a token minted with a
-	// far-future exp is refused rather than honoured for years.
+	// MaxLifetime bounds exp−iat, and exp−now up to Leeway more (0 → DefaultMaxTokenLifetime; at
+	// most MaxTokenLifetimeCap), so a token minted with a far-future exp is refused rather than
+	// honoured for years.
 	MaxLifetime time.Duration
 	// Now is the verifier's clock. nil → time.Now.
 	Now func() time.Time
@@ -210,18 +218,20 @@ type JWTConfig struct {
 // so keep them short-lived.
 //
 // Acceptance. A token is accepted only if: its header has no duplicate keys, no `crit`, and a `typ`
-// (if any) of JWT or at+jwt; its payload has no duplicate keys; its algorithm is the one the
+// (if any) of JWT or at+jwt (optionally application/-prefixed); its payload has no duplicate keys; its algorithm is the one the
 // resolved key's type permits (so `alg: none`, and HS256 signed with a public key as the secret,
 // both fail); the signature verifies (strict base64); `iss` equals Issuer; `aud` contains Audience;
 // `exp` is present and not past; `nbf`/`iat` are not in the future (each within Leeway); exp−iat and
-// exp−now are within MaxLifetime; and the payload claims below are well-formed.
+// exp−now are within MaxLifetime (exp−now gets Leeway on top); and the payload claims below are
+// well-formed.
 //
 // Claims are read by EXACT, case-sensitive key (never via struct tags: encoding/json would also bind
 // "ROLE" or "Rooms", a parser differential with JS/Python verifiers):
 //   - sub (string, required, not blank, ≤ 256 bytes) → Principal.ID
 //   - role (string; absent → student; else student|tutor|admin) → Principal.Role
 //   - name (string, optional; control characters stripped, cut to 256 bytes) → Principal.Name
-//   - rooms (array of strings, optional; null and "" entries dropped; "*" only with role admin) →
+//   - rooms (array of strings, optional; null and "" entries dropped; "*" only with role admin;
+//     an entry with whitespace, a control character, U+FFFD or over 128 bytes refuses the token) →
 //     Principal.Rooms (empty when absent: no rooms)
 //   - exp + Leeway → Principal.ExpiresAt
 type JWTAuthenticator struct {
@@ -245,6 +255,8 @@ func NewJWTAuthenticator(cfg JWTConfig) (*JWTAuthenticator, error) {
 		return nil, fmt.Errorf("gateway: JWTConfig.Leeway %v exceeds %v", cfg.Leeway, MaxJWTLeeway)
 	case cfg.MaxLifetime < 0:
 		return nil, errors.New("gateway: JWTConfig.MaxLifetime is negative")
+	case cfg.MaxLifetime > MaxTokenLifetimeCap:
+		return nil, fmt.Errorf("gateway: JWTConfig.MaxLifetime %v exceeds %v", cfg.MaxLifetime, MaxTokenLifetimeCap)
 	}
 	algs := slices.Clone(cfg.Keys.Algorithms())
 	if err := checkAlgorithms(algs); err != nil {
@@ -335,9 +347,11 @@ func (a *JWTAuthenticator) keyFunc(ctx context.Context) jwt.Keyfunc {
 		}
 		// The key's type fixes the algorithm; the header may only agree with it. checkKey also runs
 		// here (not just at construction) because a dynamic source hands out keys per token.
-		// (The parser's allow-list already holds the token alg to the source's; with the pin below,
-		// key.Alg is in it too. The pin is also implied by the library's own key-type check once
-		// checkKey has tied key.Alg to the key's Go type — it stays as the explicit statement.)
+		// The pin below and checkKey back each other up. checkKey ties key.Alg to the key's Go type;
+		// the pin ties the token's alg to key.Alg. Either alone stops an HS256 token from being
+		// verified with public material: e.g. a source that labels a public key's PEM bytes EdDSA.
+		// The library does not: its HS256 method accepts any []byte, so if both checks were dropped
+		// that token would verify (TestJWTKeyTypeCheckedPerToken pins this).
 		if err := checkKey(key); err != nil {
 			return nil, err
 		}
@@ -348,10 +362,13 @@ func (a *JWTAuthenticator) keyFunc(ctx context.Context) jwt.Keyfunc {
 	}
 }
 
-// acceptedTyp: a JWT access token (RFC 9068 at+jwt) or a plain JWT; anything else (dpop+jwt,
-// logout+jwt, …) is a different kind of token that merely shares the signing key.
+// acceptedTyp: a JWT access token (RFC 9068 at+jwt) or a plain JWT, each with or without the
+// "application/" prefix RFC 7515 §4.1.9 lets a typ omit; anything else (dpop+jwt, logout+jwt, …)
+// is a different kind of token that merely shares the signing key.
 func acceptedTyp(s string) bool {
-	return strings.EqualFold(s, "JWT") || strings.EqualFold(s, "at+jwt") || strings.EqualFold(s, "application/at+jwt")
+	s = strings.ToLower(s)
+	s = strings.TrimPrefix(s, "application/")
+	return s == "jwt" || s == "at+jwt"
 }
 
 // principal maps verified claims to a Principal, reading exact keys with type checks.
@@ -409,6 +426,9 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 				if r == AllRooms && role != RoleAdmin {
 					return Principal{}, errors.New(`token rooms "*" requires role admin`)
 				}
+				if !validRoomClaim(r) {
+					return Principal{}, errors.New("token rooms has a malformed entry")
+				}
 				rooms = append(rooms, r)
 			default:
 				return Principal{}, errors.New("token rooms has a non-string entry")
@@ -417,6 +437,22 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 	}
 
 	return Principal{ID: sub, Name: name, Role: role, Rooms: rooms, ExpiresAt: exp.Add(a.leeway)}, nil
+}
+
+// validRoomClaim reports whether a rooms entry is shaped like a room id: at most maxRoomClaimBytes,
+// valid UTF-8 with no U+FFFD (encoding/json turns invalid UTF-8 into it), and no whitespace or
+// control characters. A malformed entry is an issuer bug; it refuses the token rather than being
+// matched (or not) against a room id byte-for-byte.
+func validRoomClaim(r string) bool {
+	if len(r) > maxRoomClaimBytes || !utf8.ValidString(r) {
+		return false
+	}
+	for _, c := range r {
+		if c == utf8.RuneError || unicode.IsSpace(c) || unicode.IsControl(c) {
+			return false
+		}
+	}
+	return true
 }
 
 // sanitizeName drops control characters and invalid UTF-8 from a display name and cuts it to
@@ -483,6 +519,11 @@ func noDuplicateKeys(raw []byte) error {
 func bearerToken(r *http.Request) (string, error) {
 	headers := r.Header.Values("Authorization")
 	params := r.URL.Query()[accessTokenParam]
+	// A token-like pair url.ParseQuery skipped or does not match (`access_token=T;x`, `T%zz`,
+	// ACCESS_TOKEN=T) is a parser differential: a proxy may read it as the token. Refuse.
+	if rawAccessTokenPairs(r.URL.RawQuery) != len(params) {
+		return "", fmt.Errorf("%w: malformed %s query parameter", ErrUnauthenticated, accessTokenParam)
+	}
 	switch {
 	case len(headers)+len(params) == 0:
 		return "", fmt.Errorf("%w: no bearer token", ErrUnauthenticated)
@@ -501,16 +542,87 @@ func bearerToken(r *http.Request) (string, error) {
 	return strings.TrimSpace(token), nil
 }
 
-// redactAccessToken removes the access_token query parameter from r's URL (and RequestURI), so
-// anything that logs the request after authentication never sees the token.
+// redactAccessToken removes every access_token pair from r's raw query (and RequestURI), so
+// anything that logs the request after authentication never sees the token. It works on the raw
+// query rather than url.ParseQuery's result: ParseQuery silently skips a pair it cannot parse
+// (`access_token=T;room=r1`, `access_token=T%zz`), which would leave T in the URL. A pair goes if any
+// ;-separated part of it has a key that, best-effort unescaped, equals access_token in any case.
+// Other pairs are kept byte-for-byte.
 func redactAccessToken(r *http.Request) {
-	q := r.URL.Query()
-	if !q.Has(accessTokenParam) {
+	if r.URL.RawQuery == "" {
 		return
 	}
-	q.Del(accessTokenParam)
-	r.URL.RawQuery = q.Encode()
+	pairs := strings.Split(r.URL.RawQuery, "&")
+	kept := pairs[:0]
+	for _, pair := range pairs {
+		if !isAccessTokenPair(pair) {
+			kept = append(kept, pair)
+		}
+	}
+	if len(kept) == len(pairs) {
+		return
+	}
+	r.URL.RawQuery = strings.Join(kept, "&")
 	r.RequestURI = r.URL.RequestURI()
+}
+
+// rawAccessTokenPairs counts the &-separated pairs of a raw query that redactAccessToken removes.
+func rawAccessTokenPairs(rawQuery string) int {
+	n := 0
+	if rawQuery == "" {
+		return 0
+	}
+	for pair := range strings.SplitSeq(rawQuery, "&") {
+		if isAccessTokenPair(pair) {
+			n++
+		}
+	}
+	return n
+}
+
+func isAccessTokenPair(pair string) bool {
+	for part := range strings.SplitSeq(pair, ";") {
+		key, _, _ := strings.Cut(part, "=")
+		if strings.EqualFold(lenientUnescape(key), accessTokenParam) {
+			return true
+		}
+	}
+	return false
+}
+
+// lenientUnescape decodes '+' and every well-formed %XX escape, leaving malformed ones as they are.
+func lenientUnescape(s string) string {
+	if !strings.ContainsAny(s, "%+") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '+':
+			b.WriteByte(' ')
+		case s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]):
+			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
+			i += 2
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func isHex(c byte) bool {
+	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c <= '9':
+		return c - '0'
+	case c <= 'F':
+		return c - 'A' + 10
+	default:
+		return c - 'a' + 10
+	}
 }
 
 var _ Authenticator = (*JWTAuthenticator)(nil)
