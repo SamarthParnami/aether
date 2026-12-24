@@ -510,7 +510,7 @@ neither: the room id arrives in the `Join` frame, and the target is *computed*.
 
 | Item | PK | SK | Attributes |
 |---|---|---|---|
-| Lease (already planned) | `room#<roomID>` | `lease` | `owner (S)`, `addr (S)`, `expiry_ms (N)`, `token (N)`, `gc_ttl (N)` |
+| Lease (already planned) | `room#<roomID>` | `lease` | `owner (S)`, `addr (S)`, `expiry_ms (N)`, `token (N)`, `gc_ttl (N)` *[§11.11: no `gc_ttl` on leases.]* |
 | Membership (new) | `node` | `<nodeID>` | `addr (S)`, `expiry_ms (N)`, `draining (BOOL)`, `gc_ttl (N)` |
 
 **`Claim` cannot be one `UpdateItem`.** `memory.go:33` bumps the token on the takeover branch and
@@ -519,7 +519,7 @@ neither: the room id arrives in the `Join` frame, and the target is *computed*.
 conditional updates, **re-claim first** because claim-on-serve makes re-claims the common case:
 
 1. re-claim — `ConditionExpression: owner = :me AND expiry_ms > :now`, `SET addr = :addr, expiry_ms = :exp` (token untouched);
-2. on `ConditionalCheckFailedException`, takeover — `ConditionExpression: attribute_not_exists(PK) OR expiry_ms <= :now`, `SET owner = :me, addr = :addr, expiry_ms = :exp ADD #token :one`;
+2. on `ConditionalCheckFailedException`, takeover — `ConditionExpression: attribute_not_exists(PK) OR expiry_ms <= :now`, `SET owner = :me, addr = :addr, expiry_ms = :exp ADD #token :one`; *[§11.11: the token is now `SET #token = if_not_exists(#token, :now_ms) + :one`.]*
 3. both failing ⇒ another node holds an unexpired lease ⇒ `(Lease{}, false, nil)`.
 
 `ReturnValues: ALL_NEW` so the granted lease comes back with no follow-up read. One write in the
@@ -536,7 +536,8 @@ that wants to change addr must re-`Claim`).
 `DeleteItem`**, per the token-monotonicity comment at `memory.go:63-66`. **The corollary trap:**
 `gc_ttl` must be set *far* beyond the lease (e.g. `expiry + 7d`), because a DynamoDB TTL delete of the
 item silently resets `token` to 0 on the next claim and breaks fencing — the exact bug `Release` was
-written to avoid.
+written to avoid. *[Superseded, §11.11: lease rows have no `gc_ttl` and are never deleted, and
+`Release` also clears the holder. Membership rows keep their TTL.]*
 
 **`Current`** = `GetItem` plus a **caller-side `expiry_ms > now` comparison**, exactly as
 `memory.go:83` does. DynamoDB TTL deletion lags up to 48h and must carry no expiry semantics; it is
@@ -630,7 +631,7 @@ before the adapter, not after** — see §4.1.
 
 Added after the reviews of #51 (P1), #52 (the fix to P3) and #53 (P4). Sections 1–10 are the August
 text and stay as written. Where a passage there no longer holds, it carries an inline pointer to the
-subsection here that replaces or amends it.
+subsection here that replaces or amends it. §11.11 records a decision taken after those reviews.
 
 Provenance tags, as in the reconstruction this section draws on (#56, closed unmerged):
 **[code]** means a comment or test on `main`, or on #53's head (`5bf1374`) where it says #53;
@@ -791,7 +792,8 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
 
 These come from the `Coordinator` doc on `main` (#51). §9 gives the DynamoDB items and expressions;
 these are the behavioural rules every durable adapter must meet on top of them. [code] (The heading
-in `coord.go` says "Two requirements" and then lists three. The list is the one to follow.)
+in `coord.go` says "Two requirements" and then lists three. The list is the one to follow.) How long a
+lease row lives, which is forever, is decided in §11.11.
 
 1. **Bound every call, well under the lease TTL.** `acquire` calls `Claim` first thing inside the
    Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and Broadcast paths. A coord brownout
@@ -948,7 +950,7 @@ Points for whoever decides:
 | 1 | **`Deregister` and `Heartbeat` race to un-drain** | `Registry.Deregister`, `Memory.Heartbeat` [code]; `SetDraining` [#53] | `Deregister` must run while the node still serves, so a heartbeat is in flight by construction, and `Heartbeat` revives the node. | Now: stop the heartbeat loop first (§11.2). Structurally: item 2. | P9 |
 | 2 | **Split `Register`/`Rejoin` out of `Heartbeat`** | the same sites | It reshapes the `Registry` interface, so #52 and #53 kept it out. | Make revival explicit, in its own PR together with `Drain()`; §9's `Heartbeat` becomes conditional (§11.2). | P9, P10 |
 | 3 | **`membership.Memory` never evicts** | #52 description | There is no `delete()`, so drained and expired rows stay forever and every `View()` scans them under the lock. Membership has no token, unlike coord, so reaping is safe after a grace period. [inferred] | One retention decision, shared with item 4. | P10 |
-| 4 | **DynamoDB TTL ignores timestamps more than five years in the past** | #50 review; #52 | An expiry of zero written into the TTL attribute is never reaped. | §9 already keeps `expiry_ms` (liveness, judged by the caller) apart from `gc_ttl` (the TTL attribute). `Deregister` writes `expiry_ms = 0` and `draining = true` and sets `gc_ttl` to now + grace, never zero. [inferred] | P10 |
+| 4 | **DynamoDB TTL ignores timestamps more than five years in the past** | #50 review; #52 | An expiry of zero written into the TTL attribute is never reaped. | §9 already keeps `expiry_ms` (liveness, judged by the caller) apart from `gc_ttl` (the TTL attribute). `Deregister` writes `expiry_ms = 0` and `draining = true` and sets `gc_ttl` to now + grace, never zero. [inferred] This now concerns membership rows only: lease rows have no TTL (§11.11). | P10 |
 | 5 | **Renewal is amplified per subscriber** | `tail.go` [#53] | About 31×, or about 10 writes/s per 30-student class on one row. | P2's coalescing plus the per-room loop on `Renew` (§11.3). | P10 |
 | 6 | **`r.rooms` is never evicted** | #53 thread; `Runtime` | Materialized state outlives the lease the cap counts, so the cap bounds leases, not memory. Counting `r.rooms` instead would bring back the lifetime-counter bug. | Evict a room when its `owned` entry is pruned or the loop stops renewing it, or document the cap as a bound on leases. | Setting a real `WithMaxRooms` value |
 | 7 | **`Shutdown` ordering against reader streams** | `Runtime.Shutdown` [#53] | Server first: leases are still held when the server stops, so every gateway re-resolves onto a directory that still names this pod and backs off until the release lands or the TTL lapses. Release first: re-resolvers land on the live new owner, and readers keep working off the shared log. Either way nothing ends reader streams *during* the drain, so they all disconnect together at exit. | Cancel per-room stream contexts on release so disconnects are staggered. `Runtime` does not track those contexts today. Depends on §11.7. | P9 |
@@ -1015,8 +1017,49 @@ As of `main` at `4f64eab`, with #53 in review. The PR descriptions are in §8's 
 | P7 | DST faults + teeth | in progress | §11.8, item 10 |
 | P8 | de-duplicate the policy | in progress | — |
 | P9 | `cmd/aether-node` | in progress | §11.2, §11.4 |
-| P10 | DynamoDB adapters | in progress | §11.4, §11.5, §11.8 |
+| P10 | DynamoDB adapters | in progress | §11.4, §11.5, §11.8, §11.11 |
 
 Not numbered: the per-room renewal loop on `coord.Renew` (§11.3). It travels with P2 and must land
 before P10. #53 was stacked on #51 because both rewrite `acquire`, even though §8 gives P4 no
 dependency. [#53]
+
+### 11.11 Decision: lease rows are never deleted
+
+**Supersedes** §9's `gc_ttl` on the lease item: the `expiry + 7d` value, and the "corollary trap"
+paragraph under `Release`. Membership rows keep their TTL. **[decision, 2026-12-24 22:15]** marks
+what was decided; the other tags mean what they mean above.
+
+- **The rule.** A lease row is never deleted, neither by the adapter nor by DynamoDB TTL. The lease
+  table has no TTL attribute at all. In #62's Terraform that table is `aether-leases`; §9's
+  one-table layout is not revisited here. [decision]
+- **Why.** The lease token is the log's fencing epoch (#61), and `logstore` refuses a write whose
+  epoch is below the one it has stored, with `ErrFenced`. The token must therefore rise forever. A
+  reaped row restarts it: with §9's `ADD #token :one` a recreated row starts again at 1, every later
+  owner's epoch sits below the log's stored epoch, and the room is bricked behind `ErrFenced`.
+  [decision; #61] §9's 7-day `gc_ttl` did not avoid that, it only postponed it to day 8, so a class
+  that meets once a week would hit it every week. [inferred]
+- **`Release`** clears the holder and the expiry and keeps the token. It is still an `UpdateItem`
+  guarded on `owner = :me`, never a `DeleteItem`. [decision] `coord.Memory`'s `Release` clears only
+  the expiry and keeps the owner. Nothing reads the owner of a row whose expiry has passed, so the two
+  behave the same at the interface. [code: `memory.go`; the comparison is inferred]
+- **Backstop.** The takeover branch writes the token as
+  `SET #token = if_not_exists(#token, :now_ms) + :one` instead of `ADD #token :one`. A row that
+  disappears anyway, deleted by hand or lost in a table restore, then comes back with a token seeded
+  from the claimant's wall clock in milliseconds, which is above anything the old row reached.
+  [decision] That holds as long as the old row saw fewer takeovers than milliseconds passed since it
+  was seeded, and the recreating node's clock is not behind the seeding node's by more than that
+  margin. It is a backstop; never deleting is the guarantee. [inferred]
+- **Consequences.** [inferred, apart from the tagged items]
+  - Tokens from the DynamoDB adapter start near the first claim's wall-clock milliseconds, not at 1,
+    because a first claim and a recreated row look the same to the condition expression. They stay
+    well inside `coord.Lease.Token`'s `uint64`. [code: the type]
+  - `coord/memory_test.go` asserts literal tokens: 1 on the first claim, 2 after a takeover. When
+    P10 moves those tests into the shared conformance suite, they have to assert the relations
+    instead: the first token is above 0, a takeover gives the previous token + 1, a holder's
+    re-claim leaves it unchanged, and it never decreases. Every property those tests check is kept;
+    only the starting value is dropped.
+  - Storage is about 100 B per room ever created, kept forever, which is negligible. [decision]
+  - #62's Terraform enables a `ttl` attribute on `aether-leases`, and its test requires leases and
+    members to expire rows through it. Both have to change for leases; members keep theirs. [#62]
+  - §11.8, item 4 (DynamoDB TTL ignores timestamps more than five years in the past) now concerns
+    membership rows only.
