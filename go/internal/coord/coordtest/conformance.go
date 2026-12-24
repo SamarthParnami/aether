@@ -1,0 +1,691 @@
+package coordtest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"pgregory.net/rapid"
+
+	"github.com/SamarthParnami/aether/go/internal/coord"
+)
+
+// Run holds a Coordinator implementation to the contract written on coord.Coordinator. Every
+// implementation — coord.Memory and the durable adapter alike — runs this same suite, so a
+// behaviour the in-memory fake has and the real store lacks shows up as a failing case here
+// rather than as a production incident.
+//
+// newCoordinator is called once per case and must return an EMPTY coordinator that no other case
+// shares (a durable adapter gives each case its own table). The property case is the one
+// exception: it runs many checks against one coordinator, giving every check rooms no other
+// check uses.
+//
+// Instants are whole milliseconds and start from a realistic wall-clock base. A durable store may
+// keep expiry at millisecond resolution (aether-leases.expiry_ms), and a 1970 base would put the
+// DynamoDB TTL attribute decades in the past, which a real table silently ignores — so the suite
+// states the contract at the resolution and in the era a real store is held to.
+func Run(t *testing.T, newCoordinator func(t *testing.T) coord.Coordinator) {
+	t.Helper()
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			c.run(t, newCoordinator(t))
+		})
+	}
+	t.Run("PropertyAgainstModel", func(t *testing.T) {
+		propertyAgainstModel(t, newCoordinator(t))
+	})
+}
+
+// base is the suite's t0: 2026-01-01T00:00:00Z, a whole millisecond in a plausible era.
+var base = time.Unix(1_767_225_600, 0).UTC()
+
+const (
+	ttl   = 10 * time.Second
+	room  = "room-1"
+	ownA  = "node-a"
+	ownB  = "node-b"
+	addrA = "10.0.0.1:9090"
+	addrB = "10.0.0.2:9090"
+)
+
+func at(d time.Duration) time.Time { return base.Add(d) }
+
+var cases = []struct {
+	name string
+	run  func(t *testing.T, c coord.Coordinator)
+}{
+	{"ClaimFreeRoom", claimFreeRoom},
+	{"ClaimIsRefusedWhileAnotherHoldsAnUnexpiredLease", claimRefusedWhileHeld},
+	{"ClaimAtTheExactExpiryInstantIsATakeover", claimAtExpiryIsTakeover},
+	{"ReclaimByTheHolderKeepsTokenAndReaffirmsAddr", reclaimKeepsToken},
+	{"ReclaimAfterTheHoldersOwnLeaseLapsedIsATakeover", reclaimAfterLapseIsTakeover},
+	{"TokenNeverDecreasesAcrossRelease", tokenMonotonicAcrossRelease},
+	{"ReleaseFreesTheRoomImmediately", releaseFreesImmediately},
+	{"ReleaseByANonHolderIsANoOp", releaseByNonHolderIsNoOp},
+	{"ReleaseOfAnUnknownRoomIsANoOp", releaseUnknownIsNoOp},
+	{"ReleaseIsIdempotent", releaseIsIdempotent},
+	{"ZombieWakesAfterTakeoverAndCannotDisturbTheNewOwner", zombieCannotDisturb},
+	{"ClockAheadTakeoverFencesTheOldHolder", clockAheadTakeover},
+	{"RenewExtendsTheHoldersLeaseAndKeepsAddr", renewExtends},
+	{"RenewByANonHolderFails", renewByNonHolderFails},
+	{"RenewAtOrAfterExpiryFails", renewAfterExpiryFails},
+	{"RenewCannotTakeAFreeRoom", renewCannotTakeFreeRoom},
+	{"CurrentHidesExpiredLeases", currentHidesExpired},
+	{"RoomsAreIndependent", roomsAreIndependent},
+	{"CancelledContextIsAnErrorNeverASilentSuccess", cancelledContext},
+	{"ExpiredDeadlineIsAnErrorNeverASilentSuccess", expiredDeadline},
+	{"RacingClaimersHaveExactlyOneWinner", racingClaimers},
+	{"AddrIsPublishedAtomicallyWithOwnership", addrPublishedAtomically},
+}
+
+// --- assertion helpers: every call must answer; ownership assertions sit on top ---------------
+
+func mustClaim(
+	t *testing.T, c coord.Coordinator, roomID, owner, addr string, now time.Time, d time.Duration,
+) (coord.Lease, bool) {
+	t.Helper()
+	l, ok, err := c.Claim(context.Background(), roomID, owner, addr, now, d)
+	if err != nil {
+		t.Fatalf("Claim(%q, %q) at %s: unexpected error: %v", roomID, owner, now.Sub(base), err)
+	}
+	if !ok && l != (coord.Lease{}) {
+		t.Fatalf("Claim(%q, %q) refused but returned a non-zero lease %+v", roomID, owner, l)
+	}
+	return l, ok
+}
+
+// mustRenew renews for the suite's ttl.
+func mustRenew(t *testing.T, c coord.Coordinator, roomID, owner string, now time.Time) (coord.Lease, bool) {
+	t.Helper()
+	l, ok, err := c.Renew(context.Background(), roomID, owner, now, ttl)
+	if err != nil {
+		t.Fatalf("Renew(%q, %q) at %s: unexpected error: %v", roomID, owner, now.Sub(base), err)
+	}
+	if !ok && l != (coord.Lease{}) {
+		t.Fatalf("Renew(%q, %q) refused but returned a non-zero lease %+v", roomID, owner, l)
+	}
+	return l, ok
+}
+
+func mustRelease(t *testing.T, c coord.Coordinator, roomID, owner string) {
+	t.Helper()
+	if err := c.Release(context.Background(), roomID, owner); err != nil {
+		t.Fatalf("Release(%q, %q): unexpected error: %v", roomID, owner, err)
+	}
+}
+
+func mustCurrent(t *testing.T, c coord.Coordinator, roomID string, now time.Time) (coord.Lease, bool) {
+	t.Helper()
+	l, ok, err := c.Current(context.Background(), roomID, now)
+	if err != nil {
+		t.Fatalf("Current(%q) at %s: unexpected error: %v", roomID, now.Sub(base), err)
+	}
+	if !ok && l != (coord.Lease{}) {
+		t.Fatalf("Current(%q) reported no owner but returned a non-zero lease %+v", roomID, l)
+	}
+	return l, ok
+}
+
+// mustHold asserts Claim granted exactly the lease the contract promises: the named owner and
+// addr, and an Expiry that is the CALLER's now plus the requested ttl (requirement 3 on
+// coord.Coordinator) — never a store-side timestamp. Every caller grants for the suite's ttl.
+func mustHold(t *testing.T, what string, l coord.Lease, ok bool, owner, addr string, now time.Time) {
+	t.Helper()
+	if !ok {
+		t.Fatalf("%s: refused, want granted to %s", what, owner)
+	}
+	if l.Owner != owner || l.Addr != addr {
+		t.Fatalf("%s: lease = %+v, want owner %q addr %q", what, l, owner, addr)
+	}
+	if want := now.Add(ttl); !l.Expiry.Equal(want) {
+		t.Fatalf("%s: Expiry = %s, want the caller's now+ttl = %s", what, l.Expiry.Sub(base), want.Sub(base))
+	}
+	if l.Token == 0 {
+		t.Fatalf("%s: granted lease has token 0, which is the zero lease's token", what)
+	}
+}
+
+// mustBeCurrent asserts the directory names exactly want — the stored lease, verbatim.
+func mustBeCurrent(t *testing.T, c coord.Coordinator, roomID string, now time.Time, want coord.Lease) {
+	t.Helper()
+	got, ok := mustCurrent(t, c, roomID, now)
+	if !ok {
+		t.Fatalf("Current(%q) at %s: no owner, want %+v", roomID, now.Sub(base), want)
+	}
+	if got.Owner != want.Owner || got.Addr != want.Addr || got.Token != want.Token || !got.Expiry.Equal(want.Expiry) {
+		t.Fatalf("Current(%q) at %s = %+v, want %+v", roomID, now.Sub(base), got, want)
+	}
+}
+
+func mustBeFree(t *testing.T, c coord.Coordinator, roomID string, now time.Time) {
+	t.Helper()
+	if got, ok := mustCurrent(t, c, roomID, now); ok {
+		t.Fatalf("Current(%q) at %s = %+v, want no owner", roomID, now.Sub(base), got)
+	}
+}
+
+// --- cases -------------------------------------------------------------------------------------
+
+func claimFreeRoom(t *testing.T, c coord.Coordinator) {
+	l, ok := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	mustHold(t, "first claim", l, ok, ownA, addrA, at(0))
+	mustBeCurrent(t, c, room, at(0), l)
+}
+
+func claimRefusedWhileHeld(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	for _, d := range []time.Duration{0, 5 * time.Second, ttl - time.Millisecond} {
+		if l, ok := mustClaim(t, c, room, ownB, addrB, at(d), ttl); ok {
+			t.Fatalf("B claimed at +%s while A holds until +%s: %+v", d, ttl, l)
+		}
+	}
+	// The refusals changed nothing: A still holds, at its own token, expiry and address.
+	mustBeCurrent(t, c, room, at(ttl-time.Millisecond), a)
+}
+
+func claimAtExpiryIsTakeover(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	// A lease is live while now is BEFORE its expiry, so at the expiry instant it has lapsed.
+	b, ok := mustClaim(t, c, room, ownB, addrB, at(ttl), ttl)
+	mustHold(t, "takeover at the expiry instant", b, ok, ownB, addrB, at(ttl))
+	if b.Token <= a.Token {
+		t.Fatalf("takeover token %d did not increase past %d", b.Token, a.Token)
+	}
+	mustBeCurrent(t, c, room, at(ttl), b)
+}
+
+func reclaimKeepsToken(t *testing.T, c coord.Coordinator) {
+	first, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	const moved = "10.0.0.9:9090" // the holder re-publishes a new address on its next serve
+	again, ok := mustClaim(t, c, room, ownA, moved, at(5*time.Second), ttl)
+	mustHold(t, "re-claim by the holder", again, ok, ownA, moved, at(5*time.Second))
+	if again.Token != first.Token {
+		t.Fatalf("re-claim by the holder changed the token %d -> %d; only a takeover may", first.Token, again.Token)
+	}
+	// Past the FIRST expiry: the re-claim extended the lease, it did not just answer yes.
+	mustBeCurrent(t, c, room, at(ttl+time.Second), again)
+}
+
+func reclaimAfterLapseIsTakeover(t *testing.T, c coord.Coordinator) {
+	first, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	// The same owner, but ownership lapsed in between: anyone could have written under a newer
+	// token in that gap, so this is a fresh ownership and must be fenced like one.
+	again, ok := mustClaim(t, c, room, ownA, addrA, at(ttl), ttl)
+	mustHold(t, "re-claim after the holder's own lease lapsed", again, ok, ownA, addrA, at(ttl))
+	if again.Token <= first.Token {
+		t.Fatalf("re-claim after a lapse kept token %d (was %d); a lapse is a takeover", again.Token, first.Token)
+	}
+}
+
+func tokenMonotonicAcrossRelease(t *testing.T, c coord.Coordinator) {
+	var last uint64
+	step := func(what, owner, addr string, now time.Time) {
+		t.Helper()
+		l, ok := mustClaim(t, c, room, owner, addr, now, ttl)
+		mustHold(t, what, l, ok, owner, addr, now)
+		if l.Token <= last {
+			t.Fatalf("%s: token %d did not increase past %d — a release must not reset fencing", what, l.Token, last)
+		}
+		last = l.Token
+		mustRelease(t, c, room, owner)
+	}
+	// Every claim lands well inside the previous holder's ttl, so only the release frees the room.
+	step("A claims", ownA, addrA, at(0))
+	step("B claims after A released", ownB, addrB, at(time.Second))
+	step("A claims after B released", ownA, addrA, at(2*time.Second))
+	step("A re-claims its own released room", ownA, addrA, at(3*time.Second))
+}
+
+func releaseFreesImmediately(t *testing.T, c coord.Coordinator) {
+	mustClaim(t, c, room, ownA, addrA, at(0), 100*time.Second)
+	mustRelease(t, c, room, ownA)
+	mustBeFree(t, c, room, at(time.Second))
+	b, ok := mustClaim(t, c, room, ownB, addrB, at(time.Second), ttl)
+	mustHold(t, "claim right after a release", b, ok, ownB, addrB, at(time.Second))
+}
+
+func releaseByNonHolderIsNoOp(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	mustRelease(t, c, room, ownB)
+	mustBeCurrent(t, c, room, at(time.Second), a)
+	if _, ok := mustClaim(t, c, room, ownB, addrB, at(time.Second), ttl); ok {
+		t.Fatal("B's release of A's room let B claim it")
+	}
+}
+
+func releaseUnknownIsNoOp(t *testing.T, c coord.Coordinator) {
+	mustRelease(t, c, "never-claimed", ownA)
+	mustBeFree(t, c, "never-claimed", at(0))
+	// And releasing did not create anything a later claim trips over.
+	l, ok := mustClaim(t, c, "never-claimed", ownB, addrB, at(0), ttl)
+	mustHold(t, "claim after a release of an unknown room", l, ok, ownB, addrB, at(0))
+}
+
+func releaseIsIdempotent(t *testing.T, c coord.Coordinator) {
+	mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	mustRelease(t, c, room, ownA)
+	mustRelease(t, c, room, ownA)
+	mustBeFree(t, c, room, at(time.Second))
+	if l, ok := mustRenew(t, c, room, ownA, at(time.Second)); ok {
+		t.Fatalf("Renew after Release resurrected the lease: %+v", l)
+	}
+	mustBeFree(t, c, room, at(time.Second))
+}
+
+// zombieCannotDisturb is the frozen process: A holds, stops (GC pause, SIGSTOP, partition) past
+// its ttl, B takes over, and A wakes believing it still owns the room. Every call A makes must
+// learn otherwise, and none may disturb B — a zombie's Release freeing B's room would hand the room
+// to a third node while B is still writing.
+func zombieCannotDisturb(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	b, ok := mustClaim(t, c, room, ownB, addrB, at(ttl+time.Second), ttl)
+	mustHold(t, "takeover from the frozen holder", b, ok, ownB, addrB, at(ttl+time.Second))
+	if b.Token <= a.Token {
+		t.Fatalf("takeover token %d does not fence the zombie's %d", b.Token, a.Token)
+	}
+
+	wake := at(ttl + 2*time.Second)
+	if l, ok := mustRenew(t, c, room, ownA, wake); ok {
+		t.Fatalf("zombie renewed B's room: %+v", l)
+	}
+	if l, ok := mustClaim(t, c, room, ownA, addrA, wake, ttl); ok {
+		t.Fatalf("zombie re-claimed B's unexpired room: %+v", l)
+	}
+	mustRelease(t, c, room, ownA)
+	mustBeCurrent(t, c, room, wake, b)
+}
+
+// clockAheadTakeover is skew, not a pause: B's clock runs ahead of A's by more than the ttl, so by
+// B's reckoning A's lease has lapsed while A — correctly by its own clock — still holds it. The
+// lease cannot prevent that (the package doc says so; the conditional Append is the hard guard),
+// but it must leave the hard guard something to work with: B's token is higher, and A learns it
+// lost at its very next call instead of continuing to act as owner.
+func clockAheadTakeover(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	bClock := at(2 * ttl)
+	b, ok := mustClaim(t, c, room, ownB, addrB, bClock, ttl)
+	mustHold(t, "takeover by a clock-ahead node", b, ok, ownB, addrB, bClock)
+	if b.Token <= a.Token {
+		t.Fatalf("skewed takeover token %d does not fence A's %d", b.Token, a.Token)
+	}
+
+	aClock := at(time.Second) // A is still inside its own lease by its own clock
+	if l, ok := mustRenew(t, c, room, ownA, aClock); ok {
+		t.Fatalf("A renewed after B took over: %+v", l)
+	}
+	if l, ok := mustClaim(t, c, room, ownA, addrA, aClock, ttl); ok {
+		t.Fatalf("A re-claimed after B took over: %+v", l)
+	}
+	mustRelease(t, c, room, ownA)
+	mustBeCurrent(t, c, room, bClock, b)
+}
+
+func renewExtends(t *testing.T, c coord.Coordinator) {
+	first, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	l, ok := mustRenew(t, c, room, ownA, at(5*time.Second))
+	mustHold(t, "renew by the holder", l, ok, ownA, addrA, at(5*time.Second))
+	if l.Token != first.Token {
+		t.Fatalf("renew changed the token %d -> %d", first.Token, l.Token)
+	}
+	// Past the first expiry, A still holds — the renewal was written, not just acknowledged.
+	mustBeCurrent(t, c, room, at(ttl+time.Second), l)
+}
+
+func renewByNonHolderFails(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	if l, ok := mustRenew(t, c, room, ownB, at(time.Second)); ok {
+		t.Fatalf("B renewed A's lease: %+v", l)
+	}
+	mustBeCurrent(t, c, room, at(time.Second), a) // A's expiry untouched
+}
+
+func renewAfterExpiryFails(t *testing.T, c coord.Coordinator) {
+	mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	for _, d := range []time.Duration{ttl, ttl + time.Second} {
+		if l, ok := mustRenew(t, c, room, ownA, at(d)); ok {
+			t.Fatalf("Renew at +%s (lease lapsed at +%s) succeeded: %+v", d, ttl, l)
+		}
+		mustBeFree(t, c, room, at(d))
+	}
+}
+
+func renewCannotTakeFreeRoom(t *testing.T, c coord.Coordinator) {
+	if l, ok := mustRenew(t, c, "never-claimed", ownA, at(0)); ok {
+		t.Fatalf("Renew took a room nobody held: %+v", l)
+	}
+	mustBeFree(t, c, "never-claimed", at(0))
+
+	mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	mustRelease(t, c, room, ownA)
+	if l, ok := mustRenew(t, c, room, ownA, at(time.Second)); ok {
+		t.Fatalf("Renew took a released room: %+v", l)
+	}
+	mustBeFree(t, c, room, at(time.Second))
+}
+
+func currentHidesExpired(t *testing.T, c coord.Coordinator) {
+	mustBeFree(t, c, "never-claimed", at(0))
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	mustBeCurrent(t, c, room, at(ttl-time.Millisecond), a)
+	mustBeFree(t, c, room, at(ttl))
+	mustBeFree(t, c, room, at(100*ttl))
+}
+
+func roomsAreIndependent(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, "room-x", ownA, addrA, at(0), ttl)
+	b, ok := mustClaim(t, c, "room-y", ownB, addrB, at(0), ttl)
+	mustHold(t, "B claims a different room", b, ok, ownB, addrB, at(0))
+	if _, ok := mustClaim(t, c, "room-y", ownA, addrA, at(time.Second), ttl); ok {
+		t.Fatal("A claimed room-y, which B holds")
+	}
+	mustBeCurrent(t, c, "room-x", at(time.Second), a) // B's claim elsewhere did not touch room-x
+
+	mustRelease(t, c, "room-x", ownA)
+	mustBeFree(t, c, "room-x", at(time.Second))
+	mustBeCurrent(t, c, "room-y", at(time.Second), b) // nor did A's release
+}
+
+// cancelledContext pins requirement 2: a cancelled ctx is an error, never a silent success — and
+// the call it cancelled has no effect. The second half is what makes the first worth having: an
+// adapter that wrote and THEN noticed the dead context would return an error for a call that
+// landed, and the caller (who reads err as "outcome unknown") would be right but unlucky.
+func cancelledContext(t *testing.T, c coord.Coordinator) {
+	held, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+
+	dead, cancel := context.WithCancel(context.Background())
+	cancel()
+	expectCtxErr(dead, t, c, context.Canceled, held)
+}
+
+func expiredDeadline(t *testing.T, c coord.Coordinator) {
+	held, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+
+	dead, cancel := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer cancel()
+	expectCtxErr(dead, t, c, context.DeadlineExceeded, held)
+}
+
+func expectCtxErr(dead context.Context, t *testing.T, c coord.Coordinator, want error, held coord.Lease) {
+	t.Helper()
+	check := func(method string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s with a dead context returned nil error — a silent success", method)
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("%s with a dead context returned %v, want an error wrapping %v", method, err, want)
+		}
+	}
+
+	_, _, err := c.Claim(dead, "fresh-room", ownB, addrB, at(time.Second), ttl)
+	check("Claim of a free room", err)
+	_, _, err = c.Claim(dead, room, ownA, "10.0.0.9:9090", at(time.Second), ttl)
+	check("Claim (re-claim by the holder)", err)
+	_, _, err = c.Renew(dead, room, ownA, at(time.Second), ttl)
+	check("Renew", err)
+	check("Release", c.Release(dead, room, ownA))
+	_, _, err = c.Current(dead, room, at(time.Second))
+	check("Current", err)
+
+	// None of the cancelled calls took effect.
+	mustBeFree(t, c, "fresh-room", at(time.Second))
+	mustBeCurrent(t, c, room, at(time.Second), held)
+}
+
+// racingClaimers is the core safety property under real concurrency: many nodes claim one room at
+// the same instant and exactly one wins, round after round, with the token strictly increasing
+// each time ownership changes hands. Each round starts exactly at the previous lease's expiry (or
+// right after a release), so every round is a genuine takeover contest.
+func racingClaimers(t *testing.T, c coord.Coordinator) {
+	const (
+		racers = 16
+		rounds = 24
+	)
+	var last uint64
+	now := at(0)
+	for r := range rounds {
+		var (
+			wg      sync.WaitGroup
+			winners atomic.Int32
+			leases  [racers]coord.Lease
+			grants  [racers]bool
+			errs    [racers]error
+		)
+		start := make(chan struct{})
+		for i := range racers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				owner := fmt.Sprintf("node-%02d", i)
+				leases[i], grants[i], errs[i] = c.Claim(context.Background(), room, owner, owner+":9090", now, ttl)
+				if grants[i] {
+					winners.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d: racer %d: unexpected error: %v", r, i, err)
+			}
+		}
+		if n := winners.Load(); n != 1 {
+			t.Fatalf("round %d: %d racers won the same room at the same instant, want exactly 1", r, n)
+		}
+		var win coord.Lease
+		for i := range racers {
+			if grants[i] {
+				win = leases[i]
+				mustHold(t, fmt.Sprintf("round %d winner", r), win, true, fmt.Sprintf("node-%02d", i),
+					fmt.Sprintf("node-%02d:9090", i), now)
+			} else if leases[i] != (coord.Lease{}) {
+				t.Fatalf("round %d: racer %d lost but got a non-zero lease %+v", r, i, leases[i])
+			}
+		}
+		if win.Token <= last {
+			t.Fatalf("round %d: winner's token %d did not increase past %d", r, win.Token, last)
+		}
+		last = win.Token
+		mustBeCurrent(t, c, room, now, win)
+
+		// Alternate the two ways a room becomes free again: the lease lapsing, and a release.
+		if r%2 == 0 {
+			now = now.Add(ttl)
+		} else {
+			mustRelease(t, c, room, win.Owner)
+			now = now.Add(time.Millisecond)
+		}
+	}
+}
+
+// addrPublishedAtomically pins the Claim doc's promise that the directory never names an owner
+// together with an address that owner did not publish. Writers repeatedly take the room over,
+// each publishing an address derived from its own id, while a reader polls Current: every lease
+// the reader sees must pair an owner with that owner's address. An adapter that wrote owner and
+// addr in two steps shows up as a lease naming one node with another's address.
+func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
+	const (
+		writers  = 4
+		attempts = 40
+	)
+	var (
+		clock   atomic.Int64 // milliseconds past base; each attempt lands past every earlier lease
+		wg      sync.WaitGroup
+		done    = make(chan struct{})
+		readErr = make(chan error, 1)
+	)
+	const shortTTL = 5 * time.Millisecond
+
+	go func() {
+		defer close(readErr)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			now := base.Add(time.Duration(clock.Load()) * time.Millisecond)
+			l, ok, err := c.Current(context.Background(), room, now)
+			if err != nil {
+				readErr <- fmt.Errorf("Current: %w", err)
+				return
+			}
+			if ok && !strings.HasPrefix(l.Addr, l.Owner+"@") {
+				readErr <- fmt.Errorf("directory named owner %q with address %q, which it never published", l.Owner, l.Addr)
+				return
+			}
+		}
+	}()
+
+	errs := make(chan error, writers)
+	for w := range writers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			owner := fmt.Sprintf("node-%d", w)
+			for i := range attempts {
+				now := base.Add(time.Duration(clock.Add(int64(shortTTL/time.Millisecond))) * time.Millisecond)
+				if _, _, err := c.Claim(context.Background(), room, owner, fmt.Sprintf("%s@%d", owner, i), now, shortTTL); err != nil {
+					errs <- fmt.Errorf("Claim: %w", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(done)
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if err := <-readErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// --- model-based property ----------------------------------------------------------------------
+
+// model is the contract restated as the simplest thing that could satisfy it: per room, who holds
+// it and until when. It tracks whether each operation should change the token, not the token's
+// value — implementations are free to number tokens however they like as long as a takeover
+// strictly raises it and nothing else changes it.
+type model struct {
+	rooms map[string]*modelRoom
+}
+
+type modelRoom struct {
+	owner, addr string
+	expiry      time.Time // zero = never claimed or released
+	token       uint64    // the implementation's last observed token for this room (0 = none yet)
+}
+
+func (m *model) room(id string) *modelRoom {
+	r, ok := m.rooms[id]
+	if !ok {
+		r = &modelRoom{}
+		m.rooms[id] = r
+	}
+	return r
+}
+
+func (r *modelRoom) held(now time.Time) bool { return r.owner != "" && now.Before(r.expiry) }
+
+// propertyAgainstModel drives a random interleaving of all four operations by three owners over
+// two rooms with time moving forward in random millisecond steps, and checks every answer against
+// the model. One coordinator serves every check; each check gets room ids no other check uses.
+func propertyAgainstModel(t *testing.T, c coord.Coordinator) {
+	var checkSeq atomic.Int64
+	owners := []string{"node-a", "node-b", "node-c"}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		ctx := context.Background()
+		prefix := fmt.Sprintf("prop-%d-", checkSeq.Add(1))
+		rooms := []string{prefix + "x", prefix + "y"}
+		m := &model{rooms: map[string]*modelRoom{}}
+		now := base
+
+		steps := rapid.IntRange(1, 40).Draw(rt, "steps")
+		for range steps {
+			now = now.Add(time.Duration(rapid.IntRange(0, 4000).Draw(rt, "dt_ms")) * time.Millisecond)
+			roomID := rapid.SampledFrom(rooms).Draw(rt, "room")
+			owner := rapid.SampledFrom(owners).Draw(rt, "owner")
+			d := time.Duration(rapid.IntRange(1, 5000).Draw(rt, "ttl_ms")) * time.Millisecond
+			mr := m.room(roomID)
+
+			switch op := rapid.IntRange(0, 3).Draw(rt, "op"); op {
+			case 0: // Claim
+				addr := fmt.Sprintf("%s@%d", owner, now.Sub(base).Milliseconds())
+				l, ok, err := c.Claim(ctx, roomID, owner, addr, now, d)
+				if err != nil {
+					rt.Fatalf("Claim: unexpected error: %v", err)
+				}
+				switch {
+				case !mr.held(now): // takeover
+					checkGrant(rt, "Claim takeover", l, ok, owner, addr, now.Add(d))
+					if l.Token <= mr.token {
+						rt.Fatalf("takeover token %d did not increase past %d", l.Token, mr.token)
+					}
+					*mr = modelRoom{owner: owner, addr: addr, expiry: now.Add(d), token: l.Token}
+				case mr.owner == owner: // re-claim
+					checkGrant(rt, "Claim re-claim", l, ok, owner, addr, now.Add(d))
+					if l.Token != mr.token {
+						rt.Fatalf("re-claim changed token %d -> %d", mr.token, l.Token)
+					}
+					mr.addr, mr.expiry = addr, now.Add(d)
+				default:
+					if ok || l != (coord.Lease{}) {
+						rt.Fatalf("Claim by %s granted %+v while %s holds until %s", owner, l, mr.owner, mr.expiry.Sub(base))
+					}
+				}
+			case 1: // Renew
+				l, ok, err := c.Renew(ctx, roomID, owner, now, d)
+				if err != nil {
+					rt.Fatalf("Renew: unexpected error: %v", err)
+				}
+				if mr.held(now) && mr.owner == owner {
+					checkGrant(rt, "Renew", l, ok, owner, mr.addr, now.Add(d))
+					if l.Token != mr.token {
+						rt.Fatalf("renew changed token %d -> %d", mr.token, l.Token)
+					}
+					mr.expiry = now.Add(d)
+				} else if ok || l != (coord.Lease{}) {
+					rt.Fatalf("Renew by %s granted %+v; model: owner %q until %s", owner, l, mr.owner, mr.expiry.Sub(base))
+				}
+			case 2: // Release
+				if err := c.Release(ctx, roomID, owner); err != nil {
+					rt.Fatalf("Release: unexpected error: %v", err)
+				}
+				if mr.owner == owner { // the holder of record, live or lapsed, may always release
+					mr.owner, mr.addr, mr.expiry = "", "", time.Time{}
+				}
+			case 3: // Current
+				l, ok, err := c.Current(ctx, roomID, now)
+				if err != nil {
+					rt.Fatalf("Current: unexpected error: %v", err)
+				}
+				if mr.held(now) {
+					if !ok || l.Owner != mr.owner || l.Addr != mr.addr || l.Token != mr.token || !l.Expiry.Equal(mr.expiry) {
+						rt.Fatalf("Current = %+v, %v; model holds %+v", l, ok, *mr)
+					}
+				} else if ok || l != (coord.Lease{}) {
+					rt.Fatalf("Current = %+v for a room the model says is free", l)
+				}
+			}
+		}
+	})
+}
+
+func checkGrant(rt *rapid.T, what string, l coord.Lease, ok bool, owner, addr string, expiry time.Time) {
+	rt.Helper()
+	if !ok || l.Owner != owner || l.Addr != addr || !l.Expiry.Equal(expiry) || l.Token == 0 {
+		rt.Fatalf("%s = %+v, %v; want owner %q addr %q expiry %s and a non-zero token", what, l, ok, owner, addr, expiry.Sub(base))
+	}
+}
