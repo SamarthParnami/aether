@@ -1,24 +1,31 @@
-output "replication_group_id" {
-  description = "ElastiCache replication group id."
-  value       = aws_elasticache_replication_group.this.id
+locals {
+  host = (local.node
+    ? try(aws_elasticache_replication_group.this[0].primary_endpoint_address, null)
+    : try(aws_elasticache_serverless_cache.this[0].endpoint[0].address, null)
+  )
 }
 
-output "configuration_endpoint" {
-  description = "Cluster configuration endpoint hostname. Cluster-aware clients discover every shard from it."
-  value       = aws_elasticache_replication_group.this.configuration_endpoint_address
+output "id" {
+  description = "Replication group id (node) or serverless cache name."
+  value       = var.name
+}
+
+output "endpoint" {
+  description = "Hostname the node dials: the primary endpoint (node) or the Serverless endpoint."
+  value       = local.host
 }
 
 output "port" {
-  description = "Redis port."
+  description = "Port."
   value       = var.port
 }
 
 output "addr" {
   description = "host:port for AETHER_REDIS_ADDR."
-  value       = "${aws_elasticache_replication_group.this.configuration_endpoint_address}:${var.port}"
+  value       = "${local.host}:${var.port}"
 }
 
 output "security_group_id" {
-  description = "Security group attached to the cache nodes."
+  description = "Security group attached to the cache."
   value       = aws_security_group.this.id
 }

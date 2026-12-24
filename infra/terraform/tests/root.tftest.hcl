@@ -5,9 +5,15 @@
 mock_provider "aws" {
   override_during = plan
 
+  mock_resource "aws_elasticache_serverless_cache" {
+    defaults = {
+      endpoint = [{ address = "aether-fanout.serverless.example.aps1.cache.amazonaws.com", port = 6379 }]
+    }
+  }
+
   mock_resource "aws_elasticache_replication_group" {
     defaults = {
-      configuration_endpoint_address = "clustercfg.aether-fanout.example.aps1.cache.amazonaws.com"
+      primary_endpoint_address = "master.aether-fanout.example.aps1.cache.amazonaws.com"
     }
   }
 }
@@ -64,15 +70,15 @@ run "redis_is_off_by_default" {
 
   assert {
     condition     = output.redis_addr == "" && output.redis_security_group_id == null
-    error_message = "With redis_enabled unset there must be no Redis (it costs ≈ $230/mo and the node is correct without it)."
+    error_message = "With enable_redis unset there must be no cache (the node is correct without it, and today it buys nothing)."
   }
 }
 
-run "redis_enabled_feeds_the_node_config" {
+run "enable_redis_feeds_the_node_config" {
   command = plan
 
   variables {
-    redis_enabled           = true
+    enable_redis            = true
     vpc_id                  = "vpc-0123456789abcdef0"
     private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
     node_security_group_ids = ["sg-0123456789abcdef0"]
@@ -80,16 +86,16 @@ run "redis_enabled_feeds_the_node_config" {
   }
 
   assert {
-    condition     = output.node_config["AETHER_REDIS_ADDR"] == "clustercfg.aether-fanout.example.aps1.cache.amazonaws.com:6379"
-    error_message = "With Redis on, AETHER_REDIS_ADDR must be the configuration endpoint host:port."
+    condition     = output.node_config["AETHER_REDIS_ADDR"] == "master.aether-fanout.example.aps1.cache.amazonaws.com:6379"
+    error_message = "With the cache on, AETHER_REDIS_ADDR must be the primary endpoint host:port (cluster mode off)."
   }
 }
 
-run "redis_enabled_needs_a_token" {
+run "enable_redis_needs_a_token" {
   command = plan
 
   variables {
-    redis_enabled           = true
+    enable_redis            = true
     vpc_id                  = "vpc-0123456789abcdef0"
     private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
     node_security_group_ids = ["sg-0123456789abcdef0"]
@@ -98,17 +104,34 @@ run "redis_enabled_needs_a_token" {
   expect_failures = [var.redis_auth_token]
 }
 
-run "redis_enabled_needs_a_vpc" {
+run "enable_redis_needs_a_vpc" {
   command = plan
 
   variables {
-    redis_enabled           = true
+    enable_redis            = true
     private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
     node_security_group_ids = ["sg-0123456789abcdef0"]
     redis_auth_token        = "placeholder-token-not-a-secret-0123"
   }
 
   expect_failures = [var.vpc_id]
+}
+
+run "serverless_redis_needs_no_token" {
+  command = plan
+
+  variables {
+    enable_redis            = true
+    redis_deployment        = "serverless"
+    vpc_id                  = "vpc-0123456789abcdef0"
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = output.node_config["AETHER_REDIS_ADDR"] == "aether-fanout.serverless.example.aps1.cache.amazonaws.com:6379"
+    error_message = "With Serverless, AETHER_REDIS_ADDR must be the Serverless endpoint host:port."
+  }
 }
 
 run "every_table_is_wired_into_its_own_statement" {

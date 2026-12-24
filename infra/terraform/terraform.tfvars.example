@@ -11,9 +11,9 @@ node_security_group_ids = ["sg-0123456789abcdef0"]
 eks_auth_mode         = "irsa"
 eks_oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/oidc.eks.ap-south-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE"
 
-# Fan-out Redis: ≈ $230/mo at this size (2 × cache.m7g.large). Leave false until the binary speaks
-# TLS + AUTH + cluster mode (infra/README.md); the node is correct without it.
-redis_enabled            = false
-redis_node_type          = "cache.m7g.large"
-redis_num_shards         = 1
-redis_replicas_per_shard = 1
+# Fan-out Valkey: off by default; the node is correct without it and today it buys nothing
+# (infra/README.md). Enabled at this size: cache.t4g.small primary + replica ≈ $48/mo.
+enable_redis     = false
+redis_deployment = "node"
+redis_node_type  = "cache.t4g.small"
+redis_replicas   = 1

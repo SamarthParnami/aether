@@ -46,24 +46,24 @@ variable "tags" {
 # --- Existing network and cluster (inputs, never created here) ---
 
 variable "vpc_id" {
-  description = "VPC of the existing EKS cluster. Required when redis_enabled."
+  description = "VPC of the existing EKS cluster. Required when enable_redis."
   type        = string
   default     = null
 
   validation {
-    condition     = !var.redis_enabled || var.vpc_id != null
-    error_message = "redis_enabled needs vpc_id (and private_subnet_ids, node_security_group_ids)."
+    condition     = !var.enable_redis || var.vpc_id != null
+    error_message = "enable_redis needs vpc_id (and private_subnet_ids, node_security_group_ids)."
   }
 }
 
 variable "private_subnet_ids" {
-  description = "Private subnets, one per AZ (3 AZs), for the Redis nodes. Required when redis_enabled."
+  description = "Private subnets, one per AZ (3 AZs), for the fan-out cache. Required when enable_redis."
   type        = list(string)
   default     = []
 }
 
 variable "node_security_group_ids" {
-  description = "Security groups the aether-node pods use (EKS node SG, or the pod SG with security groups for pods). They are granted Redis access. Required when redis_enabled."
+  description = "Security groups the aether-node pods use (EKS node SG, or the pod SG with security groups for pods). They are granted access to the fan-out cache. Required when enable_redis."
   type        = list(string)
   default     = []
 }
@@ -114,44 +114,44 @@ variable "dynamodb_pitr_recovery_period_days" {
 
 # --- Redis ---
 
-variable "redis_enabled" {
-  description = "Create the fan-out Redis cluster. Off by default: the node is correct without it (direct push + log poll), and the default size costs ≈ $230/mo. See main.tf."
+variable "enable_redis" {
+  description = "Create the fan-out Valkey cache. Off by default: the node is correct without it (direct push + log poll), and today it buys nothing (main.tf). Enabled, the default costs ≈ $48/mo."
   type        = bool
   default     = false
 }
 
-variable "redis_node_type" {
-  description = "ElastiCache node type for the fan-out cluster (≈ $115/mo per m7g.large node)."
+variable "redis_deployment" {
+  description = "\"node\": cache.t4g.small-class primary + replica, cluster mode off (≈ $48/mo; matches the node's non-cluster client). \"serverless\": ElastiCache Serverless Valkey (≈ $5-29/mo; cluster-mode endpoint, check the client first)."
   type        = string
-  default     = "cache.m7g.large"
+  default     = "node"
+}
+
+variable "redis_node_type" {
+  description = "Cache node type (redis_deployment = node). cache.t4g.small ≈ $24/mo per node in Mumbai; pub/sub needs CPU and network, not RAM."
+  type        = string
+  default     = "cache.t4g.small"
 }
 
 variable "redis_engine_version" {
-  description = "Redis engine version (7.x)."
+  description = "Valkey engine version (8.x)."
   type        = string
-  default     = "7.1"
+  default     = "8.0"
 }
 
-variable "redis_num_shards" {
-  description = "Fan-out cluster shards; cluster mode adds shards online, so start at 1."
-  type        = number
-  default     = 1
-}
-
-variable "redis_replicas_per_shard" {
-  description = "Replicas per shard; 1 is the minimum for Multi-AZ automatic failover."
+variable "redis_replicas" {
+  description = "Replicas of the primary (redis_deployment = node); 1 is the minimum for Multi-AZ automatic failover. Each adds one node (≈ $24/mo on t4g.small)."
   type        = number
   default     = 1
 }
 
 variable "redis_auth_token" {
-  description = "Redis AUTH token (16-128 chars), required when redis_enabled. Supply it from a secret store, e.g. TF_VAR_redis_auth_token; never commit it. The same value goes into the aether-node Secret."
+  description = "Valkey AUTH token (16-128 chars), required when enable_redis with redis_deployment = node. Supply it from a secret store, e.g. TF_VAR_redis_auth_token; never commit it. The same value goes into the aether-node Secret."
   type        = string
   default     = null
   sensitive   = true
 
   validation {
-    condition     = !var.redis_enabled || var.redis_auth_token != null
-    error_message = "redis_enabled needs redis_auth_token (e.g. TF_VAR_redis_auth_token)."
+    condition     = !var.enable_redis || var.redis_deployment != "node" || var.redis_auth_token != null
+    error_message = "enable_redis with redis_deployment = node needs redis_auth_token (e.g. TF_VAR_redis_auth_token)."
   }
 }

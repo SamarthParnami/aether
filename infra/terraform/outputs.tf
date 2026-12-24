@@ -9,13 +9,13 @@ output "dynamodb_table_arns" {
 }
 
 output "redis_addr" {
-  description = "Fan-out Redis configuration endpoint as host:port (AETHER_REDIS_ADDR); empty when redis_enabled is false."
-  value       = var.redis_enabled ? module.fanout_redis[0].addr : ""
+  description = "Fan-out Valkey endpoint as host:port (AETHER_REDIS_ADDR); empty when enable_redis is false."
+  value       = var.enable_redis ? module.fanout_redis[0].addr : ""
 }
 
 output "redis_security_group_id" {
-  description = "Security group on the Redis nodes; null when redis_enabled is false."
-  value       = var.redis_enabled ? module.fanout_redis[0].security_group_id : null
+  description = "Security group on the fan-out cache; null when enable_redis is false."
+  value       = var.enable_redis ? module.fanout_redis[0].security_group_id : null
 }
 
 output "node_role_policy" {
@@ -42,6 +42,6 @@ output "node_config" {
     AETHER_DYNAMODB_SNAPSHOT_TABLE   = module.dynamodb.table_names["snapshots"]
     AETHER_DYNAMODB_LEASE_TABLE      = module.dynamodb.table_names["leases"]
     AETHER_DYNAMODB_MEMBERSHIP_TABLE = module.dynamodb.table_names["members"]
-    AETHER_REDIS_ADDR                = var.redis_enabled ? module.fanout_redis[0].addr : ""
+    AETHER_REDIS_ADDR                = var.enable_redis ? module.fanout_redis[0].addr : ""
   }
 }
