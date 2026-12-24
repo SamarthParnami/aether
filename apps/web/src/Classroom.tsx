@@ -15,7 +15,7 @@ import {
   useRoomSelector,
   useSlide,
 } from '@aether/react';
-import { type PointerEvent, type ReactNode, useEffect } from 'react';
+import { type ComponentProps, type PointerEvent, type ReactNode, useEffect } from 'react';
 
 import { DECK_ID, SLIDES } from './deck.js';
 import type { Session } from './session.js';
@@ -180,6 +180,20 @@ function Pointers({ slideIndex }: { slideIndex: number }): ReactNode {
     ));
 }
 
+/**
+ * A button that does nothing while its last write is on the way. Not `disabled` then: a browser takes
+ * the focus off a disabled button, and whoever works with the keyboard would lose their place.
+ */
+function SaveButton({
+  pending,
+  onClick,
+  ...rest
+}: ComponentProps<'button'> & { pending: boolean; onClick: () => void }): ReactNode {
+  return (
+    <button {...rest} aria-disabled={pending} onClick={() => (pending ? undefined : onClick())} />
+  );
+}
+
 function SlideControls(): ReactNode {
   const [slide, setSlide, { error, pin, pending }] = useSlide();
   // The ordinary slide, not the pinned one: a teacher keeps moving their own place under a pin.
@@ -187,16 +201,17 @@ function SlideControls(): ReactNode {
   const go = (slideIndex: number): void => void setSlide({ deckId: DECK_ID, slideIndex });
   return (
     <div className="controls">
-      <button onClick={() => go(mine - 1)} disabled={pending || mine <= 0}>
+      <SaveButton pending={pending} onClick={() => go(mine - 1)} disabled={mine <= 0}>
         Previous
-      </button>
-      <button
+      </SaveButton>
+      <SaveButton
         className="primary"
+        pending={pending}
         onClick={() => go(mine + 1)}
-        disabled={pending || (slide !== undefined && mine >= SLIDES.length - 1)}
+        disabled={slide !== undefined && mine >= SLIDES.length - 1}
       >
         Next
-      </button>
+      </SaveButton>
       {pin ? <span>Your slide ({mine + 1}) shows when the admin releases it.</span> : null}
       <Failure error={error} />
     </div>
@@ -207,9 +222,9 @@ function StudentControls({ me }: { me: string }): ReactNode {
   const [raised, setRaised, { error, pending }] = useHand(me);
   return (
     <div className="controls">
-      <button className="primary" disabled={pending} onClick={() => void setRaised(!raised)}>
+      <SaveButton className="primary" pending={pending} onClick={() => void setRaised(!raised)}>
         {raised ? 'Lower hand' : 'Raise hand'}
-      </button>
+      </SaveButton>
       <Failure error={error} />
     </div>
   );

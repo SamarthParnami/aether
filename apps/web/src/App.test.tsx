@@ -217,3 +217,25 @@ it('names that differ only in a vowel sign are different people', () => {
   expect(toId('Zoe\u0308')).toBe(toId('Zo\u00eb')); // typed in two ways, one name
   expect(toId('  Ada  Lovelace! ')).toBe('ada-lovelace');
 });
+
+it.each([
+  ['Next', 'Teacher'],
+  ['Previous', 'Teacher'],
+  ['Raise hand', 'Student'],
+] as const)('%s takes one press at a time, and keeps the keyboard focus', async (name, role) => {
+  const tara = await join('Tara', 'Teacher');
+  for (let i = 0; i < 2; i++) await tara.click('Next');
+  const me = role === 'Teacher' ? tara : await join('Sam', role);
+  const button = me.page.getByRole<HTMLButtonElement>('button', { name });
+  const before = server.log('demo').length;
+
+  server.commits = false; // on the way, not confirmed
+  await me.click(name);
+  expect(button.getAttribute('aria-disabled')).toBe('true');
+  expect(button.disabled).toBe(false);
+  await me.click(name);
+  server.commits = true;
+  await settle(30_000);
+  expect(server.log('demo')).toHaveLength(before + 1);
+  expect(button.getAttribute('aria-disabled')).toBe('false');
+});
