@@ -25,6 +25,7 @@ class ManualTransport implements Transport {
   handlers: TransportHandlers | undefined;
   readonly sent: ClientMessage[] = [];
   closed = false;
+  answersPings = false; // a healthy gateway does; most tests here want a dead one
   lifetimeMs: number | undefined; // dial → our own close()
   private readonly dialedAt = Date.now();
   private settle: { resolve: () => void; reject: (e: Error) => void } | undefined;
@@ -36,7 +37,12 @@ class ManualTransport implements Transport {
     });
   }
   send(data: Uint8Array): void {
-    this.sent.push(fromBinary(ClientMessageSchema, data));
+    const m = fromBinary(ClientMessageSchema, data);
+    this.sent.push(m);
+    if (this.answersPings && m.body.case === 'ping') {
+      const { id } = m.body.value;
+      queueMicrotask(() => this.deliver({ case: 'pong', value: { id } }));
+    }
   }
   close(): void {
     this.closed = true;
@@ -170,21 +176,85 @@ describe('Room under failures that raise no event', () => {
     room.close();
   });
 
-  it('still gives up on a commit the server answers with silence', async () => {
+  it('still gives up on a commit that a live server keeps ignoring', async () => {
     const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
-    const done = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(
+    at(0).answersPings = true;
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(outcome).toBe('pending');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(outcome).toBe(CommitUnconfirmedError.name);
+    expect(at(0).closed).toBe(false);
+    room.close();
+  });
+
+  it('does not take other traffic as proof that the server read the commit', async () => {
+    const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
+    for (let i = 0; i < 20; i++) {
+      at(0).deliver({ case: 'pong', value: { id: 'sent-before-the-commit' } });
+      at(0).event(BigInt(3 + i), 'peer', BigInt(1 + i));
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(outcome).toBe('pending');
+    room.close();
+  });
+
+  it('counts each unanswered send once, not every tick after a single Pong', async () => {
+    const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
+    at(0).answersPings = true;
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
+    await vi.advanceTimersByTimeAsync(1500); // one probe answered…
+    at(0).answersPings = false; // …then the link dies
+    await vi.advanceTimersByTimeAsync(9000);
+    expect(outcome).toBe('pending');
+    room.close();
+  });
+
+  it('gives up on a room that keeps answering NOT_JOINED after a Joined', async () => {
+    const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
+    const refused = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(
       CommitUnconfirmedError,
     );
-    await vi.advanceTimersByTimeAsync(3000);
-    await done;
-    expect(at(0).of('commit')).toHaveLength(3);
+    for (let i = 0; i < 3; i++) {
+      at(0).deliver({
+        case: 'nack',
+        value: { roomId: 'r', clientSeq: 1n, reason: NackReason.NOT_JOINED },
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    await refused;
+    room.close();
+  });
+
+  it('never rejects a write because connections keep dying under it', async () => {
+    // Default options. Each connection joins, talks once, takes the commit, and then dies silently.
+    const { room, dials, at } = await live();
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).then(
+      () => (outcome = 'acked'),
+      (e: Error) => (outcome = e.name),
+    );
+    for (let i = 0; i < 20; i++) {
+      at(i).event(3n + BigInt(i), 'peer', BigInt(i + 1));
+      while (dials.length === i + 1) await vi.advanceTimersByTimeAsync(1000);
+      await at(i + 1).accept();
+      at(i + 1).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1' } });
+    }
+    expect(outcome).toBe('pending');
+    at(20).event(23n, 'c1', 1n);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome).toBe('acked');
     room.close();
   });
 
   it('replaces a connection that went silent without closing', async () => {
     const statuses: boolean[] = [];
     const { room, dials, at } = await live({ onStatus: (l) => statuses.push(l) });
-    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(at(0).of('ping')).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(9_999);
     expect(dials).toHaveLength(1);
@@ -204,7 +274,7 @@ describe('Room under failures that raise no event', () => {
 
   it('any frame answers a probe, and a talking connection is never probed', async () => {
     const { room, dials, at } = await live();
-    await vi.advanceTimersByTimeAsync(15_000);
+    await vi.advanceTimersByTimeAsync(30_000);
     expect(at(0).of('ping')).toHaveLength(1);
     at(0).event(3n, 'peer', 1n); // not a Pong, but proof of life
     for (let i = 0; i < 10; i++) {
@@ -215,11 +285,81 @@ describe('Room under failures that raise no event', () => {
     expect(dials).toHaveLength(1);
 
     // Silence that starts late in the connection's life is still noticed.
-    await vi.advanceTimersByTimeAsync(40_000 + 100);
+    await vi.advanceTimersByTimeAsync(70_000 + 100);
     expect(at(0).closed).toBe(true);
     expect(dials).toHaveLength(2);
     room.close();
   });
+
+  it('finds a dead socket soon after a write goes unanswered, without waiting for keepalive', async () => {
+    const { room, dials, at } = await live({ keepAliveMs: 0 });
+    void room.commit(kvBody('a', '1')).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(at(0).of('ping')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10_000 + 100);
+    expect(at(0).closed).toBe(true);
+    expect(dials).toHaveLength(2);
+    room.close();
+  });
+
+  it.each([
+    ['keepalive ticks faster than the timeout', { keepAliveMs: 2000, responseTimeoutMs: 9000 }],
+    ['a raised timeout', { responseTimeoutMs: 60_000 }],
+    ['write retries faster than the timeout', { keepAliveMs: 0, commitRetryMs: 500 }],
+  ])('repeated probes never postpone the verdict: %s', async (_, opts) => {
+    const { room, dials } = await live(opts);
+    void room.commit(kvBody('a', '1')).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(100_000);
+    expect(dials.length).toBeGreaterThan(1);
+    room.close();
+  });
+
+  it('repeated wake-ups never postpone it either, and one answer settles them all', async () => {
+    const { room, dials, at } = await live({ keepAliveMs: 0 });
+    room.checkConnection();
+    await vi.advanceTimersByTimeAsync(1000);
+    room.checkConnection();
+    at(0).deliver({ case: 'pong', value: { id: 'x' } });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(dials).toHaveLength(1); // no orphaned deadline shot a healthy connection
+
+    for (let i = 0; i < 4; i++) {
+      room.checkConnection();
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    expect(at(0).closed).toBe(true);
+    room.close();
+  });
+
+  it('an answer to a shortened probe also cancels the longer one it replaced', async () => {
+    const { room, dials, at } = await live();
+    await vi.advanceTimersByTimeAsync(30_000);
+    room.checkConnection();
+    at(0).deliver({ case: 'pong', value: { id: 'x' } });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(dials).toHaveLength(1);
+    room.close();
+  });
+
+  it('a wake-up shortens a keepalive probe already waiting', async () => {
+    const { room, at } = await live();
+    await vi.advanceTimersByTimeAsync(30_000);
+    room.checkConnection();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(at(0).closed).toBe(true);
+    room.close();
+  });
+
+  it.each([Infinity, NaN, 2 ** 40])(
+    'treats a timeout of %s as disabled, not as zero',
+    async (ms) => {
+      const { room, dials } = setup({ responseTimeoutMs: ms, keepAliveMs: ms });
+      void room.connect().catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(dials).toHaveLength(1);
+      room.close();
+    },
+  );
 
   it('keepAliveMs: 0 never probes', async () => {
     const { room, dials, at } = await live({ keepAliveMs: 0 });
@@ -392,7 +532,7 @@ describe('Room under failures that raise no event', () => {
   it('checkConnection() leaves a healthy connection alone', async () => {
     const { room, dials, at } = await live();
     room.checkConnection();
-    at(0).deliver({ case: 'pong', value: { id: 'aether-keepalive-1' } });
+    at(0).deliver({ case: 'pong', value: { id: 'aether-probe-1' } });
     await vi.advanceTimersByTimeAsync(10_000);
     expect(dials).toHaveLength(1);
     expect(room.isLive()).toBe(true);
@@ -407,6 +547,62 @@ describe('Room under failures that raise no event', () => {
     await connected;
     await vi.advanceTimersByTimeAsync(600_000);
     expect(dials).toHaveLength(1);
+  });
+
+  it('recovers even if every app callback throws, and still reports the errors', async () => {
+    const uncaught: unknown[] = [];
+    const onUncaught = (e: unknown): void => void uncaught.push(e);
+    const others = process.listeners('uncaughtException');
+    process.removeAllListeners('uncaughtException');
+    process.on('uncaughtException', onUncaught);
+    try {
+      const boom = (): never => {
+        throw new Error('app bug');
+      };
+      const h = setup({ onStatus: boom, onError: boom });
+      h.room.subscribe(boom);
+      const connected = h.room.connect();
+      await h.at(0).accept();
+      h.at(0).joined(2n);
+      await connected;
+      h.at(0).handlers?.onClose();
+      await vi.advanceTimersByTimeAsync(100);
+      await h.at(1).accept();
+      h.at(1).joined(2n);
+      expect(h.room.isLive()).toBe(true);
+      h.at(1).event(9n, 'peer', 1n);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.dials).toHaveLength(3);
+      h.room.close();
+      vi.useRealTimers();
+      await new Promise((r) => setTimeout(r, 5));
+      expect(uncaught.length).toBeGreaterThan(0);
+    } finally {
+      process.removeListener('uncaughtException', onUncaught);
+      for (const l of others) process.on('uncaughtException', l);
+    }
+  });
+
+  it('spreads the default backoff so a class does not re-dial in one instant', async () => {
+    const delays = new Set<number>();
+    for (let i = 0; i < 20; i++) {
+      const dials: number[] = [];
+      const room = new Room({
+        dial: () => {
+          dials.push(Date.now());
+          throw new Error('down');
+        },
+        roomId: 'r',
+      });
+      void room.connect().catch(() => undefined);
+      while (dials.length < 2) await vi.advanceTimersByTimeAsync(1);
+      const [a = 0, b = 0] = dials;
+      expect(b - a).toBeGreaterThanOrEqual(50);
+      expect(b - a).toBeLessThanOrEqual(101);
+      delays.add(b - a);
+      room.close();
+    }
+    expect(delays.size).toBeGreaterThan(5);
   });
 
   it('close() leaves no timer behind, whatever state the room was in', async () => {
