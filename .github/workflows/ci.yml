@@ -39,6 +39,11 @@ jobs:
       dynamodb:
         image: amazon/dynamodb-local:3.3.2
         ports: ["8000:8000"]
+        # DynamoDB Local sends usage telemetry to AWS by default. Tests must not talk to anything
+        # outside the runner, so turn it off (same as -disableTelemetry on the command line, which a
+        # service container cannot pass).
+        env:
+          DDB_LOCAL_TELEMETRY: "0"
       redis:
         image: redis:7.4.2
         ports: ["6379:6379"]
