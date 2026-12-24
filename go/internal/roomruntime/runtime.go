@@ -293,7 +293,9 @@ func (r *Runtime) commitLocked(
 	}
 
 	// Ack-after-persist: the event is real only once the durable, conditional append wins.
-	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), ev); err != nil {
+	// Epoch 0 keeps today's behaviour: no room is fenced above 0 yet.
+	// TODO: pass the lease token as the fencing epoch (and Fence on claim) once acquire threads it.
+	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), 0, ev); err != nil {
 		delete(r.rooms, roomID) // stale/lost ownership — discard so the next access rebuilds
 		return nil, false, err
 	}

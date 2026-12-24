@@ -91,6 +91,21 @@ func TestCommitNotOwnerIsFailedPrecondition(t *testing.T) {
 	}
 }
 
+// A write the log fences (a newer owner raised the room's epoch) is the same "not the owner any
+// more" answer, so the gateway re-resolves instead of failing the commit as an internal error.
+func TestCommitFencedIsFailedPrecondition(t *testing.T) {
+	ctx := context.Background()
+	log := logstore.NewMemory()
+	client := newClient(t, roomruntime.New(log, fanout.NewMemory()))
+	if err := log.Fence(ctx, "room", 1); err != nil { // a newer owner (epoch 1) took the room over
+		t.Fatal(err)
+	}
+	_, err := client.Commit(ctx, commitReq("room", "x", 1, "k", "v"))
+	if got := connect.CodeOf(err); got != connect.CodeFailedPrecondition {
+		t.Fatalf("commit code = %v (err=%v), want FailedPrecondition", got, err)
+	}
+}
+
 // GetSnapshot returns the materialized state at the current head.
 func TestGetSnapshot(t *testing.T) {
 	ctx := context.Background()
