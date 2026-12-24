@@ -29,6 +29,7 @@ func fencingCases() []suiteCase {
 		{"NewOwnerFenceBlocksOldOwnersNextSeq", plain(testNewOwnerFenceBlocksOldOwner)},
 		{"AppendIsAnImplicitFence", plain(testAppendIsAnImplicitFence)},
 		{"RejectedAppendDoesNotRaiseEpoch", plain(testRejectedAppendDoesNotRaiseEpoch)},
+		{"InvalidEventOutranksFence", plain(testInvalidEventOutranksFence)},
 		{"SnapshotIsFenced", plain(testSnapshotIsFenced)},
 		{"MaxEpoch", plain(testMaxEpoch)},
 		{"EpochsRecordedPerEvent", plain(testEpochsRecordedPerEvent)},
@@ -197,6 +198,23 @@ func testRejectedAppendDoesNotRaiseEpoch(t *testing.T, s logstore.LogStore) {
 	b := mustAppendAt(t, s, "r", 2, 1) // epoch 1 is still current
 	assertLog(t, s, "r", []*aetherv1.Event{a, b})
 	mustEpochs(t, s, "r", 1, 1)
+}
+
+// An event whose room_seq is not expectedSeq is a caller bug, so it is reported as that even at a
+// fenced epoch (the documented precedence: context, then validity, then the fence, then the
+// sequence). Like any rejected write it changes nothing, so a high epoch on it raises nothing.
+func testInvalidEventOutranksFence(t *testing.T, s logstore.LogStore) {
+	ctx := ctxT(t)
+	a := mustAppendAt(t, s, "r", 1, 5)
+	for _, epoch := range []uint64{3, 9} {
+		err := appendAt(ctx, s, "r", 2, epoch, Event("r", 3, "mismatched"))
+		if !errors.Is(err, logstore.ErrInvalidEvent) || isLostOwnership(err) {
+			t.Fatalf("Append(seq 2, event room_seq 3, epoch %d) = %v, want only ErrInvalidEvent", epoch, err)
+		}
+	}
+	b := mustAppendAt(t, s, "r", 2, 5) // epoch 5 is still current: the epoch-9 attempt raised nothing
+	assertLog(t, s, "r", []*aetherv1.Event{a, b})
+	mustEpochs(t, s, "r", 5, 5)
 }
 
 func testSnapshotIsFenced(t *testing.T, s logstore.LogStore) {

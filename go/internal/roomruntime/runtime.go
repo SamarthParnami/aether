@@ -14,6 +14,9 @@
 //     owner's lease lapses, rebuilding state from the log.
 //   - Hard: the durable log's conditional Append (logstore.ErrConflict) still fails a write
 //     from a stale owner even if the lease is briefly wrong — the backstop against split-brain.
+//     The log also offers epoch fencing (logstore.ErrFenced), but this package does not use it
+//     yet: it writes at epoch 0, so only the room_seq condition is in force. Passing the lease
+//     token as the epoch is a separate change.
 //
 // Lease renewal here is "claim-on-serve": each Commit/Join renews the lease, so a busy room
 // stays owned and a quiet one's lease lapses (acceptable — the log is the truth; whoever next
@@ -310,12 +313,13 @@ func (r *Runtime) releaseLocked(ctx context.Context, roomID string) error {
 // or expired and renewing it if already held. On failure another node is the live owner: the
 // stale in-memory room is dropped and ErrNotOwner returned. Caller must hold r.mu.
 //
-// The granted Lease (and its fencing Token) is intentionally discarded: in Phase 1 the only
-// thing fenced is the durable write, and that is fenced by the room_seq conditional Append, not
-// the token — so the token is not load-bearing here. The token's eventual job is fencing the
-// one durable write NOT conditioned on room_seq, logstore.WriteSnapshot (today keyed by room_seq
-// with the highest winning, but not fenced), so a zombie owner can't write a snapshot at all once
-// it has been deposed. We thread the token into snapshot writes when snapshots are added.
+// The granted Lease (and its fencing Token) is discarded for now, and every write goes to the log
+// at epoch 0. So today the only guard the log enforces against a deposed owner is the room_seq
+// condition on Append. logstore already offers epoch fencing (Fence, and the epoch on Append and
+// WriteSnapshot, refused with logstore.ErrFenced); wiring the Token in as that epoch, with a Fence
+// on every claim, follows in a separate roomruntime change. Until then a zombie owner whose
+// room_seq happens to be current can still append (and once the runtime writes snapshots,
+// nothing would stop it writing one).
 func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.

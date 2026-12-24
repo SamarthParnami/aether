@@ -2,6 +2,7 @@ package ownerrpc_test
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -97,7 +98,9 @@ func TestCommitFencedIsFailedPrecondition(t *testing.T) {
 	ctx := context.Background()
 	log := logstore.NewMemory()
 	client := newClient(t, roomruntime.New(log, fanout.NewMemory()))
-	if err := log.Fence(ctx, "room", 1); err != nil { // a newer owner (epoch 1) took the room over
+	// A newer owner took the room over. Fence at the top epoch so the test stays fenced whatever
+	// epoch the runtime writes at: today 0, the lease token once that is wired in.
+	if err := log.Fence(ctx, "room", math.MaxUint64); err != nil {
 		t.Fatal(err)
 	}
 	_, err := client.Commit(ctx, commitReq("room", "x", 1, "k", "v"))
