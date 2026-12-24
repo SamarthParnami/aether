@@ -13,6 +13,11 @@
 //     that one background goroutine drains into pipelined (S)PUBLISH calls; a full queue drops.
 //     Subscribe waits for Redis to confirm the subscription only while the subscription
 //     connection is healthy, and then only for a short bound.
+//   - The two tiers never share a queue (invariant 6). Each has its own bounded publish queue and
+//     its own receive-dispatch queue and goroutine, and the publisher fills every batch with
+//     durable wake-ups before ephemerals. So a flood on the ephemeral tier (a cursor storm, a
+//     Redis stall that backs everything up) overflows — and drops — only ephemerals, and a slow
+//     handler on one tier never stalls the other.
 //   - Redis holds nothing that matters. Delivery is live-only pub/sub: no backlog, no keys, so
 //     losing Redis (crash, failover, FLUSHALL) loses only wake-ups. The durable tier is a wake-up
 //     for roomruntime.Tail, which always reads the log and re-polls it on a timer — that poll is
@@ -28,6 +33,13 @@
 // pub/sub (SPUBLISH/SSUBSCRIBE, Redis ≥ 7) is used when the server supports it, else classic
 // PUBLISH/SUBSCRIBE. The Client speaks to a single endpoint (standalone Redis or a cluster-mode-
 // disabled primary); a cluster-mode deployment would need one subscription connection per shard.
+//
+// Wire format. Every message is a frame: a 9-byte header — byte 0 the frame version (1), bytes 1–8
+// the publishing Client's origin id (big-endian uint64, what lets a Client drop its own echoes) —
+// then a protobuf body of at most 1 MiB (the gateway's client-frame cap; a larger frame is dropped
+// and counted as Malformed). The ephemeral tier's body is the whole aether.v1.Ephemeral. The
+// durable tier's body is a wake-up only: an aether.v1.Event carrying just room_seq (the room is the
+// channel's), because the only reader, roomruntime.Tail, reads the events themselves from the log.
 package redisfanout
 
 import (
@@ -36,6 +48,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -122,7 +135,8 @@ func WithReconnectBackoff(lo, hi time.Duration) Option {
 	return func(c *config) { c.reconnectFloor, c.reconnectCeil = lo, hi }
 }
 
-// WithQueues sets the bounded publish and receive-dispatch queue lengths (messages).
+// WithQueues sets the bounded publish and receive-dispatch queue lengths (messages), per tier:
+// each tier gets queues of these lengths of its own.
 func WithQueues(publish, dispatch int) Option {
 	return func(c *config) { c.publishQueue, c.dispatchQueue = publish, dispatch }
 }
@@ -133,15 +147,36 @@ func WithLogger(l *slog.Logger) Option { return func(c *config) { c.logger = l }
 // Stats are cumulative counters, for metrics and tests.
 type Stats struct {
 	Published       uint64 // messages Redis accepted
-	PublishDropped  uint64 // messages never sent: queue full, Redis error, or client closed
+	PublishDropped  uint64 // messages never sent (both tiers): queue full, over the size cap, Redis error, or client closed
 	Received        uint64 // messages from other Clients delivered to local subscribers
 	Echoes          uint64 // this Client's own messages that came back from Redis (dropped)
-	Malformed       uint64 // frames or protobufs that failed to decode (dropped)
-	DispatchDropped uint64 // received messages dropped because the dispatch queue was full
-	Sessions        uint64 // subscription connections established (1 + reconnects)
+	Malformed       uint64 // frames that failed to decode or exceed the size cap (dropped)
+	DispatchDropped uint64 // received messages dropped because their tier's dispatch queue was full (both tiers)
+
+	// The durable tier's share of PublishDropped and DispatchDropped. Under pressure it is the
+	// ephemeral tier that is meant to drop (invariant 6); these say whether a durable wake-up did.
+	EventPublishDropped  uint64
+	EventDispatchDropped uint64
+
+	Sessions uint64 // subscription connections that came up (1 + reconnects); failed attempts are not counted
+}
+
+// lane is one tier's pair of bounded queues: messages waiting to be published, and messages
+// received from Redis waiting for that tier's dispatch goroutine. The tiers never share one, so
+// each can only ever drop its own messages.
+type lane struct {
+	pubQ            chan outMsg
+	dispQ           chan inMsg
+	publishDropped  atomic.Uint64
+	dispatchDropped atomic.Uint64
+}
+
+func newLane(publish, dispatch int) *lane {
+	return &lane{pubQ: make(chan outMsg, max(publish, 1)), dispQ: make(chan inMsg, max(dispatch, 1))}
 }
 
 type outMsg struct {
+	lane    *lane
 	channel string
 	payload []byte
 }
@@ -166,9 +201,8 @@ type Client struct {
 	events *tier[*aetherv1.Event]
 	ephem  *tier[*aetherv1.Ephemeral]
 
-	pubQ  chan outMsg
-	dispQ chan inMsg
-	kick  chan struct{} // one-slot: the desired channel set changed
+	evq, ephq *lane         // the durable and the ephemeral tier's queues (never shared)
+	kick      chan struct{} // one-slot: the desired channel set changed
 
 	modeMu sync.Mutex
 	mode   atomic.Int32 // 0 unknown, 1 sharded, 2 classic
@@ -182,8 +216,7 @@ type Client struct {
 	sess    *session
 	downCh  chan struct{} // closed (and replaced) whenever a session ends
 
-	published, publishDropped, received, echoes atomic.Uint64
-	malformed, dispatchDropped, sessions        atomic.Uint64
+	published, received, echoes, malformed, sessions atomic.Uint64
 }
 
 // New returns a Client for the Redis at addr and starts its background goroutines. It does not
@@ -231,8 +264,8 @@ func New(addr string, opts ...Option) *Client {
 		ctx:     ctx,
 		cancel:  cancel,
 		done:    make(chan struct{}),
-		pubQ:    make(chan outMsg, max(cfg.publishQueue, 1)),
-		dispQ:   make(chan inMsg, max(cfg.dispatchQueue, 1)),
+		evq:     newLane(cfg.publishQueue, cfg.dispatchQueue),
+		ephq:    newLane(cfg.publishQueue, cfg.dispatchQueue),
 		kick:    make(chan struct{}, 1),
 		entries: map[string]*entry{},
 		dirty:   map[string]struct{}{},
@@ -240,19 +273,24 @@ func New(addr string, opts ...Option) *Client {
 		state:   stateConnecting,
 		downCh:  make(chan struct{}),
 	}
-	c.events = newTier(c, kindEvent, eventChannel, fanout.NewMemory(),
-		func() *aetherv1.Event { return new(aetherv1.Event) })
-	c.ephem = newTier(c, kindEphemeral, ephemeralChannel, fanout.NewMemoryEphemeral(),
-		func() *aetherv1.Ephemeral { return new(aetherv1.Ephemeral) })
+	c.events = newTier(c, kindEvent, c.evq, eventChannel, fanout.NewMemory(),
+		func() *aetherv1.Event { return new(aetherv1.Event) }, eventWake, eventFromWake)
+	c.ephem = newTier(c, kindEphemeral, c.ephq, ephemeralChannel, fanout.NewMemoryEphemeral(),
+		func() *aetherv1.Ephemeral { return new(aetherv1.Ephemeral) }, nil, nil)
 
-	c.wg.Add(3)
+	c.wg.Add(4)
 	go c.publishLoop()
-	go c.dispatchLoop()
+	go c.dispatchLoop(c.evq)
+	go c.dispatchLoop(c.ephq)
 	go c.sessionLoop()
 	return c
 }
 
-// Events returns the durable tier: committed events, used by roomruntime.Tail as wake-ups.
+// Events returns the durable tier: committed events, used by roomruntime.Tail as wake-ups. A
+// subscriber on this node gets each Event exactly as it was published here; a subscriber on another
+// node gets a wake-up carrying only room_id and room_seq — all Tail needs, since it reads the events
+// themselves from the log. (Shipping the whole Event would cost Redis memory, bandwidth and network
+// on every commit for bytes no reader uses.)
 func (c *Client) Events() fanout.Fanout { return c.events }
 
 // Ephemerals returns the best-effort ephemeral tier (cursors, presence, reactions).
@@ -269,14 +307,17 @@ func (c *Client) Healthy() bool {
 
 // Stats returns a snapshot of the cumulative counters.
 func (c *Client) Stats() Stats {
+	evPub, evDisp := c.evq.publishDropped.Load(), c.evq.dispatchDropped.Load()
 	return Stats{
-		Published:       c.published.Load(),
-		PublishDropped:  c.publishDropped.Load(),
-		Received:        c.received.Load(),
-		Echoes:          c.echoes.Load(),
-		Malformed:       c.malformed.Load(),
-		DispatchDropped: c.dispatchDropped.Load(),
-		Sessions:        c.sessions.Load(),
+		Published:            c.published.Load(),
+		PublishDropped:       evPub + c.ephq.publishDropped.Load(),
+		Received:             c.received.Load(),
+		Echoes:               c.echoes.Load(),
+		Malformed:            c.malformed.Load(),
+		DispatchDropped:      evDisp + c.ephq.dispatchDropped.Load(),
+		EventPublishDropped:  evPub,
+		EventDispatchDropped: evDisp,
+		Sessions:             c.sessions.Load(),
 	}
 }
 
@@ -294,26 +335,29 @@ func (c *Client) Close() error {
 	return err
 }
 
-// enqueue hands a framed message to the publisher without ever blocking: a full queue drops it.
-func (c *Client) enqueue(channel string, msg proto.Message) {
+// enqueue hands a framed message to the publisher through its tier's queue without ever blocking:
+// a full queue drops it, and so does a body over the frame cap (no node would accept it).
+func (c *Client) enqueue(l *lane, channel string, msg proto.Message) {
 	if c.closed.Load() {
-		c.publishDropped.Add(1)
+		l.publishDropped.Add(1)
 		return
 	}
 	body, err := proto.Marshal(msg)
-	if err != nil {
-		c.publishDropped.Add(1)
+	if err != nil || len(body) > maxBodyLen {
+		l.publishDropped.Add(1)
 		return
 	}
 	select {
-	case c.pubQ <- outMsg{channel: channel, payload: encodeFrame(c.cfg.origin, body)}:
+	case l.pubQ <- outMsg{lane: l, channel: channel, payload: encodeFrame(c.cfg.origin, body)}:
 	default:
-		c.publishDropped.Add(1)
+		l.publishDropped.Add(1)
 	}
 }
 
-// publishLoop drains the publish queue into pipelined batches, so a burst costs one round trip.
-// It is the only goroutine that publishes, so one node's messages reach Redis in Publish order.
+// publishLoop drains the publish queues into pipelined batches, so a burst costs one round trip.
+// It is the only goroutine that publishes, so each tier's messages reach Redis in Publish order.
+// Durable wake-ups go first: with a backlog in both queues (a Redis stall, an ephemeral burst) a
+// batch fills with events before any ephemeral, so the lossy tier is the one that waits.
 func (c *Client) publishLoop() {
 	defer c.wg.Done()
 	batch := make([]outMsg, 0, max(c.cfg.publishBatch, 1))
@@ -321,44 +365,59 @@ func (c *Client) publishLoop() {
 		select {
 		case <-c.done:
 			return
-		case m := <-c.pubQ:
+		case m := <-c.evq.pubQ:
+			batch = append(batch[:0], m)
+		case m := <-c.ephq.pubQ:
 			batch = append(batch[:0], m)
 		}
-	fill:
-		for len(batch) < cap(batch) {
-			select {
-			case m := <-c.pubQ:
-				batch = append(batch, m)
-			default:
-				break fill
-			}
-		}
+		batch = fillBatch(batch, c.evq.pubQ)
+		batch = fillBatch(batch, c.ephq.pubQ)
 		c.sendBatch(batch)
 		clear(batch) // drop payload references while idle
 	}
+}
+
+func fillBatch(batch []outMsg, q <-chan outMsg) []outMsg {
+	for len(batch) < cap(batch) {
+		select {
+		case m := <-q:
+			batch = append(batch, m)
+		default:
+			return batch
+		}
+	}
+	return batch
 }
 
 func (c *Client) sendBatch(batch []outMsg) {
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.commandTimeout)
 	defer cancel()
 	sharded, err := c.sharded(ctx)
-	if err == nil {
-		_, err = c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-			for _, m := range batch {
-				if sharded {
-					p.SPublish(ctx, m.channel, m.payload)
-				} else {
-					p.Publish(ctx, m.channel, m.payload)
-				}
-			}
-			return nil
-		})
-	}
 	if err != nil {
-		c.publishDropped.Add(uint64(len(batch)))
+		for _, m := range batch {
+			m.lane.publishDropped.Add(1)
+		}
 		return
 	}
-	c.published.Add(uint64(len(batch)))
+	cmds, _ := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for _, m := range batch {
+			if sharded {
+				p.SPublish(ctx, m.channel, m.payload)
+			} else {
+				p.Publish(ctx, m.channel, m.payload)
+			}
+		}
+		return nil
+	})
+	// Count per command: a pipeline can fail part-way, or Redis refuse one command, and only the
+	// messages Redis took were published.
+	for i, m := range batch {
+		if i < len(cmds) && cmds[i].Err() == nil {
+			c.published.Add(1)
+		} else {
+			m.lane.publishDropped.Add(1)
+		}
+	}
 }
 
 const (
@@ -396,19 +455,32 @@ func (c *Client) sharded(ctx context.Context) (bool, error) {
 	return c.mode.Load() == modeSharded, nil
 }
 
-// dispatchLoop hands received messages to local subscribers. It is separate from the socket
-// reader so a slow handler can never stall reading (and so starve the liveness ping, or the
-// confirmation a Subscribe is waiting for); messages arrive here in Redis delivery order.
-func (c *Client) dispatchLoop() {
+// dispatchLoop hands one tier's received messages to local subscribers, in Redis delivery order.
+// It is separate from the socket reader so a slow handler can never stall reading (and so starve
+// the liveness ping, or the confirmation a Subscribe is waiting for), and there is one per tier so
+// a slow handler on one tier never delays the other. Within a tier, handlers must not block
+// (roomruntime's only coalesce a wake or hand off to a bounded buffer).
+func (c *Client) dispatchLoop(l *lane) {
 	defer c.wg.Done()
 	for {
 		select {
 		case <-c.done:
 			return
-		case m := <-c.dispQ:
+		case m := <-l.dispQ:
 			c.dispatch(m)
 		}
 	}
+}
+
+// laneOf is the tier queue a received channel's messages go to (nil: not a channel we name).
+func (c *Client) laneOf(channel string) *lane {
+	switch {
+	case strings.HasSuffix(channel, eventSuffix):
+		return c.evq
+	case strings.HasSuffix(channel, ephemeralSuffix):
+		return c.ephq
+	}
+	return nil
 }
 
 func (c *Client) dispatch(m inMsg) {

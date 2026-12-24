@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,13 @@ func TestFrameRoundTrip(t *testing.T) {
 		if _, _, err := decodeFrame(bad); err == nil {
 			t.Fatalf("decodeFrame(%x) accepted a malformed frame", bad)
 		}
+	}
+	// The size cap: a body of exactly 1 MiB is a frame, one byte more is not.
+	if _, got, err := decodeFrame(encodeFrame(1, make([]byte, maxBodyLen))); err != nil || len(got) != maxBodyLen {
+		t.Fatalf("decodeFrame refused a %d-byte body: %v", maxBodyLen, err)
+	}
+	if _, _, err := decodeFrame(encodeFrame(1, make([]byte, maxBodyLen+1))); err == nil {
+		t.Fatalf("decodeFrame accepted a %d-byte body (cap %d)", maxBodyLen+1, maxBodyLen)
 	}
 }
 
@@ -88,12 +96,15 @@ func blackholeAddr(t *testing.T) string {
 // With no Redis at all, a node is still a complete single-node bus: local subscribers get every
 // publish synchronously and in order, and nothing blocks. Every Redis timeout is set to seconds, far
 // above scheduling noise on a loaded runner, so a Publish or Subscribe that waited on Redis even
-// once would blow the sub-second bounds asserted here (the blackhole never answers).
+// once would blow the sub-second bounds asserted here (the blackhole never answers). The queues
+// hold only 8, so the publisher is stuck on the blackhole with them full for almost all of the
+// 2,000 publishes: an enqueue that waited for room, rather than dropping, would block.
 func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
 	const redisWait = 5 * time.Second
 	for name, addr := range map[string]string{"refused": closedAddr(t), "blackhole": blackholeAddr(t)} {
 		t.Run(name, func(t *testing.T) {
 			c := New(addr, WithSubscribeWait(200*time.Millisecond), WithCommandTimeout(redisWait),
+				WithQueues(8, 8),
 				WithRedisOptions(func(o *redis.Options) {
 					o.DialTimeout, o.ReadTimeout, o.WriteTimeout = redisWait, redisWait, redisWait
 				}))
@@ -107,18 +118,35 @@ func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
 				t.Fatalf("Subscribe took %v with Redis unavailable; it must be bounded by the subscribe wait", d)
 			}
 
+			// The publishes run on their own goroutine under a watchdog, so a Publish that blocks
+			// fails here within seconds instead of hanging the package until its timeout.
 			const n = 2000
-			var slowest time.Duration
-			for i := uint64(1); i <= n; i++ {
-				t0 := time.Now()
-				c.Events().Publish("room", ev("room", i))
-				slowest = max(slowest, time.Since(t0))
-				if got.len() != int(i) {
-					t.Fatalf("after Publish %d the local subscriber has %d; direct push must be synchronous", i, got.len())
+			var done atomic.Uint64
+			result := make(chan string, 1)
+			go func() {
+				for i := uint64(1); i <= n; i++ {
+					t0 := time.Now()
+					c.Events().Publish("room", ev("room", i))
+					c.Ephemerals().Publish("room", eph("room", fmt.Sprint(i)))
+					if d := time.Since(t0); d > time.Second {
+						result <- fmt.Sprintf("Publish %d took %v with Redis unavailable; Publish must never wait on Redis", i, d)
+						return
+					}
+					if got.len() != int(i) {
+						result <- fmt.Sprintf("after Publish %d the local subscriber has %d; direct push must be synchronous", i, got.len())
+						return
+					}
+					done.Store(i)
 				}
-			}
-			if slowest > time.Second {
-				t.Fatalf("slowest Publish took %v with Redis unavailable; Publish must never wait on Redis", slowest)
+				result <- ""
+			}()
+			select {
+			case msg := <-result:
+				if msg != "" {
+					t.Fatal(msg)
+				}
+			case <-time.After(waitFor):
+				t.Fatalf("Publish blocked with Redis unavailable: %d of %d returned within %v", done.Load(), n, waitFor)
 			}
 			for i, s := range got.snapshot() {
 				if s != uint64(i+1) {
@@ -157,10 +185,10 @@ func TestCrossNodeDelivery(t *testing.T) {
 		defer b.Events().Subscribe(room, func(e *aetherv1.Event) { events <- e }).Cancel()
 		defer b.Ephemerals().Subscribe(room, func(e *aetherv1.Ephemeral) { ephs <- e }).Cancel()
 
-		want := ev(room, 42)
-		a.Events().Publish(room, want)
-		if got := recv(t, events); !proto.Equal(got, want) {
-			t.Fatalf("B got %v, want %v", got, want)
+		// Across nodes the durable tier carries a wake-up: room and room_seq, nothing else.
+		a.Events().Publish(room, ev(room, 42))
+		if got, want := recv(t, events), (&aetherv1.Event{RoomId: room, RoomSeq: 42}); !proto.Equal(got, want) {
+			t.Fatalf("B got %v, want the wake-up %v", got, want)
 		}
 		wantEph := eph(room, "alice")
 		a.Ephemerals().Publish(room, wantEph)
