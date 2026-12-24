@@ -98,15 +98,20 @@ jobs:
       - name: Prove the private-redis-server tests ran
         working-directory: go
         # `go test ./...` without -v prints `ok` for a package whether its tests passed or skipped,
-        # so run the two tests that need AETHER_TEST_REDIS_SERVER verbosely and fail on any SKIP.
-        # (GitHub's bash runs with -eo pipefail, so a failing go test fails the step through tee.)
+        # so run the two tests that need AETHER_TEST_REDIS_SERVER verbosely. Fail if go test fails
+        # (pipefail: without an explicit `shell: bash` GitHub runs `bash -e`, which would take tee's
+        # status), if any test skipped, or if either test is missing from the log.
+        shell: bash
         run: |
+          set -o pipefail
           go test -race -count=1 -v -run '^TestRedisServer' ./internal/fanout/redisfanout/ | tee "$RUNNER_TEMP/redis-server-tests.log"
           if grep -q -- '--- SKIP' "$RUNNER_TEMP/redis-server-tests.log"; then
             echo "the private-redis-server tests skipped in CI" >&2
             exit 1
           fi
-          test "$(grep -c -- '--- PASS: TestRedisServer' "$RUNNER_TEMP/redis-server-tests.log")" -ge 2
+          for t in TestRedisServerKilledAndRestartedEmpty TestRedisServerFlushAllIsHarmless; do
+            grep -q -- "^--- PASS: $t " "$RUNNER_TEMP/redis-server-tests.log" || { echo "$t did not pass in CI" >&2; exit 1; }
+          done
       - name: Lint
         working-directory: go
         run: |
