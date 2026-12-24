@@ -218,7 +218,9 @@ func TestJWTVerify(t *testing.T) {
 			return sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(func(c jwt.MapClaims) { c["rooms"] = "class-a" }))
 		}, jwt.ErrTokenMalformed},
 		{"garbage", ed, func() string { return "not.a.jwt" }, jwt.ErrTokenMalformed},
-		{"oversized", ed, func() string { return strings.Repeat("a", 9<<10) }, gateway.ErrUnauthenticated},
+		{"oversized (validly signed)", ed, func() string {
+			return sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(func(c jwt.MapClaims) { c["pad"] = strings.Repeat("a", 8<<10) }))
+		}, gateway.ErrUnauthenticated},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -242,6 +244,37 @@ func TestJWTVerify(t *testing.T) {
 				t.Fatalf("a rejected token still produced principal %+v", p)
 			}
 		})
+	}
+}
+
+// twoAlgSource advertises two RSA algorithms but binds its one key to RS256 — the shape of a
+// multi-key source (JWKS). The library would happily verify an RS512 signature with the RSA key;
+// only the per-key pin (token alg must equal the key's Alg) refuses it.
+type twoAlgSource struct{ key gateway.VerificationKey }
+
+func (s twoAlgSource) Algorithms() []string { return []string{gateway.AlgRS256, "RS512"} }
+
+func (s twoAlgSource) VerificationKey(context.Context, string) (gateway.VerificationKey, error) {
+	return s.key, nil
+}
+
+func TestJWTAlgorithmPinnedPerKey(t *testing.T) {
+	k := mustKeys(t)
+	a := newAuth(t, twoAlgSource{key: gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &k.rsaPriv.PublicKey}})
+	if _, err := a.Verify(context.Background(), sign(t, jwt.SigningMethodRS256, k.rsaPriv, baseClaims())); err != nil {
+		t.Fatalf("RS256 for an RS256 key refused: %v", err)
+	}
+	if _, err := a.Verify(context.Background(), sign(t, jwt.SigningMethodRS512, k.rsaPriv, baseClaims())); !errors.Is(err, gateway.ErrUnauthenticated) {
+		t.Fatalf("RS512 token accepted by an RS256-bound key: %v", err)
+	}
+	withKid := jwt.NewWithClaims(jwt.SigningMethodRS256, baseClaims())
+	withKid.Header["kid"] = 7
+	tok, err := withKid.SignedString(k.rsaPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Verify(context.Background(), tok); !errors.Is(err, gateway.ErrUnauthenticated) {
+		t.Fatalf("non-string kid accepted: %v", err)
 	}
 }
 
