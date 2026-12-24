@@ -129,9 +129,8 @@ func (h *heartbeater) run() {
 }
 
 func (h *heartbeater) register(ctx context.Context) error {
-	if h.stopping() {
-		return errStopping
-	}
+	// No "already stopping?" check first: stop can land at any point during the call anyway, so
+	// the check after it is the one that keeps a late registration from surviving the drain.
 	cctx, cancel := context.WithTimeout(ctx, h.interval)
 	epoch, err := h.reg.Register(cctx, h.self, h.now(), h.ttl)
 	cancel()

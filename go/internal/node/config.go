@@ -464,7 +464,7 @@ func (c *Config) minLeaseTTL() time.Duration {
 func checkBindAddr(addr string) error {
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("%q is not host:port: %v", addr, err)
+		return fmt.Errorf("%q is not host:port: %w", addr, err)
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
 		return fmt.Errorf("%q: invalid port %q", addr, port)

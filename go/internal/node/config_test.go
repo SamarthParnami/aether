@@ -431,10 +431,10 @@ func TestRedisSettingsNeedAnAddress(t *testing.T) {
 		if key == "AETHER_REDIS_PASSWORD_FILE" {
 			val = "/var/run/secrets/redis"
 		}
-		var out strings.Builder
-		if code := Main([]string{"-dev"}, MapEnv(testEnv("n", map[string]string{key: val})), &out); code != 2 ||
-			!strings.Contains(out.String(), key) {
-			t.Errorf("%s without AETHER_REDIS_ADDR: exit %d, output %q; want 2 naming it", key, code, out.String())
+		// A Load error, so Main exits 2 (TestProcessRejectsBadConfig covers that path).
+		if _, err := Load(Flags{Dev: true}, MapEnv(testEnv("n", map[string]string{key: val}))); err == nil ||
+			!strings.Contains(err.Error(), key) {
+			t.Errorf("%s without AETHER_REDIS_ADDR: err = %v; want it refused, naming it", key, err)
 		}
 	}
 }
