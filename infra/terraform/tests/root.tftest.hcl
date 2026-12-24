@@ -234,13 +234,13 @@ run "pod_identity_mode_reaches_the_trust" {
   variables {
     eks_auth_mode         = "pod_identity"
     eks_oidc_provider_arn = null
-    eks_cluster_name      = "example-cluster"
+    eks_cluster_name      = "aether-root-test-cluster"
   }
 
   assert {
     condition = jsonencode(jsondecode(output.node_role_trust).Statement[0].Condition) == jsonencode({
       StringEquals = {
-        "aws:RequestTag/eks-cluster-name"           = "example-cluster"
+        "aws:RequestTag/eks-cluster-name"           = "aether-root-test-cluster"
         "aws:RequestTag/kubernetes-namespace"       = "aether"
         "aws:RequestTag/kubernetes-service-account" = "aether-node"
       }
