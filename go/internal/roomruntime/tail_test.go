@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -212,38 +213,43 @@ func TestTailPollIntervalNonPositiveIsSafe(t *testing.T) {
 // stream getting commits faster than tailPoll re-reads only on wakes, never on the backstop timer.
 // Pins the ticker.Reset optimization — without it, the poll would add ~window/tailPoll empty reads.
 func TestTailHealthyStreamSkipsPollReads(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Fake time (testing/synctest): "commit every 15ms against a 50ms poll" only means something if
+	// the scheduler cannot stretch 15ms past 50ms. On the wall clock a loaded machine did exactly that
+	// and the poll fired (27 reads > 25). In the bubble time moves only when every goroutine blocks.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	cl := &countingLog{LogStore: logstore.NewMemory()}
-	rt := roomruntime.New(cl, fanout.NewMemory(),
-		roomruntime.WithTailPollInterval(50*time.Millisecond))
+		cl := &countingLog{LogStore: logstore.NewMemory()}
+		rt := roomruntime.New(cl, fanout.NewMemory(),
+			roomruntime.WithTailPollInterval(50*time.Millisecond))
 
-	rt.Commit(ctx, "room", "A", 1, kvBody("k", "v")) // 1 read (ensureRoom); the room is now cached
+		rt.Commit(ctx, "room", "A", 1, kvBody("k", "v")) // 1 read (ensureRoom); the room is now cached
 
-	got := make(chan uint64, 64)
-	go func() {
-		_ = rt.Tail(ctx, "room", 0, func(ev *aetherv1.Event) error {
-			got <- ev.GetRoomSeq()
-			return nil
-		})
-	}()
-	recvSeq(t, got) // 1 read (Tail's initial catch-up of seq 1)
+		got := make(chan uint64, 64)
+		go func() {
+			_ = rt.Tail(ctx, "room", 0, func(ev *aetherv1.Event) error {
+				got <- ev.GetRoomSeq()
+				return nil
+			})
+		}()
+		recvSeq(t, got) // 1 read (Tail's initial catch-up of seq 1)
 
-	// Commit faster than tailPoll (15ms < 50ms) across several poll periods. Each wake resets the
-	// ticker, so the backstop never fires; serialising on delivery keeps it one read per wake.
-	const n = 20
-	for i := uint64(2); i <= n+1; i++ {
-		time.Sleep(15 * time.Millisecond)
-		rt.Commit(ctx, "room", "A", i, kvBody("k", "v"))
-		recvSeq(t, got)
-	}
+		// Commit faster than tailPoll (15ms < 50ms) across several poll periods. Each wake resets the
+		// ticker, so the backstop never fires; serialising on delivery keeps it one read per wake.
+		const n = 20
+		for i := uint64(2); i <= n+1; i++ {
+			time.Sleep(15 * time.Millisecond)
+			rt.Commit(ctx, "room", "A", i, kvBody("k", "v"))
+			recvSeq(t, got)
+		}
 
-	// Expected reads: 1 (first commit's ensureRoom) + 1 (Tail initial) + one per wake (= n) ≈ n+2.
-	// Without the reset, ~window/tailPoll (≈6) extra empty poll reads would push it well past n+5.
-	if reads, limit := cl.reads.Load(), int64(n+5); reads > limit {
-		t.Fatalf("Tail did %d log reads over %d wakes; want <= %d — the poll is firing on a wake-fed stream", reads, n, limit)
-	}
+		// Expected reads: 1 (first commit's ensureRoom) + 1 (Tail initial) + one per wake (= n) ≈ n+2.
+		// Without the reset, ~window/tailPoll (≈6) extra empty poll reads would push it well past n+5.
+		if reads, limit := cl.reads.Load(), int64(n+5); reads > limit {
+			t.Fatalf("Tail did %d log reads over %d wakes; want <= %d — the poll is firing on a wake-fed stream", reads, n, limit)
+		}
+	})
 }
 
 // A send error ends the tail and is returned to the caller (the RPC handler ends the stream).
