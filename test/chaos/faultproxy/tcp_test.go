@@ -234,10 +234,14 @@ func TestTCPBlackholeBackpressures(t *testing.T) {
 	}
 	p.Blackhole()
 
-	buf := make([]byte, 1<<20)
-	var sent int
-	_ = c.SetWriteDeadline(time.Now().Add(time.Second))
-	for {
+	// Write until a write stays blocked for a while. With a bounded queue that happens after the
+	// proxy's queue plus the kernel's socket buffers fill — a few MiB; an unbounded proxy would
+	// swallow everything.
+	const limit = 128 << 20
+	buf := make([]byte, 256<<10)
+	sent := 0
+	for sent < limit {
+		_ = c.SetWriteDeadline(time.Now().Add(300 * time.Millisecond))
 		n, err := c.Write(buf)
 		sent += n
 		if err != nil {
@@ -246,14 +250,15 @@ func TestTCPBlackholeBackpressures(t *testing.T) {
 			}
 			break
 		}
-		if sent > 256<<20 {
-			t.Fatalf("sent %d MiB into a partition without blocking", sent>>20)
-		}
 	}
 	_ = c.SetWriteDeadline(time.Time{})
+	if sent >= limit {
+		t.Fatalf("wrote %d MiB into a partition without ever blocking", sent>>20)
+	}
 	if st := p.Stats(); st.BytesUp > 1 {
 		t.Fatalf("delivered %d bytes across a partition", st.BytesUp-1)
 	}
+	t.Logf("sender blocked after %.1f MiB", float64(sent)/(1<<20))
 	p.Heal()
 	_ = c.Close()
 }

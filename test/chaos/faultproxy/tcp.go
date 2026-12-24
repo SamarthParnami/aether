@@ -287,8 +287,8 @@ type chunk struct {
 }
 
 // pipe copies src → dst through a delay line. A reader goroutine timestamps chunks into a bounded
-// queue; this goroutine delivers each one no earlier than its read time plus the drawn delay and
-// no earlier than the chunk before it, and only while the partition gate is open.
+// queue; this goroutine delivers each one no earlier than its read time plus the drawn delay, and
+// only while the partition gate is open.
 func (c *tcpConn) pipe(src, dst net.Conn, counter *atomic.Int64, r *Rand) {
 	q := make(chan chunk, tcpQueue)
 	go func() {
@@ -313,7 +313,8 @@ func (c *tcpConn) pipe(src, dst net.Conn, counter *atomic.Int64, r *Rand) {
 		}
 	}()
 
-	var last time.Time
+	// One goroutine writes the chunks in queue order, so a short delay drawn for a later chunk can
+	// never deliver it before an earlier one: jitter changes timing, never order.
 	for ch := range q {
 		if ch.err != nil {
 			if errors.Is(ch.err, io.EOF) {
@@ -329,10 +330,6 @@ func (c *tcpConn) pipe(src, dst net.Conn, counter *atomic.Int64, r *Rand) {
 			return
 		}
 		due := ch.at.Add(c.p.delay(r))
-		if due.Before(last) {
-			due = last
-		}
-		last = due
 		if !sleepCtx(c.ctx, time.Until(due)) || !c.p.hole.Wait(c.ctx.Done()) {
 			drain(q)
 			return

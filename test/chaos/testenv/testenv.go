@@ -70,13 +70,30 @@ func DynamoDB(tb testing.TB) string {
 	if err != nil {
 		unavailable(tb, envDynamoDB+" is not set and java is not on PATH")
 	}
+	work := tb.TempDir()
 	addr := startOnFreePort(tb, "dynamodb-local", func(port int) *exec.Cmd {
-		cmd := exec.Command(java, "-Djava.library.path="+filepath.Join(dir, "DynamoDBLocal_lib"),
-			"-jar", jar, "-inMemory", "-sharedDb", "-port", strconv.Itoa(port))
-		cmd.Dir = dir
-		return cmd
+		return DynamoDBLocalCommand(java, dir, work, port)
 	})
 	return "http://" + addr
+}
+
+// DynamoDBLocalCommand is the one way the harness starts DynamoDB Local (java at javaPath, jar in
+// dir, listening on 127.0.0.1-reachable port, working directory workDir):
+//
+//   - -inMemory: nothing survives the process; every scenario starts from empty tables.
+//   - -sharedDb: one database whatever access key or region a client signs with, so nodes and the
+//     checker cannot silently end up in different databases.
+//   - -disableTelemetry plus DDB_LOCAL_TELEMETRY=0: DynamoDB Local otherwise reports usage to
+//     AWS, and nothing in this harness may talk to anything outside the machine.
+//   - workDir: it writes dynamodb-local-metadata.json into its working directory; a scratch dir
+//     keeps that out of the repo and out of the shared SDK directory.
+func DynamoDBLocalCommand(javaPath, dir, workDir string, port int) *exec.Cmd {
+	cmd := exec.Command(javaPath, "-Djava.library.path="+filepath.Join(dir, "DynamoDBLocal_lib"),
+		"-jar", filepath.Join(dir, "DynamoDBLocal.jar"),
+		"-inMemory", "-sharedDb", "-disableTelemetry", "-port", strconv.Itoa(port))
+	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(), "DDB_LOCAL_TELEMETRY=0")
+	return cmd
 }
 
 // Redis returns the host:port of a redis-server the test may use (configured, or started for this
@@ -93,9 +110,12 @@ func Redis(tb testing.TB) string {
 	if err != nil {
 		unavailable(tb, envRedis+" is not set and redis-server is not on PATH")
 	}
+	work := tb.TempDir()
 	return startOnFreePort(tb, "redis-server", func(port int) *exec.Cmd {
-		return exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1",
+		cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1",
 			"--save", "", "--appendonly", "no", "--protected-mode", "no")
+		cmd.Dir = work
+		return cmd
 	})
 }
 
@@ -121,6 +141,7 @@ func startOnFreePort(tb testing.TB, name string, build func(port int) *exec.Cmd)
 		port := FreePort(tb)
 		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		cmd := build(port)
+		dieWithParent(cmd)
 		var out lockedBuffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		if err := cmd.Start(); err != nil {

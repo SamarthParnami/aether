@@ -34,12 +34,15 @@ jobs:
     timeout-minutes: 30
     # Real services. The harness finds them through AETHER_TEST_*; AETHER_REQUIRE_INTEGRATION
     # turns "service missing" into a failure, so a broken container can't make this green.
-    # (This DynamoDB Local container runs without -sharedDb: every client in one test must sign
-    # with the same access key and region, which the harness does.)
+    # This DynamoDB Local container runs without -sharedDb (a service container's command can't be
+    # changed): every client in one test must sign with the same access key and region, which the
+    # harness does. Telemetry is off through DDB_LOCAL_TELEMETRY.
     services:
       dynamodb:
         image: amazon/dynamodb-local:latest
         ports: ["8000:8000"]
+        env:
+          DDB_LOCAL_TELEMETRY: "0" # nothing leaves the machine (testenv also passes -disableTelemetry)
       redis:
         image: redis:7
         ports: ["6379:6379"]
@@ -96,6 +99,8 @@ jobs:
       dynamodb:
         image: amazon/dynamodb-local:latest
         ports: ["8000:8000"]
+        env:
+          DDB_LOCAL_TELEMETRY: "0" # nothing leaves the machine (testenv also passes -disableTelemetry)
       redis:
         image: redis:7
         ports: ["6379:6379"]
