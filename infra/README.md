@@ -108,8 +108,13 @@ For both:
 
 The design splits Redis by role (coord/lease · stream+ephem). Under the runtime contract leases
 live in DynamoDB, so only the fan-out role exists; a second role would be a second instance of the
-module, keeping blast radii apart. The design's sharded pub/sub (cluster mode, `SSUBSCRIBE`) is not
-needed at Phase 1 rates: one `t4g.small` primary handles far more publishes than 5,000 classes make.
+module, keeping blast radii apart. The design's sharded pub/sub across shards (cluster mode) is
+not used: the client speaks to one primary. `cache.m7g.large` is the default and `cache.t4g.small`
+is for dev and staging only. At about 5,000 classes with gateway-side subscriptions, the limit is
+the primary's **network bandwidth, not its CPU**: [docs/09-cost.md](../docs/09-cost.md) works out
+≈ 116 MB/s of pushes from one m7g.large primary (≈ 25,833 publishes/s × 19.5 gateways × ≈ 230 B),
+close to its ≈ 0.94 Gbps baseline. Check it with the capacity test (docs/10-capacity.md, from the
+capacity lane) before relying on one primary at that scale.
 
 ### IAM — the pod role ([modules/node-iam](terraform/modules/node-iam/))
 
