@@ -1,0 +1,498 @@
+package dynamolog_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"math/rand/v2"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/logstore/dynamolog"
+	"github.com/SamarthParnami/aether/go/internal/logstore/logstoretest"
+)
+
+// faultRig is a store whose every request passes through a faultHTTP, plus a clean store over the
+// same tables for checking what actually landed.
+type faultRig struct {
+	fh     *faultHTTP
+	store  *dynamolog.Store
+	clean  *dynamolog.Store
+	tables dynamolog.Tables
+	raw    *dynamodb.Client // clean client, for out-of-band writes
+}
+
+func newFaultRig(t *testing.T, clientOpts []func(*dynamodb.Options), opts ...dynamolog.Option) *faultRig {
+	t.Helper()
+	raw := newClient(t, nil)
+	tables := newTables(t, raw)
+	fh := newFaultHTTP(nil)
+	db := newClient(t, fh, clientOpts...)
+	return &faultRig{
+		fh:     fh,
+		store:  dynamolog.New(db, tables, opts...),
+		clean:  dynamolog.New(raw, tables, dynamolog.WithCallTimeout(suiteTimeout)),
+		tables: tables,
+		raw:    raw,
+	}
+}
+
+func bg(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// assertHead checks, through the clean store, that room holds exactly room_seq 1..want, one event
+// per seq: nothing doubled, nothing lost, no gap.
+func (r *faultRig) assertHead(t *testing.T, room string, want uint64) {
+	t.Helper()
+	h, err := r.clean.Head(bg(t), room)
+	if err != nil {
+		t.Fatalf("clean Head(%q): %v", room, err)
+	}
+	evs, err := r.clean.Read(bg(t), room, 0)
+	if err != nil {
+		t.Fatalf("clean Read(%q): %v", room, err)
+	}
+	if h != want || uint64(len(evs)) != want {
+		t.Fatalf("room %q: head %d with %d events, want %d", room, h, len(evs), want)
+	}
+	for i, e := range evs {
+		if e.GetRoomSeq() != uint64(i)+1 {
+			t.Fatalf("room %q: event %d has room_seq %d", room, i, e.GetRoomSeq())
+		}
+	}
+}
+
+func notSentinel(t *testing.T, err error, what string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: got nil error, want a failure", what)
+	}
+	if errors.Is(err, logstore.ErrConflict) || errors.Is(err, logstore.ErrFenced) {
+		t.Fatalf("%s: %v — an infrastructure failure must not read as ErrConflict/ErrFenced (lost ownership)", what, err)
+	}
+}
+
+// ---- W11: DynamoDB slow ----------------------------------------------------------------------
+
+// A DynamoDB that stops answering cannot hold an owner hostage: every call returns within the
+// call timeout with a deadline error — never a sentinel — and nothing is written.
+func TestSlowStoreIsBoundedByCallTimeout(t *testing.T) {
+	t.Parallel()
+	const budget = 300 * time.Millisecond
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(budget))
+	rig.fh.setPlan(func(string, int, []byte) fault { return fault{delay: time.Hour} })
+
+	calls := map[string]func(context.Context) error{
+		"Fence":  func(ctx context.Context) error { return rig.store.Fence(ctx, "r", 1) },
+		"Append": func(ctx context.Context) error { return rig.store.Append(ctx, "r", 1, 1, logstoretest.Event("r", 1, "w")) },
+		"Read":   func(ctx context.Context) error { _, err := rig.store.Read(ctx, "r", 0); return err },
+		"Head":   func(ctx context.Context) error { _, err := rig.store.Head(ctx, "r"); return err },
+		"WriteSnapshot": func(ctx context.Context) error {
+			return rig.store.WriteSnapshot(ctx, "r", 1, 1, []byte("s"))
+		},
+		"ReadSnapshot": func(ctx context.Context) error { _, _, _, err := rig.store.ReadSnapshot(ctx, "r"); return err },
+	}
+	for name, call := range calls {
+		start := time.Now()
+		err := call(context.Background())
+		took := time.Since(start)
+		notSentinel(t, err, name)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%s: err = %v, want errors.Is(err, context.DeadlineExceeded)", name, err)
+		}
+		if took > budget+time.Second {
+			t.Fatalf("%s took %v under a %v call timeout", name, took, budget)
+		}
+	}
+	rig.assertHead(t, "r", 0)
+	if _, _, ok, err := rig.clean.ReadSnapshot(bg(t), "r"); ok || err != nil {
+		t.Fatalf("a timed-out WriteSnapshot left a snapshot (ok=%v err=%v)", ok, err)
+	}
+}
+
+// The caller's own deadline is honoured too when it is shorter than the call timeout.
+func TestSlowStoreHonoursCallerDeadline(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil) // default 2s call timeout
+	rig.fh.setPlan(func(string, int, []byte) fault { return fault{delay: time.Hour} })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w"))
+	notSentinel(t, err, "Append")
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
+		t.Fatalf("Append = %v after %v, want a deadline error within ~100ms", err, time.Since(start))
+	}
+}
+
+// A slow but answering DynamoDB (every request 5–25ms late, so concurrent requests also reorder)
+// still meets the whole contract.
+func TestConformanceUnderLatency(t *testing.T) {
+	t.Parallel()
+	raw := newClient(t, nil)
+	logstoretest.Run(t, func(t *testing.T) logstore.LogStore {
+		fh := newFaultHTTP(func(string, int, []byte) fault {
+			return fault{delay: 5*time.Millisecond + rand.N(20*time.Millisecond)}
+		})
+		return dynamolog.New(newClient(t, fh), newTables(t, raw), dynamolog.WithPageSize(7), dynamolog.WithCallTimeout(suiteTimeout))
+	})
+}
+
+// ---- W12: DynamoDB throttled -----------------------------------------------------------------
+
+// Request-level throttling (ProvisionedThroughputExceeded / ThrottlingException) is retried by the
+// SDK; the append lands exactly once.
+func TestThrottledRequestsAreRetried(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second))
+	for _, op := range []string{"TransactWriteItems", "Query", "GetItem", "UpdateItem"} {
+		rig.fh.setPlan(func(o string, n int, _ []byte) fault {
+			if o == op && n <= 2 {
+				return fault{respond: []*synthetic{throughputExceeded, throttling}[n-1]}
+			}
+			return fault{}
+		})
+		ctx := bg(t)
+		switch op {
+		case "TransactWriteItems":
+			if err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w")); err != nil {
+				t.Fatalf("Append under 2 throttles: %v", err)
+			}
+		case "Query":
+			if evs, err := rig.store.Read(ctx, "r", 0); err != nil || len(evs) != 1 {
+				t.Fatalf("Read under 2 throttles = %d events, %v", len(evs), err)
+			}
+		case "GetItem":
+			if h, err := rig.store.Head(ctx, "r"); err != nil || h != 1 {
+				t.Fatalf("Head under 2 throttles = %d, %v", h, err)
+			}
+		case "UpdateItem":
+			if err := rig.store.Fence(ctx, "r", 1); err != nil {
+				t.Fatalf("Fence under 2 throttles: %v", err)
+			}
+		}
+		if got := rig.fh.count(op); got != 3 {
+			t.Fatalf("%s: %d requests, want 3 (two throttled, one through)", op, got)
+		}
+	}
+	rig.assertHead(t, "r", 1)
+}
+
+// Item-level throttling and contention surface as a cancelled transaction (TransactionConflict,
+// ThrottlingError); the SDK does not retry those, the store does, and the append lands once.
+func TestCancelledTransactionsAreRetried(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second))
+	reasons := [][]string{
+		{"TransactionConflict", "None"},
+		{"None", "ThrottlingError"},
+		{"ProvisionedThroughputExceeded", "None"},
+	}
+	rig.fh.setPlan(func(op string, n int, _ []byte) fault {
+		if op == "TransactWriteItems" && n <= len(reasons) {
+			return fault{respond: cancelled(reasons[n-1]...)}
+		}
+		return fault{}
+	})
+	if err := rig.store.Append(bg(t), "r", 1, 0, logstoretest.Event("r", 1, "w")); err != nil {
+		t.Fatalf("Append after 3 transient cancellations: %v", err)
+	}
+	if got := rig.fh.count("TransactWriteItems"); got != 4 {
+		t.Fatalf("%d transaction attempts, want 4", got)
+	}
+	rig.assertHead(t, "r", 1)
+
+	// The same for a snapshot.
+	rig.fh.setPlan(func(op string, n int, _ []byte) fault {
+		if op == "TransactWriteItems" && n == 1 {
+			return fault{respond: cancelled("TransactionConflict", "None")}
+		}
+		return fault{}
+	})
+	if err := rig.store.WriteSnapshot(bg(t), "r", 1, 0, []byte("s")); err != nil {
+		t.Fatalf("WriteSnapshot after a TransactionConflict: %v", err)
+	}
+}
+
+// Throttling that never clears fails the call within its budget, with a non-sentinel error, and
+// writes nothing; once it clears, the same append succeeds.
+func TestPersistentThrottlingFailsBounded(t *testing.T) {
+	t.Parallel()
+	const budget = 2 * time.Second // the production default
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(budget))
+	for _, flt := range []*synthetic{throughputExceeded, cancelled("TransactionConflict", "None"), cancelled("None", "ThrottlingError")} {
+		rig.fh.setPlan(func(op string, _ int, _ []byte) fault {
+			if op == "TransactWriteItems" {
+				return fault{respond: flt}
+			}
+			return fault{}
+		})
+		start := time.Now()
+		err := rig.store.Append(context.Background(), "r", 1, 0, logstoretest.Event("r", 1, "w"))
+		notSentinel(t, err, "Append under persistent "+flt.typ)
+		if took := time.Since(start); took > budget+time.Second {
+			t.Fatalf("Append under persistent %s took %v (budget %v)", flt.typ, took, budget)
+		}
+		rig.assertHead(t, "r", 0)
+	}
+	rig.fh.setPlan(nil)
+	if err := rig.store.Append(bg(t), "r", 1, 0, logstoretest.Event("r", 1, "w")); err != nil {
+		t.Fatalf("Append after throttling cleared: %v", err)
+	}
+	rig.assertHead(t, "r", 1)
+}
+
+// WithMaxAttempts caps the store's own retries of cancelled transactions.
+func TestMaxAttemptsCapsTransactionRetries(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second), dynamolog.WithMaxAttempts(3))
+	rig.fh.setPlan(func(op string, _ int, _ []byte) fault {
+		if op == "TransactWriteItems" {
+			return fault{respond: cancelled("TransactionConflict", "None")}
+		}
+		return fault{}
+	})
+	notSentinel(t, rig.store.Append(bg(t), "r", 1, 0, logstoretest.Event("r", 1, "w")), "Append")
+	if got := rig.fh.count("TransactWriteItems"); got != 3 {
+		t.Fatalf("%d attempts, want 3", got)
+	}
+}
+
+// ---- W13: DynamoDB refusing writes ----------------------------------------------------------
+
+// Writes refused outright (5xx after the SDK's retries, access denied, a cancellation for a reason
+// that is not transient) fail with a non-sentinel error and write nothing; reads keep working;
+// when DynamoDB accepts writes again the log continues at the right seq.
+func TestRefusedWritesWriteNothing(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second))
+	ctx := bg(t)
+	if err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w")); err != nil {
+		t.Fatal(err)
+	}
+	for _, flt := range []*synthetic{internalError, unavailable, accessDenied, cancelled("ValidationError", "None")} {
+		rig.fh.setPlan(func(op string, _ int, _ []byte) fault {
+			if op == "TransactWriteItems" || op == "UpdateItem" {
+				return fault{respond: flt}
+			}
+			return fault{}
+		})
+		notSentinel(t, rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w")), "Append refused by "+flt.typ)
+		notSentinel(t, rig.store.Fence(ctx, "r", 1), "Fence refused by "+flt.typ)
+		notSentinel(t, rig.store.WriteSnapshot(ctx, "r", 1, 0, []byte("s")), "WriteSnapshot refused by "+flt.typ)
+		if h, err := rig.store.Head(ctx, "r"); err != nil || h != 1 {
+			t.Fatalf("Head while writes are refused = %d, %v; reads must keep working", h, err)
+		}
+		rig.assertHead(t, "r", 1)
+	}
+	rig.fh.setPlan(nil)
+	if err := rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w")); err != nil {
+		t.Fatalf("Append after writes are accepted again: %v", err)
+	}
+	rig.assertHead(t, "r", 2)
+}
+
+// ---- Ambiguous outcome: the write landed, the answer was lost ---------------------------------
+
+// With the SDK's retries off, a lost answer surfaces as an error that is neither ErrConflict nor
+// ErrFenced (outcome unknown). The log is the answer: the event is there exactly once, the same
+// seq now conflicts, and the next seq succeeds — no double write, no gap.
+func TestLostAnswerIsAnUnknownOutcome(t *testing.T) {
+	t.Parallel()
+	noRetry := []func(*dynamodb.Options){func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{} }}
+	for name, flt := range map[string]fault{
+		"connection reset after the write": {lost: true},
+		"answer later than the timeout":    {lost: true, lostDelay: time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rig := newFaultRig(t, noRetry, dynamolog.WithCallTimeout(2*time.Second))
+			rig.fh.setPlan(func(op string, n int, _ []byte) fault {
+				if op == "TransactWriteItems" && n == 1 {
+					return flt
+				}
+				return fault{}
+			})
+			ctx := bg(t)
+			notSentinel(t, rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w")), "Append with a lost answer")
+			rig.assertHead(t, "r", 1) // it landed
+			err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w"))
+			if !errors.Is(err, logstore.ErrConflict) {
+				t.Fatalf("re-Append of the landed seq = %v, want ErrConflict", err)
+			}
+			if err := rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w")); err != nil {
+				t.Fatalf("Append of the next seq: %v", err)
+			}
+			rig.assertHead(t, "r", 2)
+		})
+	}
+}
+
+// With the SDK's default retries, a lost answer is resent with the same idempotency token. Real
+// DynamoDB then answers success; DynamoDB Local may instead cancel it (the item exists). Either
+// way the event is stored once and the caller sees success or ErrConflict — never a double write.
+func TestLostAnswerRetriedBySDK(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second))
+	rig.fh.setPlan(func(op string, n int, _ []byte) fault {
+		if op == "TransactWriteItems" && n == 1 {
+			return fault{lost: true}
+		}
+		return fault{}
+	})
+	err := rig.store.Append(bg(t), "r", 1, 0, logstoretest.Event("r", 1, "w"))
+	if err != nil && !errors.Is(err, logstore.ErrConflict) {
+		t.Fatalf("Append with a lost answer, SDK retrying = %v, want nil or ErrConflict", err)
+	}
+	t.Logf("DynamoDB Local answered the SDK's resend with: %v", err)
+	if got := rig.fh.count("TransactWriteItems"); got < 2 {
+		t.Fatalf("%d transaction requests, want the SDK to have resent", got)
+	}
+	rig.assertHead(t, "r", 1)
+}
+
+// ---- Defence in depth and request audit ----------------------------------------------------
+
+// If an event item exists past META's head (an out-of-band write), Append refuses rather than
+// overwriting it.
+func TestEventItemPastHeadIsNotOverwritten(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout))
+	ctx := bg(t)
+	if err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: &rig.tables.Log,
+		Item: map[string]types.AttributeValue{
+			"room_id": &types.AttributeValueMemberS{Value: "r"}, "room_seq": &types.AttributeValueMemberN{Value: "2"},
+			"ev": &types.AttributeValueMemberB{Value: []byte("out-of-band")}, "epoch": &types.AttributeValueMemberN{Value: "0"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w")); !errors.Is(err, logstore.ErrConflict) {
+		t.Fatalf("Append over an existing event item = %v, want ErrConflict", err)
+	}
+	out, err := rig.raw.GetItem(ctx, &dynamodb.GetItemInput{TableName: &rig.tables.Log, Key: map[string]types.AttributeValue{
+		"room_id": &types.AttributeValueMemberS{Value: "r"}, "room_seq": &types.AttributeValueMemberN{Value: "2"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := out.Item["ev"].(*types.AttributeValueMemberB).Value; string(b) != "out-of-band" {
+		t.Fatalf("the existing item was overwritten: %q", b)
+	}
+}
+
+// A corrupt event item is an error, never silently skipped (skipping would be a lost event).
+func TestCorruptItemIsAnError(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout))
+	ctx := bg(t)
+	for name, item := range map[string]map[string]types.AttributeValue{
+		"garbage proto": {"ev": &types.AttributeValueMemberB{Value: []byte{0xff, 0xff, 0xff}}},
+		"ev not binary": {"ev": &types.AttributeValueMemberS{Value: "x"}},
+		"epoch not num": {"ev": &types.AttributeValueMemberB{Value: []byte{}}, "epoch": &types.AttributeValueMemberS{Value: "x"}},
+		"epoch overflow": {
+			"ev": &types.AttributeValueMemberB{Value: []byte{}}, "epoch": &types.AttributeValueMemberN{Value: "18446744073709551616"},
+		},
+	} {
+		room := "corrupt-" + strings.ReplaceAll(name, " ", "-")
+		item["room_id"] = &types.AttributeValueMemberS{Value: room}
+		item["room_seq"] = &types.AttributeValueMemberN{Value: "1"}
+		if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: item}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rig.store.Read(ctx, room, 0); err == nil {
+			t.Fatalf("%s: Read returned no error", name)
+		}
+	}
+	// A corrupt META item is an error for Head and for classifying a rejected write.
+	if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: map[string]types.AttributeValue{
+		"room_id": &types.AttributeValueMemberS{Value: "badmeta"}, "room_seq": &types.AttributeValueMemberN{Value: "0"},
+		"head": &types.AttributeValueMemberS{Value: "x"}, "epoch": &types.AttributeValueMemberS{Value: "x"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.Head(ctx, "badmeta"); err == nil {
+		t.Fatal("Head over a corrupt META returned no error")
+	}
+	if err := rig.store.Append(ctx, "badmeta", 0, 0, logstoretest.Event("badmeta", 0, "w")); err == nil ||
+		errors.Is(err, logstore.ErrConflict) || errors.Is(err, logstore.ErrFenced) {
+		t.Fatalf("Append(seq 0) over a corrupt META = %v, want a non-sentinel error", err)
+	}
+	// A corrupt snapshot item likewise.
+	if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Snapshots, Item: map[string]types.AttributeValue{
+		"room_id": &types.AttributeValueMemberS{Value: "badsnap"}, "snap_seq": &types.AttributeValueMemberN{Value: "1"},
+		"data": &types.AttributeValueMemberS{Value: "x"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := rig.store.ReadSnapshot(ctx, "badsnap"); err == nil {
+		t.Fatal("ReadSnapshot over a corrupt item returned no error")
+	}
+}
+
+// Every read the store issues is strongly consistent. DynamoDB Local is always consistent, so the
+// only way to test this is to audit the requests: an eventually consistent Head or Read could
+// miss the latest append and let a new owner rebuild from a stale prefix.
+func TestReadsAreStronglyConsistent(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout), dynamolog.WithPageSize(2))
+	rig.fh.record = true
+	ctx := bg(t)
+	for seq := uint64(1); seq <= 5; seq++ {
+		if err := rig.store.Append(ctx, "r", seq, 0, logstoretest.Event("r", seq, "w")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = rig.store.Append(ctx, "r", 9, 0, logstoretest.Event("r", 9, "w")) // rejected → classified via META
+	_ = rig.store.Append(ctx, "r", 0, 0, logstoretest.Event("r", 0, "w")) // seq 0 → GetItem on META
+	if _, err := rig.store.Read(ctx, "r", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.Head(ctx, "r"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.store.WriteSnapshot(ctx, "r", 5, 0, []byte("s")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := rig.store.ReadSnapshot(ctx, "r"); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	for _, op := range []string{"Query", "GetItem"} {
+		for _, body := range rig.fh.recorded(op) {
+			var req struct{ ConsistentRead *bool }
+			if err := json.Unmarshal(body, &req); err != nil {
+				t.Fatalf("%s body: %v", op, err)
+			}
+			if req.ConsistentRead == nil || !*req.ConsistentRead {
+				t.Fatalf("%s without ConsistentRead: %s", op, body)
+			}
+			reads++
+		}
+	}
+	if reads < 5 {
+		t.Fatalf("audited only %d reads", reads)
+	}
+	// And every transaction carries an idempotency token, so the SDK's resends are safe.
+	for _, body := range rig.fh.recorded("TransactWriteItems") {
+		if !bytes.Contains(body, []byte(`"ClientRequestToken"`)) {
+			t.Fatalf("TransactWriteItems without ClientRequestToken: %s", body)
+		}
+	}
+}

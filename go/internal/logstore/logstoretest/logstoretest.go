@@ -37,11 +37,12 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
 
-// Factory returns a new, empty store for one subtest. It may register cleanup with t.Cleanup.
+// Factory returns a new, empty store for one subtest. It may register cleanup with t.Cleanup. It
+// is called from parallel subtests, so it must be safe for concurrent use.
 type Factory func(t *testing.T) logstore.LogStore
 
 // Run runs the whole conformance suite against stores produced by newStore. Each subtest gets its
-// own store.
+// own store, and subtests run in parallel (a networked store spends most of its time waiting).
 func Run(t *testing.T, newStore Factory) {
 	t.Helper()
 	cases := []suiteCase{
@@ -68,6 +69,7 @@ func Run(t *testing.T, newStore Factory) {
 	cases = append(cases, fencingCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			c.fn(t, newStore(t))
 		})
 	}
