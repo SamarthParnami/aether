@@ -149,7 +149,7 @@ func waitReady(addr string, exited <-chan error) error {
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-exited:
-			return fmt.Errorf("exited early: %v", err)
+			return fmt.Errorf("exited early: %w", err)
 		default:
 		}
 		if waitTCP(addr, 200*time.Millisecond) == nil {

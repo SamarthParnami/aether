@@ -1,0 +1,424 @@
+package faultproxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SamarthParnami/aether/test/chaos/testenv"
+)
+
+func newTCP(t *testing.T, target string) *TCPProxy {
+	t.Helper()
+	p, err := NewTCP(t.Name(), "127.0.0.1:0", target, NewRand(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	return p
+}
+
+func TestTCPForwardsBothWays(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+
+	c := dial(t, p.Addr())
+	msg := make([]byte, 200<<10) // spans many chunks
+	_, _ = rand.Read(msg)
+	got, err := roundTrip(c, msg, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, msg) {
+		t.Fatal("echo through the proxy corrupted the stream")
+	}
+	st := p.Stats()
+	if st.BytesUp != int64(len(msg)) || st.BytesDown != int64(len(msg)) || st.Accepted != 1 || st.Live != 1 {
+		t.Fatalf("stats = %+v", st)
+	}
+}
+
+func TestTCPLatencyDelaysEachDirection(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+	p.SetLatency(80*time.Millisecond, 0)
+
+	c := dial(t, p.Addr())
+	start := time.Now()
+	if _, err := roundTrip(c, []byte("ping"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// One delay up, one delay down.
+	if rtt := time.Since(start); rtt < 160*time.Millisecond {
+		t.Fatalf("round trip took %s, want ≥ 160ms with 80ms each way", rtt)
+	}
+
+	p.Clear()
+	start = time.Now()
+	if _, err := roundTrip(c, []byte("ping"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if rtt := time.Since(start); rtt > 150*time.Millisecond {
+		t.Fatalf("round trip after Clear took %s, want no injected delay", rtt)
+	}
+}
+
+// Jitter must never reorder bytes: TCP is a stream, and a proxy that reorders chunks would
+// corrupt Redis or HTTP/2 framing instead of merely slowing it.
+func TestTCPJitterKeepsOrder(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+	p.SetLatency(0, 15*time.Millisecond)
+
+	c := dial(t, p.Addr())
+	var want bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		for i := range 300 {
+			if _, err := fmt.Fprintf(c, "%05d;", i); err != nil {
+				done <- err
+				return
+			}
+			if i%20 == 0 {
+				time.Sleep(time.Millisecond) // separate chunks so they draw separate delays
+			}
+		}
+		done <- nil
+	}()
+	for i := range 300 {
+		fmt.Fprintf(&want, "%05d;", i)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	got := make([]byte, want.Len())
+	if _, err := io.ReadFull(c, got); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want.Bytes()) {
+		t.Fatalf("stream reordered under jitter:\n got %q\nwant %q", got[:60], want.Bytes()[:60])
+	}
+}
+
+func TestTCPRefuseNewResetsOnlyNewConnections(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+
+	old := dial(t, p.Addr())
+	if _, err := roundTrip(old, []byte("a"), 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	p.RefuseNew(true)
+	// The kernel completes the handshake and the proxy then resets it — so fast on loopback that
+	// the reset can beat connect() returning. Either way the client must see a reset, never a
+	// working connection or a hang.
+	if fresh, err := net.DialTimeout("tcp", p.Addr(), 2*time.Second); err == nil {
+		_, err = roundTrip(fresh, []byte("b"), 2*time.Second)
+		_ = fresh.Close()
+		if err == nil || isTimeout(err) {
+			t.Fatalf("refused connection: err = %v, want a reset/EOF", err)
+		}
+	} else if !isReset(err) {
+		t.Fatalf("refused connection: dial err = %v, want a reset", err)
+	}
+	if _, err := roundTrip(old, []byte("c"), 2*time.Second); err != nil {
+		t.Fatalf("existing connection broken by RefuseNew: %v", err)
+	}
+	if got := echo.accepted.Load(); got != 1 {
+		t.Fatalf("target saw %d connections, want 1 (the refused one must never reach it)", got)
+	}
+	p.Heal()
+	again := dial(t, p.Addr())
+	if _, err := roundTrip(again, []byte("d"), 2*time.Second); err != nil {
+		t.Fatalf("after Heal: %v", err)
+	}
+	if st := p.Stats(); st.Refused != 1 {
+		t.Fatalf("Refused = %d, want 1", st.Refused)
+	}
+}
+
+func TestTCPResetAllResetsBothSides(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+
+	c := dial(t, p.Addr())
+	if _, err := roundTrip(c, []byte("x"), 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if n := p.ResetAll(); n != 1 {
+		t.Fatalf("ResetAll reset %d connections, want 1", n)
+	}
+	_, err := roundTrip(c, []byte("y"), 2*time.Second)
+	if err == nil || isTimeout(err) {
+		t.Fatalf("client after reset: err = %v, want a reset", err)
+	}
+	eventually(t, 2*time.Second, "the target to see the reset", func() bool {
+		return len(echo.serverErrors()) == 1 && isReset(echo.serverErrors()[0])
+	})
+	eventually(t, 2*time.Second, "the proxy to forget the connection", func() bool { return p.Stats().Live == 0 })
+	// The proxy itself keeps working.
+	if _, err := roundTrip(dial(t, p.Addr()), []byte("z"), 2*time.Second); err != nil {
+		t.Fatalf("new connection after ResetAll: %v", err)
+	}
+}
+
+func TestTCPBlackholeHoldsTrafficUntilHeal(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+
+	live := dial(t, p.Addr())
+	if _, err := roundTrip(live, []byte("before"), 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	p.Blackhole()
+
+	// A live connection: bytes vanish into the partition.
+	if _, err := live.Write([]byte("held")); err != nil {
+		t.Fatal(err)
+	}
+	_ = live.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := live.Read(make([]byte, 4)); !isTimeout(err) {
+		t.Fatalf("read across a partition: err = %v, want a timeout", err)
+	}
+
+	// A new connection: accepted (the dial succeeds) but never connected through.
+	fresh := dial(t, p.Addr())
+	if _, err := fresh.Write([]byte("late")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := echo.accepted.Load(); got != 1 {
+		t.Fatalf("target saw %d connections during the partition, want 1", got)
+	}
+
+	p.Heal()
+	for _, tc := range []struct {
+		c    net.Conn
+		want string
+	}{{live, "held"}, {fresh, "late"}} {
+		_ = tc.c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		got := make([]byte, len(tc.want))
+		if _, err := io.ReadFull(tc.c, got); err != nil {
+			t.Fatalf("after Heal: %v", err)
+		}
+		if string(got) != tc.want {
+			t.Fatalf("after Heal got %q, want the held %q", got, tc.want)
+		}
+	}
+}
+
+// A partition must not let the proxy buffer without bound: once its queue is full the sender
+// blocks, exactly as TCP backpressure would block it on a real partition.
+func TestTCPBlackholeBackpressures(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+	c := dial(t, p.Addr())
+	if _, err := roundTrip(c, []byte("x"), 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	p.Blackhole()
+
+	buf := make([]byte, 1<<20)
+	var sent int
+	_ = c.SetWriteDeadline(time.Now().Add(time.Second))
+	for {
+		n, err := c.Write(buf)
+		sent += n
+		if err != nil {
+			if !isTimeout(err) {
+				t.Fatal(err)
+			}
+			break
+		}
+		if sent > 256<<20 {
+			t.Fatalf("sent %d MiB into a partition without blocking", sent>>20)
+		}
+	}
+	_ = c.SetWriteDeadline(time.Time{})
+	if st := p.Stats(); st.BytesUp > 1 {
+		t.Fatalf("delivered %d bytes across a partition", st.BytesUp-1)
+	}
+	p.Heal()
+	_ = c.Close()
+}
+
+func TestTCPHalfCloseIsForwarded(t *testing.T) {
+	noLeak(t)
+	echo := newEchoServer(t)
+	p := newTCP(t, echo.addr())
+
+	c := dial(t, p.Addr())
+	if _, err := c.Write([]byte("last words")); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got, err := io.ReadAll(c) // the echo server sees EOF, echoes, closes; we read to EOF
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "last words" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestTCPSetTargetRedirectsNewConnections(t *testing.T) {
+	noLeak(t)
+	a, b := newEchoServer(t), newEchoServer(t)
+	p := newTCP(t, a.addr())
+	if _, err := roundTrip(dial(t, p.Addr()), []byte("1"), 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	p.SetTarget(b.addr())
+	if _, err := roundTrip(dial(t, p.Addr()), []byte("2"), 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if a.accepted.Load() != 1 || b.accepted.Load() != 1 {
+		t.Fatalf("accepted a=%d b=%d, want 1 each", a.accepted.Load(), b.accepted.Load())
+	}
+}
+
+// The owner RPC is Connect over h2c. A byte-level proxy is transparent to it; this proves the
+// faults still bite HTTP/2 the way the chaos scenarios rely on.
+func TestTCPProxiesH2C(t *testing.T) {
+	noLeak(t)
+	var protos http.Protocols
+	protos.SetUnencryptedHTTP2(true)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/unary", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "proto=%d", r.ProtoMajor)
+	})
+	mux.HandleFunc("/stream", func(w http.ResponseWriter, r *http.Request) {
+		fl := w.(http.Flusher)
+		for i := 0; ; i++ {
+			if _, err := fmt.Fprintf(w, "tick %d\n", i); err != nil {
+				return
+			}
+			fl.Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: mux, Protocols: &protos, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	p := newTCP(t, ln.Addr().String())
+	tr := &http.Transport{Protocols: &protos}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr}
+	base := "http://" + p.Addr()
+
+	get := func(timeout time.Duration) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/unary", nil)
+		resp, err := client.Do(req)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, err := io.ReadAll(resp.Body)
+		return string(b), err
+	}
+	if body, err := get(2 * time.Second); err != nil || body != "proto=2" {
+		t.Fatalf("h2c through the proxy: %q, %v", body, err)
+	}
+
+	// A server stream dies when its connection is reset mid-flight.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/stream", nil)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(resp.Body)
+	if line, err := br.ReadString('\n'); err != nil || !strings.HasPrefix(line, "tick") {
+		t.Fatalf("stream: %q, %v", line, err)
+	}
+	p.ResetAll()
+	errc := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := br.ReadString('\n'); err != nil {
+				errc <- err
+				return
+			}
+		}
+	}()
+	select {
+	case <-errc:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream survived a connection reset")
+	}
+	_ = resp.Body.Close()
+
+	// A partition stalls new calls until they time out; Heal brings them back.
+	p.Blackhole()
+	if _, err := get(200 * time.Millisecond); err == nil {
+		t.Fatal("call across a partition succeeded")
+	}
+	p.Heal()
+	if body, err := get(2 * time.Second); err != nil || body != "proto=2" {
+		t.Fatalf("after Heal: %q, %v", body, err)
+	}
+}
+
+// Against a real redis-server: what Redis clients see through each fault.
+func TestTCPFrontsRealRedis(t *testing.T) {
+	addr := testenv.Redis(t)
+	noLeak(t)
+	p := newTCP(t, addr)
+	c := dial(t, p.Addr())
+	r := bufio.NewReader(c)
+	ping := func(timeout time.Duration) (string, error) {
+		_ = c.SetDeadline(time.Now().Add(timeout))
+		if _, err := c.Write([]byte("PING\r\n")); err != nil {
+			return "", err
+		}
+		line, err := r.ReadString('\n')
+		return strings.TrimSpace(line), err
+	}
+	if got, err := ping(2 * time.Second); err != nil || got != "+PONG" {
+		t.Fatalf("PING = %q, %v", got, err)
+	}
+	p.Blackhole()
+	if _, err := ping(150 * time.Millisecond); !isTimeout(err) {
+		t.Fatalf("PING across a partition: %v, want timeout", err)
+	}
+	p.Heal() // the held PING is delivered and answered
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	if line, err := r.ReadString('\n'); err != nil || strings.TrimSpace(line) != "+PONG" {
+		t.Fatalf("held PING after Heal = %q, %v", line, err)
+	}
+	p.ResetAll()
+	if _, err := ping(2 * time.Second); err == nil || isTimeout(err) {
+		t.Fatalf("PING after reset: %v, want a reset", err)
+	}
+}

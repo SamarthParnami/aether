@@ -54,4 +54,3 @@ func TestFreePortIsBindable(t *testing.T) {
 	}
 	_ = ln.Close()
 }
-
