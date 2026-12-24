@@ -317,7 +317,7 @@ export class Room {
     return this.closeErrorValue;
   }
 
-  /** A monotonically increasing state version; changes iff {@link getState} changed. */
+  /** A monotonically increasing version: changes whenever key/value or classroom state may have. */
   getVersion(): number {
     return this.version;
   }
