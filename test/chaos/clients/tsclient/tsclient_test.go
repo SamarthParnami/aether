@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/http"
 	"os/exec"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/SamarthParnami/aether/test/chaos/clients/goclient"
 	"github.com/SamarthParnami/aether/test/chaos/clients/tsclient"
 	"github.com/SamarthParnami/aether/test/chaos/history"
 	"github.com/SamarthParnami/aether/test/chaos/internal/drivertest"
@@ -237,6 +239,67 @@ func TestTSJoinPermissionDenied(t *testing.T) {
 	if drivertest.Count(h, history.Joined) != 0 || len(gw.Log(room)) != 0 {
 		t.Fatalf("a denied SDK client joined or wrote\n%s", drivertest.Dump(h))
 	}
+}
+
+// A lossy fan-out leaves the real SDK with room_seq gaps: the driver records each gap and never
+// marks the out-of-order event applied, and a reconnect's resume from the cursor fills the hole.
+// The SDK on main waits for a reconnect rather than re-Joining on a gap (PR #60 changes that), so
+// the test drops the connection itself once the writer is done.
+func TestTSGapIsNotAppliedAndResumeFillsIt(t *testing.T) {
+	root := sdkRoot(t)
+	gw := fakegw.New(fakegw.Options{})
+	url := gw.Start()
+	t.Cleanup(gw.Close)
+	reader := start(t, root, "ts-reader", 1, []string{url}, nil)
+	if err := reader.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// The writer is the Go driver, which resumes after unanswered resends; the SDK's resend of a
+	// commit whose fan-out was skipped is deduped and never answered until a reconnect.
+	writer := goclient.New(goclient.Config{
+		URLs:               []string{url},
+		Header:             http.Header{fakegw.DefaultPrincipalHeader: {"user-writer"}},
+		Room:               room,
+		Name:               "go-writer",
+		Rand:               rand.New(rand.NewPCG(2, 99)),
+		CommitRetry:        20 * time.Millisecond,
+		ResumeAfterResends: 2,
+	})
+	writer.Start(context.Background())
+	t.Cleanup(func() { writer.Close() })
+	gw.SetMutations(fakegw.Mutations{SkipFanoutEvery: 3})
+	for i := range 10 {
+		if i == 9 { // the last event is fanned out, so it reaches the reader and reveals the gap
+			gw.SetMutations(fakegw.Mutations{})
+		}
+		seq := writer.Commit(drivertest.KV(fmt.Sprintf("w-%d", i%3), fmt.Sprintf("v%d", i)))
+		if _, err := writer.WaitConfirmed(ctxT(t, 10*time.Second), seq); err != nil {
+			t.Fatalf("%v\n%s", err, drivertest.Dump(writer.History()))
+		}
+	}
+	head := gw.Head(room)
+	if err := reader.WaitRecord(ctxT(t, 10*time.Second), func(r history.Record) bool {
+		return r.Kind == history.Event && r.Seq == head
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reader.Cursor() >= head {
+		t.Fatalf("reader cursor %d reached head %d through a lossy fan-out; the mutation did not bite", reader.Cursor(), head)
+	}
+	gw.DropAll()
+	if err := reader.WaitCursor(ctxT(t, 10*time.Second), head); err != nil {
+		t.Fatalf("%v\n%s", err, drivertest.Dump(reader.History()))
+	}
+	h := closeAndCheck(t, reader, gw)
+	if drivertest.Count(h, history.Gap) == 0 {
+		t.Fatalf("no gap recorded\n%s", drivertest.Dump(h))
+	}
+	for _, r := range h.Records {
+		if r.Kind == history.Gap && r.Applied {
+			t.Fatalf("gap record marked applied: %+v", r)
+		}
+	}
+	drivertest.Check(t, writer.Close(), gw.Log(room))
 }
 
 // A killed driver process leaves a history without a Final record (a crashed client).
