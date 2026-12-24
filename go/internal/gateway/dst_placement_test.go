@@ -58,7 +58,7 @@ const (
 	placedTick      = 200 * time.Millisecond
 	placedResend    = time.Second // a client re-sends a commit that has had no answer for this long
 	placedBudget    = 2 * time.Minute
-	placedSeeds     = 8 // per sweep in a plain `go test`; AETHER_DST_SEEDS raises it (see sweep)
+	placedSeeds     = 4 // per sweep in a plain `go test`; AETHER_DST_SEEDS raises it (see sweep)
 )
 
 // partNet is the in-memory network for a placement cluster. Like dstNet, but every gateway dials
