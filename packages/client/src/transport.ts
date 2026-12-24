@@ -57,6 +57,8 @@ export interface WebSocketTransportOptions {
  * `url` may be a function, called on every dial. That is where a short-lived credential belongs: a
  * browser cannot see that a handshake failed with 401, only that it failed, so the way back from an
  * expired token is to ask for a fresh URL each time rather than to react to the failure.
+ * If the function rejects, that counts as a failed dial and is retried with backoff, silently: an app
+ * that learns in there that its user is signed out for good must act on it itself.
  */
 export function webSocketTransport(
   url: string | (() => string | Promise<string>),

@@ -167,6 +167,100 @@ describe('Room connection status', () => {
 });
 
 describe('subscribeEphemeral', () => {
+  it('closes once, however often close() is called, a listener included', async () => {
+    const { room, servers, seen } = setup();
+    room.subscribeConnection(() => room.status() === 'closed' && room.close());
+    void room.connect().catch(() => undefined);
+    push(servers[0], joined);
+    await reach(room, 'live');
+    void room.commit(kv('1')).catch(() => undefined);
+    seen.length = 0;
+    room.close();
+    room.close();
+    expect(seen).toEqual([['closed', 0]]);
+    expect(room.isLive()).toBe(false);
+  });
+
+  it('ignores what a transport reports while being closed', async () => {
+    const { transport, server } = memoryTransportPair();
+    const onStatus = vi.fn();
+    const room = new Room({
+      roomId: 'r',
+      onStatus,
+      dial: () => {
+        let dropped: () => void = () => undefined;
+        return {
+          ...transport,
+          open: (h) => ((dropped = () => h.onClose()), transport.open(h)),
+          close: () => dropped(), // reports its own close, synchronously
+        };
+      },
+    });
+    void room.connect();
+    push(server, joined);
+    await reach(room, 'live');
+    void room.commit(kv('1')).catch(() => undefined);
+    const seen: number[] = [];
+    room.subscribeConnection(() => seen.push(room.pendingCommits()));
+    room.close();
+    expect(seen).toEqual([0]);
+    expect(onStatus.mock.calls).toEqual([[true]]);
+  });
+
+  it('is already up to date inside onStatus', async () => {
+    const at: [boolean, ConnectionStatus][] = [];
+    const h = setup({ onStatus: (live) => at.push([live, h.room.status()]) });
+    void h.room.connect();
+    push(h.servers[0], joined);
+    await reach(h.room, 'live');
+    h.servers[0]?.close();
+    await reach(h.room, 'reconnecting');
+    expect(at).toEqual([
+      [true, 'live'],
+      [false, 'reconnecting'],
+    ]);
+    h.room.close();
+  });
+
+  it('is not live before the Join is answered, whatever arrives', async () => {
+    const { room, servers } = setup();
+    void room.connect().catch(() => undefined);
+    push(servers[0], {
+      case: 'roomStatus',
+      value: { roomId: 'r', status: RoomStatus_Status.LIVE },
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(room.status()).toBe('connecting');
+    room.close();
+  });
+
+  it('survives listeners that unsubscribe, resubscribe, or share a function', () => {
+    const { room } = setup();
+    let calls = 0;
+    let stop: () => void = () => undefined;
+    const again = (): void => {
+      if (++calls > 10) return;
+      stop();
+      stop = room.subscribeConnection(again);
+    };
+    stop = room.subscribeConnection(again);
+    void room.commit(kv('1')).catch(() => undefined); // one change
+    expect(calls).toBe(1);
+
+    const shared = vi.fn();
+    const first = room.subscribeConnection(shared);
+    room.subscribeConnection(shared);
+    const removed = vi.fn();
+    const stopRemover = room.subscribeConnection(() => stopRemoved());
+    const stopRemoved = room.subscribeConnection(removed);
+    first();
+    void room.commit(kv('2')).catch(() => undefined);
+    expect(shared).toHaveBeenCalledTimes(1);
+    expect(removed).not.toHaveBeenCalled(); // unsubscribed earlier in the same round
+    stopRemover();
+    room.close();
+  });
+
   it('delivers to every subscriber until it unsubscribes', async () => {
     const { room, servers } = setup();
     const connected = room.connect();
