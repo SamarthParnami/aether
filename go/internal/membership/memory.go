@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// DefaultRetention is how long a lapsed or drained registration is kept before it is reaped.
-// It is the same default the durable registry uses for its DynamoDB TTL attribute.
+// DefaultRetention is how long a lapsed or drained registration is kept before the sweeper may
+// reap it (Memory.Reap here; DynamoDB's TTL deleter for the durable registry, which uses the same
+// default for its TTL attribute).
 //
 // An hour, not a day: every retained row is scanned by every View until it is reaped, so a
 // rolling deploy that replaces 20 pods leaves 20 stale rows in every gateway's Scan for the
@@ -41,9 +42,9 @@ type registration struct {
 // MemoryOption configures a Memory registry.
 type MemoryOption func(*Memory)
 
-// WithRetention sets how long a registration is kept after it lapses or is drained before it is
-// reaped (default DefaultRetention). Reaped rows are gone: a heartbeat for one is refused, and the
-// next Register starts it afresh. Non-positive values are ignored.
+// WithRetention sets how long Reap keeps a registration after it lapses or is drained (default
+// DefaultRetention). Reaped rows are gone: a heartbeat for one is refused, and the next Register
+// starts it afresh. Non-positive values are ignored.
 func WithRetention(d time.Duration) MemoryOption {
 	return func(m *Memory) {
 		if d > 0 {
@@ -61,26 +62,27 @@ func NewMemory(opts ...MemoryOption) *Memory {
 	return m
 }
 
-// lookupLocked returns nodeID's registration unless it is absent or past retention — a reaped row
-// is treated as absent whether or not it has physically been removed yet, which is the rule the
-// durable registry has to follow too (DynamoDB's TTL sweeper runs when it likes).
-// Caller must hold m.mu.
-func (m *Memory) lookupLocked(nodeID string, now time.Time) (registration, bool) {
-	r, ok := m.nodes[nodeID]
-	if !ok || !now.Before(r.expiry.Add(m.retention)) {
-		return registration{}, false
-	}
-	return r, true
-}
-
-// evictLocked reaps every registration past retention, so a long-lived process does not keep
-// every node it has ever seen. Caller must hold m.mu.
-func (m *Memory) evictLocked(now time.Time) {
+// Reap deletes every registration whose retention has run out at now — it lapsed or was drained
+// at least the retention before now, its expiry being the last one a Register, Heartbeat or
+// Deregister set — and reports how many it deleted. A reaped row is gone: a heartbeat for it is
+// refused, a Deregister of it is a no-op, and its next Register seeds a fresh epoch.
+//
+// Reap is the in-memory stand-in for DynamoDB's TTL deleter, and like it must run on ONE trusted
+// clock — a ticker owned by whoever owns this Memory — never on a caller's now. No Registry
+// method reaps (see "Reaping" on Registry): a reader whose clock runs hours ahead must get
+// ErrFleetExpired, not delete the fleet. A Reap clock running ahead by more than the retention
+// would delete live rows, which is why the retention is an hour rather than a minute.
+func (m *Memory) Reap(now time.Time) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	reaped := 0
 	for id, r := range m.nodes {
 		if !now.Before(r.expiry.Add(m.retention)) {
 			delete(m.nodes, id)
+			reaped++
 		}
 	}
+	return reaped
 }
 
 // Register implements Registry.
@@ -100,7 +102,6 @@ func (m *Memory) Register(ctx context.Context, n Node, now time.Time, ttl time.D
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.evictLocked(now)
 
 	epoch := EpochSeed(now) + 1
 	if prev, ok := m.nodes[n.ID]; ok {
@@ -110,9 +111,10 @@ func (m *Memory) Register(ctx context.Context, n Node, now time.Time, ttl time.D
 	return epoch, nil
 }
 
-// Heartbeat implements Registry. It extends the named epoch only, and only while it is live — it
-// cannot create a row, clear a drain, revive a lapsed registration or take over a newer epoch,
-// which is what makes a heartbeat that lands after Deregister (or after a freeze) harmless.
+// Heartbeat implements Registry. It extends the named epoch only, and only while it is live by
+// the heartbeat's own clock — it cannot create a row, clear a drain, revive a registration that
+// has lapsed by that clock or take over a newer epoch, which is what makes a heartbeat that lands
+// after Deregister (or after a freeze) harmless.
 func (m *Memory) Heartbeat(ctx context.Context, nodeID string, epoch uint64, now time.Time, ttl time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -121,7 +123,7 @@ func (m *Memory) Heartbeat(ctx context.Context, nodeID string, epoch uint64, now
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	r, ok := m.lookupLocked(nodeID, now)
+	r, ok := m.nodes[nodeID]
 	switch {
 	case !ok:
 		return fmt.Errorf("%w: node %q is not registered", ErrNotRegistered, nodeID)
@@ -139,8 +141,9 @@ func (m *Memory) Heartbeat(ctx context.Context, nodeID string, epoch uint64, now
 }
 
 // Deregister implements Registry. It marks the row drained rather than deleting it, mirroring
-// coord.Release: a drain stays observable (View counts it as drained, not lapsed) until the row
-// is reaped a retention later.
+// coord.Release: a drain stays observable (View counts it as drained, not lapsed) until the
+// sweeper reaps the row a retention later. Deleting it would also reseed the epoch on the next
+// Register, from a clock that may be behind this one.
 func (m *Memory) Deregister(ctx context.Context, nodeID string, epoch uint64, now time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -149,18 +152,25 @@ func (m *Memory) Deregister(ctx context.Context, nodeID string, epoch uint64, no
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if r, ok := m.lookupLocked(nodeID, now); ok && r.epoch == epoch {
-		r.expiry = now
-		r.drained = true
-		m.nodes[nodeID] = r
+	r, ok := m.nodes[nodeID]
+	switch {
+	case !ok:
+		return nil
+	case r.epoch != epoch:
+		return fmt.Errorf("%w: node %q is at epoch %d, not %d; this drain did not happen", ErrNotRegistered,
+			nodeID, r.epoch, epoch)
 	}
+	r.expiry = now
+	r.drained = true
+	m.nodes[nodeID] = r
 	return nil
 }
 
 // View implements Registry. Expiry is evaluated here, against the caller's now, rather than
 // being left to the store's own reaping — the same rule coord.Current follows, and the one that
 // keeps the durable port honest: DynamoDB TTL deletion lags by up to 48h, so it is garbage
-// collection and must never carry expiry semantics.
+// collection and must never carry expiry semantics. The converse holds too: the caller's now
+// decides liveness only, and never deletes anything (see Reap).
 func (m *Memory) View(ctx context.Context, now time.Time) (View, error) {
 	if err := ctx.Err(); err != nil {
 		return View{}, err
@@ -168,7 +178,6 @@ func (m *Memory) View(ctx context.Context, now time.Time) (View, error) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.evictLocked(now)
 
 	rows := make([]Registration, 0, len(m.nodes))
 	for _, r := range m.nodes {
