@@ -29,6 +29,9 @@ bin/
 go/gen/
 packages/*/src/gen/
 
+# Local dev services + test-all logs (scripts/dev-services.sh, scripts/test-all.sh)
+.dev/
+
 # Env / secrets
 .env
 .env.*

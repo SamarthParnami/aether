@@ -1,0 +1,68 @@
+name: scripts
+
+# Keeps the local tooling honest: shellcheck every script, and exercise dev-services.sh's docker
+# path (the one a laptop without the DynamoDB Local jar or redis-server takes) end to end, since
+# nothing else in CI runs it. Not a required check.
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'Taskfile.yml'
+      - 'go/internal/testinfra/**'
+      - '.github/workflows/scripts.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - 'Taskfile.yml'
+      - 'go/internal/testinfra/**'
+      - '.github/workflows/scripts.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck --version && shellcheck scripts/*.sh
+
+  dev-services:
+    name: dev-services (docker)
+    runs-on: ubuntu-latest
+    env:
+      AETHER_DEV_USE_DOCKER: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: start
+        run: scripts/dev-services.sh start
+      - name: start again (idempotent)
+        run: scripts/dev-services.sh start
+      - name: status
+        run: scripts/dev-services.sh status
+      - name: the services speak DynamoDB and Redis
+        working-directory: go
+        run: |
+          eval "$(../scripts/dev-services.sh env)"
+          AETHER_REQUIRE_INTEGRATION=1 go test -count=1 -v -run TestConfiguredServicesSpeakTheirProtocol ./internal/testinfra
+      - name: stop, then status reports down
+        run: |
+          scripts/dev-services.sh stop
+          if scripts/dev-services.sh status; then echo "still running after stop" >&2; exit 1; fi
+      - name: service logs
+        if: failure()
+        run: |
+          docker ps -a
+          for f in .dev/*.container; do
+            if [ -f "$f" ]; then docker logs "$(cat "$f")" || true; fi
+          done
