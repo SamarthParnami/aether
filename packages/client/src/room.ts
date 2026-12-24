@@ -88,9 +88,9 @@ export interface RoomOptions {
    * How many times a single commit may be sent before it is rejected with a
    * {@link CommitUnconfirmedError}. Default 10; 0 means never give up (the pre-1.0 behaviour, which
    * can loop forever against a commit the owner has already deduped). A send counts only when the
-   * gateway demonstrably read it, in a LIVE room, and no ack followed. Time offline, sends into a dead
-   * socket and FROZEN time do not count, and an `UNAVAILABLE` Nack starts the count again. The one
-   * failure this cannot see is an owner that hangs behind a gateway still reporting LIVE.
+   * gateway demonstrably read it and no ack followed. Time offline and sends into a dead socket do not
+   * count, and an `UNAVAILABLE` Nack starts the count again. The one failure this cannot tell apart is
+   * an owner that hangs without the gateway saying so.
    */
   commitMaxAttempts?: number;
   /**
@@ -101,9 +101,9 @@ export interface RoomOptions {
   keepAliveMs?: number;
   /**
    * How long the server may take to answer before the connection is presumed dead and replaced, in
-   * ms. Default 10000; 0 disables. It doubles (up to 60s) each time it runs out, separately for the
-   * dial + Join and for an open connection, so a link too slow to move a large snapshot or write in
-   * time still gets it through eventually.
+   * ms. Default 10000; 0 disables. It doubles (up to 60s) each time it runs out during a dial +
+   * Join, or while a write is on the wire, so a link too slow to move a large snapshot or write in time
+   * still gets it through eventually.
    */
   responseTimeoutMs?: number;
 }
@@ -157,7 +157,6 @@ const MAX_RESPONSE_MS = 60_000;
 const WAKE_PROBE_MS = 3000;
 /** checkConnection() may cut a backoff short, but only to this long after the last drop. */
 const MIN_REDIAL_MS = 1000;
-const PROBE_PREFIX = 'aether-probe-';
 
 /** setTimeout fires AT ONCE for a delay it cannot represent, so "forever" has to mean "disabled". */
 const delayOrOff = (ms: number): number => (ms > 0 && ms <= 0x7fffffff ? ms : 0);
@@ -200,7 +199,7 @@ export class Room {
   private heard = false; // a frame arrived since the last keepalive tick
   private commitPing: string | undefined; // the Ping sent right behind the head commit
   private commitRead = false; // …and its Pong came back, so the gateway has read the commit
-  private probeStreak = 0; // consecutive probe deadlines missed; each doubles the next one
+  private probeStreak = 0; // deadlines missed with a write on the wire; each doubles the next one
   private droppedAt = 0; // when the pending reconnect was scheduled…
   private redialAt = 0; // …and when it is due
   private probeDueAt = 0; // when probeTimer fires
@@ -344,15 +343,15 @@ export class Room {
    */
   checkConnection(): void {
     if (this.reconnectTimer) {
-      const now = Date.now();
+      const now = performance.now();
       const wait = Math.min(this.redialAt, this.droppedAt + MIN_REDIAL_MS) - now;
       if (wait > 0) return this.armReconnect(wait);
       this.clearTimer('reconnectTimer');
       void this.openConnection();
     } else if (this.joined) {
       // A write still uploading delays the Pong, so it gets the full deadline.
-      const wake = this.inFlight === undefined ? WAKE_PROBE_MS : this.responseTimeoutMs;
-      this.probe(Math.min(wake, this.responseTimeoutMs || WAKE_PROBE_MS));
+      const limit = this.responseTimeoutMs || WAKE_PROBE_MS;
+      this.probe(this.inFlight === undefined ? Math.min(WAKE_PROBE_MS, limit) : limit);
     }
   }
 
@@ -462,13 +461,13 @@ export class Room {
 
   private scheduleReconnect(): void {
     if (this.closedByUser || this.reconnectTimer) return;
-    this.droppedAt = Date.now();
+    this.droppedAt = performance.now();
     this.armReconnect(this.reconnectDelayMs(this.reconnectAttempt++));
   }
 
   private armReconnect(delay: number): void {
     this.clearTimer('reconnectTimer');
-    this.redialAt = Date.now() + delay;
+    this.redialAt = performance.now() + delay;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       void this.openConnection();
@@ -494,23 +493,23 @@ export class Room {
    */
   private probe(deadlineMs: number): string {
     if (deadlineMs > 0) this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
-    const id = `${PROBE_PREFIX}${++this.probeSeq}`;
+    const id = `aether-probe-${++this.probeSeq}`;
     this.send({ case: 'ping', value: { id } });
     return id;
   }
 
   private armProbeTimer(deadlineMs: number): void {
-    const now = Date.now();
+    const now = performance.now();
     const dueAt = now + deadlineMs;
     // A probe already waiting keeps its deadline unless this one is sooner. Extending it would let
-    // probes that repeat faster than they time out postpone the verdict forever. One that should have
-    // fired already is a timer that slept with the laptop, so it does not count.
-    if (this.probeTimer && this.probeDueAt > now && this.probeDueAt <= dueAt) return;
+    // probes that repeat faster than they time out postpone the verdict forever.
+    if (this.probeTimer && this.probeDueAt <= dueAt) return;
     this.clearTimer('probeTimer');
     this.probeDueAt = dueAt;
     this.probeTimer = setTimeout(() => {
       this.probeTimer = undefined;
-      this.probeStreak++;
+      // Only a write can hold up a Pong for long, so only then is a miss a reason for patience.
+      if (this.inFlight !== undefined) this.probeStreak++;
       this.replaceConnection(new Error('connection stopped responding'));
     }, deadlineMs);
   }
@@ -544,9 +543,10 @@ export class Room {
         }
         break;
       case 'pong': {
-        if (m.body.value.id === this.commitPing) this.commitRead = true;
-        // Frames arrive in order, so everything we had queued ahead of this probe got through too.
-        if (m.body.value.id.startsWith(PROBE_PREFIX)) this.probeStreak = 0;
+        if (m.body.value.id === this.commitPing) {
+          this.commitRead = true;
+          this.probeStreak = 0;
+        }
         const w = this.pings.get(m.body.value.id);
         if (w) {
           this.pings.delete(m.body.value.id);
@@ -672,6 +672,7 @@ export class Room {
     if (n.roomId !== this.roomId) return;
     const o = this.outstanding.get(n.clientSeq);
     if (!o) return;
+    this.probeStreak = 0;
     if (this.inFlight === n.clientSeq) this.inFlight = undefined;
     // Both reasons the gateway can actually produce are TRANSIENT, so both stay buffered for the
     // retry timer / reconnect to re-drive:
@@ -707,6 +708,7 @@ export class Room {
     if (o) {
       this.outstanding.delete(clientSeq);
       if (this.inFlight === clientSeq) this.inFlight = undefined;
+      this.probeStreak = 0;
       this.stopRetryIfDrained();
       o.resolve();
       this.sendHead(); // the next queued commit may now go out
@@ -782,7 +784,9 @@ export class Room {
       }
       if (!this.commitRead) return;
       const head = this.outstanding.get(this.inFlight);
-      if (head && this.liveValue) head.attempts += 1;
+      // Counted even while FROZEN. In a quiet room the gateway reports LIVE only once an event flows,
+      // and that event may be the commit queued behind this one: waiting for LIVE would deadlock.
+      if (head) head.attempts += 1;
     }
     this.resendOutstanding();
     if (this.inFlight !== undefined) this.commitPing = this.probe(this.responseTimeoutMs);
