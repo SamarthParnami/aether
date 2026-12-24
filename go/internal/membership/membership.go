@@ -275,9 +275,10 @@ func splitmix64(x uint64) uint64 {
 // # Lifecycle: Register once, Heartbeat the epoch, Deregister the epoch
 //
 // A node calls Register when it starts serving. That publishes its address and starts a new
-// registration EPOCH, which every later call names. Heartbeat extends that one epoch and nothing
-// else: it never creates a row, never clears a drain, and is refused once a newer Register has
-// superseded it. Deregister drains that one epoch.
+// registration EPOCH, which every later call names. Heartbeat extends that one epoch, and only
+// while it is still LIVE: it never creates a row, never clears a drain, never revives a
+// registration that has lapsed, and is refused once a newer Register has superseded it. Deregister
+// drains that one epoch.
 //
 // The split exists because the drain contract and an auto-reviving heartbeat contradict each
 // other. Deregister must run while the node still serves (reversed, a reader holding a slightly
@@ -289,14 +290,29 @@ func splitmix64(x uint64) uint64 {
 // for) can land after Deregister. With revival confined to Register, that late heartbeat is
 // refused by the store itself: it is structurally unable to undo the drain.
 //
+// The same rule covers a process that FROZE (a GC pause, SIGSTOP, a stalled VM) past its ttl. Its
+// registration lapsed and placement has moved on without it; when it wakes, its next heartbeat is
+// refused, and it comes back only by registering again — a deliberate step its lifecycle takes
+// (and can gate on its own health), never a side effect of a timer that happened to fire. This
+// mirrors coord, where Renew only extends an unexpired lease and an expired one must be re-claimed.
+//
 // The epoch also settles which of two processes claiming one node id is current. The newest
 // Register wins the row outright; an older incarnation that wakes from a freeze gets
 // ErrNotRegistered on its next heartbeat instead of swapping its stale address back in, and its
 // Deregister cannot drain its successor.
 //
-// A heartbeat loop that gets ErrNotRegistered must STOP; it must never Register on its own. If
-// the node is not draining, its lifecycle (not the loop) may Register again — that is how an
-// aborted drain rejoins, and how a node whose row was reaped during a long partition comes back.
+// A heartbeat loop that gets ErrNotRegistered must STOP; it must never Register on its own. The
+// node's lifecycle decides: if it is draining it stays out; otherwise it may Register again (a
+// new epoch) — that is how an aborted drain rejoins, how a frozen process comes back, and how a
+// node whose row was reaped during a long partition returns.
+//
+// # Recommended timings, and what they cost
+//
+// RecommendedTTL, RecommendedHeartbeatInterval and RecommendedViewRefresh below are the values
+// the node binary should start from. A dead node stays placeable for up to one TTL (each
+// placement onto it costs one wasted RPC before the caller moves down the ranking), so a longer
+// TTL is cheaper in writes and slower to forget a corpse; the heartbeat runs at TTL/3 so one slow
+// or failed heartbeat does not drop a healthy node.
 type Registry interface {
 	// Register joins (or rejoins) the fleet: it publishes n live until now.Add(ttl), clears any
 	// drain mark, and starts a new registration epoch, strictly greater than any epoch the row has
@@ -305,10 +321,9 @@ type Registry interface {
 	Register(ctx context.Context, n Node, now time.Time, ttl time.Duration) (epoch uint64, err error)
 
 	// Heartbeat extends registration `epoch` of nodeID until now.Add(ttl); callers re-send well
-	// inside ttl. It succeeds only while that epoch is the node's current one and is not drained —
-	// otherwise it changes nothing and returns an error wrapping ErrNotRegistered. A registration
-	// that merely LAPSED (a stalled process coming back) is extended: that is the same incarnation
-	// resuming, not a resurrection.
+	// inside ttl. It succeeds only while that epoch is the node's current one, not drained, and
+	// not yet lapsed (now is before its expiry) — otherwise it changes nothing and returns an error
+	// wrapping ErrNotRegistered, and the node must Register again to come back (see the type doc).
 	Heartbeat(ctx context.Context, nodeID string, epoch uint64, now time.Time, ttl time.Duration) error
 
 	// Deregister drains registration `epoch` of nodeID: it leaves every View immediately, without
@@ -330,14 +345,44 @@ var (
 	ErrInvalidNode = errors.New("membership: node needs a non-empty ID and Addr")
 
 	// ErrNotRegistered is returned by Heartbeat when the named epoch is not the node's live
-	// registration: the node is unknown (never registered, or its row was reaped), drained, or
-	// superseded by a newer Register. The heartbeat loop must stop.
+	// registration: the node is unknown (never registered, or its row was reaped), drained,
+	// lapsed, or superseded by a newer Register. The heartbeat loop must stop.
 	ErrNotRegistered = errors.New("membership: no such registration (unknown, drained or superseded)")
 
 	// ErrFleetExpired is returned by View when no node is live but at least one registration has
 	// lapsed without being drained — the signature of a reader clock running ahead, or of every
 	// node's heartbeat stalling at once, as opposed to a genuinely empty fleet.
 	ErrFleetExpired = errors.New("membership: every registration has lapsed")
+)
+
+// Recommended timings for the node binary. Cost assumption throughout: DynamoDB on-demand,
+// us-east-1, post-November-2024 prices — $0.625 per million write request units and $0.125 per
+// million read request units, a strongly consistent read costing 1 RRU per 4 KB (a Scan is billed
+// on the total bytes it reads), and a 30-day month.
+const (
+	// RecommendedTTL is how long one registration or heartbeat keeps a node in the view. It is
+	// also roughly how long a node that died without draining stays placeable.
+	RecommendedTTL = 15 * time.Second
+
+	// RecommendedHeartbeatInterval is TTL/3: a node survives two consecutive slow or failed
+	// heartbeats before it drops out.
+	//
+	// COST: one ~150-byte UpdateItem (1 WRU) per node per 5s = 518,400 writes per node-month
+	// ≈ $0.32 per node per month; a 20-node fleet ≈ 10.4M writes ≈ $6.50/month. Doubling the
+	// interval halves that and doubles how long a corpse stays placeable; at these prices the
+	// shorter detection is worth it.
+	RecommendedHeartbeatInterval = RecommendedTTL / 3
+
+	// RecommendedViewRefresh is how often each gateway re-reads the View.
+	//
+	// COST: one strongly consistent Scan per gateway per 5s. Rows are ~150 bytes, so up to ~25
+	// rows (live plus not-yet-reaped drained/lapsed ones) fit in one 4 KB read unit: 1 RRU per
+	// Scan = 518,400 RRU per gateway-month ≈ $0.065; 20 gateways ≈ $1.30/month. Every further
+	// 25 retained rows adds that again, which is why retention defaults to an hour, not a day.
+	// An eventually consistent Scan would halve it (~$0.65/month saved for 20 gateways) at the
+	// price of a View that can still show a node for a moment after its Deregister — exactly the
+	// window the drain waits out — so the consistent read is kept.
+	RecommendedViewRefresh = 5 * time.Second
 )
 
 // Registration is one registry row as a reader sees it: the node, its epoch, when it lapses, and

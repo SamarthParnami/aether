@@ -9,7 +9,14 @@ import (
 
 // DefaultRetention is how long a lapsed or drained registration is kept before it is reaped.
 // It is the same default the durable registry uses for its DynamoDB TTL attribute.
-const DefaultRetention = 24 * time.Hour
+//
+// An hour, not a day: every retained row is scanned by every View until it is reaped, so a
+// rolling deploy that replaces 20 pods leaves 20 stale rows in every gateway's Scan for the
+// retention (see RecommendedViewRefresh for what that costs). What retention buys is a drain that
+// stays observable for debugging, and the margin that keeps epochs monotonic across a reap (a
+// recreated row's epoch is seeded from the clock, so it must be reaped long after any skew) — an
+// hour is ample for both.
+const DefaultRetention = time.Hour
 
 // Memory is an in-memory Registry for tests and local development. Safe for concurrent use.
 // The durable implementation (membership/dynamo) is held to the same contract by
@@ -103,9 +110,9 @@ func (m *Memory) Register(ctx context.Context, n Node, now time.Time, ttl time.D
 	return epoch, nil
 }
 
-// Heartbeat implements Registry. It extends the named epoch only — it cannot create a row, clear
-// a drain or take over a newer epoch, which is what makes a heartbeat that lands after Deregister
-// harmless.
+// Heartbeat implements Registry. It extends the named epoch only, and only while it is live — it
+// cannot create a row, clear a drain, revive a lapsed registration or take over a newer epoch,
+// which is what makes a heartbeat that lands after Deregister (or after a freeze) harmless.
 func (m *Memory) Heartbeat(ctx context.Context, nodeID string, epoch uint64, now time.Time, ttl time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -122,6 +129,9 @@ func (m *Memory) Heartbeat(ctx context.Context, nodeID string, epoch uint64, now
 		return fmt.Errorf("%w: node %q is at epoch %d, not %d", ErrNotRegistered, nodeID, r.epoch, epoch)
 	case r.drained:
 		return fmt.Errorf("%w: node %q epoch %d is drained", ErrNotRegistered, nodeID, epoch)
+	case !now.Before(r.expiry):
+		return fmt.Errorf("%w: node %q epoch %d lapsed %s ago; Register again", ErrNotRegistered,
+			nodeID, epoch, now.Sub(r.expiry))
 	}
 	r.expiry = now.Add(ttl)
 	m.nodes[nodeID] = r

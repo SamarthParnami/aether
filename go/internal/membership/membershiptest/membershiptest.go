@@ -33,9 +33,9 @@ const ttl = 10 * time.Second
 
 // Run holds newRegistry's registries to the membership.Registry contract.
 //
-// It assumes the registry keeps lapsed and drained rows for at least an hour (both
-// implementations default to 24h): no case advances time further than that, so reaping is never
-// in play and each case sees exactly the rows it wrote.
+// It assumes the registry keeps lapsed and drained rows for at least ten minutes (both
+// implementations default to an hour): no case advances time further than that, so reaping is
+// never in play and each case sees exactly the rows it wrote.
 func Run(t *testing.T, newRegistry Factory) {
 	t.Helper()
 	cases := []struct {
@@ -47,14 +47,16 @@ func Run(t *testing.T, newRegistry Factory) {
 		{"FirstEpochIsSeededFromTheClock", testFirstEpochIsSeededFromTheClock},
 		{"ReRegisterStartsAGreaterEpochAndRepublishes", testReRegisterStartsAGreaterEpoch},
 		{"HeartbeatExtends", testHeartbeatExtends},
-		{"HeartbeatResumesALapsedRegistration", testHeartbeatResumesALapsedRegistration},
+		{"W16_FrozenNodeMustReRegister", testFrozenNodeMustReRegister},
+		{"W15_ClockSkewReaderAheadIsReportedNotEmpty", testClockSkewReaderAhead},
+		{"W15_ClockSkewHeartbeaterAheadIsBoundedAndDrainIsImmediate", testClockSkewHeartbeaterAhead},
 		{"HeartbeatRefusesAnyOtherEpoch", testHeartbeatRefusesAnyOtherEpoch},
 		{"HeartbeatNeverCreatesARow", testHeartbeatNeverCreatesARow},
 		{"DeregisterIsImmediate", testDeregisterIsImmediate},
 		{"DeregisterUnknownIsANoOp", testDeregisterUnknownIsANoOp},
-		{"LateHeartbeatCannotUndoADrain", testLateHeartbeatCannotUndoADrain},
+		{"W21_LateHeartbeatCannotUndoADrain", testLateHeartbeatCannotUndoADrain},
 		{"RegisterAfterDeregisterRejoins", testRegisterAfterDeregisterRejoins},
-		{"SupersededIncarnationIsFencedOut", testSupersededIncarnationIsFencedOut},
+		{"W16_SupersededIncarnationIsFencedOut", testSupersededIncarnationIsFencedOut},
 		{"ViewIsSortedByIDWithOneRowPerNode", testViewIsSortedByID},
 		{"FleetExpiredOnlyWhenRegistrationsLapsed", testFleetExpired},
 		{"CancelledContextFailsAndChangesNothing", testCancelledContext},
@@ -208,14 +210,76 @@ func testHeartbeatExtends(t *testing.T, r membership.Registry) {
 	expectFleetExpired(t, r, ms(500+10_000))
 }
 
-// A registration that lapsed (the process stalled past its ttl) is the same incarnation coming
-// back when it heartbeats again: that is extension, not resurrection, and must work.
-func testHeartbeatResumesALapsedRegistration(t *testing.T, r membership.Registry) {
-	epoch := register(t, r, nodeA, T0, time.Second)
-	expectFleetExpired(t, r, ms(2000))
-	heartbeat(t, r, nodeA.ID, epoch, ms(2000))
-	if got := view(t, r, ms(2001)); len(got) != 1 {
-		t.Fatalf("view after a lapsed registration's heartbeat holds %d nodes, want 1", len(got))
+// W16 — a process that froze past its ttl wakes up. Its registration lapsed while it was gone and
+// placement moved on; its next heartbeat must be REFUSED, so it comes back only by registering
+// again (a deliberate step of its lifecycle, with a new epoch), never by a timer that happened to
+// fire. A heartbeat stamped before the freeze whose write lands after it cannot revive it either:
+// it extends to a deadline that has already passed.
+func testFrozenNodeMustReRegister(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, ttl)
+
+	// Stamped just inside the ttl, landing after the freeze: accepted, but it only moves expiry to
+	// a point the reader's clock is already past.
+	heartbeat(t, r, nodeA.ID, epoch, ms(9000))
+	expectFleetExpired(t, r, ms(9000).Add(ttl))
+
+	// Woken up after the lapse, the next heartbeat — including one exactly at the expiry instant —
+	// is refused and changes nothing.
+	lapsed := ms(9000).Add(ttl)
+	for _, at := range []time.Time{lapsed, lapsed.Add(time.Minute)} {
+		err := r.Heartbeat(t.Context(), nodeA.ID, epoch, at, ttl)
+		expectNotRegistered(t, err, fmt.Sprintf("heartbeat %s after the registration lapsed", at.Sub(lapsed)))
+	}
+	expectFleetExpired(t, r, lapsed.Add(time.Minute))
+
+	// Re-registering brings it back under a new epoch, and the frozen epoch stays dead.
+	again := register(t, r, nodeA, lapsed.Add(time.Minute), ttl)
+	if again <= epoch {
+		t.Fatalf("re-register epoch %d is not greater than the lapsed %d", again, epoch)
+	}
+	if got := view(t, r, lapsed.Add(time.Minute)); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("view after re-register = %+v, want %+v", got, nodeA)
+	}
+	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, epoch, lapsed.Add(time.Minute), ttl),
+		"heartbeat of the lapsed epoch after re-register")
+}
+
+// W15 — clocks disagree. Expiry is written with the heartbeating node's clock and read with the
+// reader's, so skew shifts liveness by the offset. Two directions, two different failures:
+//
+//   - reader AHEAD (or heartbeater behind) by more than the ttl: every node looks lapsed. The
+//     registry must say so — ErrFleetExpired, not an innocent empty view — so the caller FREEZES
+//     and alerts instead of reading "no nodes" as a fresh cluster and placing rooms anyway.
+//   - reader BEHIND (or heartbeater ahead): a node that died stays placeable for the offset longer
+//     than its ttl. That costs wasted RPCs, never safety — and a DRAIN must stay immediate whatever
+//     the clocks say, because it is a mark, not a time.
+func testClockSkewReaderAhead(t *testing.T, r membership.Registry) {
+	// The node's clock reads T0; the gateway's runs ahead. Within the ttl it still sees the node…
+	register(t, r, nodeA, T0, ttl)
+	if got := view(t, r, T0.Add(ttl-time.Millisecond)); len(got) != 1 {
+		t.Fatalf("reader ahead by less than the ttl: view = %+v, want the node", got)
+	}
+	// …beyond it, the whole fleet looks lapsed, and the registry must SAY so.
+	expectFleetExpired(t, r, T0.Add(15*time.Second))
+}
+
+func testClockSkewHeartbeaterAhead(t *testing.T, r membership.Registry) {
+	// nodeB's clock is 30s fast. A reader on true time still sees it 30s after its own ttl would
+	// have run out — bounded by the skew.
+	const ahead = 30 * time.Second
+	epoch := register(t, r, nodeB, T0.Add(ahead), ttl)
+	for _, at := range []time.Time{T0, T0.Add(ttl + ahead - time.Millisecond)} {
+		if got := view(t, r, at); len(got) != 1 || got[0] != nodeB {
+			t.Fatalf("reader %s behind the heartbeater: view = %+v, want only %+v", T0.Add(ahead).Sub(at), got, nodeB)
+		}
+	}
+	// Drained on its fast clock. A reader on true time — 31s "before" that drain by its own
+	// reckoning — must not see it: the drain is a mark, not a time.
+	deregister(t, r, nodeB.ID, epoch, T0.Add(ahead+time.Second))
+	for _, at := range []time.Time{T0, T0.Add(time.Second), T0.Add(ahead)} {
+		if got := view(t, r, at); len(got) != 0 {
+			t.Fatalf("a drained node reappeared for a reader behind the drainer's clock: view(%s) = %+v", at.Sub(T0), got)
+		}
 	}
 }
 
@@ -606,14 +670,19 @@ func propMatchesModel(t *testing.T, newRegistry Factory) {
 					row.old = append(row.old, row.epoch)
 				}
 				row.node, row.epoch, row.expiry, row.drained = n, epoch, now.Add(lifetime), false
-			case 1: // Heartbeat
+			case 1: // Heartbeat — stamped up to 2s in the past, as a heartbeat whose store write was
+				// still in flight would be, so a late heartbeat can land after a drain or re-register.
 				epoch := pickEpoch(row)
-				err := r.Heartbeat(ctx, id, epoch, now, lifetime)
-				if row != nil && epoch == row.epoch && !row.drained {
+				stamp := now.Add(-time.Duration(rapid.IntRange(0, 2000).Draw(rt, "inFlightMs")) * time.Millisecond)
+				if stamp.Before(T0) {
+					stamp = T0
+				}
+				err := r.Heartbeat(ctx, id, epoch, stamp, lifetime)
+				if row != nil && epoch == row.epoch && !row.drained && stamp.Before(row.expiry) {
 					if err != nil {
-						rt.Fatalf("%s: Heartbeat(%s, current epoch %d): %v", label, id, epoch, err)
+						rt.Fatalf("%s: Heartbeat(%s, current epoch %d, stamped %s): %v", label, id, epoch, stamp.Sub(T0), err)
 					}
-					row.expiry = now.Add(lifetime)
+					row.expiry = stamp.Add(lifetime)
 				} else if !errors.Is(err, membership.ErrNotRegistered) {
 					rt.Fatalf("%s: Heartbeat(%s, epoch %d) on %+v = %v, want ErrNotRegistered", label, id, epoch, row, err)
 				}

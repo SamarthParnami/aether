@@ -229,25 +229,32 @@ func TestMemoryReapsAfterRetention(t *testing.T) {
 	first := mustRegister(t, r, n, t0, 10*time.Second)
 	lapsedAt := t0.Add(10 * time.Second)
 
-	// Just inside retention the lapsed row is still there: the view reports it, and the same
-	// incarnation can still resume.
+	// Just inside retention the lapsed row is still there, so the view reports it as lapsed.
 	if _, err := r.View(ctx, lapsedAt.Add(retention-time.Millisecond)); !errors.Is(err, membership.ErrFleetExpired) {
 		t.Fatalf("View inside retention = %v, want ErrFleetExpired (lapsed row still held)", err)
 	}
 
-	// At retention it is gone. The old epoch's heartbeat finds nothing to extend — asked FIRST,
-	// before any View has had the chance to physically evict the row, because a row past retention
-	// must read as absent whether or not anything has swept it yet (DynamoDB's sweeper runs when it
-	// likes). Then the view: no row at all, so empty with no error.
+	// At retention it is gone: the old epoch's heartbeat finds nothing to extend, and the view has
+	// no row at all, so it is empty with no error.
 	reaped := lapsedAt.Add(retention)
 	if err := r.Heartbeat(ctx, "a", first, reaped, 10*time.Second); !errors.Is(err, membership.ErrNotRegistered) {
 		t.Errorf("Heartbeat of a reaped row = %v, want ErrNotRegistered", err)
+	}
+	// A late Deregister of the reaped epoch is a no-op too — asked before anything has physically
+	// evicted the row, because a row past retention must read as ABSENT whether or not it has been
+	// swept yet (DynamoDB's sweeper runs when it likes). Draining it would resurrect it as a fresh
+	// drained row and keep it for another retention.
+	if err := r.Deregister(ctx, "a", first, reaped); err != nil {
+		t.Fatalf("Deregister of a reaped row: %v", err)
 	}
 	if v, err := r.View(ctx, reaped); err != nil || v.Len() != 0 {
 		t.Fatalf("View after retention = (%d nodes, %v), want (0, nil)", v.Len(), err)
 	}
 
 	second := mustRegister(t, r, n, reaped, 10*time.Second)
+	if want := membership.EpochSeed(reaped) + 1; second != want {
+		t.Errorf("epoch after reap = %d, want %d (a fresh, clock-seeded row)", second, want)
+	}
 	if second <= first {
 		t.Errorf("epoch after reap = %d, not greater than %d — a frozen old incarnation could match it", second, first)
 	}
