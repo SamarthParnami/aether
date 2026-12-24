@@ -60,10 +60,9 @@ func TestRelayRecoversAfterFailover(t *testing.T) {
 
 	// Failover: A hands off and dies; B takes over with a post-failover commit (same shared log).
 	//
-	// Draining before releasing is the real fix for the re-acquire race this test used to dodge by
-	// timing alone: Release hands the room back, but A's relay Tail is still running and its
-	// claim-on-serve would re-take the lease, leaving A the owner so B could never win. A draining
-	// node refuses to re-acquire, which is exactly the ordering preStop uses.
+	// Drain before releasing, as preStop does. (Not load-bearing for the handoff any more: Tail's
+	// poll renews only a lease this node still holds, so A's still-running relay Tail cannot re-take
+	// the room Release just handed back — see TestTailTickDoesNotRetakeAReleasedRoom.)
 	a.SetDraining(true)
 	if err := a.Release(bg, "room"); err != nil {
 		t.Fatalf("A Release: %v", err)
