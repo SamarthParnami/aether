@@ -94,11 +94,11 @@ type Record struct {
 	// (entries plus the classroom fields), on Final and snapshot Joined records. Absent when the
 	// driver cannot produce it (e.g. an SDK that predates the classroom reducer).
 	RoomState []byte `json:"rs,omitempty"`
-	Live      bool              `json:"live,omitempty"`
-	Reason    string            `json:"reason,omitempty"`
-	Code      string            `json:"code,omitempty"`
-	Msg       string            `json:"msg,omitempty"`
-	Note      string            `json:"note,omitempty"`
+	Live      bool   `json:"live,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Msg       string `json:"msg,omitempty"`
+	Note      string `json:"note,omitempty"`
 }
 
 // Client is one client driver's full history.
