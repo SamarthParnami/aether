@@ -48,23 +48,35 @@ run "tables_match_the_node_contract" {
   assert {
     condition = alltrue([for k in ["log", "snapshots"] :
       aws_dynamodb_table.this[k].point_in_time_recovery[0].enabled &&
-      aws_dynamodb_table.this[k].deletion_protection_enabled
+      aws_dynamodb_table.this[k].point_in_time_recovery[0].recovery_period_in_days == 35
     ])
-    error_message = "The truth tables (log, snapshots) need PITR and deletion protection."
+    error_message = "The truth tables (log, snapshots) need PITR with the 35-day window."
   }
 
   assert {
     condition = alltrue([for k in ["leases", "members"] :
-      length(aws_dynamodb_table.this[k].ttl) == 1 &&
-      aws_dynamodb_table.this[k].ttl[0].attribute_name == "ttl" &&
-      aws_dynamodb_table.this[k].ttl[0].enabled
+      !aws_dynamodb_table.this[k].point_in_time_recovery[0].enabled
     ])
-    error_message = "leases and members must expire rows through the `ttl` attribute."
+    error_message = "Soft-state tables get no PITR (cost with no gain; restoring old leases would rewind tokens)."
   }
 
   assert {
-    condition     = alltrue([for k in ["log", "snapshots"] : length(aws_dynamodb_table.this[k].ttl) == 0])
-    error_message = "The truth tables must never have a TTL."
+    condition = { for k, t in aws_dynamodb_table.this : k => t.deletion_protection_enabled } == {
+      log = true, snapshots = true, leases = true, members = false
+    }
+    error_message = "Deletion protection on log, snapshots and leases (the fencing tokens); not on members."
+  }
+
+  assert {
+    condition = (length(aws_dynamodb_table.this["members"].ttl) == 1 &&
+      aws_dynamodb_table.this["members"].ttl[0].attribute_name == "ttl" &&
+    aws_dynamodb_table.this["members"].ttl[0].enabled)
+    error_message = "members must reap dead nodes' rows through the `ttl` attribute."
+  }
+
+  assert {
+    condition     = alltrue([for k in ["log", "snapshots", "leases"] : length(aws_dynamodb_table.this[k].ttl) == 0])
+    error_message = "log, snapshots and leases must never have a TTL: lease rows carry the fencing token, which must rise forever."
   }
 }
 
@@ -82,6 +94,23 @@ run "prefix_renames_every_table" {
   assert {
     condition     = alltrue([for t in aws_dynamodb_table.this : startswith(t.name, "aether-dev-")])
     error_message = "name_prefix must prefix every table."
+  }
+}
+
+run "pitr_window_is_configurable" {
+  command = plan
+
+  module {
+    source = "./modules/dynamodb"
+  }
+
+  variables {
+    pitr_recovery_period_days = 7
+  }
+
+  assert {
+    condition     = aws_dynamodb_table.this["log"].point_in_time_recovery[0].recovery_period_in_days == 7
+    error_message = "pitr_recovery_period_days must reach the log table."
   }
 }
 

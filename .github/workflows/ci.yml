@@ -127,11 +127,17 @@ jobs:
   infra:
     name: infra
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.17.3
           terraform_wrapper: false
+      # The AWS provider is ~100 MB; validate.sh points TF_PLUGIN_CACHE_DIR here by default.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.terraform.d/plugin-cache
+          key: terraform-plugins-${{ runner.os }}-${{ hashFiles('infra/terraform/.terraform.lock.hcl') }}
       - name: Validate infra (offline; no plan, no apply)
         run: infra/validate.sh
