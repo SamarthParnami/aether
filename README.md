@@ -16,6 +16,7 @@ This folder holds the design and planning docs for the build.
 | [02-brief-engineering.md](02-brief-engineering.md) | Engineering (skim) | One-page eng brief: the shape of the system, the headline decisions, what Phase 1 ships. |
 | [03-brief-leadership.md](03-brief-leadership.md) | PM / Leadership | Plain-language: the problem, why we're rebuilding, the phased plan, risk & SLA posture. |
 | [04-phase1-implementation-plan.md](04-phase1-implementation-plan.md) | Engineering | **The build plan:** stack decisions (Go backend · React frontend · Protobuf/Buf contract), tooling/testing/workflow grounded in current best practices, and the **incremental PR-by-PR sequence** for Phase 1. |
+| [07-design-placement.md](07-design-placement.md) | Engineering (deep) | **Owner placement** (P1–P10): who claims an unowned room. Rendezvous hashing over a membership view, the coord error classes, refusals and drain order. Reconstructed from the code and the PR #50–#53 reviews. |
 
 ## Stack (decided)
 

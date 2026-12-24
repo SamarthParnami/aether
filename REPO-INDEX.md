@@ -296,6 +296,7 @@ lint/typecheck/test/format:check), and `pr-title` (semantic Conventional-Commit 
 | [01 §6.4](01-design-backbone.md) ownership/leases/re-homing | `coord`, `roomruntime.acquire`, DST test |
 | [04 §5](04-phase1-implementation-plan.md) PR plan (M0–M6) | proto + `roomcore`/`logstore`/`coord`/`fanout`/`sim` + `roomruntime` |
 | [05](05-design-gateway.md) gateway (G1–G11) | `owner.proto`, `ownerrpc`, `gateway` (G1–G10 done; G11 pending) |
+| [07](07-design-placement.md) owner placement (P1–P10) | `membership` (P3, #50; fix #52), `coord`/`coordtest` ctx+error (P1, #51), `roomruntime` draining + capacity (P4, #53); P2, P5–P10 planned |
 
 **Reading order for a newcomer:** [ONBOARDING.md](ONBOARDING.md) → [03](03-brief-leadership.md)/[02](02-brief-engineering.md)
 briefs → [01](01-design-backbone.md) → [05](05-design-gateway.md) → this index → the code (start at
