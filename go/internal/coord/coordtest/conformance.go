@@ -238,10 +238,15 @@ func tokenMonotonicAcrossRelease(t *testing.T, c coord.Coordinator) {
 		mustRelease(t, c, room, owner)
 	}
 	// Every claim lands well inside the previous holder's ttl, so only the release frees the room.
+	// They all happen at the SAME instant, and the last at an earlier one (a claimant whose clock is
+	// behind): an implementation must not get monotonic tokens from the passage of time — e.g. by
+	// dropping the row on Release and re-deriving the token from the clock — only from the stored
+	// token itself. The token is the room's fencing epoch; it has to rise per term, not per second.
 	step("A claims", ownA, addrA, at(0))
-	step("B claims after A released", ownB, addrB, at(time.Second))
-	step("A claims after B released", ownA, addrA, at(2*time.Second))
-	step("A re-claims its own released room", ownA, addrA, at(3*time.Second))
+	step("B claims after A released", ownB, addrB, at(0))
+	step("A claims after B released", ownA, addrA, at(0))
+	step("A re-claims its own released room", ownA, addrA, at(0))
+	step("B, with a clock an hour behind, claims after A released", ownB, addrB, at(-time.Hour))
 }
 
 func releaseFreesImmediately(t *testing.T, c coord.Coordinator) {
