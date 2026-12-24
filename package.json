@@ -13,7 +13,8 @@
   },
   "scripts": {
     "build": "tsc -b && node scripts/write-dist-type-markers.mjs",
-    "typecheck": "tsc -p packages/protocol/tsconfig.json && tsc -p packages/client/tsconfig.json && tsc -p packages/react/tsconfig.json && tsc -p packages/media/tsconfig.json",
+    "typecheck": "tsc -p packages/protocol/tsconfig.json && tsc -p packages/client/tsconfig.json && tsc -p packages/react/tsconfig.json && tsc -p packages/media/tsconfig.json && tsc -p apps/web/tsconfig.json",
+    "check:size": "node scripts/check-bundle-size.mjs",
     "verify:dual-build": "yarn build && node scripts/check-dual-build.mjs",
     "test": "vitest run",
     "test:cov": "vitest run --coverage",

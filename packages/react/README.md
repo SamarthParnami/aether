@@ -24,8 +24,13 @@ function Lesson() {
 | Hook | What it gives |
 |---|---|
 | `useRoomState(key, codec?)` | `useState`, shared by the room and durable. `[value, set, { pending, error }]` |
+| `useSlide()`, `useMuted(id)`, `useHand(id)` | The same shape for the classroom events. The first two add `pin` while an admin overrides the value |
+| `useRaisedHands()`, `useClassroom()` | Read-only views |
+| `useAdminOverride()` | Pin a slide or a mute, and release it |
 | `useCommit()` | Any durable event |
 | `useConnection()` | `status`, `pendingCommits`, and `error` if the room was refused for good |
+| `useParticipants()` | Who is here, one entry per person. Needs `<PresenceProvider me={…}>` inside the room |
+| `useCursorSender(id)`, `useCursors()` | Live pointers |
 | `useBroadcast(ms?)`, `useEphemeral(fn)` | Any lossy signal |
 | `useRoom()`, `useRoomSelector(fn)` | The escape hatches |
 
@@ -36,11 +41,12 @@ function Lesson() {
   unconfirmed write, but not one made by another component.
 - **Setters return a promise you may ignore.** A failure shows up in `error` and is never an
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
-- **The server decides who may do what.** A refused write rejects with a `NackError`.
+- **The server decides who may do what.** A refused write rejects with a `NackError`. `role` in
+  `useParticipants()` is only what that person's client claims.
 - **A new `dial` function does not reconnect; a new `roomId` does.** To join as another user, change
   the provider's `key`.
 - **Closing a room loses the writes it has not sent yet.** That is a page reload, unmounting the
-  provider, and changing its `roomId`. Wait for `pendingCommits` to reach 0 before you navigate away,
+  provider (or hiding it in an `<Activity>`), and changing its `roomId`. Wait for `pendingCommits` to reach 0 before you navigate away,
   and warn on `beforeunload` until it does. Everything already confirmed comes back from the server.
 
 ## What it costs
@@ -48,7 +54,12 @@ function Lesson() {
 | | Messages |
 |---|---|
 | A quiet connection | One Ping per 30s, none while events flow |
+| Presence | One announcement per person per 30s, delivered to everyone: about 30 deliveries a second for a class of 30 |
+| Someone joins or reloads | Everyone answers once within 3s, in place of their next announcement |
+| A pointer | At most 10 a second while it moves and one per 8s while it rests on the slide, delivered to everyone |
 | `useBroadcast(ms)` | At most one per `ms` while it is called, each delivered to everyone. Always set `ms` for anything driven by the pointer |
+
+Render `useCursors()` in a component of its own: it re-renders on every pointer move.
 
 ## Debugging
 
