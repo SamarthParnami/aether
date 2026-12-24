@@ -1,8 +1,8 @@
 name: scripts
 
-# Keeps the local tooling honest: shellcheck every script, and exercise dev-services.sh's docker
-# path (the one a laptop without the DynamoDB Local jar or redis-server takes) end to end, since
-# nothing else in CI runs it. Not a required check.
+# Keeps the local tooling honest: shellcheck every script, run dev-services.sh's process-safety
+# test, and exercise its docker path (the default wherever docker exists) end to end, since nothing
+# else in CI runs it. Not a required check.
 on:
   pull_request:
     paths:
@@ -32,12 +32,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck --version && shellcheck scripts/*.sh
+      - name: dev-services never signals a process it did not start
+        run: scripts/dev-services.test.sh
 
   dev-services:
     name: dev-services (docker)
     runs-on: ubuntu-latest
     env:
-      AETHER_DEV_USE_DOCKER: '1'
+      AETHER_DEV_RUNTIME: docker
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
