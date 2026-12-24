@@ -276,9 +276,12 @@ func splitmix64(x uint64) uint64 {
 //
 // A node calls Register when it starts serving. That publishes its address and starts a new
 // registration EPOCH, which every later call names. Heartbeat extends that one epoch, and only
-// while it is still LIVE: it never creates a row, never clears a drain, never revives a
-// registration that has lapsed, and is refused once a newer Register has superseded it. Deregister
-// drains that one epoch.
+// while it is still LIVE: it never creates a row, never clears a drain, and is refused once a
+// newer Register has superseded it or once the registration has lapsed — lapsed by the
+// heartbeat's own now, the heartbeater's clock, which is the only clock the store can compare
+// with. So a heartbeater running behind can still extend a row that a correct reader already
+// counts as lapsed, for as long as the skew; what it can never do is extend a row past a
+// deadline its own clock has already passed. Deregister drains that one epoch.
 //
 // The split exists because the drain contract and an auto-reviving heartbeat contradict each
 // other. Deregister must run while the node still serves (reversed, a reader holding a slightly
@@ -299,12 +302,33 @@ func splitmix64(x uint64) uint64 {
 // The epoch also settles which of two processes claiming one node id is current. The newest
 // Register wins the row outright; an older incarnation that wakes from a freeze gets
 // ErrNotRegistered on its next heartbeat instead of swapping its stale address back in, and its
-// Deregister cannot drain its successor.
+// Deregister is refused (ErrNotRegistered again) instead of draining its successor.
 //
 // A heartbeat loop that gets ErrNotRegistered must STOP; it must never Register on its own. The
-// node's lifecycle decides: if it is draining it stays out; otherwise it may Register again (a
+// node's lifecycle decides: if it is draining it stays out; otherwise it MUST Register again (a
 // new epoch) — that is how an aborted drain rejoins, how a frozen process comes back, and how a
-// node whose row was reaped during a long partition returns.
+// node whose row was reaped during a long partition returns. A node that is serving but not
+// registered is invisible to placement, so "stay out" is only ever right for a drain.
+//
+// A drain must first cancel any Register still in flight AND WAIT for it to return, then stop the
+// heartbeat loop, then Deregister the epoch that Register returned. A Register that lands after
+// the Deregister publishes the node again — Register is the one call allowed to revive — so it
+// must not be left racing the drain. If Deregister nonetheless returns ErrNotRegistered, a
+// Register write reached the store after its caller had given up on it (a timed-out call whose
+// write still landed), and the node is registered under an epoch the lifecycle never learned. The
+// drain has then NOT happened: Register once more to learn the current epoch and Deregister that.
+// Publishing the node again for that moment is safe, because the drain runs while it still serves.
+//
+// # Reaping belongs to a sweeper on one trusted clock, never to a call
+//
+// Lapsed and drained rows are kept for a retention (DefaultRetention) and then deleted by a
+// sweeper with its own clock: DynamoDB's TTL deleter, on AWS time, for the durable registry;
+// Memory.Reap for the in-memory one. No Registry method ever deletes a row. Every method takes the
+// caller's now, and a caller's clock can be wrong by hours — a View that reaped against a reader
+// running two hours ahead would delete every live row in the fleet, and every honest node's next
+// heartbeat would then be refused: one skewed reader would become a fleet-wide outage. So a row
+// past its retention that the sweeper has not reached is still a row: View counts it as lapsed,
+// Heartbeat refuses it as lapsed, Deregister drains it, and Register continues its epoch.
 //
 // # Timings, and what they cost
 //
@@ -339,20 +363,25 @@ type Registry interface {
 
 	// Heartbeat extends registration `epoch` of nodeID until now.Add(ttl); callers re-send well
 	// inside ttl. It succeeds only while that epoch is the node's current one, not drained, and
-	// not yet lapsed (now is before its expiry) — otherwise it changes nothing and returns an error
-	// wrapping ErrNotRegistered, and the node must Register again to come back (see the type doc).
+	// not yet lapsed by the heartbeat's own clock (now is before its expiry) — otherwise it changes
+	// nothing and returns an error wrapping ErrNotRegistered, and the node must Register again to
+	// come back unless it is draining (see the type doc).
 	Heartbeat(ctx context.Context, nodeID string, epoch uint64, now time.Time, ttl time.Duration) error
 
 	// Deregister drains registration `epoch` of nodeID: it leaves every View immediately, without
 	// waiting out its ttl, and no heartbeat can bring it back. It is the first step of a graceful
-	// drain and must run BEFORE the node stops accepting rooms (see the type doc). It is a no-op
-	// returning nil if the node is unknown or now registered under another epoch — a superseded
-	// incarnation's drain must not drain its successor.
+	// drain and must run BEFORE the node stops accepting rooms (see the type doc). Draining an
+	// epoch that is already drained, or a node the registry does not hold at all (never
+	// registered, or reaped), is a no-op returning nil. If the node is registered under ANOTHER
+	// epoch it changes nothing and returns an error wrapping ErrNotRegistered: a superseded
+	// incarnation's drain must not drain its successor, and a drain whose own epoch was superseded
+	// must not believe it succeeded (see the type doc).
 	Deregister(ctx context.Context, nodeID string, epoch uint64, now time.Time) error
 
 	// View returns the nodes live at now: registered, not drained, and now before their expiry.
 	// When none is live but some registration has lapsed, it returns the empty View and an error
-	// wrapping ErrFleetExpired (see "Clock skew" above).
+	// wrapping ErrFleetExpired (see "Clock skew" above). It only reads: however far ahead now
+	// runs, it reaps nothing (see "Reaping" above).
 	View(ctx context.Context, now time.Time) (View, error)
 }
 
@@ -363,7 +392,8 @@ var (
 
 	// ErrNotRegistered is returned by Heartbeat when the named epoch is not the node's live
 	// registration: the node is unknown (never registered, or its row was reaped), drained,
-	// lapsed, or superseded by a newer Register. The heartbeat loop must stop.
+	// lapsed, or superseded by a newer Register. The heartbeat loop must stop. Deregister returns
+	// it when the node is registered under a different epoch, so the drain did not happen.
 	ErrNotRegistered = errors.New("membership: no such registration (unknown, drained or superseded)")
 
 	// ErrFleetExpired is returned by View when no node is live but at least one registration has
@@ -383,10 +413,14 @@ type Registration struct {
 }
 
 // LiveView is the View a Registry returns for rows at now: the registrations that are not
-// drained and whose Expiry is after now. If none is, but some row lapsed without being drained,
-// it returns the empty View and an error wrapping ErrFleetExpired, naming how many lapsed and how
-// long ago the newest of them did — a lag near the ttl suggests a stalled fleet, a lag far beyond
-// it a reader clock running ahead.
+// drained and whose Expiry is after now. If that leaves no routable node, but some row lapsed
+// without being drained, it returns the empty View and an error wrapping ErrFleetExpired, naming
+// how many lapsed and how long ago the newest of them did — a lag near the ttl suggests a stalled
+// fleet, a lag far beyond it a reader clock running ahead.
+//
+// "Routable" is decided by NewView, not by counting rows: a live row with an empty ID or Addr is
+// dropped from the view, and must not make a fleet with nothing to place on look healthy and hide
+// the alert.
 func LiveView(rows []Registration, now time.Time) (View, error) {
 	live := make([]Node, 0, len(rows))
 	lapsed := 0
@@ -403,9 +437,10 @@ func LiveView(rows []Registration, now time.Time) (View, error) {
 			}
 		}
 	}
-	if len(live) == 0 && lapsed > 0 {
+	v := NewView(live)
+	if v.Len() == 0 && lapsed > 0 {
 		return View{}, fmt.Errorf("%w: %d registration(s), the newest lapsed %s before now",
 			ErrFleetExpired, lapsed, now.Sub(newest))
 	}
-	return NewView(live), nil
+	return v, nil
 }
