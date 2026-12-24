@@ -111,6 +111,28 @@ export interface RoomOptions {
 /** Notified after each applied state change; read the latest via {@link Room.getState}. */
 export type StateListener = () => void;
 
+/**
+ * Where a Room is in its life, finer than live/not-live so a UI can say the right thing:
+ *  - `idle` — `connect()` not called yet.
+ *  - `connecting` — first dial + Join still under way; there is no state to show.
+ *  - `live` — joined; events are flowing.
+ *  - `frozen` — connected, but the room lost its owner. What is on screen may lag, and a write waits
+ *    until there is an owner again. Keep accepting writes: a quiet room can stay `frozen` after the
+ *    failover is over, until the next event, and that event may be the user's own write.
+ *  - `reconnecting` — was joined, lost the connection, and is getting it back on its own.
+ *  - `closed` — terminal: `close()`, or a Join the server refused for good ({@link Room.closeError}).
+ */
+export type ConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'live'
+  | 'frozen'
+  | 'reconnecting'
+  | 'closed';
+
+/** Receives another client's broadcast (and our own, echoed back). Lossy: best-effort only. */
+export type EphemeralListener = (originClientId: string, body: EphemeralBody) => void;
+
 /** Rejection of a {@link Room.commit} the server refused, carrying the wire {@link NackReason}. */
 export class NackError extends Error {
   constructor(readonly reason: NackReason) {
@@ -214,7 +236,11 @@ export class Room {
   private joinWaiter: Waiter | undefined;
   private readonly pings = new Map<string, Waiter>();
   private readonly outstanding = new Map<bigint, Outstanding>(); // client_seq → un-acked commit
-  private readonly listeners = new Set<StateListener>();
+  private readonly listeners = new Listeners<[]>();
+  private readonly connectionListeners = new Listeners<[]>();
+  private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
+  private notifiedStatus: ConnectionStatus = 'idle';
+  private closeErrorValue: Error | undefined;
 
   constructor(opts: RoomOptions) {
     this.dial = opts.dial;
@@ -245,6 +271,7 @@ export class Room {
     this.connecting = new Promise<void>((resolve, reject) => {
       this.joinWaiter = { resolve, reject };
     });
+    this.notifyStatus();
     void this.openConnection();
     return this.connecting;
   }
@@ -274,18 +301,45 @@ export class Room {
 
   /** Whether the room is currently LIVE (true) or FROZEN / re-homing (false). */
   isLive(): boolean {
-    return this.liveValue;
+    return this.status() === 'live';
   }
 
-  /** A monotonically increasing state version; changes iff {@link getState} changed. */
+  /** Where the connection stands; observe changes with {@link subscribeConnection}. */
+  status(): ConnectionStatus {
+    if (this.closedByUser) return 'closed';
+    if (this.joined) return this.liveValue ? 'live' : 'frozen';
+    if (this.clientIdValue !== undefined) return 'reconnecting'; // some Join has succeeded before
+    return this.connecting ? 'connecting' : 'idle';
+  }
+
+  /** Commits issued but not yet confirmed durable. Non-zero means "saving…". */
+  pendingCommits(): number {
+    return this.outstanding.size;
+  }
+
+  /** Why the server refused this Room for good; undefined unless that is what closed it. */
+  closeError(): Error | undefined {
+    return this.closeErrorValue;
+  }
+
+  /** A monotonically increasing version: changes whenever key/value or classroom state may have. */
   getVersion(): number {
     return this.version;
   }
 
   /** Subscribe to state changes; returns an unsubscribe. */
   subscribe(fn: StateListener): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+    return this.listeners.add(fn);
+  }
+
+  /** Subscribe to changes of {@link status} or {@link pendingCommits}; returns an unsubscribe. */
+  subscribeConnection(fn: StateListener): () => void {
+    return this.connectionListeners.add(fn);
+  }
+
+  /** Subscribe to received broadcasts, alongside any `onEphemeral`; returns an unsubscribe. */
+  subscribeEphemeral(fn: EphemeralListener): () => void {
+    return this.ephemeralListeners.add(fn);
   }
 
   /**
@@ -306,6 +360,7 @@ export class Room {
       this.outstanding.set(seq, { body, resolve, reject, attempts: 0 });
       this.sendHead(); // queued behind any earlier un-acked commit — see sendHead
       this.armRetry();
+      this.connectionListeners.emit();
     });
   }
 
@@ -357,18 +412,26 @@ export class Room {
 
   /** Stop reconnecting, close the connection, and reject anything in flight. Terminal. */
   close(): void {
+    this.shutDown(new Error('room closed'));
+  }
+
+  /** The one way to `closed`: here, and when a Join is refused for good. */
+  private shutDown(err: Error): void {
+    if (this.closedByUser) return;
     this.closedByUser = true;
     this.clearTimer('reconnectTimer');
     this.clearTimer('retryTimer');
-    this.transport?.close();
-    this.dropTransport();
-    const err = new Error('room closed');
+    const t = this.transport;
+    this.dropTransport(); // first, so that whatever t reports while closing is ignored
+    t?.close();
     this.joinWaiter?.reject(err);
     this.joinWaiter = undefined;
     rejectAll(this.pings.values(), err);
     this.pings.clear();
     rejectAll(this.outstanding.values(), err);
     this.outstanding.clear();
+    this.notifiedStatus = 'closed';
+    this.connectionListeners.emit();
   }
 
   // ===== connection lifecycle =====
@@ -540,6 +603,7 @@ export class Room {
         if (m.body.value.roomId === this.roomId && m.body.value.body) {
           const { originClientId, body } = m.body.value;
           callApp(() => this.onEphemeral?.(originClientId, body));
+          this.ephemeralListeners.emit(originClientId, body);
         }
         break;
       case 'pong': {
@@ -583,18 +647,9 @@ export class Room {
     this.joinPending = false;
 
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
-      this.closedByUser = true; // terminal: stop recovery, this session can never join
-      this.clearTimer('reconnectTimer');
-      this.clearTimer('retryTimer');
-      this.transport?.close();
-      this.dropTransport();
-      const err = new Error(`join rejected: ${code}: ${message}`);
-      this.joinWaiter?.reject(err);
-      this.joinWaiter = undefined;
-      rejectAll(this.pings.values(), err);
-      this.pings.clear();
-      rejectAll(this.outstanding.values(), err);
-      this.outstanding.clear();
+      // Terminal: this session can never join.
+      this.closeErrorValue = new Error(`join rejected: ${code}: ${message}`);
+      this.shutDown(this.closeErrorValue);
       return;
     }
 
@@ -693,6 +748,7 @@ export class Room {
     this.stopRetryIfDrained();
     o.reject(new NackError(n.reason));
     this.sendHead();
+    this.connectionListeners.emit();
   }
 
   private onRoomStatus(rs: RoomStatus): void {
@@ -712,6 +768,7 @@ export class Room {
       this.stopRetryIfDrained();
       o.resolve();
       this.sendHead(); // the next queued commit may now go out
+      this.connectionListeners.emit();
     }
   }
 
@@ -743,6 +800,7 @@ export class Room {
       o.reject(new CommitUnconfirmedError(seq));
       this.stopRetryIfDrained();
       this.sendHead(); // unblock whatever queued behind it
+      this.connectionListeners.emit();
       return;
     }
 
@@ -816,9 +874,18 @@ export class Room {
   }
 
   private setLive(live: boolean): void {
-    if (this.liveValue === live) return;
-    this.liveValue = live;
-    callApp(() => this.onStatus?.(live));
+    if (this.liveValue !== live) {
+      this.liveValue = live;
+      callApp(() => this.onStatus?.(live));
+    }
+    this.notifyStatus(); // even if unchanged: frozen → reconnecting is not a change of `live`
+  }
+
+  private notifyStatus(): void {
+    const now = this.status();
+    if (now === this.notifiedStatus) return;
+    this.notifiedStatus = now;
+    this.connectionListeners.emit();
   }
 
   private clearTimer(which: TimerName): void {
@@ -831,11 +898,28 @@ export class Room {
 
   private bump(): void {
     this.version++;
-    for (const fn of this.listeners) callApp(fn);
+    this.listeners.emit();
   }
 
   private reportError(code: string, message: string): void {
     callApp(() => this.onError?.(code, message));
+  }
+}
+
+/** Subscriptions that survive whatever a listener does: throw, unsubscribe, subscribe again. */
+class Listeners<Args extends unknown[]> {
+  // One object per subscription, so the same function subscribed twice is two subscriptions.
+  private readonly entries = new Set<{ fn: (...args: Args) => void }>();
+
+  add(fn: (...args: Args) => void): () => void {
+    const entry = { fn };
+    this.entries.add(entry);
+    return () => this.entries.delete(entry);
+  }
+
+  emit(...args: Args): void {
+    for (const entry of [...this.entries])
+      if (this.entries.has(entry)) callApp(() => entry.fn(...args));
   }
 }
 
