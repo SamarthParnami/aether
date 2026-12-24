@@ -54,11 +54,12 @@ func (s *Server) Commit(
 	}
 }
 
-// GetSnapshot returns the room's current materialized state (for a fresh / deep-resume join).
+// GetSnapshot returns the room's current materialized state (for a fresh / deep-resume join), plus
+// the requesting client's dedup mark taken from the same snapshot (see Runtime.Join / ForClient).
 func (s *Server) GetSnapshot(
 	ctx context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
-	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId())
+	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId(), roomruntime.ForClient(req.Msg.GetClientId()))
 	switch {
 	case errors.Is(err, roomruntime.ErrNotOwner):
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
@@ -67,8 +68,9 @@ func (s *Server) GetSnapshot(
 	}
 	snap := joined.GetSnapshot()
 	return connect.NewResponse(&aetherv1.GetSnapshotResponse{
-		RoomSeq: snap.GetRoomSeq(),
-		State:   snap.GetState(),
+		RoomSeq:       snap.GetRoomSeq(),
+		State:         snap.GetState(),
+		LastClientSeq: joined.GetLastClientSeq(),
 	}), nil
 }
 

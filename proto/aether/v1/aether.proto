@@ -78,6 +78,15 @@ message Joined {
   string client_id = 2; // server-assigned, stable across reconnects of this session
   uint64 current_seq = 3; // client is "live" once it has applied up to here
   Snapshot snapshot = 4; // present on fresh join or deep resume
+  // last_client_seq is the owner's dedup high-water mark for THIS connection's client_id as of
+  // snapshot.room_seq: the highest client_seq of this client's commits folded into the snapshot.
+  // Set only when snapshot is present. A client settles its outstanding commits against it: one
+  // with client_seq <= last_client_seq is already durable and inside the snapshot, and its Event
+  // will never be relayed (only events after snapshot.room_seq are), so a resend is a silent dedup
+  // no-op that is never acked. 0 means none or unknown (no commits yet, or an older server) and
+  // the client behaves as before. Only the client's own mark is ever reported: the gateway looks it
+  // up by the client_id it derived, never by an id the client supplied.
+  uint64 last_client_seq = 5;
 }
 
 message Event {
