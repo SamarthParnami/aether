@@ -657,7 +657,9 @@ it, and §3.2 is the one that stands.
   that is fleet-wide. Every gateway degrades at the same moment, so N gateways each place room R on
   themselves. The conditional `Append` still settles who wins, but "at most one wasted RPC" becomes
   an N-way claim storm aimed at a store that is already unhealthy, which is the failure this layer
-  exists to avoid. **Ambiguity freezes.** [code: `membership` package doc; #52]
+  exists to avoid. **Ambiguity freezes.** [code: the `membership.Registry` doc, `membership.go`
+  lines 236–244; #52] The package doc on `main` still says membership is "off the load-bearing path
+  entirely". That predates the freeze and needs a code-comment follow-up.
 - **What stands.** Pod readiness must not gate on the registry: one store blip would mark the whole
   fleet unready at once and stall a rollout. [code]
 - **What the change costs.** [inferred] Membership becomes load-bearing for one thing only: placing a
@@ -714,11 +716,21 @@ it, and §3.2 is the one that stands.
   `Registry.Deregister`] For §9 it means `Heartbeat` stops being an unconditional `PutItem` and
   becomes an `UpdateItem` conditioned on `draining = false`, while `Register`/`Rejoin` takes over the
   `PutItem`. [inferred]
+  *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71), in a different shape. There is no `Rejoin`. `Register(n)` publishes the
+  node, clears any drain mark and returns a new epoch, strictly greater than any the row has held.
+  `Heartbeat(nodeID, epoch)` extends only that epoch: it never creates a row, never clears a drain,
+  and is refused with `ErrNotRegistered` once a newer `Register` supersedes it. `Deregister(nodeID,
+  epoch)` drains only that epoch. The heartbeat loop stops on `ErrNotRegistered` and never calls
+  `Register` itself.* [#71]
 - **Aborting a drain** becomes `Rejoin` plus `SetDraining(false)`. `SetDraining` is reversible for
   exactly this case, unlike `Shutdown`'s terminal `closed`. [code: #53; the pairing with `Rejoin` is
-  inferred]
+  inferred] *Under [#71](https://github.com/SamarthParnami/aether/pull/71)'s shape it is `Register` plus `SetDraining(false)`.*
 - **Step 5** is `Runtime.Shutdown` with a fresh, bounded context (§11.4), or a per-room release.
-  Whether the RPC server stops before or after it is still open (§11.8, item 7).
+  Whether the RPC server stops before or after it is still open (§11.8, item 7). *Proposed: [#74](https://github.com/SamarthParnami/aether/pull/74)'s
+  `Drain()` goes server-first with staggered closes. After `SetDraining` it refuses new WebSockets
+  and closes the existing ones gradually, then stops the RPC server, then calls `Runtime.Shutdown`,
+  keeping back part of the drain budget so that the release always runs. It also sets
+  `readyz=false` after `Deregister`.* [#74]
 - **Snapshots.** 01-design-backbone.md §6.5's preStop reads "stop writes → snapshot → release
   lease". The snapshot step goes between 4 and 5 once snapshots exist, and it arrives with the
   snapshot PR, not with P9. [inferred]
@@ -752,13 +764,19 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
    only if some tick is sure to land in the last `claimSkew` of the lease. For a room with a single
    subscriber, that needs `claimSkew` above the 3s poll interval. The loop is what fixes the
    *shape*: points 3–7.
-2. **One record.** Both read and write `owned` (room → granted expiry, #53) under `r.mu`. Whichever
-   writes first moves the expiry forward, and the other then sees a fresh lease and skips. A room
-   served inside the window gets no extra `Renew`, and a watched quiet room gets exactly one write.
+2. **One record.** Both read and write `owned` (room → granted expiry, #53) under `r.mu`. The loop
+   also makes `owned` record the granted **token**, as the renewal branch does
+   (`r.owned[roomID].token`), because point 4 compares tokens: a release followed by a re-claim at
+   the same `now` grants the same expiry, so the expiry alone cannot tell the two records apart.
+   [code: unmerged] Whichever writes first moves the expiry forward, and the other then sees a
+   fresh lease and skips. A room served inside the window gets no extra `Renew`, and a watched quiet
+   room gets exactly one write.
    Coord writes per room stay at no more than one per (TTL − skew), whatever mix of serves and
    readers it has. With the loop on a short period a 2s skew is enough (point 5), which gives about
    62 writes/s at 500 rooms, §9's figure. Compare about 10 writes/s *per class* today, and §10's
-   ~150 WCU/s for renewing every room at ttl/3.
+   ~150 WCU/s for renewing every room at ttl/3. *[#74](https://github.com/SamarthParnami/aether/pull/74) defaults `AETHER_LEASE_TTL` to 6s, and
+   [#70](https://github.com/SamarthParnami/aether/pull/70)'s cost model settles on a 6s TTL with a 2s renewal. At 6s, with a 2s skew, the same formula
+   gives 500 / (6 − 2) = 125 writes/s at 500 rooms.* [#70, #74]
 3. **`Renew`, not `Claim`.** `Renew` is conditional on `owner = me AND expiry > now`, so it can extend
    a lease and can never take one. It therefore never admits a room, so the admission gates never
    apply to it, and it cannot undo a `Release`, because a released row has expiry 0. It also closes a
@@ -880,7 +898,9 @@ DynamoDB. [code: the test's own comment]
   registry should tell them apart, so that the skew case, and a fleet that has stopped heartbeating,
   raise an alert instead of looking like a fresh cluster. [code] One shape for it: P10's `View` also
   reports how many rows it read and how many it filtered out as expired, and "rows > 0, all expired"
-  feeds a counter once observability exists (§11.8, item 9). [inferred]
+  feeds a counter once observability exists (§11.8, item 9). [inferred] *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71)
+  returns `(empty, ErrFleetExpired)` when no node is live but some registration lapsed without
+  being drained. No rows, or only drained rows, still return `(empty, nil)`.* [#71]
 
 ### 11.6 What #53 changed (P4, merged)
 
@@ -969,14 +989,14 @@ Points for whoever decides:
 
 | # | Item | Recorded at | Why it is open | Suggested direction | Blocks |
 |---|---|---|---|---|---|
-| 1 | **`Deregister` and `Heartbeat` race to un-drain** | `Registry.Deregister`, `Memory.Heartbeat` [code]; `SetDraining` [#53] | `Deregister` must run while the node still serves, so a heartbeat is in flight by construction, and `Heartbeat` revives the node. | Now: stop the heartbeat loop first (§11.2). Structurally: item 2. | P9 |
-| 2 | **Split `Register`/`Rejoin` out of `Heartbeat`** | the same sites | It reshapes the `Registry` interface, so #52 and #53 kept it out. | Make revival explicit, in its own PR together with `Drain()`; §9's `Heartbeat` becomes conditional (§11.2). | P9, P10 |
-| 3 | **`membership.Memory` never evicts** | #52 description | There is no `delete()`, so drained and expired rows stay forever and every `View()` scans them under the lock. Membership has no token, unlike coord, so reaping is safe after a grace period. [inferred] | One retention decision, shared with item 4. | P10 |
+| 1 | **`Deregister` and `Heartbeat` race to un-drain** | `Registry.Deregister`, `Memory.Heartbeat` [code]; `SetDraining` [#53] | `Deregister` must run while the node still serves, so a heartbeat is in flight by construction, and `Heartbeat` revives the node. | Now: stop the heartbeat loop first (§11.2). Structurally: item 2. *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71).* | P9 |
+| 2 | **Split `Register`/`Rejoin` out of `Heartbeat`** | the same sites | It reshapes the `Registry` interface, so #52 and #53 kept it out. | Make revival explicit, in its own PR together with `Drain()`; §9's `Heartbeat` becomes conditional (§11.2). *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71), as `Register` with epochs and no `Rejoin`.* | P9, P10 |
+| 3 | **`membership.Memory` never evicts** | #52 description | There is no `delete()`, so drained and expired rows stay forever and every `View()` scans them under the lock. Membership has no token, unlike coord, so reaping is safe after a grace period. [inferred] | One retention decision, shared with item 4. *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71) (`Memory.WithRetention`, 1h by default).* | P10 |
 | 4 | **DynamoDB TTL ignores timestamps more than five years in the past** | #50 review; #52 | An expiry of zero written into the TTL attribute is never reaped. | §9 already keeps `expiry_ms` (liveness, judged by the caller) apart from `gc_ttl` (the TTL attribute). `Deregister` writes `expiry_ms = 0` and `draining = true` and sets `gc_ttl` to now + grace, never zero. [inferred] This now concerns membership rows only: lease rows have no TTL (§11.11). | P10 |
 | 5 | **Renewal is amplified per subscriber** | `tail.go` [#53] | About 31×, or about 10 writes/s per 30-student class on one row. | P2's coalescing plus the per-room loop on `Renew` (§11.3). | P10 |
 | 6 | **`r.rooms` is never evicted** | #53 thread; `Runtime` | Materialized state outlives the lease the cap counts, so the cap bounds leases, not memory. Counting `r.rooms` instead would bring back the lifetime-counter bug. | Evict a room when its `owned` entry is pruned or the loop stops renewing it, or document the cap as a bound on leases. | Setting a real `WithMaxRooms` value |
-| 7 | **`Shutdown` ordering against reader streams** | `Runtime.Shutdown` [#53] | Server first: leases are still held when the server stops, so every gateway re-resolves onto a directory that still names this pod and backs off until the release lands or the TTL lapses. Release first: re-resolvers land on the live new owner, and readers keep working off the shared log. Either way nothing ends reader streams *during* the drain, so they all disconnect together at exit. | Cancel per-room stream contexts on release so disconnects are staggered. `Runtime` does not track those contexts today. Depends on §11.7. | P9 |
-| 8 | **Duplicates resolve to the lowest `Addr`** | `NewView` [code] | Deterministic but arbitrary; the newest registration is the row actually wanted. | A registration epoch, or id-keyed rows, which §9's schema already is (§11.5). | P10 |
+| 7 | **`Shutdown` ordering against reader streams** | `Runtime.Shutdown` [#53] | Server first: leases are still held when the server stops, so every gateway re-resolves onto a directory that still names this pod and backs off until the release lands or the TTL lapses. Release first: re-resolvers land on the live new owner, and readers keep working off the shared log. Either way nothing ends reader streams *during* the drain, so they all disconnect together at exit. | Cancel per-room stream contexts on release so disconnects are staggered. `Runtime` does not track those contexts today. Depends on §11.7. *Proposed: [#74](https://github.com/SamarthParnami/aether/pull/74)'s `Drain()` goes server-first and staggers the client closes before stopping the RPC server (§11.2).* | P9 |
+| 8 | **Duplicates resolve to the lowest `Addr`** | `NewView` [code] | Deterministic but arbitrary; the newest registration is the row actually wanted. | A registration epoch, or id-keyed rows, which §9's schema already is (§11.5). *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71) (rows keyed by node id, each `Register` a new epoch).* | P10 |
 | 9 | **A renewal failure cannot be observed** | `TODO(observability)` in `tail.go` [#53] | The package has no logger or metrics. A renewal that never succeeds silently returns the node to under-counting. The same holds for `View`'s "no rows" against "all expired". | A counter once observability lands; the renewal loop gives it one home (§11.3). | Nothing |
 | 10 | **`Tail`'s poll cannot be driven by the simulator** | `tail.go` [#53] | `time.NewTicker` ignores `WithClock`, so the renewal tests sleep through real intervals. | Build the seam with the renewal loop, as a channel plus a stop func (§11.6). | The renewal loop; P7 |
 | 11 | **Coord calls run inside the Runtime-wide mutex** | the `Coordinator` doc [code]; `Runtime` | A brownout stalls the whole node, and `pruneOwnedLocked` is O(n) in the same critical section. | Rule 1 (bounded calls) now; the loop's `Renew` outside the lock (§11.3, point 4); per-room locking later. | P10 |
@@ -995,59 +1015,86 @@ ranked node when placing, or re-resolve with backoff when routing to a lease own
 
 Connect reports both with the same code. In connect-go v1.20.0, the version `go/go.mod` pins, a
 failed `http.Client.Do` (connection refused, reset, TLS failure) is wrapped as
-`connect.NewError(CodeUnavailable, err)` in `duplex_http_call.go`. A non-200 response whose body is
-not JSON, such as a proxy's HTML 503 page, gets a code from its HTTP status, also through
-`NewError`. An error decoded from an error payload is built with `NewWireError`. So at call setup,
-for unary and server-streaming calls alike, **`connect.IsWireError(err)` is the discriminator P6
-needs.** The gateway talks to the owner over the Connect protocol (nothing in `gateway` sets
-`WithGRPC`), so only the Connect code path applies. [code: connect-go v1.20.0,
-`duplex_http_call.go`, `error.go`, `protocol_connect.go`; `gateway`]
+`connect.NewError(CodeUnavailable, err)` in `duplex_http_call.go`. Errors decoded from a Connect
+error payload are built with `NewWireError` (`protocol_connect.go` lines 1239–1246); everything the
+client synthesizes uses `NewError`. So at call setup, for unary and server-streaming calls alike,
+**`connect.IsWireError(err)` is the discriminator P6 needs.** The gateway talks to the owner over
+the Connect protocol (nothing in `gateway` sets `WithGRPC`), so only the Connect code path applies.
+[code: connect-go v1.20.0, `duplex_http_call.go`, `error.go`, `protocol_connect.go`, `envelope.go`;
+`gateway`]
 
 It has two gaps. [code: connect-go v1.20.0]
 
-- **Unary: a non-200 response with any JSON body reads as a wire error.** `protocol_connect.go`
-  (lines 546–561) decodes the body leniently: a JSON object without a `code` takes one from the
-  HTTP status, and the result is built with `NewWireError`. A load balancer that answers 503 with a
-  JSON body therefore reads as a wire `UNAVAILABLE`, and the gateway would freeze where it should
-  penalize.
-- **Mid-stream transport loss is not `UNAVAILABLE`.** Once a server stream is running, a connection
-  that drops before the end-of-stream message surfaces as `INTERNAL` ("protocol error: unexpected
-  EOF"). An envelope read error surfaces as `UNKNOWN`. An HTTP/2 `RST_STREAM` surfaces as
-  `INTERNAL` for most reasons, as `UNAVAILABLE` only for `REFUSED_STREAM`, and as a synthesized
-  `RESOURCE_EXHAUSTED` for `ENHANCE_YOUR_CALM`. None of these is a wire error.
+- **Unary: a non-200 with an `application/json` object body reads as a wire error.** The error
+  path is `protocol_connect.go` lines 540–564, with the decode at line 548. It counts as wire only
+  when the `Content-Type` is exactly `application/json` or `application/json; charset=utf-8`
+  (lines 1369–1381) *and* the body decodes as a JSON object. A JSON object with no `code` takes one
+  from the HTTP status. So a load balancer that answers 503 with an `application/json` object reads
+  as a wire `UNAVAILABLE`, and the gateway would freeze where it should penalize. Anything else
+  (`application/problem+json`, a JSON array, `text/plain`, an HTML page) gets a code from the HTTP
+  status through `NewError` and is not wire. A non-200 on a **stream** is never a wire error
+  (lines 656–658).
+- **Mid-stream transport loss is not `UNAVAILABLE`.** Once a server stream is running, a lost
+  connection surfaces with one of three codes, depending on where the stream was when it went:
+  - a drop *between* messages (a FIN or an RST while the stream is idle) gives `INVALID_ARGUMENT`,
+    "protocol error: incomplete envelope" (`envelope.go` lines 316–340);
+  - a drop *in the middle of* a message gives `UNKNOWN`, "read enveloped message" (`envelope.go`
+    line 371);
+  - a clean end of the body with no end-of-stream message gives `INTERNAL`, "protocol error:
+    unexpected EOF" (`protocol_connect.go` lines 625–629).
 
-**So P6 branches in this order: the caller's `ctx`, then `IsWireError`, then the code.** A non-wire
-error is a transport failure whatever its code. That includes a synthesized `RESOURCE_EXHAUSTED`,
-which must not be read as a draining refusal, and a dropped stream's `INTERNAL`, which must not be
-read as a server bug. Only a wire error is classified by its code. [inferred]
+  Over HTTP/2 (h2c), an `RST_STREAM` maps by its reason (`error.go` lines 424–449): `INTERNAL` for
+  most; `UNAVAILABLE` for `REFUSED_STREAM`; `CANCELED`, or `DEADLINE_EXCEEDED` if the deadline has
+  passed, for `CANCEL`; a synthesized `RESOURCE_EXHAUSTED` for `ENHANCE_YOUR_CALM`; and
+  `PERMISSION_DENIED` for `INADEQUATE_SECURITY`. None of these is a wire error.
+
+**So P6 branches in this order: the caller's `ctx`; then a per-call deadline; then `IsWireError`;
+then, for wire errors only, the code.** [inferred]
+
+- The per-call deadline on unary owner calls (#76, merged) is set inside a Connect interceptor, so
+  the call site never sees that context. P6 infers it: `DEADLINE_EXCEEDED` while the caller's own
+  `ctx` is still live means the owner was too slow. [code: `gateway/locator.go`; reading it
+  this way is inferred]
+- A non-wire error is a transport failure whatever its code. That includes a synthesized
+  `RESOURCE_EXHAUSTED`, which must not be read as a draining refusal, and a dropped stream's
+  `INTERNAL`, `UNKNOWN` or `INVALID_ARGUMENT`, which must not be read as a server bug or as a bad
+  request.
+- Only a wire error is classified by its code.
 
 | Check, in order | What came back | `IsWireError` | The gateway's move |
 |---|---|---|---|
 | 1. The gateway's own `ctx` is done | `CANCELED` or `DEADLINE_EXCEEDED` | either: the deadline travels to the owner as `Connect-Timeout-Ms`, so the owner may send it | Nothing about the node: no penalty, no retry. The client left. |
-| 2. A per-call deadline the gateway set has fired ([#76](https://github.com/SamarthParnami/aether/pull/76)), parent `ctx` live | `DEADLINE_EXCEEDED` | either, for the same reason | Evidence about the node (it is slow), so treat it as a transport failure. |
-| 3. Not a wire error | any code: a dial failure, a reset, a proxy's non-JSON 503, a dropped stream's `INTERNAL` or `UNKNOWN` | false | `Invalidate` and penalize the address. Next ranked node if placing; re-resolve if routing to a lease. |
+| 2. `DEADLINE_EXCEEDED` with the caller's `ctx` live: the per-call deadline fired (#76, merged) | `DEADLINE_EXCEEDED` | either, for the same reason | Evidence about the node (it is slow), so treat it as a transport failure. |
+| 3. Not a wire error | any code: a dial failure, a reset, a proxy's non-JSON 503, a dropped stream's `INTERNAL`, `UNKNOWN` or `INVALID_ARGUMENT` | false | `Invalidate` and penalize the address. Next ranked node if placing; re-resolve if routing to a lease. |
 | 4. Wire, `UNAVAILABLE` | `ErrCoordUnavailable` | true | Freeze and back off with jitter. No penalty; do not walk the ranking. |
 | 4. Wire, `RESOURCE_EXHAUSTED` | `ErrDraining`, `ErrAtCapacity` | true | Next ranked node. Never re-resolve, which would come back to the same node and spin. |
 | 4. Wire, `FAILED_PRECONDITION` | `ErrNotOwner`, `logstore.ErrConflict` | true | Re-resolve the directory. Never walk the ranking: the winner's lease now names the right node. |
+| 4. Wire, any other code | for instance a `logstore` failure, sent as `INTERNAL` on unary calls (`ownerrpc/server.go` lines 79, 102 and 147) and as `UNKNOWN` on `Subscribe` (line 133) | true | Freeze and back off. The next node writes to the same store, so walking the ranking only spreads the failure. |
 
-[inferred, apart from the codes and their meanings]
+[inferred, apart from the codes, their meanings and the `ownerrpc` line numbers]
+
+The `UNAVAILABLE` freeze row covers coord unavailability only. The other store, the log, reaches
+the gateway under other codes, and the "any other code" row freezes it, by the same shared-store
+argument. [inferred]
 
 Two cautions. [inferred]
 
 - **The `ctx` check comes first because of browsers.** connect-go turns a cancelled context into a
   client-synthesized `CANCELED`, as `coordErr` handles on the owner side (§11.6). Penalizing a node
   for a client that went away would push healthy nodes down the ranking every time a tab closes.
-- **Anything in the path that answers with JSON or with Connect or gRPC errors reads as a wire
-  error,** and the gateway would freeze where it should penalize. That covers the load balancer in
-  the first gap, and a mesh sidecar that answers an upstream connect failure with
-  `grpc-status: 14`. Nothing sits between gateway and owner today. If something ever does, the owner
-  should attach a typed error detail, an additive proto message that keeps `buf breaking` green, and
-  the gateway should key on that positive evidence rather than on `IsWireError` alone. P6 may as
-  well add the detail from the start.
+- **Anything in the path that answers with an `application/json` error object reads as a wire
+  error,** and the gateway would freeze where it should penalize: the load balancer in the first
+  gap, for instance. (A sidecar that answers with `grpc-status` cannot cause this on the Connect
+  protocol: the client reports "invalid content-type: application/grpc" as a non-wire `INTERNAL`
+  on unary calls and a non-wire `UNKNOWN` on streams. It would matter only if the gateway ever
+  switched to `WithGRPC`.) Nothing sits between gateway and owner today. If something ever does,
+  the owner should attach a typed error detail, an additive proto message that keeps
+  `buf breaking` green, and the gateway should key on that positive evidence rather than on
+  `IsWireError` alone. P6 may as well add the detail from the start.
 
 ### 11.10 Status of P1–P10
 
-As of `main` at `0004f9f`. The PR descriptions are in §8's table.
+As of `main` at `4dd5543`. The PR descriptions are in §8's table.
 
 | # | Item | Status | Open PRs | Amended in |
 |---|---|---|---|---|
@@ -1056,7 +1103,7 @@ As of `main` at `0004f9f`. The PR descriptions are in §8's table.
 | P3 | `go/internal/membership` | **merged** (#50, then the fix #52) | — | §11.5 |
 | P4 | draining + capacity refusal | **merged** (#53, `04be253`) | — | §11.6 |
 | P5 | `OwnerOrPlace` + `WithPlacement` + penalty-on-`Invalidate` | in progress | — | §11.1 |
-| P6 | wire it on | in progress | adjacent fixes: [#76](https://github.com/SamarthParnami/aether/pull/76) (bound owner unary calls, so a frozen owner yields Nack `UNAVAILABLE`), [#79](https://github.com/SamarthParnami/aether/pull/79) (signal `LIVE` only after the owner confirms the subscription) | §11.9 |
+| P6 | wire it on | in progress | adjacent fixes: [#79](https://github.com/SamarthParnami/aether/pull/79) (signal `LIVE` only after the owner confirms the subscription), open; [#76](https://github.com/SamarthParnami/aether/pull/76) (bound owner unary calls, so a frozen owner yields Nack `UNAVAILABLE`), merged as `c201ca0` | §11.9 |
 | P7 | DST faults + teeth | in progress | — | §11.8, item 10 |
 | P8 | de-duplicate the policy | in progress | — | — |
 | P9 | `cmd/aether-node` | in progress | [#74](https://github.com/SamarthParnami/aether/pull/74) (`aether-node` service binary) | §11.2, §11.4 |
@@ -1065,8 +1112,9 @@ As of `main` at `0004f9f`. The PR descriptions are in §8's table.
 Not numbered:
 
 - The per-room renewal loop on `coord.Renew` (§11.3). It travels with P2 and must land before P10.
-- [#61](https://github.com/SamarthParnami/aether/pull/61), epoch fencing on every log write. It makes the lease token the log's fencing epoch, which
-  is why §11.11 forbids deleting lease rows.
+- [#61](https://github.com/SamarthParnami/aether/pull/61), epoch fencing on every log write. It designates the lease token as the log's fencing
+  epoch, which is why §11.11 forbids deleting lease rows. Until the runtime is wired to it, the
+  runtime still writes at epoch 0.
 
 #53 was stacked on #51 because both rewrite `acquire`, even though §8 gives P4 no dependency. [#53]
 
@@ -1076,13 +1124,15 @@ Not numbered:
 paragraph under `Release`. Membership rows keep their TTL. **[decision, 2026-12-24 22:15]** marks
 what was decided; the other tags mean what they mean above.
 
-- **The rule.** A lease row is never deleted, neither by the adapter nor by DynamoDB TTL. Under
-  #62's two-table layout the lease table, `aether-leases`, has no TTL at all. Under §9's single
+- **The rule.** A lease row is never deleted, neither by the adapter nor by DynamoDB TTL. #62 has
+  four tables, and leases and members are separate ones; there the lease table, `aether-leases`,
+  has no TTL at all. Under §9's single
   table, where TTL is a setting of the whole table, lease items would simply never carry the TTL
   attribute. This section does not choose between the two layouts. [decision; the layout note is
   inferred] #62 already does this: `aether-leases` has deletion protection on, no PITR and no TTL,
   and a Terraform test asserts that snapshots and leases never have a TTL. [#62]
-- **Why.** The lease token is the log's fencing epoch (#61), and `logstore` refuses a write whose
+- **Why.** #61 designates the lease token as the log's fencing epoch; the runtime still writes at
+  epoch 0 until it is wired to it. `logstore` refuses a write whose
   epoch is below the one it has stored, with `ErrFenced`. The token must therefore rise forever. A
   reaped row restarts it: with §9's `ADD #token :one` a recreated row starts again at 1, every later
   owner's epoch sits below the log's stored epoch, and the room is bricked behind `ErrFenced`.
