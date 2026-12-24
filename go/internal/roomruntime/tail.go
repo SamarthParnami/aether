@@ -147,8 +147,16 @@ func (r *Runtime) Tail(
 			// wants a counter. Same shape as membership's note that a durable View should
 			// distinguish "no rows" from "rows, all expired": both are conditions whose only
 			// symptom is a graph that stopped moving.
+			//
+			// RENEW, never TAKE. acquire claims, and a claim takes any room that is free or whose
+			// lease lapsed — so an unguarded tick would let this node's own reader undo a Release
+			// within one poll (the survivor that was promised the room loses it again), and let a
+			// node whose lease lapsed seize the room back from whoever re-homed it, merely because
+			// it still had a reader. Only a room this node still holds is renewed.
 			r.mu.Lock()
-			_ = r.acquire(ctx, roomID)
+			if r.holdsLocked(roomID, r.now()) {
+				_ = r.acquire(ctx, roomID)
+			}
 			r.mu.Unlock()
 		}
 	}

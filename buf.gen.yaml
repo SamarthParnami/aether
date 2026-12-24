@@ -1,16 +1,21 @@
 version: v2
 clean: true
+# Every remote plugin is PINNED. An unpinned remote resolves to the plugin's newest release at
+# generate time, so a release upstream can break a fresh checkout with no change here: on
+# 2026-12-24 buf.build/connectrpc/go started emitting `connectrpc.com/connect/v2` imports while
+# go/go.mod requires connect v1, and every CI run failed in the go lane. Bump a pin together with
+# its runtime dependency (go/go.mod for the Go plugins, @bufbuild/protobuf for es), never alone.
 plugins:
   # Go structs → imported by the Go module (go/gen is gitignored, built in CI + `task proto:gen`)
-  - remote: buf.build/protocolbuffers/go
+  - remote: buf.build/protocolbuffers/go:v1.36.11 # = google.golang.org/protobuf in go/go.mod
     out: go/gen
     opt: paths=source_relative
   # Connect-Go service stubs (gateway↔owner RPC; Go-only — clients speak the WS envelope, not RPC)
-  - remote: buf.build/connectrpc/go
+  - remote: buf.build/connectrpc/go:v1.20.0 # = connectrpc.com/connect in go/go.mod
     out: go/gen
     opt: paths=source_relative
   # TypeScript types → imported by @aether/protocol (gitignored, built in CI + `task proto:gen`)
-  - remote: buf.build/bufbuild/es
+  - remote: buf.build/bufbuild/es:v2.12.1 # = @bufbuild/protobuf in packages/*/package.json
     out: packages/protocol/src/gen
     opt:
       - target=ts

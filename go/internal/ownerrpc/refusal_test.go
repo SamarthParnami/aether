@@ -3,6 +3,7 @@ package ownerrpc_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -13,6 +14,7 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
@@ -122,5 +124,18 @@ func TestCoordUnavailableIsUnavailableOnEveryRPC(t *testing.T) {
 		if got := connect.CodeOf(err); got != connect.CodeUnavailable {
 			t.Errorf("%s during a coord brownout = %v (err=%v), want Unavailable", name, got, err)
 		}
+	}
+}
+
+// A caller that gave up keeps its own code on the wire (CANCELED), and is never reported as the
+// coordinator being UNAVAILABLE — which retry policies would retry.
+func TestCallerCancellationIsCanceledNotUnavailable(t *testing.T) {
+	err := ownerrpc.RoutingError(fmt.Errorf("coord claim %q: %w", "room", context.Canceled))
+	if got := connect.CodeOf(err); got != connect.CodeCanceled {
+		t.Fatalf("code = %v, want %v", got, connect.CodeCanceled)
+	}
+	err = ownerrpc.RoutingError(fmt.Errorf("%w: claim: %w", roomruntime.ErrCoordUnavailable, context.DeadlineExceeded))
+	if got := connect.CodeOf(err); got != connect.CodeUnavailable {
+		t.Fatalf("adapter timeout code = %v, want %v (unavailability outranks the deadline in its chain)", got, connect.CodeUnavailable)
 	}
 }

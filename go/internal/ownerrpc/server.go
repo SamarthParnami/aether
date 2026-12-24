@@ -51,6 +51,12 @@ func routingError(err error) *connect.Error {
 		// never INTERNAL — clients and gRPC retry policy treat those differently, and INTERNAL
 		// asserts "this is a bug" about what is usually a brownout that clears itself.
 		return connect.NewError(connect.CodeUnavailable, err)
+	case errors.Is(err, context.Canceled):
+		// The caller gave up. Checked AFTER ErrCoordUnavailable on purpose: an adapter's own
+		// timeout is wrapped as unavailability and must stay UNAVAILABLE.
+		return connect.NewError(connect.CodeCanceled, err)
+	case errors.Is(err, context.DeadlineExceeded):
+		return connect.NewError(connect.CodeDeadlineExceeded, err)
 	}
 	return nil
 }
