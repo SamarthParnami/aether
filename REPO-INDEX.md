@@ -29,6 +29,7 @@ service binaries are not written yet.
 | `sim` — deterministic simulator + fault network | ✅ | [go/internal/sim/](go/internal/sim/) |
 | DST failover chaos test | ✅ (owner-layer) | [go/internal/roomruntime/dst_failover_test.go](go/internal/roomruntime/dst_failover_test.go) |
 | TS `protocol` — generated types + reducer parity | ✅ | [packages/protocol/](packages/protocol/) |
+| TS `media` — provider-neutral media, LiveKit + Dyte adapters, failover controller | 🟡 tested on fakes only | [packages/media/](packages/media/) |
 | TS `client-sdk`, `react`, `apps/web` | ❌ not started | — |
 | Service binaries (`cmd/aether-node`) | ❌ not started | [go/cmd/](go/cmd/) is empty |
 | Infra (Terraform / Devtron) | ❌ placeholder | [infra/](infra/) is a `.gitkeep` |

@@ -15,6 +15,7 @@ export default defineConfig({
     alias: {
       '@aether/protocol': src('protocol'),
       '@aether/client': src('client'),
+      '@aether/media': src('media'),
     },
   },
   test: {
