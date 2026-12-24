@@ -12,7 +12,7 @@ import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CommitUnconfirmedError, Room, type RoomOptions } from './room.js';
-import type { Transport, TransportHandlers } from './transport.js';
+import { SignInRefusedError, type Transport, type TransportHandlers } from './transport.js';
 
 // The failures that produce NO event: a socket that hangs, goes silent, or settles late. The
 // in-memory pair always behaves, so these run on a transport whose every callback is fired by hand,
@@ -66,8 +66,8 @@ class ManualTransport implements Transport {
     this.settle?.resolve();
     await vi.advanceTimersByTimeAsync(0);
   }
-  async refuse(): Promise<void> {
-    this.settle?.reject(new Error('refused'));
+  async refuse(err = new Error('refused')): Promise<void> {
+    this.settle?.reject(err);
     await vi.advanceTimersByTimeAsync(0);
   }
   deliver(body: NonNullable<Parameters<typeof frame>[0]>): void {
@@ -186,6 +186,52 @@ describe('Room under failures that raise no event', () => {
     at(0).event(3n, 'c1', 1n);
     await vi.advanceTimersByTimeAsync(0);
     expect(outcome).toBe('acked');
+    room.close();
+  });
+
+  it('stops for good when the first sign-in is refused', async () => {
+    const { room, dials, at } = setup();
+    const connected = room.connect();
+    // As thrown by the other build of this package (ESM or CommonJS): not the same class.
+    const refused = Object.assign(new Error('no'), { name: SignInRefusedError.name });
+    void at(0).refuse(refused);
+    await expect(connected).rejects.toBe(refused);
+    expect(room.status()).toBe('closed');
+    expect(room.closeError()).toBe(refused);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(dials).toHaveLength(1);
+  });
+
+  it('stops for good, and says so to unsent writes, when a later sign-in is refused', async () => {
+    const { room, dials, at } = await live();
+    let changes = 0;
+    room.subscribeConnection(() => changes++);
+    at(0).handlers?.onClose();
+    const write = room.commit(kvBody('a', '1'));
+    await vi.advanceTimersByTimeAsync(100);
+    await at(1).refuse(); // no network: that may pass
+    expect(room.status()).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(100);
+    const before = changes;
+    const refused = new SignInRefusedError('signed out');
+    void at(2).refuse(refused);
+    await expect(write).rejects.toBe(refused);
+    expect(room.closeError()).toBe(refused);
+    expect(room.pendingCommits()).toBe(0);
+    expect(changes).toBeGreaterThan(before);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(dials).toHaveLength(3);
+  });
+
+  it('ignores a refusal of a dial it has already given up on', async () => {
+    const { room, at } = setup({ responseTimeoutMs: 1000 });
+    const connected = room.connect();
+    await vi.advanceTimersByTimeAsync(1100); // the first dial hung; the second is out
+    await at(0).refuse(new SignInRefusedError());
+    await at(1).accept();
+    at(1).joined(0n);
+    await connected;
+    expect(room.status()).toBe('live');
     room.close();
   });
 
