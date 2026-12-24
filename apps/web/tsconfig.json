@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "jsx": "react-jsx",
+    "composite": false,
+    "declaration": false,
+    "types": ["node", "vite/client"],
+    "paths": {
+      "@aether/protocol": ["../../packages/protocol/src/index.ts"],
+      "@aether/client": ["../../packages/client/src/index.ts"],
+      "@aether/react": ["../../packages/react/src/index.ts"]
+    }
+  },
+  "include": ["src", "e2e", "vite.config.ts", "playwright.config.ts"]
+}

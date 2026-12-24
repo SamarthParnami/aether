@@ -406,10 +406,16 @@ const (
 )
 
 // dstClient is a gateway client modelled on the SDK. It keeps a room_seq cursor and resumes from it
-// on every reconnect (never reloading), re-drives an un-acked commit when it is Nacked or unanswered
-// for placedResend regardless of FROZEN/LIVE, retries a refused Join, and records every event it
-// applies so the oracle can check it. Frames from a connection it has left are discarded, as a real
-// client drops a closed socket's frames.
+// on every reconnect (never reloading), retries a refused Join, and records every event it applies
+// so the oracle can check it. Frames from a connection it has left are discarded, as a real client
+// drops a closed socket's frames.
+//
+// Commits go out strictly one at a time, as the SDK's sendHead does: only the lowest un-acked
+// client_seq is ever on the wire, re-driven when it is Nacked, when it has gone unanswered for
+// placedResend (regardless of FROZEN/LIVE), and the moment a connection is Joined. One at a time is
+// load-bearing: the owner dedups on a per-client high-water mark, so a pipelined N+1 that lands while
+// N drew a transient Nack would make N permanently unappliable. (An earlier, pipelining version of
+// this client lost commits exactly that way once directory reads took time.)
 type dstClient struct {
 	name, nonce, room string
 
@@ -424,11 +430,14 @@ type dstClient struct {
 	sentAt     map[uint64]time.Time
 	problems   []string
 	reconnects int
-	joinErrors int      // Joins answered UNAVAILABLE
-	limit      uint64   // highest client_seq this client has been told to commit
-	resend     []uint64 // un-acked commits to re-send at once, queued by a Joined
-	lives      int      // RoomStatus LIVE frames received
-	frozen     bool     // the last RoomStatus was FROZEN
+	joinErrors int             // Joins answered UNAVAILABLE
+	limit      uint64          // highest client_seq this client has been told to commit
+	resend     []uint64        // un-acked commits to re-send at once, queued by a Joined
+	lives      int             // RoomStatus LIVE frames received
+	frozen     bool            // the last RoomStatus was FROZEN
+	loseAcks   bool            // fault: the socket dies as each own event arrives, once per commit
+	lostAck    map[uint64]bool // client_seqs whose ack has been lost once
+	dropConn   bool            // set by apply: close this connection once the frame is handled
 	pipe       *framePipe
 	stop       func()
 	gw         int
@@ -437,7 +446,7 @@ type dstClient struct {
 func newDSTClient(name, room string) *dstClient {
 	return &dstClient{
 		name: name, nonce: "nonce-" + name, room: room,
-		acked: map[uint64]bool{}, sentAt: map[uint64]time.Time{}, gw: -1,
+		acked: map[uint64]bool{}, sentAt: map[uint64]time.Time{}, lostAck: map[uint64]bool{}, gw: -1,
 	}
 }
 
@@ -528,9 +537,13 @@ func (cl *dstClient) read(ctx context.Context, pipe *framePipe, gen int) {
 		if cl.gen == gen {
 			cl.apply(&m)
 		}
-		resend := cl.resend
-		cl.resend = nil
+		resend, drop := cl.resend, cl.dropConn
+		cl.resend, cl.dropConn = nil, false
 		cl.mu.Unlock()
+		if drop {
+			go cl.disconnect() // not inline: disconnect waits for this connection to finish
+			return
+		}
 		cl.sendCommits(ctx, resend)
 	}
 }
@@ -557,15 +570,12 @@ func (cl *dstClient) apply(m *aetherv1.ServerMessage) {
 		case j.GetCurrentSeq() != cl.cursor:
 			cl.problem("resumed from %d but Joined says %d", cl.cursor, j.GetCurrentSeq())
 		}
-		// Re-send every outstanding commit the moment the connection is joined, without waiting
-		// for the relay's replay: the SDK does, so a commit that landed just before a crash is
-		// submitted again while its event is still on the way, and only dedup keeps it exactly once.
-		now := time.Now()
-		for s := uint64(1); s <= cl.limit; s++ {
-			if !cl.acked[s] {
-				cl.sentAt[s] = now
-				cl.resend = append(cl.resend, s)
-			}
+		// Re-drive the head commit the moment the connection is joined, without waiting for the
+		// relay's replay: the SDK does, so a commit that landed just before a crash is submitted
+		// again while its event is still on the way, and only dedup keeps it exactly once.
+		if head, ok := cl.headLocked(); ok {
+			cl.sentAt[head] = time.Now()
+			cl.resend = append(cl.resend, head)
 		}
 	case m.GetError() != nil:
 		if cl.state == joinPending && m.GetError().GetCode() == "UNAVAILABLE" {
@@ -583,6 +593,15 @@ func (cl *dstClient) apply(m *aetherv1.ServerMessage) {
 		}
 	case m.GetEvent() != nil:
 		ev := m.GetEvent()
+		if own := ev.GetOriginClientId() == cl.id; own && cl.loseAcks && !cl.lostAck[ev.GetOriginClientSeq()] {
+			// The commit is in the log, but the socket dies with its ack on the wire: the event is
+			// never applied here, and the client must find out by resuming — while it has already
+			// re-driven the commit on the new connection's Joined. Dedup alone keeps that one write.
+			cl.lostAck[ev.GetOriginClientSeq()] = true
+			cl.gen++ // nothing more from this connection
+			cl.dropConn = true
+			return
+		}
 		if ev.GetRoomSeq() != cl.cursor+1 {
 			cl.problem("event %d after cursor %d", ev.GetRoomSeq(), cl.cursor)
 			return
@@ -603,12 +622,10 @@ func (cl *dstClient) tick(ctx context.Context, upTo uint64) {
 	state, cursor := cl.state, cl.cursor
 	now := time.Now()
 	var send []uint64
-	if state == joinJoined {
-		for s := uint64(1); s <= upTo; s++ {
-			if at, sent := cl.sentAt[s]; !cl.acked[s] && (!sent || now.Sub(at) >= placedResend) {
-				cl.sentAt[s] = now
-				send = append(send, s)
-			}
+	if head, ok := cl.headLocked(); ok && state == joinJoined {
+		if at, sent := cl.sentAt[head]; !sent || now.Sub(at) >= placedResend {
+			cl.sentAt[head] = now
+			send = []uint64{head}
 		}
 	}
 	if state == joinFailed {
@@ -619,6 +636,17 @@ func (cl *dstClient) tick(ctx context.Context, upTo uint64) {
 		cl.write(ctx, joinMsg(cl.room, cursor, cl.nonce))
 	}
 	cl.sendCommits(ctx, send)
+}
+
+// headLocked is the lowest un-acked client_seq up to the client's limit: the one commit it may
+// have on the wire. Caller holds cl.mu.
+func (cl *dstClient) headLocked() (uint64, bool) {
+	for s := uint64(1); s <= cl.limit; s++ {
+		if !cl.acked[s] {
+			return s, true
+		}
+	}
+	return 0, false
 }
 
 func (cl *dstClient) numAcked() int {
@@ -738,6 +766,7 @@ type placedConfig struct {
 	owners, gateways int
 	watchers         int  // 0: 2–4, seeded
 	divergent        bool // gw-1 misreads the directory and the fleet (see newPlacedCluster)
+	loseAcks         bool // the presenter's socket dies as each of its acks arrives (once per commit)
 }
 
 // placedScenario runs one seed: a setup client opens a never-claimed room through the gateways
@@ -780,6 +809,7 @@ func placedScenario(t *testing.T, seed uint64, cfg placedConfig, fault func(r *p
 			watchers = 2 + int(r.rng.Int64N(3))
 		}
 		r.presenter = newDSTClient("presenter", r.room)
+		r.presenter.loseAcks = cfg.loseAcks
 		r.clients = []*dstClient{r.presenter}
 		for i := range watchers {
 			r.clients = append(r.clients, newDSTClient(fmt.Sprintf("watcher-%d", i), r.room))
@@ -1023,6 +1053,20 @@ func TestDST_PlacementSplitHidesTheOwnerDoesNotPlace(t *testing.T) {
 func TestDST_PlacementDivergentGatewaysNeverMakeASecondOwner(t *testing.T) {
 	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
 		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2, divergent: true}, func(r *placedRun) {
+			if r.rng.Int64N(2) == 0 {
+				r.killOwner()
+			}
+		})
+	})
+}
+
+// W6/W7 with failover: every ack is lost on the wire once. The presenter's socket dies as each of
+// its own events arrives, so every commit is re-driven after it is already in the log, on a new
+// connection, often to a new owner (the room's owner is also killed mid-run on half the seeds).
+// Exactly-once rests entirely on dedup: the oracle's I1/I2 check sees every client_seq once.
+func TestDST_PlacementLostAcksAreResubmittedExactlyOnce(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2, loseAcks: true}, func(r *placedRun) {
 			if r.rng.Int64N(2) == 0 {
 				r.killOwner()
 			}
