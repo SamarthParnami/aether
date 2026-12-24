@@ -1,0 +1,198 @@
+// Package testenv finds or starts the real services the chaos harness's own tests need: DynamoDB
+// Local and redis-server.
+//
+// The rule matches go/internal/testinfra: an explicitly configured service wins
+// (AETHER_TEST_DYNAMODB_ENDPOINT, AETHER_TEST_REDIS_ADDR — CI's service containers); otherwise the
+// service is started locally on a free port, from DynamoDB Local's jar (AETHER_DYNAMODB_LOCAL_DIR,
+// default ~/sdk/dynamodb-local, run with the java on PATH) or the redis-server on PATH, and killed
+// when the test ends. When neither is possible the test is skipped — unless
+// AETHER_REQUIRE_INTEGRATION=1, which turns the skip into a failure so a broken CI service can never
+// make a real-services test vacuously green.
+//
+// Only processes this package started are ever stopped.
+package testenv
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	envDynamoDB    = "AETHER_TEST_DYNAMODB_ENDPOINT"
+	envRedis       = "AETHER_TEST_REDIS_ADDR"
+	envRequire     = "AETHER_REQUIRE_INTEGRATION"
+	envDynamoDBDir = "AETHER_DYNAMODB_LOCAL_DIR"
+
+	startTimeout = 30 * time.Second
+)
+
+// Required reports whether real services are mandatory (CI) rather than optional.
+func Required() bool { return os.Getenv(envRequire) == "1" }
+
+// DynamoDB returns the endpoint URL of a DynamoDB Local the test may use (configured, or started
+// for this test with -inMemory -sharedDb), or skips/fails the test when there is none.
+//
+// A started instance runs with -sharedDb, so every client sees the same tables whatever
+// credentials or region it signs with. A configured one (CI's container) may not: there, use the
+// same access key and region for every client of one scenario.
+func DynamoDB(tb testing.TB) string {
+	tb.Helper()
+	if ep := os.Getenv(envDynamoDB); ep != "" {
+		u, err := url.Parse(ep)
+		if err != nil || u.Host == "" {
+			tb.Fatalf("testenv: %s=%q is not a URL with a host", envDynamoDB, ep)
+		}
+		if err := waitTCP(u.Host, 2*time.Second); err != nil {
+			unavailable(tb, fmt.Sprintf("%s=%s is not reachable: %v", envDynamoDB, ep, err))
+		}
+		return ep
+	}
+	dir := os.Getenv(envDynamoDBDir)
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, "sdk", "dynamodb-local")
+	}
+	jar := filepath.Join(dir, "DynamoDBLocal.jar")
+	if _, err := os.Stat(jar); err != nil {
+		unavailable(tb, fmt.Sprintf("%s is not set and no DynamoDB Local jar at %s", envDynamoDB, jar))
+	}
+	java, err := exec.LookPath("java")
+	if err != nil {
+		unavailable(tb, envDynamoDB+" is not set and java is not on PATH")
+	}
+	addr := startOnFreePort(tb, "dynamodb-local", func(port int) *exec.Cmd {
+		cmd := exec.Command(java, "-Djava.library.path="+filepath.Join(dir, "DynamoDBLocal_lib"),
+			"-jar", jar, "-inMemory", "-sharedDb", "-port", strconv.Itoa(port))
+		cmd.Dir = dir
+		return cmd
+	})
+	return "http://" + addr
+}
+
+// Redis returns the host:port of a redis-server the test may use (configured, or started for this
+// test with persistence off), or skips/fails the test when there is none.
+func Redis(tb testing.TB) string {
+	tb.Helper()
+	if addr := os.Getenv(envRedis); addr != "" {
+		if err := waitTCP(addr, 2*time.Second); err != nil {
+			unavailable(tb, fmt.Sprintf("%s=%s is not reachable: %v", envRedis, addr, err))
+		}
+		return addr
+	}
+	bin, err := exec.LookPath("redis-server")
+	if err != nil {
+		unavailable(tb, envRedis+" is not set and redis-server is not on PATH")
+	}
+	return startOnFreePort(tb, "redis-server", func(port int) *exec.Cmd {
+		return exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1",
+			"--save", "", "--appendonly", "no", "--protected-mode", "no")
+	})
+}
+
+// FreePort returns a TCP port that was free a moment ago on 127.0.0.1. Another process can still
+// take it before the caller binds, so callers that start a server on it retry on failure.
+func FreePort(tb testing.TB) int {
+	tb.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatalf("testenv: free port: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// startOnFreePort starts the command build(port) makes and waits until it accepts TCP on port,
+// retrying on a fresh port if another process won the race for it. The process is killed (and
+// reaped) when the test ends.
+func startOnFreePort(tb testing.TB, name string, build func(port int) *exec.Cmd) string {
+	tb.Helper()
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		port := FreePort(tb)
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+		cmd := build(port)
+		var out lockedBuffer
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Start(); err != nil {
+			unavailable(tb, fmt.Sprintf("start %s: %v", name, err))
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		stop := func() {
+			_ = cmd.Process.Kill()
+			<-exited
+		}
+		if err := waitReady(addr, exited); err != nil {
+			stop()
+			lastErr = fmt.Errorf("%w; output: %s", err, out.String())
+			continue
+		}
+		tb.Cleanup(stop)
+		return addr
+	}
+	unavailable(tb, fmt.Sprintf("%s did not come up: %v", name, lastErr))
+	return ""
+}
+
+func waitReady(addr string, exited <-chan error) error {
+	deadline := time.Now().Add(startTimeout)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-exited:
+			return fmt.Errorf("exited early: %v", err)
+		default:
+		}
+		if waitTCP(addr, 200*time.Millisecond) == nil {
+			return nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return fmt.Errorf("not accepting connections on %s after %s", addr, startTimeout)
+}
+
+func waitTCP(addr string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var d net.Dialer
+	c, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	return c.Close()
+}
+
+func unavailable(tb testing.TB, why string) {
+	tb.Helper()
+	if Required() {
+		tb.Fatalf("testenv: real services required (%s=1) but %s", envRequire, why)
+	}
+	tb.Skipf("testenv: skipping real-services test: %s", why)
+}
+
+// lockedBuffer collects a child's output; the child's writers and a failure report may race.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
