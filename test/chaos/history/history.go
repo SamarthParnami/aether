@@ -51,8 +51,12 @@ const (
 	Confirm Kind = "confirm"
 	// Unconfirmed is a commit the driver gave up on without a confirmation (e.g. the SDK's
 	// CommitUnconfirmedError). Its durability is unknown: it may or may not be in the log, but if
-	// it is, it must be there exactly once.
+	// it is, it must be there exactly once. Giving up is itself a terminal error the app sees.
 	Unconfirmed Kind = "unconfirmed"
+	// Fatal is a terminal failure the client stopped recovering from — e.g. the SDK rejected
+	// connect() with a terminal join error, or closed the room itself: Code, Msg. Unless the
+	// scenario expects it, the checker treats it as a broken "never a terminal error" guarantee.
+	Fatal Kind = "fatal"
 	// Nack is a Nack frame received: ClientSeq, Reason (the NackReason enum name).
 	Nack Kind = "nack"
 	// Status is a RoomStatus frame received: Live.
