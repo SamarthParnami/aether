@@ -41,8 +41,10 @@ import {
   emptyClassroom,
   emptyState,
   type EphemeralBody,
+  EphemeralBodySchema,
   type Event,
   type EventBody,
+  EventBodySchema,
   fold,
   foldClassroom,
   type Joined,
@@ -53,6 +55,7 @@ import {
   RoomStatus_Status,
   type ServerMessage,
 } from '@aether/protocol';
+import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
@@ -139,6 +142,27 @@ export class NackError extends Error {
     super(`commit rejected: ${NackReason[reason] ?? String(reason)}`);
     this.name = 'NackError';
   }
+}
+
+/**
+ * The largest event or broadcast body the SDK sends. The gateway hangs up on a frame over 1 MiB, and
+ * a commit is re-sent after every reconnect, so one such write would keep a client reconnecting for
+ * good. This is lower because the durable log has its own limit (400 KB per DynamoDB item) and every
+ * body is delivered to everyone in the room. Store big content elsewhere and commit its address.
+ */
+export const MAX_BODY_BYTES = 256 * 1024;
+
+/** Encode a body, or throw if it can never be delivered: too large, or not encodable at all. */
+function encodeBody<S extends DescMessage>(schema: S, body: MessageShape<S>): Uint8Array {
+  let bytes: Uint8Array;
+  try {
+    bytes = toBinary(schema, body);
+  } catch (cause) {
+    throw new TypeError('body cannot be encoded', { cause });
+  }
+  if (bytes.length > MAX_BODY_BYTES)
+    throw new RangeError(`body is ${bytes.length} bytes; the limit is ${MAX_BODY_BYTES}`);
+  return bytes;
 }
 
 interface Waiter {
@@ -345,7 +369,8 @@ export class Room {
   /**
    * Commit a durable event. Resolves when the committed Event fans back to us (fan-out is the ack);
    * rejects with a {@link NackError} if the server refuses it (except `UNAVAILABLE`, which is
-   * transient — the commit stays buffered and is re-driven by recovery). Assigns the next per-client
+   * transient — the commit stays buffered and is re-driven by recovery), or at once if the body is
+   * over {@link MAX_BODY_BYTES}. Assigns the next per-client
    * `client_seq`, which together with `client_id` is the server's exactly-once dedup key.
    */
   commit(body: EventBody): Promise<void> {
@@ -354,18 +379,34 @@ export class Room {
     // before burning a client_seq. Note `closedByUser` is also set by a terminal INVALID Join, so
     // this covers an app whose connect() failed and which never called close() itself.
     if (this.closedByUser) return Promise.reject(new Error('room closed'));
+    // Also before burning a client_seq: once queued, it would block every later commit.
+    // Queue a copy: the caller may change its object before this is sent, or re-sent.
+    let copy: EventBody;
+    try {
+      copy = fromBinary(EventBodySchema, encodeBody(EventBodySchema, body));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     this.clientSeq += 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
-      this.outstanding.set(seq, { body, resolve, reject, attempts: 0 });
+      this.outstanding.set(seq, { body: copy, resolve, reject, attempts: 0 });
       this.sendHead(); // queued behind any earlier un-acked commit — see sendHead
       this.armRetry();
       this.connectionListeners.emit();
     });
   }
 
-  /** Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. */
+  /**
+   * Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. One
+   * over {@link MAX_BODY_BYTES} is dropped and reported to `onError`.
+   */
   broadcast(body: EphemeralBody): void {
+    try {
+      encodeBody(EphemeralBodySchema, body);
+    } catch (error) {
+      return this.reportError('bad_broadcast', (error as Error).message);
+    }
     this.send({ case: 'broadcast', value: { roomId: this.roomId, body } });
   }
 
@@ -693,7 +734,8 @@ export class Room {
   }
 
   private onEvent(e: Event): void {
-    if (e.roomId !== this.roomId) return;
+    // The owner leaves room_id empty on events. No ambiguity: each Room has a socket of its own.
+    if (e.roomId !== '' && e.roomId !== this.roomId) return;
     // Fan-out is the ack: our own committed event returning resolves the outstanding commit. This runs
     // BEFORE the replay/gap gates below on purpose — the ack signals DURABILITY (the commit is in the
     // log), not local materialization. So an already-applied commit replayed during recovery still
