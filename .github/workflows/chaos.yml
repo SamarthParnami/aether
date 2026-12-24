@@ -2,7 +2,8 @@ name: chaos
 
 # The real-services chaos harness (test/chaos): fault proxies, history checker, client drivers and,
 # once the aether-node binary lands, the scenario suite. Not a required check: `chaos-smoke` runs
-# on PRs that touch the backbone, `chaos-nightly` runs the wider sweep on a schedule.
+# on PRs that touch the backbone, `chaos-nightly` runs the wider sweep on a schedule. Both build
+# the TypeScript SDK first: the TS and old-revision client drivers run real SDK builds.
 on:
   pull_request:
     paths:
@@ -70,6 +71,16 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Generate protobuf code
         run: buf generate
+      # The TypeScript driver runs the real @aether/client dist; the old-client driver builds the
+      # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - name: Build the TypeScript SDK
+        run: |
+          yarn install --immutable
+          yarn build
       - name: Wait for DynamoDB Local
         run: |
           for i in $(seq 1 60); do
@@ -128,6 +139,16 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Generate protobuf code
         run: buf generate
+      # The TypeScript driver runs the real @aether/client dist; the old-client driver builds the
+      # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - name: Build the TypeScript SDK
+        run: |
+          yarn install --immutable
+          yarn build
       - name: Wait for DynamoDB Local
         run: |
           for i in $(seq 1 60); do
