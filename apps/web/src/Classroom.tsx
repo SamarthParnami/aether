@@ -32,11 +32,19 @@ export function Classroom({ session, onLeave }: Props): ReactNode {
 
   useConsoleHandle();
 
+  // Before the first Join we know nothing about the class: a control that acts on what it shows would
+  // overwrite the real state with a guess.
+  const joined = status !== 'idle' && status !== 'connecting';
+
   if (status === 'closed') {
     return (
       <main className="notice" data-status={status}>
         <h1>You can’t join this class</h1>
-        <p>{error ? 'Your account has no access to it.' : 'The class was closed.'}</p>
+        <p>
+          {error?.message.includes('PERMISSION_DENIED')
+            ? 'Your account has no access to it.'
+            : 'The server would not open it.'}
+        </p>
         <button onClick={onLeave}>Choose another class</button>
       </main>
     );
@@ -44,7 +52,15 @@ export function Classroom({ session, onLeave }: Props): ReactNode {
   return (
     // The data attributes are for tests and for support: two screens with one seq show one state.
     <div className="classroom" data-status={status} data-seq={String(seq)} data-client={clientId}>
-      <Header session={session} onLeave={onLeave} />
+      <Header session={session} onLeave={onLeave} joined={joined} />
+      {joined ? <Lesson session={session} /> : null}
+    </div>
+  );
+}
+
+function Lesson({ session }: { session: Session }): ReactNode {
+  return (
+    <>
       <main>
         <Stage session={session} />
         {session.role === 'student' ? <StudentControls me={session.participantId} /> : null}
@@ -52,7 +68,7 @@ export function Classroom({ session, onLeave }: Props): ReactNode {
         {session.role === 'admin' ? <AdminControls /> : null}
       </main>
       <People session={session} />
-    </div>
+    </>
   );
 }
 
@@ -82,7 +98,7 @@ const STATUS_TEXT = {
   closed: 'Closed',
 } as const;
 
-function Header({ session, onLeave }: Props): ReactNode {
+function Header({ session, onLeave, joined }: Props & { joined: boolean }): ReactNode {
   const { status, pendingCommits } = useConnection();
   const [muted] = useMuted(session.participantId);
 
@@ -93,6 +109,10 @@ function Header({ session, onLeave }: Props): ReactNode {
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
   }, [pendingCommits]);
+  const leave = (): void => {
+    if (pendingCommits === 0 || confirm('Your last change is not saved yet. Leave anyway?'))
+      onLeave();
+  };
 
   return (
     <header>
@@ -106,9 +126,11 @@ function Header({ session, onLeave }: Props): ReactNode {
         </span>
       ) : null}
       <span className="spacer" />
-      <span data-testid="my-mic">{muted ? 'You’re muted' : 'Your mic is on'}</span>
+      {joined ? (
+        <span data-testid="my-mic">{muted ? 'You’re muted' : 'Your mic is on'}</span>
+      ) : null}
       <strong>{session.displayName}</strong>
-      <button onClick={onLeave}>Leave</button>
+      <button onClick={leave}>Leave</button>
     </header>
   );
 }
@@ -159,19 +181,19 @@ function Pointers({ slideIndex }: { slideIndex: number }): ReactNode {
 }
 
 function SlideControls(): ReactNode {
-  const [slide, setSlide, { error, pin }] = useSlide();
+  const [slide, setSlide, { error, pin, pending }] = useSlide();
   // The ordinary slide, not the pinned one: a teacher keeps moving their own place under a pin.
   const mine = useRoomSelector((room) => room.getClassroom().slide)?.slideIndex ?? 0;
   const go = (slideIndex: number): void => void setSlide({ deckId: DECK_ID, slideIndex });
   return (
     <div className="controls">
-      <button onClick={() => go(mine - 1)} disabled={mine <= 0}>
+      <button onClick={() => go(mine - 1)} disabled={pending || mine <= 0}>
         Previous
       </button>
       <button
         className="primary"
         onClick={() => go(mine + 1)}
-        disabled={slide !== undefined && mine >= SLIDES.length - 1}
+        disabled={pending || (slide !== undefined && mine >= SLIDES.length - 1)}
       >
         Next
       </button>
@@ -182,10 +204,10 @@ function SlideControls(): ReactNode {
 }
 
 function StudentControls({ me }: { me: string }): ReactNode {
-  const [raised, setRaised, { error }] = useHand(me);
+  const [raised, setRaised, { error, pending }] = useHand(me);
   return (
     <div className="controls">
-      <button className="primary" aria-pressed={raised} onClick={() => void setRaised(!raised)}>
+      <button className="primary" disabled={pending} onClick={() => void setRaised(!raised)}>
         {raised ? 'Lower hand' : 'Raise hand'}
       </button>
       <Failure error={error} />
@@ -266,11 +288,16 @@ function RaisedHand({
   name: string | undefined;
   canLower: boolean;
 }): ReactNode {
-  const [, setRaised] = useHand(id);
+  const [, setRaised, { error }] = useHand(id);
   return (
     <li data-id={id}>
       ✋ {name ?? id} {name === undefined ? <small>(away)</small> : null}
-      {canLower ? <button onClick={() => void setRaised(false)}>Lower</button> : null}
+      {canLower ? (
+        <button aria-label={`Lower ${name ?? id}’s hand`} onClick={() => void setRaised(false)}>
+          Lower
+        </button>
+      ) : null}
+      <Failure error={error} />
     </li>
   );
 }
@@ -287,12 +314,19 @@ function Person({ person, viewer }: { person: Participant; viewer: Session }): R
       </span>
       <span title={muted ? 'Muted' : 'Mic on'}>{muted ? '🔇' : '🎙️'}</span>
       {viewer.role === 'tutor' ? (
-        <button onClick={() => void setMuted(!muted)} disabled={pin !== undefined}>
+        <button
+          aria-label={`${muted ? 'Unmute' : 'Mute'} ${person.displayName}`}
+          onClick={() => void setMuted(!muted)}
+          disabled={pin !== undefined}
+        >
           {muted ? 'Unmute' : 'Mute'}
         </button>
       ) : null}
       {viewer.role === 'admin' ? (
-        <button onClick={() => void (pin ? admin.releaseMute(id) : admin.pinMute(id, true, ''))}>
+        <button
+          aria-label={`${pin ? 'Release' : 'Keep muted:'} ${person.displayName}`}
+          onClick={() => void (pin ? admin.releaseMute(id) : admin.pinMute(id, true, ''))}
+        >
           {pin ? 'Release' : 'Keep muted'}
         </button>
       ) : null}

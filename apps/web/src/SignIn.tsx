@@ -9,11 +9,12 @@ const ROLES: { value: RoleName; label: string }[] = [
 ];
 
 /** The same name in the same class is the same person, so two tabs can be one participant. */
-const toId = (name: string): string =>
+export const toId = (name: string): string =>
   name
+    .normalize('NFC')
     .trim()
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '-')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-')
     .replace(/^-|-$/g, '');
 
 export function SignIn({ onSignIn }: { onSignIn: (session: Session) => void }): ReactNode {

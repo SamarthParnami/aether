@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { FakeServer } from '../../../packages/react/src/testing/fakeServer.js';
 import { App } from './App.js';
 import { saveSession } from './session.js';
+import { toId } from './SignIn.js';
 
 let server: FakeServer;
 vi.mock(import('./session.js'), async (original) => ({
@@ -24,6 +25,7 @@ afterEach(async () => {
   expect(server.open()).toHaveLength(0);
   expect(vi.getTimerCount()).toBe(0);
   vi.useRealTimers();
+  vi.restoreAllMocks();
   saveSession(undefined);
 });
 
@@ -35,22 +37,28 @@ const settle = (ms = 3000): Promise<void> =>
 /** Sign in through the form, as a person would. Several people can be on one test page. */
 async function join(name: string, role: 'Student' | 'Teacher' | 'Admin') {
   saveSession(undefined);
-  const { container } = render(
+  const { page, ...rest } = open();
+  fireEvent.change(page.getByLabelText('Your name'), { target: { value: name } });
+  fireEvent.click(page.getByLabelText(role));
+  fireEvent.click(page.getByRole('button', { name: 'Join' }));
+  await settle();
+  return { page, ...rest };
+}
+
+/** Load the page, as a new tab or a reload would. */
+function open() {
+  const { container, unmount } = render(
     <StrictMode>
       <App />
     </StrictMode>,
   );
   const page = within(container);
-  fireEvent.change(page.getByLabelText('Your name'), { target: { value: name } });
-  fireEvent.click(page.getByLabelText(role));
-  fireEvent.click(page.getByRole('button', { name: 'Join' }));
-  await settle();
   const click = async (button: string): Promise<void> => {
     fireEvent.click(page.getByRole('button', { name: button }));
     await settle(100);
   };
   const slide = (): string | null => page.getByTestId('slide').getAttribute('data-index');
-  return { page, container, click, slide };
+  return { page, container, unmount, click, slide };
 }
 
 it('a class: slides, hands, mute and an admin hold reach everyone', async () => {
@@ -64,13 +72,10 @@ it('a class: slides, hands, mute and an admin hold reach everyone', async () => 
 
   await sam.click('Raise hand');
   expect(tara.page.getByTestId('hands').textContent).toContain('Sam');
-  await tara.click('Lower');
+  await tara.click('Lower Sam’s hand');
   expect(sam.page.getByRole('button', { name: 'Raise hand' })).toBeTruthy();
 
-  fireEvent.click(
-    within(tara.container.querySelector<HTMLElement>('[data-id=sam]')!).getByText('Mute'),
-  );
-  await settle(100);
+  await tara.click('Mute Sam');
   expect(sam.page.getByTestId('my-mic').textContent).toBe('You’re muted');
 
   fireEvent.change(ada.page.getByRole('combobox'), { target: { value: '4' } });
@@ -123,4 +128,92 @@ it('a class we may not join says so, and offers another', async () => {
   expect(sam.page.getByRole('heading').textContent).toContain('can’t join');
   await sam.click('Choose another class');
   expect(sam.page.getByRole('button', { name: 'Join' })).toBeTruthy();
+});
+
+it('a teacher who is still joining cannot move the class to a guessed slide', async () => {
+  const sam = await join('Sam', 'Student');
+  const tara = await join('Tara', 'Teacher');
+  for (let i = 0; i < 3; i++) await tara.click('Next');
+  await tara.click('Leave');
+
+  server.up = false;
+  const back = await join('Tara', 'Teacher');
+  expect(back.page.getByTestId('status').textContent).toBe('Joining…');
+  expect(back.page.queryByRole('button', { name: 'Next' })).toBeNull();
+  expect(back.page.queryByTestId('my-mic')).toBeNull();
+  server.up = true;
+  await settle(30_000);
+  await back.click('Next');
+  expect(sam.slide()).toBe('4');
+});
+
+it('leaving asks first while a write is not saved', async () => {
+  const sam = await join('Sam', 'Student');
+  server.up = false;
+  act(() => server.dropAll());
+  await sam.click('Raise hand');
+  const ask = vi.spyOn(window, 'confirm').mockReturnValue(false);
+  await sam.click('Leave');
+  expect(ask).toHaveBeenCalledOnce();
+  server.up = true;
+  await settle(30_000);
+  expect(sam.page.getByRole('button', { name: 'Lower hand' })).toBeTruthy();
+  await sam.click('Leave');
+  expect(ask).toHaveBeenCalledOnce(); // nothing to lose now
+  expect(sam.page.getByRole('button', { name: 'Join' })).toBeTruthy();
+});
+
+it('a reload lands back in the class, and after leaving it does not', async () => {
+  const sam = await join('Sam', 'Student');
+  sam.unmount();
+  const again = open();
+  await settle();
+  expect(again.page.getByTestId('status').textContent).toBe('Live');
+  await again.click('Leave');
+  again.unmount();
+  expect(open().page.getByRole('button', { name: 'Join' })).toBeTruthy();
+});
+
+it('an admin keeps someone muted, and the teacher cannot undo it', async () => {
+  const tara = await join('Tara', 'Teacher');
+  const sam = await join('Sam', 'Student');
+  const ada = await join('Ada', 'Admin');
+  await ada.click('Keep muted: Sam');
+  expect(sam.page.getByTestId('my-mic').textContent).toBe('You’re muted');
+  expect(tara.page.getByRole<HTMLButtonElement>('button', { name: 'Unmute Sam' }).disabled).toBe(
+    true,
+  );
+  await ada.click('Release Sam');
+  expect(sam.page.getByTestId('my-mic').textContent).toBe('Your mic is on');
+});
+
+it('the teacher’s pointer shows on the slide it points at; a student has none', async () => {
+  const tara = await join('Tara', 'Teacher');
+  const sam = await join('Sam', 'Student');
+  const at = { clientX: 5, clientY: 5 };
+  const size = { left: 0, top: 0, width: 10, height: 10 } as DOMRect;
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockReturnValue(size);
+  fireEvent.pointerMove(sam.page.getByTestId('slide'), at);
+  await settle(200);
+  expect(tara.page.queryByTestId('pointer')).toBeNull();
+  fireEvent.pointerMove(tara.page.getByTestId('slide'), at);
+  await settle(200);
+  expect(sam.page.getByTestId('pointer').textContent).toBe('Tara');
+  await tara.click('Next');
+  expect(sam.page.queryByTestId('pointer')).toBeNull();
+});
+
+it('a refused “Lower” says so', async () => {
+  const tara = await join('Tara', 'Teacher');
+  const sam = await join('Sam', 'Student');
+  await sam.click('Raise hand');
+  server.refuse = () => NackReason.PERMISSION_DENIED;
+  await tara.click('Lower Sam’s hand');
+  expect(tara.page.getByRole('alert').textContent).toContain('not allowed');
+});
+
+it('names that differ only in a vowel sign are different people', () => {
+  expect(toId('राम')).not.toBe(toId('रीमा'));
+  expect(toId('Zoe\u0308')).toBe(toId('Zo\u00eb')); // typed in two ways, one name
+  expect(toId('  Ada  Lovelace! ')).toBe('ada-lovelace');
 });

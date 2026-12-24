@@ -2,9 +2,13 @@ name: web
 
 on:
   pull_request:
-    branches: [main]
+  merge_group:
   push:
     branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

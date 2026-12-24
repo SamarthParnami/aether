@@ -21,8 +21,13 @@ const KEY = 'aether-session';
 
 /** Per tab and kept across a reload, so a reload lands back in the class. */
 export function loadSession(): Session | undefined {
-  const saved = sessionStorage.getItem(KEY);
-  return saved ? (JSON.parse(saved) as Session) : undefined;
+  try {
+    const s = JSON.parse(sessionStorage.getItem(KEY) ?? 'null') as Session | null;
+    if (s?.room && s.participantId && s.displayName && s.role in wireRole) return s;
+  } catch {
+    // Not ours, or damaged: sign in again.
+  }
+  return undefined;
 }
 
 export function saveSession(session: Session | undefined): void {
@@ -53,6 +58,7 @@ export function createDialer(session: Session): () => Transport {
     if (!token || Date.now() >= token.reuseUntil) {
       const res = await fetch('/v1/dev/mint', {
         method: 'POST',
+        signal: AbortSignal.timeout(10_000),
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sub: session.participantId,
