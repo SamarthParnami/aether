@@ -20,6 +20,11 @@ tasks:
       - task: proto:gen
       - task: go:test
 
+  test:all:
+    desc: "Every CI check locally against real DynamoDB Local + Redis (flags: -- --quick --keep-services -v)"
+    cmds:
+      - ./scripts/test-all.sh {{.CLI_ARGS}}
+
   services:start:
     desc: Start DynamoDB Local (:8000) + Redis (:6379) for integration tests
     cmds:
