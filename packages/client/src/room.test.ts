@@ -38,12 +38,12 @@ function joinedMsg(): ServerMessage {
   });
 }
 
-function eventMsg(roomSeq: bigint, key: string, value: string): ServerMessage {
+function eventMsg(roomSeq: bigint, key: string, value: string, roomId = 'r'): ServerMessage {
   return create(ServerMessageSchema, {
     body: {
       case: 'event',
       value: {
-        roomId: 'r',
+        roomId,
         roomSeq,
         originClientId: 'other',
         originClientSeq: 0n,
@@ -107,6 +107,14 @@ describe('Room', () => {
     expect(dec(room.getState().get('slide'))).toBe('9');
     expect(notifications).toBe(1);
     expect(room.getVersion()).toBe(versionBefore + 1);
+  });
+
+  it('applies an Event without a room id, which is how the server sends them', async () => {
+    const { room, server } = await joinedRoom();
+    sendServer(server, eventMsg(3n, 'slide', 'other room', 'r2')); // someone else's: ignored
+    sendServer(server, eventMsg(3n, 'slide', '8', ''));
+    await vi.waitFor(() => expect(room.currentSeq()).toBe(3n));
+    expect(dec(room.getState().get('slide'))).toBe('8');
   });
 
   it('ignores an already-applied Event (room_seq ≤ cursor) — idempotent replay', async () => {
