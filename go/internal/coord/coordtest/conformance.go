@@ -26,9 +26,9 @@ import (
 // check uses.
 //
 // Instants are whole milliseconds and start from a realistic wall-clock base. A durable store may
-// keep expiry at millisecond resolution (aether-leases.expiry_ms), and a 1970 base would put the
-// DynamoDB TTL attribute decades in the past, which a real table silently ignores — so the suite
-// states the contract at the resolution and in the era a real store is held to.
+// keep expiry at millisecond resolution (aether-leases.expiry_ms) and may seed a room's first
+// token from the claimant's clock, so the suite states the contract at the resolution and in the
+// era a real store is held to.
 func Run(t *testing.T, newCoordinator func(t *testing.T) coord.Coordinator) {
 	t.Helper()
 	for _, c := range cases {
