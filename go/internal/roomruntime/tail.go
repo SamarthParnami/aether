@@ -58,15 +58,6 @@ func (r *Runtime) Tail(
 	})
 	defer sub.Cancel()
 
-	// Held and subscribed: nothing committed from here on can be missed, so this is the moment the
-	// subscription is real. Before the first read, so a caller hears it even for a room with no
-	// events to replay and none arriving.
-	if cfg.ready != nil {
-		if err := cfg.ready(); err != nil {
-			return err
-		}
-	}
-
 	// A poll tick re-reads the log even with no wake, bounding read staleness if this node isn't
 	// the one being woken (a re-home moved commits to another node's fan-out). It also RENEWS the
 	// lease (see the tick branch below).
@@ -98,10 +89,22 @@ func (r *Runtime) Tail(
 	defer ticker.Stop()
 
 	next := fromSeq + 1 // the next room_seq we owe the caller
+	ready := cfg.ready  // fired once, then nil
 	for {
 		events, err := r.log.Read(ctx, roomID, next-1) // events with room_seq > next-1
 		if err != nil {
 			return err
+		}
+		// Held, subscribed, and read from fromSeq: from here this stream can serve every event, so
+		// this — not the subscribe above — is the moment it is real. After the first SUCCESSFUL
+		// read, because an owner that holds the lease but cannot read its log (a throttled store)
+		// would otherwise confirm and then end the stream on every attempt. Before this read's
+		// events are sent, and an empty read counts, so a quiet room still confirms at once.
+		if ready != nil {
+			if err := ready(); err != nil {
+				return err
+			}
+			ready = nil
 		}
 		for _, ev := range events {
 			if err := send(ev); err != nil {
@@ -183,10 +186,11 @@ type tailConfig struct {
 	ready func() error
 }
 
-// WithTailReady has Tail call ready exactly once, after it has acquired the room and subscribed to
-// its wake-ups and before it reads or sends any event — the point from which every commit reaches
-// the stream. A refused Tail (not the owner, or acquire failed) never calls it. An error from ready
-// ends Tail with that error.
+// WithTailReady has Tail call ready exactly once, when the room is held, subscribed, and read from
+// fromSeq: after it has acquired the room, subscribed to its wake-ups and completed its first
+// successful log read, and before it sends any event — the point from which every commit reaches
+// the stream. A refused Tail (not the owner, or acquire failed) never calls it, and neither does one
+// whose first log read fails. An error from ready ends Tail with that error.
 //
 // It exists because the caller cannot otherwise tell "serving" from "about to refuse": the gateway
 // RPC (Subscribe) is a server stream, whose refusal only surfaces on the first Receive, and a quiet
