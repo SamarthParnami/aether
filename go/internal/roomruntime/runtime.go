@@ -27,7 +27,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -173,6 +175,14 @@ type Runtime struct {
 
 	newTicker        func(time.Duration) Ticker
 	leaseParallelism int
+	logger           *slog.Logger
+
+	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
+	// manualRenewal says the caller drives RenewOwned itself (WithManualRenewal), and
+	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
+	loopRunning     atomic.Bool
+	manualRenewal   bool
+	renewalReported bool
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
@@ -272,6 +282,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
+		logger:           slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(r)

@@ -238,6 +238,7 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 			roomruntime.WithClock(s.Now),
 			roomruntime.WithLeaseTTL(rnTTL),
 			roomruntime.WithLeaseParallelism(1),
+			roomruntime.WithManualRenewal(), // the simulator runs RenewOwned on its own clock
 		)
 		nodes[i] = n
 		byID[n.id] = n
