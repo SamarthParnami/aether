@@ -17,10 +17,13 @@
 //
 // stdin commands (one JSON object per line):
 //   {"op":"commit","key":"k","value":"<base64>"}     commit a KeyValueSet (client_seq = 1, 2, ...)
+//   {"op":"commit","body":"<base64 EventBody>"}       commit any EventBody (e.g. a classroom event)
 //   {"op":"broadcast","key":"k","value":"<base64>"}  ephemeral KeyValueSet
 //   {"op":"auth","headers":{"Authorization":"Bearer ..."}}  headers for SUBSEQUENT dials
 //   {"op":"ping","id":"p1"}
-//   {"op":"final"}                                    print a final record (cursor + state)
+//   {"op":"final"}                                    print a final record (cursor + state, and
+//                                                     rs = the full RoomState when the SDK has the
+//                                                     classroom reducer)
 //   {"op":"close"}                                    close the room, print final, exit 0
 //
 // stdout: history records, plus {"k":"note","note":"ready"} once connect() resolves (or a
@@ -42,6 +45,10 @@ const protocol = await import(
 const protobuf = await import(
   pathToFileURL(path.join(sdkRoot, 'node_modules/@bufbuild/protobuf/dist/esm/index.js')).href
 );
+// Whether this SDK has the classroom reducer (Room.getClassroom); older ones fold key/values only.
+const hasClassroom =
+  typeof client.Room.prototype.getClassroom === 'function' &&
+  typeof protocol.classroomToRoomState === 'function';
 
 const urls = args.url ?? [];
 if (urls.length === 0) die('at least one --url is required');
@@ -187,6 +194,11 @@ function deliver(data, onMessage) {
         rec.snap = true;
         rec.seq = v.snapshot.roomSeq;
         rec.state = stateOf(Object.entries(v.snapshot.state?.entries ?? {}));
+        // The SDK adopts the snapshot whole, so it is the materialized state, classroom included —
+        // but only an SDK with the classroom reducer keeps the classroom part, so only it records rs.
+        if (hasClassroom && v.snapshot.state) {
+          rec.rs = enc(protobuf.toBinary(protocol.RoomStateSchema, v.snapshot.state));
+        }
       }
       emit(rec);
       break;
@@ -266,9 +278,12 @@ room
 function commit(cmd) {
   if (!closing) clientSeq += 1n; // mirrors the SDK's own client_seq assignment
   const seq = clientSeq;
-  const body = protobuf.create(protocol.EventBodySchema, {
-    kind: { case: 'kvSet', value: kv(cmd.key, dec(cmd.value)) },
-  });
+  const body =
+    cmd.body !== undefined
+      ? protobuf.fromBinary(protocol.EventBodySchema, dec(cmd.body))
+      : protobuf.create(protocol.EventBodySchema, {
+          kind: { case: 'kvSet', value: kv(cmd.key, dec(cmd.value)) },
+        });
   emit({ k: 'commit', cseq: seq, body: enc(protobuf.toBinary(protocol.EventBodySchema, body)) });
   room.commit(body).then(
     () => emit({ k: 'confirm', cseq: seq, seq: confirmedAt.get(seq) ?? 0n }),
@@ -283,7 +298,19 @@ function commit(cmd) {
 }
 
 function final() {
-  emit({ k: 'final', seq: room.currentSeq(), state: stateOf(room.getState().entries()) });
+  const rec = { k: 'final', seq: room.currentSeq(), state: stateOf(room.getState().entries()) };
+  const rs = roomState();
+  if (rs) rec.rs = enc(protobuf.toBinary(protocol.RoomStateSchema, rs));
+  emit(rec);
+}
+
+// The SDK's full materialized state as an aether.v1.RoomState: the classroom fields plus the
+// key/value entries. Undefined for an SDK that predates the classroom reducer.
+function roomState() {
+  if (!hasClassroom) return undefined;
+  const rs = protocol.classroomToRoomState(room.getClassroom());
+  rs.entries = Object.fromEntries(room.getState());
+  return rs;
 }
 
 const rl = readline.createInterface({ input: process.stdin });

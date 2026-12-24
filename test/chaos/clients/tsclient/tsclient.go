@@ -25,6 +25,9 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/test/chaos/history"
 )
 
@@ -64,6 +67,9 @@ type Client struct {
 	cfg   Config
 	cmd   *exec.Cmd
 	stdin io.WriteCloser
+	// sendMu orders stdin writes, so a commit's predicted client_seq matches the order the SDK
+	// receives commits in even when Commit is called from several goroutines.
+	sendMu sync.Mutex
 
 	mu        sync.Mutex
 	hist      history.Client
@@ -249,6 +255,8 @@ func (c *Client) send(cmd map[string]any) error {
 	if err != nil {
 		return err
 	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	_, err = c.stdin.Write(append(b, '\n'))
 	return err
 }
@@ -256,11 +264,32 @@ func (c *Client) send(cmd map[string]any) error {
 // Commit sends a KeyValueSet commit and returns the client_seq the SDK assigns it (commits are
 // numbered 1, 2, … in call order, as the SDK does).
 func (c *Client) Commit(key string, value []byte) (uint64, error) {
+	return c.commit(map[string]any{"op": "commit", "key": key, "value": base64.StdEncoding.EncodeToString(value)})
+}
+
+// CommitBody commits any event body (a classroom event, say) through the SDK, numbered like
+// Commit.
+func (c *Client) CommitBody(body *aetherv1.EventBody) (uint64, error) {
+	b, err := proto.Marshal(body)
+	if err != nil {
+		return 0, err
+	}
+	return c.commit(map[string]any{"op": "commit", "body": base64.StdEncoding.EncodeToString(b)})
+}
+
+func (c *Client) commit(cmd map[string]any) (uint64, error) {
+	line, err := json.Marshal(cmd)
+	if err != nil {
+		return 0, err
+	}
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	c.mu.Lock()
 	c.clientSeq++
 	seq := c.clientSeq
 	c.mu.Unlock()
-	return seq, c.send(map[string]any{"op": "commit", "key": key, "value": base64.StdEncoding.EncodeToString(value)})
+	_, err = c.stdin.Write(append(line, '\n'))
+	return seq, err
 }
 
 // Broadcast sends an ephemeral KeyValueSet.

@@ -1,6 +1,7 @@
 package tsclient_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/test/chaos/clients/goclient"
 	"github.com/SamarthParnami/aether/test/chaos/clients/tsclient"
 	"github.com/SamarthParnami/aether/test/chaos/history"
@@ -377,5 +381,84 @@ func TestTSConcurrentConverge(t *testing.T) {
 			t.Fatal(err)
 		}
 		closeAndCheck(t, c, gw)
+	}
+}
+
+// The current SDK's Final record carries its full materialized RoomState (rs): the classroom
+// fields folded by its classroom reducer plus the key/value entries; a fresh joiner's snapshot
+// Joined carries the snapshot it adopted.
+func TestTSFinalCarriesRoomState(t *testing.T) {
+	root := sdkRoot(t)
+	gw := fakegw.New(fakegw.Options{})
+	url := gw.Start()
+	t.Cleanup(gw.Close)
+	c := start(t, root, "ts-a", 1, []string{url}, nil)
+	if err := c.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	bodies := []*aetherv1.EventBody{
+		drivertest.KV("k", "v"),
+		{Kind: &aetherv1.EventBody_SlideSet{SlideSet: &aetherv1.SlideSet{DeckId: "deck", SlideIndex: 2}}},
+		{Kind: &aetherv1.EventBody_HandRaise{HandRaise: &aetherv1.HandRaise{ParticipantId: "p1", Raised: true}}},
+		{Kind: &aetherv1.EventBody_MuteSet{MuteSet: &aetherv1.MuteSet{ParticipantId: "p2", Muted: true}}},
+		{Kind: &aetherv1.EventBody_AdminOverride{AdminOverride: &aetherv1.AdminOverride{
+			Reason: "focus",
+			Action: &aetherv1.AdminOverride_Slide{Slide: &aetherv1.SlideSet{DeckId: "deck", SlideIndex: 5}},
+		}}},
+	}
+	for _, b := range bodies {
+		seq, err := c.CommitBody(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.WaitConfirmed(ctxT(t, 10*time.Second), seq); err != nil {
+			t.Fatalf("%v\n%s", err, drivertest.Dump(c.History()))
+		}
+	}
+	h := closeAndCheck(t, c, gw)
+	final := h.Records[len(h.Records)-1]
+	if final.Kind != history.Final {
+		t.Fatalf("last record is %q, want final", final.Kind)
+	}
+	var rs aetherv1.RoomState
+	if err := proto.Unmarshal(final.RoomState, &rs); err != nil {
+		t.Fatalf("final rs: %v\n%s", err, drivertest.Dump(h))
+	}
+	want := &aetherv1.RoomState{
+		Entries:     map[string][]byte{"k": []byte("v")},
+		Slide:       &aetherv1.SlideSet{DeckId: "deck", SlideIndex: 2},
+		Mutes:       map[string]bool{"p2": true},
+		RaisedHands: []string{"p1"},
+		Overrides: &aetherv1.Overrides{
+			Slide: &aetherv1.SlideOverride{Slide: &aetherv1.SlideSet{DeckId: "deck", SlideIndex: 5}, Reason: "focus"},
+		},
+	}
+	if !proto.Equal(&rs, want) {
+		t.Fatalf("final rs = %v\nwant       %v", &rs, want)
+	}
+
+	// A fresh joiner adopts the server's snapshot; its rs is that snapshot (fakegw folds key/values
+	// only, so the classroom part is empty here — the point is the field is filled from the frame).
+	late := start(t, root, "ts-late", 2, []string{url}, nil)
+	if err := late.WaitReady(ctxT(t, 10*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	lh := closeAndCheck(t, late, gw)
+	var joined *history.Record
+	for i := range lh.Records {
+		if r := &lh.Records[i]; r.Kind == history.Joined && r.Snapshot {
+			joined = r
+			break
+		}
+	}
+	if joined == nil {
+		t.Fatalf("late joiner got no snapshot\n%s", drivertest.Dump(lh))
+	}
+	var snap aetherv1.RoomState
+	if err := proto.Unmarshal(joined.RoomState, &snap); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(snap.GetEntries()["k"], []byte("v")) || joined.RoomState == nil {
+		t.Fatalf("snapshot Joined rs = %v, want entries k=v", &snap)
 	}
 }

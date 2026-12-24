@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/test/chaos/clients/goclient"
 	"github.com/SamarthParnami/aether/test/chaos/clients/oldclient"
 	"github.com/SamarthParnami/aether/test/chaos/clients/tsclient"
@@ -135,7 +138,17 @@ func TestMixedClientsConverge(t *testing.T) {
 			commit: func(n int) error {
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
-				seq, err := c.Commit(fmt.Sprintf("%s-%d", i, n%3), fmt.Appendf(nil, "v%d", n))
+				var seq uint64
+				var err error
+				if i == "ts-new" && n%3 == 1 {
+					// A classroom event the old SDK has never heard of: it must skip it (no reducer
+					// for it) and still converge on everything else.
+					seq, err = c.CommitBody(&aetherv1.EventBody{Kind: &aetherv1.EventBody_SlideSet{
+						SlideSet: &aetherv1.SlideSet{DeckId: "deck", SlideIndex: uint32(n)},
+					}})
+				} else {
+					seq, err = c.Commit(fmt.Sprintf("%s-%d", i, n%3), fmt.Appendf(nil, "v%d", n))
+				}
 				if err != nil {
 					return err
 				}
@@ -213,6 +226,24 @@ func TestMixedClientsConverge(t *testing.T) {
 		drivertest.Check(t, h, log)
 		if got := drivertest.Count(h, history.Confirm); got != per {
 			t.Fatalf("%s confirmed %d, want %d", d.name, got, per)
+		}
+		final := h.Records[len(h.Records)-1]
+		switch d.name {
+		case "ts-old":
+			if final.RoomState != nil {
+				t.Fatalf("the old SDK has no classroom reducer, yet its final record carries rs")
+			}
+		case "ts-new":
+			var rs aetherv1.RoomState
+			if err := proto.Unmarshal(final.RoomState, &rs); err != nil {
+				t.Fatalf("ts-new final rs: %v", err)
+			}
+			if got, want := rs.GetSlide().GetSlideIndex(), uint32(7); got != want || rs.GetSlide().GetDeckId() != "deck" {
+				t.Fatalf("ts-new final slide = %v, want deck/%d", rs.GetSlide(), want)
+			}
+			if len(rs.GetEntries()) != len(final.State) {
+				t.Fatalf("ts-new rs entries %d != state %d", len(rs.GetEntries()), len(final.State))
+			}
 		}
 	}
 	drivertest.Check(t, seed.Close(), log)

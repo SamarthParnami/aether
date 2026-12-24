@@ -90,6 +90,10 @@ type Record struct {
 	Applied   bool              `json:"applied,omitempty"`
 	Snapshot  bool              `json:"snap,omitempty"`
 	State     map[string][]byte `json:"state,omitempty"`
+	// RoomState is the protobuf-encoded aether.v1.RoomState of the driver's full materialized state
+	// (entries plus the classroom fields), on Final and snapshot Joined records. Absent when the
+	// driver cannot produce it (e.g. an SDK that predates the classroom reducer).
+	RoomState []byte `json:"rs,omitempty"`
 	Live      bool              `json:"live,omitempty"`
 	Reason    string            `json:"reason,omitempty"`
 	Code      string            `json:"code,omitempty"`
