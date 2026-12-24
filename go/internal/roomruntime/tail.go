@@ -32,8 +32,13 @@ import (
 // (A fromSeq below the log floor — once compaction exists — will return a "too old" signal so the
 // caller can fall back to a snapshot. No floor exists yet, so every fromSeq is replayable today.)
 func (r *Runtime) Tail(
-	ctx context.Context, roomID string, fromSeq uint64, send func(*aetherv1.Event) error,
+	ctx context.Context, roomID string, fromSeq uint64, send func(*aetherv1.Event) error, opts ...TailOption,
 ) error {
+	var cfg tailConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+
 	r.mu.Lock()
 	err := r.acquire(ctx, roomID)
 	r.mu.Unlock()
@@ -52,6 +57,15 @@ func (r *Runtime) Tail(
 		}
 	})
 	defer sub.Cancel()
+
+	// Held and subscribed: nothing committed from here on can be missed, so this is the moment the
+	// subscription is real. Before the first read, so a caller hears it even for a room with no
+	// events to replay and none arriving.
+	if cfg.ready != nil {
+		if err := cfg.ready(); err != nil {
+			return err
+		}
+	}
 
 	// A poll tick re-reads the log even with no wake, bounding read staleness if this node isn't
 	// the one being woken (a re-home moved commits to another node's fan-out).
@@ -83,4 +97,23 @@ func (r *Runtime) Tail(
 			// poll fallback — pick up another node's writes (after a re-home) or any missed wake
 		}
 	}
+}
+
+// TailOption configures one Tail call.
+type TailOption func(*tailConfig)
+
+type tailConfig struct {
+	ready func() error
+}
+
+// WithTailReady has Tail call ready exactly once, after it has acquired the room and subscribed to
+// its wake-ups and before it reads or sends any event — the point from which every commit reaches
+// the stream. A refused Tail (not the owner, or acquire failed) never calls it. An error from ready
+// ends Tail with that error.
+//
+// It exists because the caller cannot otherwise tell "serving" from "about to refuse": the gateway
+// RPC (Subscribe) is a server stream, whose refusal only surfaces on the first Receive, and a quiet
+// room may send nothing for minutes.
+func WithTailReady(ready func() error) TailOption {
+	return func(c *tailConfig) { c.ready = ready }
 }

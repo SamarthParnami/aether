@@ -35,6 +35,12 @@ service RoomService {
   // If from_seq is below the log floor (after snapshots/compaction land — not yet), the owner
   // fails the stream with a Connect OUT_OF_RANGE error ("from_seq too old"); the gateway then
   // falls back to GetSnapshot + Subscribe(snapshotSeq) — the deep-resume path.
+  //
+  // A refusal (not the owner, draining, at capacity) and a dial failure both surface on the
+  // caller's FIRST Receive, not when the call returns — a Connect server stream reports its status
+  // in the body. So "the call returned" is not "the owner is serving". A caller that sets
+  // want_ready gets one SubscribeResponse{ready: true} the moment the owner holds the room and is
+  // subscribed to it, before any replayed Event; that, or the first Event, is the confirmation.
   rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
 
   // Broadcast fans an ephemeral (lossy, unordered, no-ack) message to room subscribers.
@@ -85,11 +91,21 @@ message GetSnapshotResponse {
 message SubscribeRequest {
   string room_id = 1;
   uint64 from_seq = 2; // stream events with room_seq > from_seq
+  // Ask the owner to confirm the subscription with a leading SubscribeResponse{ready: true}. Opt-in
+  // so an owner never sends an event-less response to a gateway too old to know what one is (it
+  // would forward a nil Event and reset its cursor). An owner too old to know the field ignores it
+  // and sends no marker, so the caller must also accept the first Event as the confirmation.
+  bool want_ready = 3;
 }
 
-// SubscribeResponse wraps a single streamed Event (named per the RPC for buf lint).
+// SubscribeResponse wraps a single streamed Event (named per the RPC for buf lint) — or, once, a
+// ready marker.
 message SubscribeResponse {
   Event event = 1;
+  // The owner holds the room and is subscribed to it: everything committed from here on reaches
+  // this stream. Sent at most once, first, and only when the request set want_ready; it carries no
+  // event and moves no cursor.
+  bool ready = 2;
 }
 
 message BroadcastRequest {
