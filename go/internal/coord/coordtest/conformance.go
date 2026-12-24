@@ -2,6 +2,8 @@ package coordtest
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -20,25 +22,75 @@ import (
 // behaviour the in-memory fake has and the real store lacks shows up as a failing case here
 // rather than as a production incident.
 //
-// newCoordinator is called once per case and must return an EMPTY coordinator that no other case
-// shares (a durable adapter gives each case its own table). The property case is the one
-// exception: it runs many checks against one coordinator, giving every check rooms no other
-// check uses.
+// newCoordinator is called once per case. It may return a fresh coordinator every time or the
+// same one every time: Run gives each case its own room namespace (a prefix on every room id,
+// unique to this Run call and this process), so cases never see each other's rooms. One shared
+// table per Run is therefore safe, including across -count=N iterations and packages sharing a
+// store, and it is much cheaper than a table per case.
+//
+// Run assumes READ-YOUR-WRITES: a Current issued after a Claim, Renew or Release has returned
+// sees its effect. A DynamoDB adapter gets that only from ConsistentRead. DynamoDB Local always
+// serves consistent reads, so this suite cannot catch an adapter that forgets the flag; the
+// adapter's own tests must pin it.
+//
+// Run cannot check requirement 1 on coord.Coordinator (every call is bounded): it has no way to
+// stall the store. Each durable adapter needs its own stalled-endpoint test.
 //
 // Instants are whole milliseconds and start from a realistic wall-clock base. A durable store may
-// keep expiry at millisecond resolution (aether-leases.expiry_ms), and a 1970 base would put the
-// DynamoDB TTL attribute decades in the past, which a real table silently ignores — so the suite
-// states the contract at the resolution and in the era a real store is held to.
+// keep expiry at millisecond resolution (aether-leases.expiry_ms) and may seed a room's first
+// token from the claimant's clock, so the suite states the contract at the resolution and in the
+// era a real store is held to.
 func Run(t *testing.T, newCoordinator func(t *testing.T) coord.Coordinator) {
 	t.Helper()
-	for _, c := range cases {
+	run := fmt.Sprintf("ct-%s-%d", processNonce, runSeq.Add(1))
+	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			c.run(t, newCoordinator(t))
+			c.run(t, scoped{newCoordinator(t), fmt.Sprintf("%s-%02d/", run, i)})
 		})
 	}
 	t.Run("PropertyAgainstModel", func(t *testing.T) {
-		propertyAgainstModel(t, newCoordinator(t))
+		propertyAgainstModel(t, scoped{newCoordinator(t), run + "-prop/"})
 	})
+}
+
+// processNonce and runSeq make every Run's room prefix unique: runSeq within this process,
+// processNonce across processes that might share one table.
+var (
+	processNonce = func() string {
+		var b [6]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			panic(fmt.Sprintf("coordtest: crypto/rand: %v", err))
+		}
+		return hex.EncodeToString(b[:])
+	}()
+	runSeq atomic.Int64
+)
+
+// scoped puts one case's rooms under its own prefix. Leases carry no room id, so nothing comes
+// back out to strip.
+type scoped struct {
+	inner  coord.Coordinator
+	prefix string
+}
+
+func (s scoped) Claim(
+	ctx context.Context, roomID, owner, addr string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	return s.inner.Claim(ctx, s.prefix+roomID, owner, addr, now, ttl)
+}
+
+func (s scoped) Renew(
+	ctx context.Context, roomID, owner string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	return s.inner.Renew(ctx, s.prefix+roomID, owner, now, ttl)
+}
+
+func (s scoped) Release(ctx context.Context, roomID, owner string) error {
+	return s.inner.Release(ctx, s.prefix+roomID, owner)
+}
+
+func (s scoped) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	return s.inner.Current(ctx, s.prefix+roomID, now)
 }
 
 // base is the suite's t0: 2026-01-01T00:00:00Z, a whole millisecond in a plausible era.
@@ -83,6 +135,7 @@ var cases = []struct {
 	{"CancelledContextIsAnErrorNeverASilentSuccess", cancelledContext},
 	{"ExpiredDeadlineIsAnErrorNeverASilentSuccess", expiredDeadline},
 	{"RacingClaimersHaveExactlyOneWinner", racingClaimers},
+	{"StaleHolderRacingATakeoverIsOrderedByTheStore", staleHolderRacesTakeover},
 	{"AddrIsPublishedAtomicallyWithOwnership", addrPublishedAtomically},
 }
 
@@ -589,67 +642,231 @@ func racingClaimers(t *testing.T, c coord.Coordinator) {
 	}
 }
 
-// addrPublishedAtomically pins the Claim doc's promise that the directory never names an owner
-// together with an address that owner did not publish. Writers repeatedly take the room over,
-// each publishing an address derived from its own id, while a reader polls Current: every lease
-// the reader sees must pair an owner with that owner's address. An adapter that wrote owner and
-// addr in two steps shows up as a lease naming one node with another's address.
-func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
+// staleHolderRacesTakeover pins requirement 4 on coord.Coordinator: every write is one atomic
+// check-and-set, decided by the store on the lease it holds when the write lands. Holder A froze
+// and wakes 1 ms before its lease lapses by its own clock. It Renews, re-Claims or Releases at the
+// same moment as B, whose clock is 1 ms ahead, so for B the lease has just lapsed and B takes over.
+// The store must put the two calls in an order, and the outcome must be one of the two serial
+// orders:
+//
+//   - Renew or re-Claim: exactly one of A and B is granted, and Current names the winner. If B
+//     won, its token is above A's.
+//   - Release: B is always granted (A's release either freed the room first or found B there and
+//     did nothing), and Current names B.
+//
+// A get-then-put adapter fails this. A reads its own live lease, B takes over, and then A writes
+// its lease back: both are granted, and the directory's token goes DOWN. A get-then-update Release
+// wipes B's new lease the same way.
+func staleHolderRacesTakeover(t *testing.T, c coord.Coordinator) {
 	const (
-		writers  = 4
-		attempts = 40
+		rounds   = 300 // per operation
+		parallel = 8   // rounds in flight at once, each on its own room
 	)
-	var (
-		clock   atomic.Int64 // milliseconds past base; each attempt lands past every earlier lease
-		wg      sync.WaitGroup
-		done    = make(chan struct{})
-		readErr = make(chan error, 1)
-	)
-	const shortTTL = 5 * time.Millisecond
+	ops := []string{"renew", "reclaim", "release"}
+	const addrA2 = "10.0.0.3:9090"
+	stale, takeover := at(ttl-time.Millisecond), at(ttl)
 
-	go func() {
-		defer close(readErr)
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			now := base.Add(time.Duration(clock.Load()) * time.Millisecond)
-			l, ok, err := c.Current(context.Background(), room, now)
-			if err != nil {
-				readErr <- fmt.Errorf("Current: %w", err)
-				return
-			}
-			if ok && !strings.HasPrefix(l.Addr, l.Owner+"@") {
-				readErr <- fmt.Errorf("directory named owner %q with address %q, which it never published", l.Owner, l.Addr)
-				return
-			}
+	same := func(a, b coord.Lease) bool {
+		return a.Owner == b.Owner && a.Addr == b.Addr && a.Token == b.Token && a.Expiry.Equal(b.Expiry)
+	}
+	grant := func(l coord.Lease, owner, addr string, now time.Time) bool {
+		return l.Owner == owner && l.Addr == addr && l.Expiry.Equal(now.Add(ttl)) && l.Token != 0
+	}
+	round := func(op string, r int) error {
+		ctx := context.Background()
+		roomID := fmt.Sprintf("stale-%s-%d", op, r)
+		a, ok, err := c.Claim(ctx, roomID, ownA, addrA, at(0), ttl)
+		if err != nil {
+			return fmt.Errorf("%s round %d: A's first claim: %w", op, r, err)
 		}
-	}()
+		if !ok {
+			return fmt.Errorf("%s round %d: A's first claim of a fresh room was refused", op, r)
+		}
 
-	errs := make(chan error, writers)
-	for w := range writers {
+		var (
+			aL, bL     coord.Lease
+			aOK, bOK   bool
+			aErr, bErr error
+			wg         sync.WaitGroup
+		)
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			switch op {
+			case "renew":
+				aL, aOK, aErr = c.Renew(ctx, roomID, ownA, stale, ttl)
+			case "reclaim":
+				aL, aOK, aErr = c.Claim(ctx, roomID, ownA, addrA2, stale, ttl)
+			case "release":
+				aErr = c.Release(ctx, roomID, ownA)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			bL, bOK, bErr = c.Claim(ctx, roomID, ownB, addrB, takeover, ttl)
+		}()
+		close(start)
+		wg.Wait()
+		if err := errors.Join(aErr, bErr); err != nil {
+			return fmt.Errorf("%s round %d: unexpected error (A's call, then B's claim): %w", op, r, err)
+		}
+		cur, held, err := c.Current(ctx, roomID, takeover)
+		if err != nil {
+			return fmt.Errorf("%s round %d: Current: %w", op, r, err)
+		}
+
+		bWon := bOK && grant(bL, ownB, addrB, takeover) && bL.Token > a.Token && held && same(cur, bL)
+		if op == "release" {
+			if !bWon {
+				return fmt.Errorf("release round %d: A's release disturbed B's takeover: B granted=%v %+v, "+
+					"Current held=%v %+v (A's lease %+v)", r, bOK, bL, held, cur, a)
+			}
+			return nil
+		}
+		aAddr := addrA
+		if op == "reclaim" {
+			aAddr = addrA2
+		}
+		aWon := aOK && grant(aL, ownA, aAddr, stale) && aL.Token == a.Token && held && same(cur, aL)
+		switch {
+		case aOK == bOK:
+			return fmt.Errorf("%s round %d: A granted=%v and B granted=%v, want exactly one: A %+v, B %+v, Current %+v",
+				op, r, aOK, bOK, aL, bL, cur)
+		case bOK && (!bWon || aL != (coord.Lease{})):
+			return fmt.Errorf("%s round %d: B won %+v over A's lease %+v, but Current held=%v %+v (A got %+v)",
+				op, r, bL, a, held, cur, aL)
+		case aOK && (!aWon || bL != (coord.Lease{})):
+			return fmt.Errorf("%s round %d: A won %+v, but Current held=%v %+v (B got %+v)", op, r, aL, held, cur, bL)
+		}
+		return nil
+	}
+
+	type job struct {
+		op string
+		r  int
+	}
+	jobs := make(chan job)
+	errs := make(chan error, parallel)
+	var wg sync.WaitGroup
+	for range parallel {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			owner := fmt.Sprintf("node-%d", w)
-			for i := range attempts {
-				now := base.Add(time.Duration(clock.Add(int64(shortTTL/time.Millisecond))) * time.Millisecond)
-				if _, _, err := c.Claim(context.Background(), room, owner, fmt.Sprintf("%s@%d", owner, i), now, shortTTL); err != nil {
-					errs <- fmt.Errorf("Claim: %w", err)
+			for j := range jobs {
+				if err := round(j.op, j.r); err != nil {
+					errs <- err
 					return
 				}
 			}
 		}()
 	}
+feed:
+	for r := range rounds {
+		for _, op := range ops {
+			select {
+			case jobs <- job{op, r}:
+			case err := <-errs:
+				errs <- err
+				break feed
+			}
+		}
+	}
+	close(jobs)
 	wg.Wait()
-	close(done)
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
 	}
-	if err := <-readErr; err != nil {
+}
+
+// addrPublishedAtomically pins the Claim doc's promise that the directory never names an owner
+// together with an address that owner did not publish. One writer hands the room from node to node,
+// each takeover starting exactly at the previous lease's expiry and publishing an address derived
+// from the new owner's id, while several readers poll Current at the writer's own now — so every
+// takeover is a window they can observe, not just the ones a racing clock happens to leave open.
+// Every lease a reader sees must pair an owner with that owner's address. An adapter that wrote
+// owner and addr in two steps shows up as a lease naming one node with another's address.
+func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
+	const (
+		readers   = 4
+		takeovers = 200
+		step      = 5 * time.Millisecond
+	)
+	var (
+		clock    atomic.Int64 // the writer's now, in ms past base
+		seen     atomic.Int64 // held leases the readers observed
+		ready    sync.WaitGroup
+		done     = make(chan struct{})
+		readerWG sync.WaitGroup
+		readErr  = make(chan error, readers)
+	)
+	ready.Add(readers)
+	for range readers {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			first := true
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				now := base.Add(time.Duration(clock.Load()) * time.Millisecond)
+				l, ok, err := c.Current(context.Background(), room, now)
+				if first {
+					first = false
+					ready.Done()
+				}
+				if err != nil {
+					readErr <- fmt.Errorf("Current: %w", err)
+					return
+				}
+				if ok {
+					seen.Add(1)
+					if !strings.HasPrefix(l.Addr, l.Owner+"@") {
+						readErr <- fmt.Errorf("directory named owner %q with address %q, which it never published", l.Owner, l.Addr)
+						return
+					}
+				}
+			}
+		}()
+	}
+	ready.Wait() // every reader is polling before the first takeover
+
+	var writeErr error
+	for i := range takeovers {
+		owner := fmt.Sprintf("node-%d", i%4)
+		now := base.Add(time.Duration(clock.Add(int64(step/time.Millisecond))) * time.Millisecond)
+		l, ok, err := c.Claim(context.Background(), room, owner, fmt.Sprintf("%s@%d", owner, i), now, step)
+		if err != nil {
+			writeErr = fmt.Errorf("takeover %d by %s: %w", i, owner, err)
+			break
+		}
+		if !ok {
+			writeErr = fmt.Errorf("takeover %d by %s at the previous lease's expiry was refused: %+v", i, owner, l)
+			break
+		}
+	}
+	// The last lease is live at the writer's final now, so readers keep seeing it: wait for at
+	// least one observation, so the case can never pass by having looked at nothing.
+	for deadline := time.Now().Add(30 * time.Second); writeErr == nil && seen.Load() == 0; {
+		if time.Now().After(deadline) {
+			writeErr = errors.New("readers never observed a held lease: the case checked nothing")
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(done)
+	readerWG.Wait()
+	close(readErr)
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	for err := range readErr {
 		t.Fatal(err)
 	}
 }
