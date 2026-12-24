@@ -437,7 +437,9 @@ func TestWSPassesLargeMessages(t *testing.T) {
 	if err := c.Write(context.Background(), websocket.MessageBinary, big); err != nil {
 		t.Fatal(err)
 	}
-	got := recvN(t, c, 1, 5*time.Second)
+	// The property is size, not speed: four masking passes over 3 MiB take ~1s plain but 7–9s
+	// under -race on a loaded machine, so a 5s bound failed there without any proxy fault.
+	got := recvN(t, c, 1, 60*time.Second)
 	if len(got[0]) != len(big) {
 		t.Fatalf("echoed %d bytes, want %d", len(got[0]), len(big))
 	}
