@@ -18,11 +18,11 @@
 //   - A Join refused with Error INVALID or PERMISSION_DENIED is terminal: the driver stops
 //     reconnecting and gives up its outstanding commits. Any other Join error is transient.
 //
-// One deliberate difference: on a room_seq GAP the driver records it and resumes at once (closes
-// the socket and re-Joins from its cursor), as the design requires of a consumer; the SDK instead
-// waits for the next reconnect. The SDK's own behaviour is exercised by the TypeScript driver.
-// Commits are sent only once the current connection's Joined has arrived (the SDK pipelines them
-// behind the Join on the same socket); either is correct against an in-order gateway.
+// On a room_seq GAP the driver records it and resumes at once (closes the socket and re-Joins from
+// its cursor), as the design requires of a consumer; since #60 the SDK re-Joins from its cursor too.
+// The SDK's own behaviour is exercised by the TypeScript driver. One deliberate difference: commits
+// are sent only once the current connection's Joined has arrived (the SDK pipelines them behind the
+// Join on the same socket); either is correct against an in-order gateway.
 package goclient
 
 import (
