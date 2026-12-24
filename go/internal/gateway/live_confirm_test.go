@@ -217,6 +217,19 @@ func TestRelayRefusedSubscribeNeverSignalsLive(t *testing.T) {
 						if got, want := w.seen(), []string{"FROZEN", "LIVE"}; !slices.Equal(got, want) {
 							t.Fatalf("once the node served a quiet room the client saw %q, want %q", got, want)
 						}
+					} else {
+						// A pre-marker owner serving a quiet room says nothing until the first commit, so
+						// the room stays FROZEN — exactly as before this change (the SDK's own retry timer
+						// is what moves its commits meanwhile). Pinned so the limitation stays visible.
+						advanceUntil(t, 30*time.Second, "the pre-marker owner never served", func() bool {
+							n, refused := g.counts()
+							return n > refused
+						})
+						time.Sleep(30 * time.Second)
+						synctest.Wait()
+						if got := w.seen(); !slices.Equal(got, []string{"FROZEN"}) {
+							t.Fatalf("a pre-marker owner serving a quiet room: the client saw %q, want it to stay [FROZEN]", got)
+						}
 					}
 					if _, applied, err := rt.Commit(ctx, "room", "A", 2, eventBody("k", "2")); err != nil || !applied {
 						t.Fatalf("commit: applied=%v err=%v", applied, err)
@@ -456,4 +469,77 @@ func (c *subscribeCounter) count() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.n
+}
+
+// readFailingLog is a log whose Reads can be made to fail while appends and the coordinator stay
+// healthy — a throttled store (W11-W13).
+type readFailingLog struct {
+	logstore.LogStore
+	mu   sync.Mutex
+	fail bool
+}
+
+func (l *readFailingLog) Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error) {
+	l.mu.Lock()
+	fail := l.fail
+	l.mu.Unlock()
+	if fail {
+		return nil, errors.New("readFailingLog: read throttled")
+	}
+	return l.LogStore.Read(ctx, roomID, fromSeq)
+}
+
+// An owner that still holds the lease but cannot read its log (W11-W13: the store throttling reads,
+// coord healthy) is not serving the room. Every resubscribe acquires fine and then fails its first
+// read, so the client must see zero LIVE frames and the relay must keep backing off — a marker sent
+// before that read flapped LIVE→FROZEN every 100-200ms with the backoff reset each time.
+func TestRelayOwnerThatCannotReadItsLogNeverSignalsLive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		co := coord.NewMemory()
+		log := &readFailingLog{LogStore: logstore.NewMemory()}
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithNodeID("owner"),
+			roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(time.Hour))
+		if _, applied, err := rt.Commit(ctx, "room", "A", 1, eventBody("k", "1")); err != nil || !applied {
+			t.Fatalf("seed commit: applied=%v err=%v", applied, err)
+		}
+		g := &gatedOwner{Server: ownerrpc.NewServer(rt)}
+		httpClient, stop := serveHandler(g)
+		defer stop()
+		srv := NewServer(DevAuthenticator{Header: "X"},
+			NewOwnerLocator(co, WithLocatorHTTPClient(httpClient)), WithRand(newLockedRand(13)))
+		w := joinThrough(ctx, t, srv, "room", 1)
+		synctest.Wait()
+
+		log.mu.Lock()
+		log.fail = true // the established stream's next poll read fails and ends it
+		log.mu.Unlock()
+		before, _ := g.counts()
+		time.Sleep(40 * time.Second)
+		synctest.Wait()
+		after, _ := g.counts()
+
+		if got := w.seen(); !slices.Equal(got, []string{"FROZEN"}) {
+			t.Fatalf("with the owner unable to read its log the client saw %q, want just [FROZEN]", got)
+		}
+		// The first read fails ~one tail poll in; then backoff 200ms doubling to the 5s cap, half
+		// jittered: at most ~18 attempts in the rest of 40s. Resetting on each attempt makes it ~200.
+		if n := after - before; n < 3 || n > 22 {
+			t.Fatalf("%d Subscribe attempts in 40s against an owner that cannot read, want 3..22 (backing off)", n)
+		}
+		if l, ok, _ := co.Current(ctx, "room", time.Now()); !ok || l.Owner != "owner" {
+			t.Fatalf("lease = %+v ok=%v — the test needs the owner to keep holding the room", l, ok)
+		}
+
+		// The store recovers: the next attempt reads, confirms, and the room goes LIVE.
+		log.mu.Lock()
+		log.fail = false
+		log.mu.Unlock()
+		advanceUntil(t, 30*time.Second, "no LIVE after reads recovered", func() bool { return len(w.seen()) >= 2 })
+		if got, want := w.seen(), []string{"FROZEN", "LIVE"}; !slices.Equal(got, want) {
+			t.Fatalf("after reads recovered the client saw %q, want %q", got, want)
+		}
+		cancel()
+	})
 }
