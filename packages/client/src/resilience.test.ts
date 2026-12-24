@@ -192,7 +192,8 @@ describe('Room under failures that raise no event', () => {
   it('stops for good when the first sign-in is refused', async () => {
     const { room, dials, at } = setup();
     const connected = room.connect();
-    const refused = new SignInRefusedError();
+    // As thrown by the other build of this package (ESM or CommonJS): not the same class.
+    const refused = Object.assign(new Error('no'), { name: SignInRefusedError.name });
     void at(0).refuse(refused);
     await expect(connected).rejects.toBe(refused);
     expect(room.status()).toBe('closed');

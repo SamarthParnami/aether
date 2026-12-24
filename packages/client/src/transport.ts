@@ -40,6 +40,10 @@ export class SignInRefusedError extends Error {
   }
 }
 
+/** By name: an app that mixes `import` and `require` has two copies of the class. */
+export const isSignInRefused = (err: unknown): err is SignInRefusedError =>
+  err instanceof Error && err.name === 'SignInRefusedError';
+
 /** Mints a fresh Transport per (re)connect attempt — the SDK never reuses a closed one. */
 export type Dialer = () => Transport;
 
