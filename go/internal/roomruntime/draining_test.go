@@ -304,26 +304,18 @@ func TestMaxRoomsCountsRoomsHeldByReadersAlone(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	co := coord.NewMemory()
-	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-		roomruntime.WithNodeID("A"),
-		roomruntime.WithAddr("a.example:7001"),
-		roomruntime.WithCoordinator(co),
-		roomruntime.WithLeaseTTL(200*time.Millisecond),
-		roomruntime.WithTailPollInterval(20*time.Millisecond), // renewal interval, well under the TTL
-		roomruntime.WithMaxRooms(2),
-	)
+	c := newCluster(coord.NewMemory())
+	rt := c.node("A", roomruntime.WithMaxRooms(2))
 
-	// Two rooms held by readers only — no commits after the seed, so nothing but Tail renews them.
+	// Two rooms held by readers only — no commits after the seed, so nothing but the renewal passes
+	// (which renew rooms with live streams) keeps them.
 	for _, room := range []string{"room-1", "room-2"} {
-		if _, applied, err := rt.Commit(ctx, room, "x", 1, kvBody("k", "v")); err != nil || !applied {
-			t.Fatalf("%s seed commit: applied=%v err=%v", room, applied, err)
-		}
-		go func() { _ = rt.Tail(ctx, room, 0, func(*aetherv1.Event) error { return nil }) }()
+		mustCommit(t, rt, room, "x", 1)
+		startReader(ctx, t, rt, room)
 	}
 
-	// Outlive the lease several times over. Only the readers keep these rooms alive.
-	time.Sleep(600 * time.Millisecond)
+	// Outlive the lease several times over, renewing as the background loop would.
+	c.passTime(ctx, 4*testTTL, rt)
 
 	if _, _, err := rt.Commit(ctx, "room-3", "x", 1, kvBody("k", "v")); !errors.Is(err, roomruntime.ErrAtCapacity) {
 		t.Fatalf("third room while two are held by readers = %v, want ErrAtCapacity — the cap "+
@@ -369,32 +361,30 @@ func TestCoordBrownoutDoesNotDisconnectEstablishedReaders(t *testing.T) {
 	defer cancel()
 
 	co := coordtest.New(coord.NewMemory())
-	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-		roomruntime.WithNodeID("A"),
-		roomruntime.WithCoordinator(co),
-		roomruntime.WithLeaseTTL(200*time.Millisecond),
-		roomruntime.WithTailPollInterval(20*time.Millisecond),
-	)
-	if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
-		t.Fatalf("seed commit: applied=%v err=%v", applied, err)
-	}
+	c := newCluster(co)
+	ts := newTickers()
+	rt := c.node("A", ts.option())
+	mustCommit(t, rt, "room", "x", 1)
 
 	readers := make([]<-chan error, 8)
+	polls := make([]*fakeTicker, len(readers))
 	for i := range readers {
 		readers[i] = startReader(ctx, t, rt, "room")
+		polls[i] = ts.next(t)
 	}
 
-	co.FailClaim(errors.New("dynamodb: throttled")) // a blip spanning several poll ticks
-	time.Sleep(120 * time.Millisecond)
-	co.FailClaim(nil)
-	time.Sleep(60 * time.Millisecond)
+	co.FailAll(errors.New("dynamodb: throttled")) // a total brownout spanning several ticks
+	for range 3 {
+		c.clk.advance(testTTL / 3)
+		for _, p := range polls {
+			p.settle(t)
+		}
+		rt.RenewOwned(ctx)
+	}
+	co.FailAll(nil)
 
 	for i, done := range readers {
-		select {
-		case err := <-done:
-			t.Fatalf("reader %d was disconnected by a transient coord brownout: %v", i, err)
-		default: // still streaming, which is the point
-		}
+		stillStreaming(t, done, fmt.Sprintf("a transient coord brownout (reader %d)", i))
 	}
 }
 
@@ -405,28 +395,25 @@ func TestDrainDoesNotCutEstablishedReaders(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-		roomruntime.WithNodeID("A"),
-		roomruntime.WithLeaseTTL(200*time.Millisecond),
-		roomruntime.WithTailPollInterval(20*time.Millisecond),
-	)
-	if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
-		t.Fatalf("seed commit: applied=%v err=%v", applied, err)
-	}
+	c := newCluster(coord.NewMemory())
+	ts := newTickers()
+	rt := c.node("A", ts.option())
+	mustCommit(t, rt, "room", "x", 1)
 	done := startReader(ctx, t, rt, "room")
+	poll := ts.next(t)
 
 	// The documented preStop sequence, which drops the room from owned.
 	rt.SetDraining(true)
 	if err := rt.Release(ctx, "room"); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
-	time.Sleep(80 * time.Millisecond) // several poll ticks
-
-	select {
-	case err := <-done:
-		t.Fatalf("preStop cut a live reader session: %v", err)
-	default:
+	for range 3 {
+		c.clk.advance(testTTL / 3)
+		poll.settle(t)
+		rt.RenewOwned(ctx)
 	}
+
+	stillStreaming(t, done, "preStop")
 }
 
 // A negative cap is unlimited, not "refuse everything" — the gate is n > 0. Pinned because a
