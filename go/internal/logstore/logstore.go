@@ -13,8 +13,7 @@
 //     owner will call Fence with its token before serving, so from that moment the old owner can
 //     write nothing — not even the next room_seq, which the sequence guard alone would allow
 //     if the new owner has not written yet. (This package provides the contract; roomruntime
-//     wires the token and the Fence-on-claim in separately. Until then it writes at epoch 0 and
-//     only the sequence guard is in force.)
+//     fences the log with its lease token before serving a new term, and writes at that token.)
 package logstore
 
 import (

@@ -6,8 +6,11 @@
 // *soft* coordination that decides who should own a room and lets gateways route to it;
 // the durable log's conditional write (logstore.ErrConflict) is the *hard* backstop that
 // makes split-brain writes fail even if the lease is briefly wrong. The lease's Token is
-// meant to become the log's fencing epoch (logstore.ErrFenced) as a second hard guard; the
-// log store supports that already, but roomruntime does not pass the Token through yet.
+// the log's fencing epoch (logstore.ErrFenced), a second hard guard: roomruntime fences the
+// log with it before serving a new term and writes at it. So a Token must never go back
+// down: an implementation must not reset or expire a room's lease record (a DynamoDB TTL on
+// the lease item would), or the next owner gets a token the log is already past and the
+// room is refused for good.
 //
 // Time (`now`) and the TTL are passed in explicitly so the layer is deterministic and
 // testable — there is no hidden wall clock. Using time.Time / time.Duration (rather than an
@@ -17,8 +20,8 @@
 // Clock skew: in prod `now` is the wall clock, so a lease's Expiry is set by the owner's
 // clock but evaluated by a survivor's on failover. Failover *timing* therefore assumes
 // TTL >> max inter-node clock skew. This is not a safety hole — the hard backstop above
-// (the room_seq conditional write today; the fencing token too once it is wired in) still
-// prevents a double-owner write; skew can only widen the failover-detection window. Lease *renewal scheduling* should read a monotonic
+// (the room_seq conditional write and the fencing token) still prevents a double-owner
+// write; skew can only widen the failover-detection window. Lease *renewal scheduling* should read a monotonic
 // clock; only the expiry comparisons here use these wall-clock instants.
 package coord
 
