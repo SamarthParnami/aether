@@ -11,6 +11,11 @@
 //	AETHER_TEST_DYNAMODB_ENDPOINT  e.g. http://localhost:8000 (DynamoDB Local)
 //	AETHER_TEST_REDIS_ADDR         e.g. localhost:6379
 //	AETHER_REQUIRE_INTEGRATION     "1" → missing or unreachable infrastructure fails the test
+//
+// Sharing: every package's tests talk to the same DynamoDB Local and Redis, and `go test ./...`
+// runs packages in parallel. DynamoDB Local runs with SharedDb=false (tables are scoped by access
+// key + region), but tests must still use a unique table name or key prefix per test and must
+// never FLUSHALL / delete shared state — another package may be mid-test against it.
 package testinfra
 
 import (
@@ -40,8 +45,10 @@ func DynamoDBEndpoint(tb testing.TB) string {
 		return ""
 	}
 	u, err := url.Parse(ep)
-	if err != nil || u.Host == "" {
-		tb.Fatalf("testinfra: %s=%q is not a URL with a host", envDynamoDB, ep)
+	if err != nil || u.Host == "" || u.Port() == "" {
+		// A malformed endpoint is a configuration error, not missing infrastructure: always fatal.
+		tb.Fatalf("testinfra: %s=%q is not a URL with a host and port", envDynamoDB, ep)
+		return "" // unreachable with a real testing.TB; kept for fakes
 	}
 	reachable(tb, u.Host, envDynamoDB)
 	return ep

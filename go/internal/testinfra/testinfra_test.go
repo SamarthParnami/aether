@@ -39,10 +39,12 @@ func TestMissingInfraFailsWhenRequired(t *testing.T) {
 		env, val string
 		call     func(testing.TB) string
 	}{
-		"dynamodb unset": {envDynamoDB, "", DynamoDBEndpoint},
-		"dynamodb dead":  {envDynamoDB, "http://" + dead, DynamoDBEndpoint},
-		"redis unset":    {envRedis, "", RedisAddr},
-		"redis dead":     {envRedis, dead, RedisAddr},
+		"dynamodb unset":  {envDynamoDB, "", DynamoDBEndpoint},
+		"dynamodb dead":   {envDynamoDB, "http://" + dead, DynamoDBEndpoint},
+		"dynamodb bad":    {envDynamoDB, "http://[::1", DynamoDBEndpoint},
+		"dynamodb noport": {envDynamoDB, "http://localhost", DynamoDBEndpoint},
+		"redis unset":     {envRedis, "", RedisAddr},
+		"redis dead":      {envRedis, dead, RedisAddr},
 	}
 	for name, c := range cases {
 		t.Setenv(c.env, c.val)
@@ -83,4 +85,17 @@ func deadAddr(t *testing.T) string {
 	addr := ln.Addr().String()
 	_ = ln.Close()
 	return addr
+}
+
+// A malformed endpoint is a configuration error and fails even locally, where a missing one skips.
+func TestMalformedDynamoDBEndpointFailsEvenLocally(t *testing.T) {
+	t.Setenv(envRequire, "")
+	for _, ep := range []string{"http://[::1", "http://localhost", "not a url"} {
+		t.Setenv(envDynamoDB, ep)
+		f := &fakeTB{TB: t}
+		DynamoDBEndpoint(f)
+		if !f.failed || f.skipped {
+			t.Errorf("%q: failed=%v skipped=%v, want a failure and no skip", ep, f.failed, f.skipped)
+		}
+	}
 }
