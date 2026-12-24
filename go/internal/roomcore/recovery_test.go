@@ -52,10 +52,7 @@ func TestProp_RestoreAndReplayReconstructsRoom(t *testing.T) {
 		for range make([]struct{}, n) {
 			c := rapid.SampledFrom(clients).Draw(t, "client")
 			seqs[c]++
-			ev, ok := orig.Apply(
-				c, seqs[c],
-				kvBody(rapid.SampledFrom(keySpace).Draw(t, "key"), rapid.StringN(0, 8, -1).Draw(t, "val")),
-			)
+			ev, ok := orig.Apply(c, seqs[c], genBody(t))
 			if ok {
 				events = append(events, ev)
 			}
