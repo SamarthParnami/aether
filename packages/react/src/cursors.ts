@@ -1,8 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { useBroadcast, useEphemeral } from './ephemeral.js';
+import { type EphemeralInit, useBroadcast, useEphemeral } from './ephemeral.js';
 import { useRoom } from './provider.js';
 
 export interface CursorPosition {
@@ -30,23 +30,54 @@ export function useCursorSender(
   minIntervalMs = DEFAULT_INTERVAL_MS,
 ): { move: (x: number, y: number, slideIndex: number) => void; hide: () => void } {
   const broadcast = useBroadcast(minIntervalMs);
-  const repeat = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
-  useEffect(() => () => clearInterval(repeat.current), [broadcast, participantId]);
-  const move = useCallback(
-    (x: number, y: number, slideIndex: number) => {
-      const report = (): void =>
-        broadcast({ kind: { case: 'cursor', value: { participantId, x, y, slideIndex } } });
-      clearInterval(repeat.current);
-      repeat.current = setInterval(report, REPEAT_MS);
-      report();
-    },
+  const sender = useMemo(
+    () => new PointerSender(broadcast, participantId),
     [broadcast, participantId],
   );
-  const hide = useCallback(() => {
-    clearInterval(repeat.current);
-    broadcast({ kind: { case: 'cursor', value: { participantId, hidden: true } } });
-  }, [broadcast, participantId]);
-  return { move, hide };
+  useEffect(() => sender.start(), [sender]);
+  return sender;
+}
+
+/** One per room and participant, so a call that comes late cannot bring a pointer back. */
+class PointerSender {
+  private running = false;
+  private repeat: ReturnType<typeof setInterval> | undefined;
+
+  constructor(
+    private readonly broadcast: (signal: EphemeralInit) => void,
+    private readonly participantId: string,
+  ) {}
+
+  start(): () => void {
+    this.running = true;
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'hidden') this.hide();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      this.hide();
+      this.running = false;
+    };
+  }
+
+  readonly move = (x: number, y: number, slideIndex: number): void => {
+    if (!this.running) return;
+    const { participantId } = this;
+    const report = (): void =>
+      this.broadcast({ kind: { case: 'cursor', value: { participantId, x, y, slideIndex } } });
+    clearInterval(this.repeat);
+    this.repeat = setInterval(report, REPEAT_MS);
+    report();
+  };
+
+  readonly hide = (): void => {
+    if (this.repeat === undefined) return; // nothing is showing
+    clearInterval(this.repeat);
+    this.repeat = undefined;
+    const { participantId } = this;
+    this.broadcast({ kind: { case: 'cursor', value: { participantId, hidden: true } } });
+  };
 }
 
 const NONE: ReadonlyMap<string, CursorPosition> = new Map();
@@ -62,11 +93,10 @@ export function useCursors(): ReadonlyMap<string, CursorPosition> {
   const [seenAt] = useState(() => new Map<string, number>());
 
   const update = useCallback(
-    (change: (cursors: Map<string, CursorPosition>) => void) =>
+    (change: (cursors: Map<string, CursorPosition>) => boolean) =>
       setState((s) => {
         const cursors = new Map(s.room === room ? s.cursors : NONE);
-        change(cursors);
-        return { room, cursors };
+        return change(cursors) ? { room, cursors } : s;
       }),
     [room],
   );
@@ -77,8 +107,11 @@ export function useCursors(): ReadonlyMap<string, CursorPosition> {
     if (participantId === '') return;
     seenAt.set(from, Date.now());
     update((c) => {
+      const old = c.get(from);
+      if (!hidden && old?.x === x && old.y === y && old.slideIndex === slideIndex) return false;
       c.delete(from); // the one moved last goes last
       if (!hidden) c.set(from, { participantId, x, y, slideIndex });
+      return true;
     });
   });
 
@@ -89,7 +122,7 @@ export function useCursors(): ReadonlyMap<string, CursorPosition> {
       const gone = [...seenAt].filter(([, at]) => Date.now() - at > EXPIRE_MS).map(([id]) => id);
       if (gone.length === 0) return;
       for (const id of gone) seenAt.delete(id);
-      update((c) => gone.forEach((id) => c.delete(id)));
+      update((c) => gone.filter((id) => c.delete(id)).length > 0);
     }, EXPIRE_MS / 4);
     return () => clearInterval(timer);
   }, [any, seenAt, update]);

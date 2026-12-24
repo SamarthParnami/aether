@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 import { EphemeralBodySchema, NackReason, Role, RoomStatus_Status } from '@aether/protocol';
 import { create } from '@bufbuild/protobuf';
-import { act, cleanup, renderHook } from '@testing-library/react';
-import type { ReactNode } from 'react';
+import { act, cleanup, render, renderHook } from '@testing-library/react';
+import { type ReactNode, useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -235,21 +235,25 @@ describe('presence', () => {
   });
 
   it('coming back alone does not drop someone whose next beat is still to come', async () => {
-    // We beat at 30, 60, …; they beat at 10, 40, 70, …. Away from 69 to 148, we last heard them at 40
-    // (too long ago) and check at 150, before they speak again at 160. They never missed us, so they
-    // will not greet us either.
+    // They never missed us, so they do not greet us: we last heard them 108s before we are back.
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const a = renderHook(useParticipants, as(person('a')));
     await settle(10_000);
-    renderHook(useParticipants, as(person('b')));
-    await settle(59_000);
+    hello('c-b', person('b'));
+    await settle(30_000);
+    hello('c-b', person('b'));
+    await settle(29_000);
     server.up = false;
-    act(() => server.open()[0]?.drop());
+    act(() => server.dropAll());
     await settle(78_500);
     server.up = true;
-    for (let s = 0; s < 30; s++) {
+    for (let s = 0; s < 12; s++) {
       await settle(1000);
       expect(ids(a.result)).toEqual(['a', 'b']);
     }
+    expect(server.open()).toHaveLength(1); // we were back
+    await settle(110_000); // and if they stay silent, they do go
+    expect(ids(a.result)).toEqual(['a']);
   });
 
   it('nobody disappears while a quiet room stays frozen', async () => {
@@ -264,7 +268,7 @@ describe('presence', () => {
     await settle();
     const before = presenceSent();
     await settle(300_000);
-    expect(presenceSent() - before).toBeGreaterThanOrEqual(2 * 9); // both keep announcing themselves
+    expect(presenceSent() - before).toBeGreaterThanOrEqual(2 * 8); // both keep announcing themselves
     expect(ids(a.result)).toEqual(['a', 'b']);
     expect(ids(b.result)).toEqual(['a', 'b']);
     b.unmount(); // and someone who leaves still does so at once
@@ -273,15 +277,18 @@ describe('presence', () => {
   });
 
   it('waking up from sleep does not empty the room', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // our next beat comes 31.5s after their hello
     const a = renderHook(useParticipants, as(person('a')));
-    await settle(10_000);
-    renderHook(useParticipants, as(person('b')));
+    await settle(5000);
+    hello('c-b', person('b'));
     await settle(5000);
     vi.setSystemTime(Date.now() + 300_000); // five minutes in which no timer ran
-    for (let s = 0; s < 60; s++) {
+    const before = presenceSent();
+    for (let s = 0; s < 35; s++) {
       await settle(1000);
-      expect(ids(a.result)).toEqual(['a', 'b']);
+      expect(ids(a.result)).toEqual(['a', 'b']); // silent so far, but so were we
     }
+    expect(presenceSent()).toBe(before + 1);
   });
 
   it('someone still drops out while others keep joining', async () => {
@@ -310,17 +317,30 @@ describe('presence', () => {
     expect(a.result.current[1]?.displayName).toBe('Bee');
   });
 
+  it('does not keep announcing in step after everyone answered the same newcomer', async () => {
+    Array.from({ length: 40 }, (_, i) => renderHook(useParticipants, as(person(`p${i}`))));
+    await settle(10_000);
+    await settle(80_000);
+    let busiest = 0;
+    for (let i = 0; i < 30; i++) {
+      const before = presenceSent();
+      await settle(1000);
+      busiest = Math.max(busiest, presenceSent() - before);
+    }
+    expect(busiest).toBeLessThan(12); // of 40; in step it would be a dozen or more, each second for 3s
+  });
+
   it('an answer to a newcomer replaces our next beat', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5); // beats exactly 30s apart, answers after 1.5s
     renderHook(useParticipants, as(person('a')));
     await settle(27_000);
     hello('c-new', person('new'));
-    await settle(3000); // our answer is out by now
-    const answered = presenceSent();
-    expect(answered).toBe(2);
-    await settle(26_000);
-    expect(presenceSent()).toBe(answered);
-    await settle(4000);
-    expect(presenceSent()).toBe(answered + 1);
+    await settle(3000);
+    expect(presenceSent()).toBe(2);
+    await settle(28_000); // 1.5 + 28 < 30: nothing more is due yet
+    expect(presenceSent()).toBe(2);
+    await settle(2000);
+    expect(presenceSent()).toBe(3);
   });
 
   it('says goodbye when the page goes away, and hello when it returns', async () => {
@@ -347,7 +367,7 @@ describe('presence', () => {
     expect(presenceSent()).toBeLessThanOrEqual(30 * 3);
     const quiet = presenceSent();
     await settle(60_000);
-    expect(presenceSent() - quiet).toBe(30 * 2); // one each per 30s
+    expect((presenceSent() - quiet) / 30).toBeCloseTo(2, 0); // one each per 30s, give or take
   });
 
   it('needs its provider', () => {
@@ -406,6 +426,64 @@ describe('cursors', () => {
     expect(s.result.current.cursors.size).toBe(1);
     await settle(16_000);
     expect(s.result.current.cursors.size).toBe(0);
+  });
+
+  it('two resting tabs do not make the pointer jump, nor re-render on every repeat', async () => {
+    const one = renderHook(() => useBoth('t'), { wrapper: inRoom });
+    const two = renderHook(() => useBoth('t'), { wrapper: inRoom });
+    let renders = 0;
+    const s = renderHook(() => (renders++, useCursors()), { wrapper: inRoom });
+    await settle();
+    act(() => one.result.current.send.move(0.25, 0, 0));
+    await settle(3000);
+    act(() => two.result.current.send.move(0.5, 0, 0));
+    await settle();
+    const before = renders;
+    for (let i = 0; i < 60; i++) {
+      await settle(1000);
+      expect(s.result.current.get('t')?.x).toBe(0.5);
+    }
+    expect(renders - before).toBeLessThanOrEqual(2);
+  });
+
+  it('a pointer goes when its sender does or its tab is hidden, and a late call changes nothing', async () => {
+    const s = renderHook(() => useCursors(), { wrapper: inRoom });
+    const Tool = (): ReactNode => {
+      const sender = useCursorSender('t');
+      useEffect(() => void (tool = sender), [sender]);
+      return null;
+    };
+    let tool: ReturnType<typeof useCursorSender> | undefined;
+    const page = (on: boolean): ReactNode => inRoom({ children: on ? <Tool /> : null });
+    const added = vi.spyOn(document, 'addEventListener');
+    const removed = vi.spyOn(document, 'removeEventListener');
+    const listening = (): number => {
+      const of = (spy: typeof added | typeof removed): number =>
+        spy.mock.calls.filter(([type]) => type === 'visibilitychange').length;
+      return of(added) - of(removed);
+    };
+    const { rerender } = render(page(true));
+    await settle();
+    const withTool = listening();
+    act(() => tool?.move(0.5, 0.5, 0));
+    await settle();
+    expect(s.result.current.size).toBe(1);
+
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    act(() => void document.dispatchEvent(new Event('visibilitychange')));
+    await settle(100);
+    expect(s.result.current.size).toBe(0);
+
+    act(() => tool?.move(0.5, 0.5, 0));
+    await settle(100);
+    expect(s.result.current.size).toBe(1);
+    rerender(page(false));
+    await settle();
+    expect(listening()).toBe(withTool - 1);
+    expect(s.result.current.size).toBe(0);
+    tool?.move(0.1, 0.1, 0);
+    await settle(30_000);
+    expect(s.result.current.size).toBe(0);
   });
 
   it('two tabs of one person: the one moved last counts, and hiding it leaves the other', async () => {

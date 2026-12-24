@@ -120,7 +120,8 @@ export class PresenceTracker {
     if (Date.now() - this.beatAt > EXPIRE_MS - BEAT_MS) this.forgive();
     this.beatAt = Date.now();
     clearTimeout(this.beatTimer);
-    this.beatTimer = setTimeout(() => this.beat(), BEAT_MS);
+    // Uneven, or everyone who answered the same newcomer would keep announcing at the same moment.
+    this.beatTimer = setTimeout(() => this.beat(), BEAT_MS * (0.8 + Math.random() * 0.4));
     this.announce();
     for (const [id, peer] of this.peers)
       if (Date.now() - peer.seenAt > EXPIRE_MS) this.peers.delete(id);
