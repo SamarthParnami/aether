@@ -185,4 +185,28 @@ describe('Room', () => {
     expect(msg.body.case === 'commit' && msg.body.value.clientSeq).toBe(1n);
     room.close();
   });
+
+  it('sends what was committed, even if the caller changes the object meanwhile', async () => {
+    const { room, server } = await joinedRoom({ commitRetryMs: 5 });
+    const payload = enc('a');
+    const body = create(EventBodySchema, {
+      kind: { case: 'kvSet', value: { key: 'k', value: payload } },
+    });
+    void room.commit(body).catch(() => undefined);
+    payload[0] = 'b'.charCodeAt(0); // the bytes in place…
+    if (body.kind.case === 'kvSet') body.kind.value.key = 'other'; // …and the object
+    const sent: string[] = [];
+    while (sent.length < 2) {
+      const { body: m } = await recvClient(server);
+      if (m.case === 'ping')
+        sendServer(
+          server,
+          create(ServerMessageSchema, { body: { case: 'pong', value: { id: m.value.id } } }),
+        );
+      if (m.case === 'commit' && m.value.body?.kind.case === 'kvSet')
+        sent.push(`${m.value.body.kind.value.key}=${dec(m.value.body.kind.value.value)}`);
+    }
+    expect(sent).toEqual(['k=a', 'k=a']);
+    room.close();
+  });
 });

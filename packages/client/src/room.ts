@@ -55,7 +55,7 @@ import {
   RoomStatus_Status,
   type ServerMessage,
 } from '@aether/protocol';
-import { toBinary } from '@bufbuild/protobuf';
+import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
@@ -152,15 +152,17 @@ export class NackError extends Error {
  */
 export const MAX_BODY_BYTES = 256 * 1024;
 
-/** Why this body can never be delivered, if so: it is too large, or not encodable at all. */
-function undeliverable(encode: () => Uint8Array): Error | undefined {
+/** Encode a body, or throw if it can never be delivered: too large, or not encodable at all. */
+function encodeBody<S extends DescMessage>(schema: S, body: MessageShape<S>): Uint8Array {
+  let bytes: Uint8Array;
   try {
-    const { length } = encode();
-    if (length <= MAX_BODY_BYTES) return undefined;
-    return new RangeError(`body is ${length} bytes; the limit is ${MAX_BODY_BYTES}`);
+    bytes = toBinary(schema, body);
   } catch (cause) {
-    return new TypeError('body cannot be encoded', { cause });
+    throw new TypeError('body cannot be encoded', { cause });
   }
+  if (bytes.length > MAX_BODY_BYTES)
+    throw new RangeError(`body is ${bytes.length} bytes; the limit is ${MAX_BODY_BYTES}`);
+  return bytes;
 }
 
 interface Waiter {
@@ -378,12 +380,17 @@ export class Room {
     // this covers an app whose connect() failed and which never called close() itself.
     if (this.closedByUser) return Promise.reject(new Error('room closed'));
     // Also before burning a client_seq: once queued, it would block every later commit.
-    const reason = undeliverable(() => toBinary(EventBodySchema, body));
-    if (reason) return Promise.reject(reason);
+    // Queue a copy: the caller may change its object before this is sent, or re-sent.
+    let copy: EventBody;
+    try {
+      copy = fromBinary(EventBodySchema, encodeBody(EventBodySchema, body));
+    } catch (error) {
+      return Promise.reject(error);
+    }
     this.clientSeq += 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
-      this.outstanding.set(seq, { body, resolve, reject, attempts: 0 });
+      this.outstanding.set(seq, { body: copy, resolve, reject, attempts: 0 });
       this.sendHead(); // queued behind any earlier un-acked commit — see sendHead
       this.armRetry();
       this.connectionListeners.emit();
@@ -395,8 +402,11 @@ export class Room {
    * over {@link MAX_BODY_BYTES} is dropped and reported to `onError`.
    */
   broadcast(body: EphemeralBody): void {
-    const reason = undeliverable(() => toBinary(EphemeralBodySchema, body));
-    if (reason) return this.reportError('bad_broadcast', reason.message);
+    try {
+      encodeBody(EphemeralBodySchema, body);
+    } catch (error) {
+      return this.reportError('bad_broadcast', (error as Error).message);
+    }
     this.send({ case: 'broadcast', value: { roomId: this.roomId, body } });
   }
 
