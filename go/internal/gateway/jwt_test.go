@@ -459,8 +459,8 @@ func TestDevAuthenticatorRoleHeader(t *testing.T) {
 }
 
 // End to end through gateway.NewServer: a real WebSocket handshake with a valid token (query
-// parameter — the browser path — and header) is accepted and served; an expired, forged or
-// wrong-issuer token, or none, is refused 401 before the upgrade. The derived client_id is the same
+// parameter — the browser path — and header) is accepted and served; a missing, expired, not yet
+// valid, forged, alg-none, wrong-issuer or wrong-audience token is refused 401 before the upgrade. The derived client_id is the same
 // one a DevAuthenticator principal with ID == sub gets: identity comes from `sub` alone.
 func TestJWTWebSocketHandshake(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -547,11 +547,13 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 
 	// Refused before the upgrade.
 	for name, tok := range map[string]string{
-		"expired":      live(func(c jwt.MapClaims) { c["exp"] = now.Add(-time.Hour).Unix() }),
-		"forged":       sign(t, jwt.SigningMethodEdDSA, k.edOther, with(func(jwt.MapClaims) {})),
-		"wrong issuer": live(func(c jwt.MapClaims) { c["iss"] = "https://evil.example.com" }),
-		"alg none":     noneToken(t, baseClaims()),
-		"none":         "",
+		"expired":        live(func(c jwt.MapClaims) { c["exp"] = now.Add(-time.Hour).Unix() }),
+		"forged":         sign(t, jwt.SigningMethodEdDSA, k.edOther, with(func(jwt.MapClaims) {})),
+		"wrong issuer":   live(func(c jwt.MapClaims) { c["iss"] = "https://evil.example.com" }),
+		"wrong audience": live(func(c jwt.MapClaims) { c["aud"] = "another-service" }),
+		"not yet valid":  live(func(c jwt.MapClaims) { c["nbf"] = now.Add(time.Hour).Unix() }),
+		"alg none":       noneToken(t, baseClaims()),
+		"none":           "",
 	} {
 		u := wsURL(jwtGW)
 		if tok != "" {
