@@ -5,6 +5,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -782,5 +783,78 @@ func TestFoldIsLastWriteWins(t *testing.T) {
 	}
 	if stateDiff(map[string][]byte{"j": nil}, st("j", "")) != "" {
 		t.Fatal("nil and empty values must be equal")
+	}
+}
+
+// Several detection sites report the same kind. Each one gets its own case here, recognized by its
+// detail text, so that deleting any single site fails a test. A sweep that disabled every `c.add`
+// one at a time found these sites had no test of their own.
+func TestEveryDetectionSiteFires(t *testing.T) {
+	r := "r"
+	ok := func(seq uint64) LogEntry { return entry(r, seq, 1, "", 0, kv("k", strconv.FormatUint(seq, 10))) }
+	abandoned := Options{Abandoned: map[string]bool{"c": true}}
+	cases := []struct {
+		name   string
+		in     func() Input
+		want   []ViolationKind // the exact set reported
+		kind   ViolationKind   // the site under test…
+		detail string          // …recognized by its detail
+	}{
+		{"a room_seq stored twice", func() Input {
+			return Input{Logs: single(r, ok(1), ok(2), ok(2))}
+		}, []ViolationKind{LogCorrupt}, LogCorrupt, "more than once"},
+		{"a row filed under another room", func() Input {
+			e := ok(1)
+			e.Room = "elsewhere"
+			return Input{Logs: single(r, e)}
+		}, []ViolationKind{LogCorrupt}, LogCorrupt, "row room_id"},
+		{"a row with no ev and no reader problem", func() Input {
+			return Input{Logs: single(r, LogEntry{Room: r, Seq: 1, Epoch: 1, HasEpoch: true})}
+		}, []ViolationKind{LogCorrupt}, LogCorrupt, "ev missing"},
+		{"ev names another room", func() Input {
+			e := ok(1)
+			e.Event.RoomId = "elsewhere"
+			return Input{Logs: single(r, e)}
+		}, []ViolationKind{LogCorrupt}, LogCorrupt, "ev.room_id"},
+		{"a history with no room records", func() Input {
+			c := newRec("c", r, nil).dial().dial()
+			return Input{Clients: []history.Client{c.c}}
+		}, []ViolationKind{MissingFinal}, MissingFinal, "no room records"},
+		{"Joined advertises a head the log lacks", func() Input {
+			logs := single(r, ok(1), ok(2))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).event(1, true).drop().
+				dial().join(1).joined("A", 7).event(2, true).final(2, st("k", "2"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{PhantomEvent}, PhantomEvent, "current_seq 7"},
+		{"a snapshot beyond the durable head", func() Input {
+			logs := single(r, ok(1), ok(2))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 2, 3, st("k", "2"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}, Options: abandoned}
+		}, []ViolationKind{SnapshotMismatch}, SnapshotMismatch, "beyond the durable head"},
+		{"an event in a room with no log", func() Input {
+			c := newRec("c", "ghost", nil).dial().join(0).joinedSnap("A", 0, 0, nil).
+				add(history.Record{Kind: history.Event, Seq: 1, ClientID: "Z", ClientSeq: 1, Body: enc(kv("k", "1"))})
+			return Input{Clients: []history.Client{c.c}, Options: abandoned}
+		}, []ViolationKind{PhantomEvent}, PhantomEvent, "no durable log"},
+		{"an event at a corrupt row", func() Input {
+			logs := single(r, LogEntry{Room: r, Seq: 1, Epoch: 1, HasEpoch: true, Problem: "ev does not decode"}, ok(2))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).
+				add(history.Record{Kind: history.Event, Seq: 1, ClientID: "Z", ClientSeq: 1, Body: enc(kv("k", "1"))})
+			return Input{Logs: logs, Clients: []history.Client{c.c}, Options: abandoned}
+		}, []ViolationKind{LogCorrupt, PhantomEvent}, PhantomEvent, "does not have"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := Check(tc.in())
+			if !slices.Equal(rep.Kinds(), tc.want) {
+				t.Fatalf("got kinds %v, want exactly %v\n%v", rep.Kinds(), tc.want, rep.Err())
+			}
+			for _, v := range rep.Violations {
+				if v.Kind == tc.kind && strings.Contains(v.Detail, tc.detail) {
+					return
+				}
+			}
+			t.Fatalf("no %s violation mentions %q:\n%v", tc.kind, tc.detail, rep.Err())
+		})
 	}
 }
