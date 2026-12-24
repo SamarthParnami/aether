@@ -1,0 +1,410 @@
+// Package dynamo is the durable membership.Registry: one DynamoDB item per node, keyed by node id.
+//
+// Table (NODE-CONTRACT "aether-members", PAY_PER_REQUEST, TTL enabled on `ttl`):
+//
+//	node_id   S     partition key — one row per node id, so a View can never hold two rows for one id
+//	addr      S     dialable RPC address (host:port)
+//	zone      S     informational AZ label, may be empty
+//	expiry_ms N     when the registration lapses, Unix ms, from the WRITER's clock, rounded UP
+//	epoch     N     registration epoch: if_not_exists(epoch, now ms) + 1 on every Register
+//	drained   BOOL  set by Deregister; only Register clears it (an addition to NODE-CONTRACT's list)
+//	ttl       N     DynamoDB TTL attribute: expiry + retention, Unix SECONDS, rounded up
+//
+// Every operation is one conditional write or one consistent Scan; the conditions are what carry
+// the membership contract (see membership.Registry):
+//
+//   - Register is an unconditional UpdateItem: publish addr/zone/expiry, clear drained, bump epoch.
+//   - Heartbeat is UpdateItem conditioned on `epoch = :e AND drained = false AND expiry_ms > :now`,
+//     so a heartbeat that lands after a Deregister, after a newer Register, or after its own
+//     registration lapsed is refused BY THE STORE — however late it arrives, whatever its timestamp.
+//     ConditionalCheckFailedException becomes membership.ErrNotRegistered.
+//   - Deregister is UpdateItem conditioned on `epoch = :e`, returning the old item when the
+//     condition fails: no item is the documented no-op (unknown, or reaped), an item at another
+//     epoch is membership.ErrNotRegistered — the drain did not happen.
+//   - View is a paginated, strongly consistent Scan, filtered locally by membership.LiveView.
+//
+// Every other failure is returned as an error. Nothing here ever turns a store failure into an
+// empty view or into ErrNotRegistered: an empty view reads as "no nodes" and ErrNotRegistered stops
+// the caller's heartbeat loop, so mistaking a throttle for either would take a healthy node (or the
+// whole fleet) out of placement.
+//
+// # Time
+//
+// Liveness is decided against the CALLER's now, never by DynamoDB's TTL sweeper, which deletes
+// lapsed items when it gets round to it (typically within a few days) and so is garbage collection
+// only. expiry_ms is stored rounded up to the millisecond and compared as `expiry_ms > floor(now)`,
+// which for an integral expiry is exactly `now < expiry` — the half-open rule Memory uses.
+//
+// The converse matters as much: the caller's now never DELETES anything, and no operation reads
+// `ttl`. Reaping is the sweeper's, on AWS's clock (see "Reaping" on membership.Registry). A row
+// past its `ttl` that has not been swept yet is still a row: View counts it as lapsed, Heartbeat
+// refuses it as lapsed, Deregister drains it, Register continues its epoch. Treating it as absent
+// instead would let a reader whose clock runs a retention ahead make every live row vanish from
+// its view — silently, as (empty, nil) rather than ErrFleetExpired.
+//
+// The `ttl` value is never zero or the epoch: DynamoDB ignores TTL timestamps more than five years
+// in the past, so a row stamped 0 would never be reaped. It is always expiry (or the drain instant)
+// plus the retention, from a real clock.
+package dynamo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	"github.com/SamarthParnami/aether/go/internal/membership"
+)
+
+// API is the subset of *dynamodb.Client the registry uses. Tests wrap it to inject faults.
+type API interface {
+	UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
+	Scan(ctx context.Context, in *dynamodb.ScanInput, optFns ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
+}
+
+const (
+	// DefaultCallTimeout bounds every method, retries included. A heartbeat that cannot land
+	// within it is better reported as failed than left to eat the heartbeat interval (2s by
+	// default): the loop tries again at the next tick, and a View the gateway is waiting on should
+	// fail fast and freeze rather than stall placement.
+	DefaultCallTimeout = time.Second
+
+	// DefaultRetention is how long a lapsed or drained row is kept, via its `ttl` attribute,
+	// before DynamoDB may reap it. Same value and reasoning as membership.DefaultRetention: every
+	// retained row is read by every View's Scan until it is reaped, so an hour, not a day.
+	DefaultRetention = membership.DefaultRetention
+)
+
+// Attribute names. They go through ExpressionAttributeNames because TTL and ZONE are DynamoDB
+// reserved words.
+const (
+	attrNodeID  = "node_id"
+	attrAddr    = "addr"
+	attrZone    = "zone"
+	attrExpiry  = "expiry_ms"
+	attrEpoch   = "epoch"
+	attrDrained = "drained"
+	attrTTL     = "ttl"
+)
+
+// Registry is a membership.Registry backed by one DynamoDB table. Safe for concurrent use.
+type Registry struct {
+	api       API
+	table     string
+	timeout   time.Duration
+	retention time.Duration
+	pageSize  int32
+}
+
+// Option configures a Registry.
+type Option func(*Registry)
+
+// WithCallTimeout bounds each method (retries included); non-positive values are ignored.
+func WithCallTimeout(d time.Duration) Option {
+	return func(r *Registry) {
+		if d > 0 {
+			r.timeout = d
+		}
+	}
+}
+
+// WithRetention sets how long lapsed and drained rows are kept before DynamoDB's TTL may reap
+// them; non-positive values are ignored. Keep it far above any plausible clock skew: a reaped row
+// is recreated with an epoch seeded from the clock (see membership.EpochSeed).
+func WithRetention(d time.Duration) Option {
+	return func(r *Registry) {
+		if d > 0 {
+			r.retention = d
+		}
+	}
+}
+
+// WithPageSize sets the Scan page Limit (default: DynamoDB's 1 MB pages). Tests use it to force
+// pagination; production has no reason to.
+func WithPageSize(n int32) Option {
+	return func(r *Registry) {
+		if n > 0 {
+			r.pageSize = n
+		}
+	}
+}
+
+// New returns a Registry over table.
+func New(api API, table string, opts ...Option) *Registry {
+	r := &Registry{api: api, table: table, timeout: DefaultCallTimeout, retention: DefaultRetention}
+	for _, o := range opts {
+		o(r)
+	}
+	return r
+}
+
+var names = map[string]string{
+	"#addr": attrAddr, "#zone": attrZone, "#exp": attrExpiry,
+	"#epoch": attrEpoch, "#drained": attrDrained, "#ttl": attrTTL,
+}
+
+// Register implements membership.Registry.
+func (r *Registry) Register(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if n.ID == "" || n.Addr == "" {
+		return 0, fmt.Errorf("%w (got id=%q addr=%q)", membership.ErrInvalidNode, n.ID, n.Addr)
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	expiry := now.Add(ttl)
+	out, err := r.api.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName: aws.String(r.table),
+		Key:       key(n.ID),
+		UpdateExpression: aws.String("SET #addr = :addr, #zone = :zone, #exp = :exp, #ttl = :ttl, " +
+			"#drained = :false, #epoch = if_not_exists(#epoch, :seed) + :one"),
+		ExpressionAttributeNames: names,
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":addr":  &types.AttributeValueMemberS{Value: n.Addr},
+			":zone":  &types.AttributeValueMemberS{Value: n.Zone},
+			":exp":   num(ceilMilli(expiry)),
+			":ttl":   num(ceilSec(expiry.Add(r.retention))),
+			":false": &types.AttributeValueMemberBOOL{Value: false},
+			":seed":  numU(membership.EpochSeed(now)),
+			":one":   num(1),
+		},
+		ReturnValues: types.ReturnValueUpdatedNew,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("membership/dynamo: register %q: %w", n.ID, err)
+	}
+	epoch, ok := getUint(out.Attributes, attrEpoch)
+	if !ok {
+		return 0, fmt.Errorf("membership/dynamo: register %q: no epoch in the response", n.ID)
+	}
+	return epoch, nil
+}
+
+// Heartbeat implements membership.Registry.
+func (r *Registry) Heartbeat(ctx context.Context, nodeID string, epoch uint64, now time.Time, ttl time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if nodeID == "" {
+		return fmt.Errorf("%w: empty node id", membership.ErrNotRegistered)
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	expiry := now.Add(ttl)
+	_, err := r.api.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                aws.String(r.table),
+		Key:                      key(nodeID),
+		UpdateExpression:         aws.String("SET #exp = :exp, #ttl = :ttl"),
+		ConditionExpression:      aws.String("#epoch = :e AND #drained = :false AND #exp > :now"),
+		ExpressionAttributeNames: map[string]string{"#exp": attrExpiry, "#ttl": attrTTL, "#epoch": attrEpoch, "#drained": attrDrained},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":exp":   num(ceilMilli(expiry)),
+			":ttl":   num(ceilSec(expiry.Add(r.retention))),
+			":e":     numU(epoch),
+			":false": &types.AttributeValueMemberBOOL{Value: false},
+			":now":   num(now.UnixMilli()),
+		},
+		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+	})
+	if ccf, ok := asConditionFailed(err); ok {
+		return fmt.Errorf("%w: node %q epoch %d: %s", membership.ErrNotRegistered, nodeID, epoch,
+			whyRefused(ccf.Item, epoch, now))
+	}
+	if err != nil {
+		return fmt.Errorf("membership/dynamo: heartbeat %q: %w", nodeID, err)
+	}
+	return nil
+}
+
+// Deregister implements membership.Registry.
+func (r *Registry) Deregister(ctx context.Context, nodeID string, epoch uint64, now time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if nodeID == "" {
+		return nil // no such node: the documented no-op
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	_, err := r.api.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+		TableName:                aws.String(r.table),
+		Key:                      key(nodeID),
+		UpdateExpression:         aws.String("SET #drained = :true, #exp = :exp, #ttl = :ttl"),
+		ConditionExpression:      aws.String("#epoch = :e"),
+		ExpressionAttributeNames: map[string]string{"#drained": attrDrained, "#exp": attrExpiry, "#ttl": attrTTL, "#epoch": attrEpoch},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":true": &types.AttributeValueMemberBOOL{Value: true},
+			":exp":  num(ceilMilli(now)),
+			":ttl":  num(ceilSec(now.Add(r.retention))),
+			":e":    numU(epoch),
+		},
+		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+	})
+	if ccf, ok := asConditionFailed(err); ok {
+		if len(ccf.Item) == 0 {
+			return nil // unknown, or reaped: nothing to drain, and the condition created no item
+		}
+		return fmt.Errorf("%w: node %q epoch %d: %s; this drain did not happen", membership.ErrNotRegistered,
+			nodeID, epoch, whyRefused(ccf.Item, epoch, now))
+	}
+	if err != nil {
+		return fmt.Errorf("membership/dynamo: deregister %q: %w", nodeID, err)
+	}
+	return nil
+}
+
+// View implements membership.Registry. The Scan is strongly consistent so that a Deregister that
+// has returned is never followed by a View that still shows the node — the window a drain waits
+// out (cost: see "Timings, and what they cost" on membership.Registry).
+func (r *Registry) View(ctx context.Context, now time.Time) (membership.View, error) {
+	if err := ctx.Err(); err != nil {
+		return membership.View{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	in := &dynamodb.ScanInput{TableName: aws.String(r.table), ConsistentRead: aws.Bool(true)}
+	if r.pageSize > 0 {
+		in.Limit = aws.Int32(r.pageSize)
+	}
+	var rows []membership.Registration
+	for {
+		out, err := r.api.Scan(ctx, in)
+		if err != nil {
+			return membership.View{}, fmt.Errorf("membership/dynamo: view: %w", err)
+		}
+		for _, item := range out.Items {
+			if row, ok := decode(item); ok {
+				rows = append(rows, row)
+			}
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			break
+		}
+		in.ExclusiveStartKey = out.LastEvaluatedKey
+	}
+	return membership.LiveView(rows, now)
+}
+
+// decode turns one item into a Registration. It reports false for a row it cannot read — one
+// malformed item must not take placement down for the whole fleet, and a row it cannot read is a
+// row it could not route to anyway. It does not look at `ttl`: a row past it is still a row until
+// the sweeper deletes it (see "Time" in the package doc).
+func decode(item map[string]types.AttributeValue) (membership.Registration, bool) {
+	id, ok1 := getString(item, attrNodeID)
+	addr, ok2 := getString(item, attrAddr)
+	expiry, ok3 := getInt(item, attrExpiry)
+	epoch, ok4 := getUint(item, attrEpoch)
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		return membership.Registration{}, false
+	}
+	zone, _ := getString(item, attrZone)
+	drained := false
+	if b, ok := item[attrDrained].(*types.AttributeValueMemberBOOL); ok {
+		drained = b.Value
+	}
+	return membership.Registration{
+		Node:    membership.Node{ID: id, Addr: addr, Zone: zone},
+		Epoch:   epoch,
+		Expiry:  time.UnixMilli(expiry),
+		Drained: drained,
+	}, true
+}
+
+// whyRefused names the reason a heartbeat's or a drain's condition failed, from the item as it
+// stood.
+func whyRefused(item map[string]types.AttributeValue, epoch uint64, now time.Time) string {
+	if len(item) == 0 {
+		return "not registered"
+	}
+	cur, ok := getUint(item, attrEpoch)
+	switch {
+	case !ok:
+		return "the row has no readable epoch"
+	case cur != epoch:
+		return fmt.Sprintf("superseded by epoch %d", cur)
+	}
+	if b, ok := item[attrDrained].(*types.AttributeValueMemberBOOL); ok && b.Value {
+		return "drained"
+	}
+	if exp, ok := getInt(item, attrExpiry); ok {
+		return fmt.Sprintf("lapsed %s ago; Register again", now.Sub(time.UnixMilli(exp)))
+	}
+	return "refused"
+}
+
+func asConditionFailed(err error) (*types.ConditionalCheckFailedException, bool) {
+	var ccf *types.ConditionalCheckFailedException
+	if err != nil && errors.As(err, &ccf) {
+		return ccf, true
+	}
+	return nil, false
+}
+
+func key(nodeID string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{attrNodeID: &types.AttributeValueMemberS{Value: nodeID}}
+}
+
+func num(n int64) types.AttributeValue {
+	return &types.AttributeValueMemberN{Value: strconv.FormatInt(n, 10)}
+}
+
+func numU(n uint64) types.AttributeValue {
+	return &types.AttributeValueMemberN{Value: strconv.FormatUint(n, 10)}
+}
+
+func getString(item map[string]types.AttributeValue, name string) (string, bool) {
+	s, ok := item[name].(*types.AttributeValueMemberS)
+	if !ok {
+		return "", false
+	}
+	return s.Value, true
+}
+
+func getInt(item map[string]types.AttributeValue, name string) (int64, bool) {
+	n, ok := item[name].(*types.AttributeValueMemberN)
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseInt(n.Value, 10, 64)
+	return v, err == nil
+}
+
+func getUint(item map[string]types.AttributeValue, name string) (uint64, bool) {
+	n, ok := item[name].(*types.AttributeValueMemberN)
+	if !ok {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(n.Value, 10, 64)
+	return v, err == nil
+}
+
+// ceilMilli is t in Unix milliseconds, rounded up, so a stored expiry is never earlier than the
+// caller's own.
+func ceilMilli(t time.Time) int64 {
+	ms := t.UnixMilli() // floors
+	if time.UnixMilli(ms).Before(t) {
+		ms++
+	}
+	return ms
+}
+
+// ceilSec is t in Unix seconds, rounded up.
+func ceilSec(t time.Time) int64 {
+	s := t.Unix() // floors
+	if time.Unix(s, 0).Before(t) {
+		s++
+	}
+	return s
+}
+
+var _ membership.Registry = (*Registry)(nil)
