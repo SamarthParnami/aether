@@ -83,11 +83,16 @@ export interface RoomOptions {
   /**
    * How many times a single commit may be sent before it is rejected with a
    * {@link CommitUnconfirmedError}. Default 10; 0 means never give up (the pre-1.0 behaviour, which
-   * can loop forever against a commit the owner has already deduped). Only sends the server left
-   * unanswered count: time spent disconnected and sends Nacked `UNAVAILABLE` do not.
+   * can loop forever against a commit the owner has already deduped). A send counts only when the
+   * server demonstrably read it and still did not ack. Time offline, sends into a dead socket and
+   * `UNAVAILABLE` Nacks do not: a network failure must never reject a write.
    */
   commitMaxAttempts?: number;
-  /** Probe a connection that has been silent this long, in ms. Default 15000; 0 disables. */
+  /**
+   * Probe a connection that has been silent this long, in ms. Default 30000; 0 disables. Every quiet
+   * client pays for this, so it is slow on purpose: the moments that matter are covered separately,
+   * by {@link Room.checkConnection} on wake-up and by a probe when a write goes unanswered.
+   */
   keepAliveMs?: number;
   /**
    * How long the server may take to answer before the connection is presumed dead and replaced, in
@@ -135,11 +140,11 @@ interface Waiter {
 
 interface Outstanding extends Waiter {
   body: EventBody; // retained so recovery can re-send it
-  attempts: number; // sends so far, so an unackable commit fails loudly instead of looping forever
+  attempts: number; // sends a live server ignored, so an unackable commit fails instead of looping
 }
 
 /**
- * A commit that was re-sent {@link RoomOptions.commitMaxAttempts} times without ever being acked.
+ * A commit a live server ignored {@link RoomOptions.commitMaxAttempts} times without ever acking it.
  *
  * This is the honest answer to an ambiguity the wire protocol cannot currently resolve: if a
  * reconnect's Join returns a snapshot that already subsumes the commit, the owner dedups every
@@ -164,6 +169,9 @@ const defaultBackoff = (attempt: number): number =>
 const MAX_HANDSHAKE_MS = 60_000;
 /** Deadline for the probe behind {@link Room.checkConnection}: someone is looking at the screen. */
 const WAKE_PROBE_MS = 3000;
+
+/** setTimeout fires AT ONCE for a delay it cannot represent, so "forever" has to mean "disabled". */
+const delayOrOff = (ms: number): number => (ms > 0 && ms <= 0x7fffffff ? ms : 0);
 
 type TimerName =
   | 'reconnectTimer'
@@ -200,6 +208,9 @@ export class Room {
   private reconnectAttempt = 0;
   private gapStreak = 0; // consecutive reconnects forced by a room_seq gap, with nothing applied since
   private heard = false; // a frame arrived since the last keepalive tick
+  private commitPing: string | undefined; // the Ping sent right behind the head commit
+  private commitIgnored = false; // …and its Pong came back without the commit's ack
+  private probeDueAt = 0; // when probeTimer fires
   private probeSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -227,8 +238,8 @@ export class Room {
     this.reconnectDelayMs = opts.reconnectDelayMs ?? defaultBackoff;
     this.commitRetryMs = opts.commitRetryMs ?? 5000;
     this.commitMaxAttempts = opts.commitMaxAttempts ?? 10;
-    this.keepAliveMs = opts.keepAliveMs ?? 15_000;
-    this.responseTimeoutMs = opts.responseTimeoutMs ?? 10_000;
+    this.keepAliveMs = delayOrOff(opts.keepAliveMs ?? 30_000);
+    this.responseTimeoutMs = delayOrOff(opts.responseTimeoutMs ?? 10_000);
   }
 
   /**
@@ -446,10 +457,10 @@ export class Room {
     // Pings are transient RTT probes — fail them. Outstanding commits SURVIVE for the resend on
     // reconnect (the whole point of recovery). A user close() is handled in close(), not here.
     this.dropTransport();
-    this.setLive(false);
+    this.scheduleReconnect();
     rejectAll(this.pings.values(), reason ?? new Error('connection closed'));
     this.pings.clear();
-    this.scheduleReconnect();
+    this.setLive(false);
   }
 
   /**
@@ -491,15 +502,25 @@ export class Room {
     }, this.keepAliveMs);
   }
 
-  /** Ask the server to say anything at all; ANY frame within the deadline proves the link works. */
-  private probe(deadlineMs: number): void {
-    if (deadlineMs <= 0) return;
+  /**
+   * Ask the server to say anything at all; ANY frame within the deadline proves the link works.
+   * Returns the Ping's id, or undefined if none was sent because an earlier probe still covers it.
+   */
+  private probe(deadlineMs: number): string | undefined {
+    if (deadlineMs <= 0) return undefined;
+    const dueAt = Date.now() + deadlineMs;
+    // A probe already waiting keeps its deadline unless this one is sooner. Extending it would let
+    // probes that repeat faster than they time out postpone the verdict forever.
+    if (this.probeTimer && this.probeDueAt <= dueAt) return undefined;
     this.clearTimer('probeTimer');
+    this.probeDueAt = dueAt;
     this.probeTimer = setTimeout(() => {
       this.probeTimer = undefined;
       this.replaceConnection(new Error('connection stopped responding'));
     }, deadlineMs);
-    this.send({ case: 'ping', value: { id: `aether-keepalive-${++this.probeSeq}` } });
+    const id = `aether-probe-${++this.probeSeq}`;
+    this.send({ case: 'ping', value: { id } });
+    return id;
   }
 
   // ===== message handling =====
@@ -526,12 +547,13 @@ export class Room {
         break;
       case 'ephemeral':
         if (m.body.value.roomId === this.roomId && m.body.value.body) {
-          this.onEphemeral?.(m.body.value.originClientId, m.body.value.body);
-          for (const fn of this.ephemeralListeners)
-            fn(m.body.value.originClientId, m.body.value.body);
+          const { originClientId, body } = m.body.value;
+          callApp(() => this.onEphemeral?.(originClientId, body));
+          for (const fn of this.ephemeralListeners) callApp(() => fn(originClientId, body));
         }
         break;
       case 'pong': {
+        if (m.body.value.id === this.commitPing) this.commitIgnored = true;
         const w = this.pings.get(m.body.value.id);
         if (w) {
           this.pings.delete(m.body.value.id);
@@ -540,7 +562,7 @@ export class Room {
         break;
       }
       case 'error':
-        this.onError?.(m.body.value.code, m.body.value.message);
+        this.reportError(m.body.value.code, m.body.value.message);
         this.onServerError(m.body.value.code, m.body.value.message);
         break;
       default:
@@ -588,8 +610,8 @@ export class Room {
     // Transient: tear the connection down so the normal reconnect path retries with backoff.
     this.transport?.close();
     this.dropTransport();
-    this.setLive(false);
     this.scheduleReconnect();
+    this.setLive(false);
   }
 
   private onJoined(j: Joined): void {
@@ -637,7 +659,7 @@ export class Room {
       // surface it and re-Join from the cursor, which makes the gateway backfill. The reconnect is
       // ours to start: the socket is healthy, so nothing else would, and every later event would be
       // refused as part of the same gap.
-      this.onError?.('seq_gap', `expected room_seq ${expected}, got ${e.roomSeq}`);
+      this.reportError('seq_gap', `expected room_seq ${expected}, got ${e.roomSeq}`);
       if (this.closedByUser) return; // the app closed us from onError
       this.gapStreak++;
       this.replaceConnection(new Error('room_seq gap'));
@@ -662,9 +684,9 @@ export class Room {
     //                 a permanent write failure for a commit the server never refused on the merits.
     // Every other reason is a real refusal → terminal.
     if (n.reason === NackReason.UNAVAILABLE || n.reason === NackReason.NOT_JOINED) {
-      // The server answered "not now", which is not the silence commitMaxAttempts exists to bound.
-      // Counting it would turn a long re-home into a rejected write.
-      if (n.reason === NackReason.UNAVAILABLE) o.attempts -= 1;
+      // UNAVAILABLE is an answer ("not now"), so it does not count towards commitMaxAttempts: a long
+      // re-home must not reject a write. NOT_JOINED does, since we hold a Joined that says otherwise.
+      if (n.reason === NackReason.NOT_JOINED) o.attempts += 1;
       this.armRetry();
       return;
     }
@@ -727,8 +749,9 @@ export class Room {
       return;
     }
 
-    o.attempts += 1;
     this.inFlight = seq;
+    this.commitPing = undefined;
+    this.commitIgnored = false;
     this.sendCommit(seq, o.body);
   }
 
@@ -745,7 +768,13 @@ export class Room {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       if (this.outstanding.size === 0) return;
+      const awaited = this.joined && this.inFlight !== undefined;
+      const head = this.outstanding.values().next().value;
+      if (head && awaited && this.commitIgnored) head.attempts += 1;
       this.resendOutstanding();
+      // Someone is waiting on a write that went unanswered, so find out now whether the link is dead.
+      // Sent BEHIND the commit: frames arrive in order, so its Pong proves the server read the commit.
+      if (awaited) this.commitPing = this.probe(this.responseTimeoutMs);
       this.armRetry(); // keep re-driving while anything is un-acked
     }, this.commitRetryMs);
   }
@@ -776,7 +805,7 @@ export class Room {
   private setLive(live: boolean): void {
     if (this.liveValue !== live) {
       this.liveValue = live;
-      this.onStatus?.(live);
+      callApp(() => this.onStatus?.(live));
     }
     // Not live is either a failover behind a healthy connection or a lost connection, and before
     // the first Joined it is still just "connecting".
@@ -793,7 +822,7 @@ export class Room {
   }
 
   private notifyConnection(): void {
-    for (const fn of this.connectionListeners) fn();
+    for (const fn of this.connectionListeners) callApp(fn);
   }
 
   private clearTimer(which: TimerName): void {
@@ -806,7 +835,25 @@ export class Room {
 
   private bump(): void {
     this.version++;
-    for (const fn of this.listeners) fn();
+    for (const fn of this.listeners) callApp(fn);
+  }
+
+  private reportError(code: string, message: string): void {
+    callApp(() => this.onError?.(code, message));
+  }
+}
+
+/**
+ * Run an app callback without letting it break the Room: one that throws mid-Join or mid-drop would
+ * otherwise skip whatever recovery came after it. The error still surfaces as uncaught.
+ */
+function callApp(fn: () => void): void {
+  try {
+    fn();
+  } catch (err) {
+    queueMicrotask(() => {
+      throw err;
+    });
   }
 }
 
