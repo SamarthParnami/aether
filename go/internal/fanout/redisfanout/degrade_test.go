@@ -144,8 +144,8 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 			roomruntime.WithEphemeralFanout(c.Ephemerals()), roomruntime.WithTailPollInterval(poll))
 	}
 	a := mk("A", ca, time.Minute)
-	bWake := mk("B", cb, time.Minute)            // a reader only Redis wakes can feed in time
-	bPoll := mk("B", cb, 20*time.Millisecond)    // the same node's reader with a short log poll
+	bWake := mk("B", cb, time.Minute)         // a reader only Redis wakes can feed in time
+	bPoll := mk("B", cb, 20*time.Millisecond) // the same node's reader with a short log poll
 	room := uniqueRoom(t)
 	env := faultEnv{a: ca, b: cb, room: room}
 	commit := func(rt *roomruntime.Runtime, client string, seq uint64) {
