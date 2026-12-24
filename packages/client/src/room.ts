@@ -385,7 +385,7 @@ export class Room {
     try {
       copy = fromBinary(EventBodySchema, encodeBody(EventBodySchema, body));
     } catch (error) {
-      return Promise.reject(error);
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
     this.clientSeq += 1n;
     const seq = this.clientSeq;
