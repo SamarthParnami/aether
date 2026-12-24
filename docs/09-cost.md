@@ -17,7 +17,7 @@
 Monthly cost, **ap-south-1 (Mumbai)**, on-demand list prices, no Savings Plans, no free tier except
 storage and egress. There are three columns:
 
-- **Main today** is the request paths on `main` (ee13264: #53 merged, and #82 stamps `room_id` on
+- **Main today** is the request paths on `main` (88632af: #53 merged, and #82 stamps `room_id` on
   every stored event, +20–40 B, inside s_d). `Claim` runs on every Broadcast, Commit and join path.
   Each Subscribe stream renews the lease on its idle Tail tick (#53). Each Subscribe stream reads
   the log on its own. `Current()` runs on every message and twice per join. The DynamoDB adapters
@@ -162,10 +162,10 @@ scale-downs are rationed per day, and the :00 join storm needs headroom. That sa
 
 | Option | Mumbai $/mo (200 / 1,000 / 5,000) | us-east-1 | Fit |
 |---|---:|---:|---|
-| **None** (`AETHER_REDIS_ADDR=""`, #63's `enable_redis = false` default): the owner pushes in-process to its own Subscribe streams, and the 3 s log poll covers cross-node readers | 0 | 0 | Every Subscribe stream ends at the owner today (05 §3), so there is nothing for Redis to wake |
-| **#63 when enabled** (`redis_deployment = "node"`): cache.m7g.large **Valkey**, primary + 1 replica (`redis_replicas = 1`), cluster mode off, Multi-AZ failover | **192** | 185 | The decided default (#63 is being aligned to it). Pub/sub needs CPU and network, not RAM |
+| **None** (`AETHER_REDIS_ADDR=""`, #63's `redis_enabled = false` default): the owner pushes in-process to its own Subscribe streams, and the 3 s log poll covers cross-node readers | 0 | 0 | Every Subscribe stream ends at the owner today (05 §3), so there is nothing for Redis to wake |
+| **#63 when enabled** (`redis_deployment = "node"`): cache.m7g.large **Valkey**, primary + 1 replica (`redis_replicas = 1`), cluster mode off, Multi-AZ failover | **192** | 185 | #63's default (f7086a8: `redis_node_type = cache.m7g.large`). Pub/sub needs CPU and network, not RAM |
 | cache.t4g.small Valkey, primary + replica | 48 | 37 | **Dev/staging only.** Its CPU credits drain under sustained class-hour pub/sub, which is why the default is m7g.large |
-| ElastiCache Serverless Valkey (`redis_deployment = "serverless"`; 100 MB minimum $3.94, plus 1 ECPU per publish) | 5 / 9 / 29 | 14 @1,000 | Cheapest managed option, but a **future option**: its endpoint is cluster-mode only, so it needs a cluster-aware client |
+| ElastiCache Serverless Valkey (`redis_deployment = "serverless"`; 100 MB minimum $3.94, plus 1 ECPU per publish) | 5 / 9 / 29 | 14 @1,000 | Cheapest managed option, but a **future option**: its endpoint is cluster-mode only, so it needs a cluster-aware client. #63 refuses `serverless` unless `redis_serverless_client_verified = true` |
 | Self-hosted StatefulSet + Sentinel on the node pool | ≈10 of node capacity | ≈10 | Cheapest, but you own failover, TLS and upgrades |
 
 **Settled:** the #73 client and #63 both use one non-cluster endpoint, with cluster mode off. An
@@ -298,7 +298,7 @@ Also watch these:
 | `AETHER_AUTH_MODE` / `AETHER_JWT_JWKS_URL` | JWKS fetches go through NAT and cost nothing once cached |
 | Code constants: `defaultTailPollInterval` 3 s (`WithTailPollInterval` sets it in code; no env var); `relayRetryBase`/`relayRetryCap` 0.2–5 s; the log adapter's call timeout and retries | Poll × streams sets the RRU floor (risk 2). Relay retries and store retries add `Current()` reads and WRU during failovers and throttling |
 | Terraform #62: billing mode (hardcoded PAY_PER_REQUEST, not a variable), `dynamodb_pitr_recovery_period_days`, `dynamodb_kms_key_arn` | On-demand vs provisioned is a module change (§4 #1). PITR is priced per GB, whatever the window. A CMK adds a few $/mo (approx) |
-| Terraform #63: `enable_redis` (false), `redis_deployment` (`node` \| `serverless`), `redis_node_type` (cache.m7g.large), `redis_engine_version` (Valkey 8.x), `redis_replicas` (1), `redis_auth_token` | Off is $0. On, as `node`, is a Valkey pair with cluster mode off: **$192/mo** in Mumbai ($185 in us-east-1). Each extra replica adds ≈ $96. `serverless` is ≈ $5–29/mo but needs a cluster-aware client. The engine version and the AUTH token have no cost effect |
+| Terraform #63 (f7086a8): `redis_enabled` (false), `redis_deployment` (`node` \| `serverless`), `redis_serverless_client_verified` (false), `redis_node_type` (cache.m7g.large), `redis_engine_version` ("8.0"), `redis_replicas` (1), `redis_auth_token_version` (1) | Off is $0. On, as `node`, is a Valkey pair with cluster mode off: **$192/mo** in Mumbai ($185 in us-east-1). Each extra replica adds ≈ $96. `serverless` is ≈ $5–29/mo, but #63 refuses it until `redis_serverless_client_verified = true`, because it needs a cluster-aware client. The AUTH token sits in Secrets Manager: ≈ $0.40/mo for the secret + $0.05 per 10,000 reads (approx, verify). Bumping `redis_auth_token_version` rotates it at no extra cost. The engine version has no cost effect |
 
 ## 7. Replacing the assumptions
 
