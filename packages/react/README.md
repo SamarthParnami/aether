@@ -1,0 +1,63 @@
+# @aether/react
+
+React hooks over the Aether SDK. A room recovers by itself after any failure, so an app built on
+these never needs to ask for a page reload.
+
+```tsx
+import { webSocketTransport } from '@aether/client';
+import { RoomProvider, useConnection, useRoomState } from '@aether/react';
+
+// Called on every (re)connect, so an expired token is replaced on the next one.
+const dial = () => webSocketTransport(async () => `wss://…/v1/ws?access_token=${await freshToken()}`);
+
+<RoomProvider roomId="maths-7b" dial={dial}>
+  <Lesson />
+</RoomProvider>;
+
+function Lesson() {
+  const [topic, setTopic, { pending, error }] = useRoomState<string>('topic');
+  const { status, pendingCommits } = useConnection();
+  …
+}
+```
+
+| Hook | What it gives |
+|---|---|
+| `useRoomState(key, codec?)` | `useState`, shared by the room and durable. `[value, set, { pending, error }]` |
+| `useCommit()` | Any durable event |
+| `useConnection()` | `status`, `pendingCommits`, and `error` if the room was refused for good |
+| `useBroadcast(ms?)`, `useEphemeral(fn)` | Any lossy signal |
+| `useRoom()`, `useRoomSelector(fn)` | The escape hatches |
+
+## Good to know
+
+- **A value changes once the room confirms it**, so every screen shows the same thing. Use `pending`
+  to show that a write is on its way. Updater functions see your own unconfirmed write.
+- **Setters return a promise you may ignore.** A failure shows up in `error` and is never an
+  unhandled rejection. Writes made offline wait and are sent after the reconnect.
+- **The server decides who may do what.** A refused write rejects with a `NackError`.
+- **A new `dial` function does not reconnect; a new `roomId` does.** To join as another user, change
+  the provider's `key`.
+- **A page reload is a new client.** Its room state comes from the server, but writes that were still
+  pending are lost. Warn on `beforeunload` while `pendingCommits > 0`.
+
+## What it costs
+
+| | Messages |
+|---|---|
+| A quiet connection | One Ping per 30s, none while events flow |
+| `useBroadcast(ms)` | At most one per `ms` while it is called, each delivered to everyone. Always set `ms` for anything driven by the pointer |
+
+## Debugging
+
+- `useRoom()` returns the SDK `Room`: `status()`, `currentSeq()` and `pendingCommits()` say where it
+  stands. Two clients with the same `currentSeq()` have the same state.
+- Stuck on `connecting`: the dial or the token is failing. A browser hides why a WebSocket handshake
+  was refused, so look at the server's log.
+- `frozen`: connected, but the room is moving to another server. A quiet room can stay `frozen` until
+  the next event, which may be the user's own write, so never disable writing because of it.
+
+## Tests
+
+`yarn vitest run packages/react`. They use `src/testing/fakeServer.ts`, a small in-memory room server;
+every test also checks that unmounting leaves no socket, timer or unhandled rejection behind.

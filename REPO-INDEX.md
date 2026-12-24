@@ -29,7 +29,8 @@ service binaries are not written yet.
 | `sim` — deterministic simulator + fault network | ✅ | [go/internal/sim/](go/internal/sim/) |
 | DST failover chaos test | ✅ (owner-layer) | [go/internal/roomruntime/dst_failover_test.go](go/internal/roomruntime/dst_failover_test.go) |
 | TS `protocol` — generated types + reducer parity | ✅ | [packages/protocol/](packages/protocol/) |
-| TS `client-sdk`, `react`, `apps/web` | ❌ not started | — |
+| TS `client`, `react` | ✅ SDK (join, resume, commit, recovery) and React hooks | `packages/client`, `packages/react` |
+| TS `apps/web` | ❌ not started | — |
 | Service binaries (`cmd/aether-node`) | ❌ not started | [go/cmd/](go/cmd/) is empty |
 | Infra (Terraform / Devtron) | ❌ placeholder | [infra/](infra/) is a `.gitkeep` |
 
@@ -256,7 +257,10 @@ The first layer that faces the client. Holds **no durable state**.
 
 ## 5. TypeScript workspace (`packages/`)
 
-Only `packages/protocol` exists today (`client-sdk`, `react`, `apps/web` are not started).
+- [packages/client/](packages/client/): the SDK. `Room` joins, resumes from its cursor, and re-sends un-acked
+  commits; `transport.ts` is the WebSocket seam; `browser.ts` checks the connection on wake-up signals.
+- [packages/react/](packages/react/): `RoomProvider` and hooks over `useSyncExternalStore`. See its
+  [README](packages/react/README.md).
 - [packages/protocol/src/reducer.ts](packages/protocol/src/reducer.ts): the **client-side mirror** of Go's
   `roomcore` fold — `MaterializedState = Map<string, Uint8Array>`, `fold`, `replay`. It is an independent
   implementation kept in lockstep with Go by the shared golden vectors (`.slice()` mirrors Go's defensive copy).
