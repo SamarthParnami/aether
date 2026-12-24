@@ -3,6 +3,7 @@ package gateway_test
 import (
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v5"
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
@@ -27,14 +29,24 @@ type authzFixture struct {
 	gw    *httptest.Server
 }
 
-func newAuthzFixture(t *testing.T, ctx context.Context, leeway time.Duration, opts ...gateway.ServerOption) *authzFixture {
+func newAuthzFixture(ctx context.Context, t *testing.T, leeway time.Duration, opts ...gateway.ServerOption) *authzFixture {
+	t.Helper()
+	return newAuthzFixtureAt(ctx, t, leeway, nil, opts...)
+}
+
+// newAuthzFixtureAt is newAuthzFixture with the verifier's clock injected (nil → real time).
+func newAuthzFixtureAt(
+	ctx context.Context, t *testing.T, leeway time.Duration, now func() time.Time, opts ...gateway.ServerOption,
+) *authzFixture {
 	t.Helper()
 	k := mustKeys(t)
 	ks, err := gateway.ParsePublicKeyPEM(k.edPubPEM)
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{Issuer: testIssuer, Audience: testAudience, Keys: ks, Leeway: leeway})
+	auth, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
+		Issuer: testIssuer, Audience: testAudience, Keys: ks, Leeway: leeway, Now: now,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +64,11 @@ func newAuthzFixture(t *testing.T, ctx context.Context, leeway time.Duration, op
 
 // token mints a live token for sub with the given rooms claim (nil → no rooms claim) and lifetime.
 func (f *authzFixture) token(sub, role string, rooms []string, ttl time.Duration) string {
-	now := time.Now()
+	return f.tokenAt(time.Now(), sub, role, rooms, ttl)
+}
+
+// tokenAt mints a token issued at now.
+func (f *authzFixture) tokenAt(now time.Time, sub, role string, rooms []string, ttl time.Duration) string {
 	c := jwt.MapClaims{
 		"iss": testIssuer, "aud": testAudience, "sub": sub, "role": role,
 		"iat": now.Unix(), "nbf": now.Unix(), "exp": now.Add(ttl).Unix(),
@@ -125,11 +141,16 @@ func wantError(ctx context.Context, t *testing.T, ws *websocket.Conn, code strin
 func TestAuthzWrongRoomJoinRejected(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	f := newAuthzFixture(t, ctx, 0)
+	f := newAuthzFixture(ctx, t, 0)
 	ws := f.dial(f.token("student-1", "student", []string{"class-a"}, time.Hour))
 
 	writeFrame(ctx, t, ws, joinMsg("class-b", "n1"))
 	wantError(ctx, t, ws, "PERMISSION_DENIED")
+	// The room was not joined: a later commit for it is refused, never forwarded.
+	writeFrame(ctx, t, ws, commitMsg("class-b", 1, "x"))
+	if n := readFrame(ctx, t, ws).GetNack(); n.GetReason() != aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED || n.GetClientSeq() != 1 {
+		t.Fatalf("commit after a denied join: %v, want Nack PERMISSION_DENIED seq 1", n)
+	}
 
 	writeFrame(ctx, t, ws, joinMsg("class-a", "n2"))
 	if j := readFrame(ctx, t, ws).GetJoined(); j == nil || j.GetRoomId() != "class-a" {
@@ -152,13 +173,13 @@ func TestAuthzWrongRoomJoinRejected(t *testing.T) {
 }
 
 // After joining class A, a Commit to class B is Nacked PERMISSION_DENIED (correlated by client_seq)
-// and never appended; a Broadcast to class B gets Error{PERMISSION_DENIED}. Commits to class A still
+// and never appended; a Broadcast to class B is Nacked PERMISSION_DENIED with client_seq 0. Commits to class A still
 // go through on the same connection. A watcher on class B sees the next REAL event right after the
 // seed — proof the refused commit never entered class B's log.
 func TestAuthzWrongRoomCommitAndBroadcastRejected(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	f := newAuthzFixture(t, ctx, 0)
+	f := newAuthzFixture(ctx, t, 0)
 	headB := f.head("class-b")
 
 	ws := f.dial(f.token("student-1", "student", []string{"class-a"}, time.Hour))
@@ -177,8 +198,9 @@ func TestAuthzWrongRoomCommitAndBroadcastRejected(t *testing.T) {
 	}
 
 	writeFrame(ctx, t, ws, broadcastMsg("class-b"))
-	if e := readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetError() != nil }).GetError(); e.GetCode() != "PERMISSION_DENIED" {
-		t.Fatalf("broadcast error = %v, want PERMISSION_DENIED", e)
+	bn := readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetNack() != nil || m.GetError() != nil }).GetNack()
+	if bn.GetReason() != aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED || bn.GetRoomId() != "class-b" || bn.GetClientSeq() != 0 {
+		t.Fatalf("broadcast nack = %v, want PERMISSION_DENIED for class-b, client_seq 0", bn)
 	}
 
 	// The permitted room still works on the same socket: the commit fans back (the ack).
@@ -206,7 +228,7 @@ func TestAuthzWrongRoomCommitAndBroadcastRejected(t *testing.T) {
 func TestAuthzSocketClosedAtTokenExpiry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	f := newAuthzFixture(t, ctx, -1) // no leeway: the session ends exactly at exp
+	f := newAuthzFixture(ctx, t, -1) // no leeway: the session ends exactly at exp
 	tok := f.token("student-1", "student", []string{"class-a"}, 3*time.Second)
 	exp, _, err := jwt.NewParser().ParseUnverified(tok, &jwt.RegisteredClaims{})
 	if err != nil {
@@ -227,9 +249,7 @@ func TestAuthzSocketClosedAtTokenExpiry(t *testing.T) {
 	if time.Now().Before(expAt.Time) {
 		t.Fatalf("closed at %v, before the token's exp %v", time.Now(), expAt.Time)
 	}
-	if got := websocket.CloseStatus(closeErr); got != 4401 {
-		t.Fatalf("close status = %v (%v), want 4401", got, closeErr)
-	}
+	wantTokenExpiredClose(t, closeErr)
 
 	_, resp, err := websocket.Dial(ctx, wsURL(f.gw)+"?access_token="+url.QueryEscape(tok), nil)
 	if resp != nil && resp.Body != nil {
@@ -240,22 +260,32 @@ func TestAuthzSocketClosedAtTokenExpiry(t *testing.T) {
 	}
 }
 
-// recordingAuthorizer records every decision it is asked for and denies via a caller rule.
+// recordingAuthorizer records every decision it is asked for (role:room:action:body type) and
+// denies via a caller rule.
 type recordingAuthorizer struct {
 	mu    sync.Mutex
 	calls []string
 	deny  func(p gateway.Principal, room string, a gateway.Action) error
 }
 
-func (r *recordingAuthorizer) Authorize(_ context.Context, p gateway.Principal, room string, a gateway.Action) error {
+func (r *recordingAuthorizer) Authorize(
+	_ context.Context, p gateway.Principal, room string, a gateway.Action, body proto.Message,
+) error {
+	kind := "nil"
+	switch b := body.(type) {
+	case *aetherv1.EventBody:
+		kind = "event:" + b.GetKvSet().GetKey()
+	case *aetherv1.EphemeralBody:
+		kind = "ephemeral:" + b.GetKvSet().GetKey()
+	}
 	r.mu.Lock()
-	r.calls = append(r.calls, p.Role+":"+room+":"+string(a))
+	r.calls = append(r.calls, p.Role+":"+room+":"+string(a)+":"+kind)
 	r.mu.Unlock()
 	return r.deny(p, room, a)
 }
 
-// WithAuthorizer is the hook for app rules: it sees (principal, room, action) for join, commit and
-// broadcast. ErrForbidden → PERMISSION_DENIED; any other error is transient → UNAVAILABLE (Join
+// WithAuthorizer is the hook for app rules: it sees (principal, room, action, body) for join (nil
+// body), commit (the EventBody) and broadcast (the EphemeralBody). ErrForbidden → PERMISSION_DENIED; any other error is transient → UNAVAILABLE (Join
 // Error, commit Nack) so the client retries rather than giving up.
 func TestAuthzCustomAuthorizerHook(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -269,7 +299,7 @@ func TestAuthzCustomAuthorizerHook(t *testing.T) {
 		}
 		return nil
 	}}
-	f := newAuthzFixture(t, ctx, 0, gateway.WithAuthorizer(rec))
+	f := newAuthzFixture(ctx, t, 0, gateway.WithAuthorizer(rec))
 	ws := f.dial(f.token("student-1", "student", []string{gateway.AllRooms}, time.Hour))
 
 	writeFrame(ctx, t, ws, joinMsg("class-b", "n"))
@@ -292,7 +322,10 @@ func TestAuthzCustomAuthorizerHook(t *testing.T) {
 
 	// The ops worker serves frames in order; poll until it has consulted the hook for the broadcast.
 	deadline := time.Now().Add(5 * time.Second)
-	want := []string{"student:class-b:join", "student:class-a:join", "student:class-a:commit", "student:class-b:commit", "student:class-a:broadcast"}
+	want := []string{
+		"student:class-b:join:nil", "student:class-a:join:nil", "student:class-a:commit:event:slide",
+		"student:class-b:commit:event:slide", "student:class-a:broadcast:ephemeral:cursor",
+	}
 	for {
 		rec.mu.Lock()
 		got := append([]string(nil), rec.calls...)
@@ -330,5 +363,143 @@ func TestPrincipalMayAccess(t *testing.T) {
 		if got := (gateway.Principal{Rooms: tc.rooms}).MayAccess(tc.room); got != tc.want {
 			t.Fatalf("Rooms %v MayAccess(%q) = %v, want %v", tc.rooms, tc.room, got, tc.want)
 		}
+	}
+}
+
+func wantTokenExpiredClose(t *testing.T, err error) {
+	t.Helper()
+	if gateway.CloseTokenExpired != 4401 || gateway.CloseTokenExpiredReason != "token expired" {
+		t.Fatal("the expiry close contract (4401 \"token expired\") changed")
+	}
+	var ce websocket.CloseError
+	if !errors.As(err, &ce) || ce.Code != 4401 || ce.Reason != "token expired" {
+		t.Fatalf("close = %v, want 4401 \"token expired\"", err)
+	}
+}
+
+// fakeClock is a manual ExpiryClock: After channels fire only when Advance passes their deadline.
+type fakeClock struct {
+	mu      sync.Mutex
+	now     time.Time
+	waiters []fakeWaiter
+}
+
+type fakeWaiter struct {
+	at time.Time
+	ch chan time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *fakeClock) After(d time.Duration) <-chan time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	if d <= 0 {
+		ch <- c.now
+		return ch
+	}
+	c.waiters = append(c.waiters, fakeWaiter{at: c.now.Add(d), ch: ch})
+	return ch
+}
+
+func (c *fakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	kept := c.waiters[:0]
+	for _, w := range c.waiters {
+		if w.at.After(c.now) {
+			kept = append(kept, w)
+			continue
+		}
+		w.ch <- c.now
+	}
+	c.waiters = kept
+}
+
+func (c *fakeClock) pending() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.waiters)
+}
+
+// With an injected clock the expiry close is exact: the socket is still served 1s before exp, and
+// is closed 4401 "token expired" the moment the clock reaches exp (leeway disabled).
+func TestAuthzExpiryCloseUsesInjectedClock(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	clk := &fakeClock{now: time.Unix(1_900_000_000, 0)}
+	f := newAuthzFixtureAt(ctx, t, -1, clk.Now, gateway.WithExpiryClock(clk))
+	ws := f.dial(f.tokenAt(clk.Now(), "student-1", "student", []string{"class-a"}, 10*time.Minute))
+
+	writeFrame(ctx, t, ws, joinMsg("class-a", "n"))
+	if readFrame(ctx, t, ws).GetJoined() == nil {
+		t.Fatal("expected Joined")
+	}
+	for clk.pending() == 0 { // the connection has armed its expiry timer
+		if ctx.Err() != nil {
+			t.Fatal("expiry timer never armed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	clk.Advance(10*time.Minute - time.Second)
+	writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: "still-here"}}})
+	if readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetPong() != nil }).GetPong().GetId() != "still-here" {
+		t.Fatal("no pong 1s before exp")
+	}
+
+	clk.Advance(time.Second)
+	var err error
+	for err == nil {
+		_, _, err = ws.Read(ctx)
+	}
+	wantTokenExpiredClose(t, err)
+}
+
+// Browser pages on another origin are refused (403) unless allowed with WithOriginPatterns.
+func TestOriginPatterns(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// dialFrom returns the handshake's HTTP status (101 on success) and the dial error.
+	dialFrom := func(srv *httptest.Server, origin string) (int, error) {
+		opts := &websocket.DialOptions{HTTPHeader: http.Header{authHeader: {"u1"}, "Origin": {origin}}}
+		ws, resp, err := websocket.Dial(ctx, wsURL(srv), opts)
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+		if err == nil {
+			_ = ws.Close(websocket.StatusNormalClosure, "")
+		}
+		return status, err
+	}
+	loc := gateway.NewOwnerLocator(coord.NewMemory())
+
+	strict := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader}, loc))
+	defer strict.Close()
+	if status, err := dialFrom(strict, "http://app.example.com"); err == nil || status != http.StatusForbidden {
+		t.Fatalf("cross-origin without patterns: err=%v status=%d, want 403", err, status)
+	}
+	if _, err := dialFrom(strict, strict.URL); err != nil {
+		t.Fatalf("same-origin refused: %v", err)
+	}
+
+	open := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader}, loc,
+		gateway.WithOriginPatterns("app.example.com")))
+	defer open.Close()
+	if _, err := dialFrom(open, "http://app.example.com"); err != nil {
+		t.Fatalf("allowed origin refused: %v", err)
+	}
+	if status, err := dialFrom(open, "http://evil.example.com"); err == nil || status != http.StatusForbidden {
+		t.Fatalf("unlisted origin: err=%v status=%d, want 403", err, status)
 	}
 }

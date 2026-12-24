@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 )
@@ -26,10 +27,12 @@ const (
 
 // Authorizer decides whether a principal may perform an action in a room. The gateway asks it on
 // every Join, Commit and Broadcast, before anything reaches the room's owner; a denial is answered
-// PERMISSION_DENIED and never forwarded. Role-based rules (e.g. only a tutor moves the slide) can be
-// layered in behind this hook without transport changes.
+// PERMISSION_DENIED and never forwarded. body is the frame's payload — the *aetherv1.EventBody of a
+// Commit, the *aetherv1.EphemeralBody of a Broadcast, nil for a Join — so content rules (e.g. only
+// a tutor moves the slide; a student lowers only their own hand) can be layered in behind this hook
+// without transport changes.
 type Authorizer interface {
-	Authorize(ctx context.Context, p Principal, roomID string, action Action) error
+	Authorize(ctx context.Context, p Principal, roomID string, action Action, body proto.Message) error
 }
 
 // RoomScopeAuthorizer is the default Authorizer: a principal may do anything in exactly the rooms
@@ -37,7 +40,7 @@ type Authorizer interface {
 type RoomScopeAuthorizer struct{}
 
 // Authorize implements Authorizer.
-func (RoomScopeAuthorizer) Authorize(_ context.Context, p Principal, roomID string, _ Action) error {
+func (RoomScopeAuthorizer) Authorize(_ context.Context, p Principal, roomID string, _ Action, _ proto.Message) error {
 	if p.MayAccess(roomID) {
 		return nil
 	}
@@ -70,8 +73,8 @@ const (
 // authorize asks the server's Authorizer about an action in a room and returns "" when it is
 // allowed, codePermissionDenied when it is denied, or codeUnavailable when the Authorizer could not
 // decide (any error other than ErrForbidden — transient, so the client may retry).
-func (c *conn) authorize(ctx context.Context, roomID string, action Action) string {
-	err := c.srv.authz.Authorize(ctx, c.principal, roomID, action)
+func (c *conn) authorize(ctx context.Context, roomID string, action Action, body proto.Message) string {
+	err := c.srv.authz.Authorize(ctx, c.principal, roomID, action, body)
 	switch {
 	case err == nil:
 		return ""
@@ -90,10 +93,24 @@ func nackReasonFor(code string) aetherv1.NackReason {
 	return aetherv1.NackReason_NACK_REASON_UNAVAILABLE
 }
 
-// closeExpired is the WebSocket close code sent when a connection's credentials expire (private
-// range 4000–4999; mirrors HTTP 401). The client should obtain a fresh token, then reconnect and
-// resume from its cursor — nothing durable is lost.
-const closeExpired websocket.StatusCode = 4401
+// CloseTokenExpired is the WebSocket close code sent, with reason CloseTokenExpiredReason, when a
+// connection's credentials expire (private range 4000–4999; mirrors HTTP 401). The client should
+// obtain a fresh token, then reconnect and resume from its cursor — nothing durable is lost.
+const (
+	CloseTokenExpired       websocket.StatusCode = 4401
+	CloseTokenExpiredReason                      = "token expired"
+)
+
+// ExpiryClock is the time source for closing a connection at Principal.ExpiresAt.
+type ExpiryClock interface {
+	Now() time.Time
+	After(d time.Duration) <-chan time.Time
+}
+
+type realClock struct{}
+
+func (realClock) Now() time.Time                         { return time.Now() }
+func (realClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
 // statusCloser is implemented by transports that can close with a WebSocket status (wsFrameConn).
 type statusCloser interface {
@@ -104,15 +121,13 @@ type statusCloser interface {
 // so a token's lifetime bounds the session it opened rather than only the handshake. It sends close
 // code closeExpired where the transport supports it, then tears the connection down.
 func (c *conn) closeAtExpiry(ctx context.Context) {
-	t := time.NewTimer(time.Until(c.principal.ExpiresAt))
-	defer t.Stop()
 	select {
 	case <-ctx.Done():
 		return
-	case <-t.C:
+	case <-c.srv.clock.After(c.principal.ExpiresAt.Sub(c.srv.clock.Now())):
 	}
 	if sc, ok := c.ft.(statusCloser); ok {
-		_ = sc.closeWithStatus(closeExpired, "credentials expired")
+		_ = sc.closeWithStatus(CloseTokenExpired, CloseTokenExpiredReason)
 	}
 	c.cancel()
 }

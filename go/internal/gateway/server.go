@@ -51,6 +51,8 @@ var (
 type Server struct {
 	auth    Authenticator
 	authz   Authorizer // per-room Join/Commit/Broadcast permission (default RoomScopeAuthorizer)
+	clock   ExpiryClock
+	origins []string // extra browser Origin patterns allowed to open a socket (same-origin always is)
 	locator *OwnerLocator
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
@@ -81,6 +83,17 @@ func WithClientIDSecret(secret []byte) ServerOption { return func(s *Server) { s
 // WithAuthorizer replaces the default RoomScopeAuthorizer (rooms named by the credentials).
 func WithAuthorizer(a Authorizer) ServerOption { return func(s *Server) { s.authz = a } }
 
+// WithExpiryClock sets the time source that closes connections at credential expiry (default: the
+// real clock). Tests inject a fake one.
+func WithExpiryClock(c ExpiryClock) ServerOption { return func(s *Server) { s.clock = c } }
+
+// WithOriginPatterns allows browser pages served from other origins (e.g. "localhost:5173",
+// "https://class.example.com") to open the WebSocket. Same-origin is always allowed; the patterns
+// use coder/websocket's AcceptOptions.OriginPatterns syntax.
+func WithOriginPatterns(patterns ...string) ServerOption {
+	return func(s *Server) { s.origins = append(s.origins, patterns...) }
+}
+
 // WithRand injects the source for the relay backoff jitter. Defaults to the global math/rand/v2
 // pool; DST passes a seeded source so relay retry timing is reproducible under a chaos seed.
 func WithRand(r jitterRand) ServerOption { return func(s *Server) { s.rng = r } }
@@ -97,6 +110,9 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 	}
 	if s.authz == nil {
 		s.authz = RoomScopeAuthorizer{}
+	}
+	if s.clock == nil {
+		s.clock = realClock{}
 	}
 	if s.secret == nil {
 		// Fail loud, not silent: a prod gateway that forgot WithClientIDSecret would otherwise
@@ -117,7 +133,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ws, err := websocket.Accept(w, r, nil)
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.origins})
 	if err != nil {
 		return // Accept already wrote the failure response
 	}
@@ -269,7 +285,7 @@ func (c *conn) dispatch(ctx context.Context, m *aetherv1.ClientMessage) {
 // FROZEN/retry on no-owner lands with routing (G10).
 func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 	// Authorize first: a denied Join must not pin the connection's client_id or reach the owner.
-	if code := c.authorize(ctx, join.GetRoomId(), ActionJoin); code != "" {
+	if code := c.authorize(ctx, join.GetRoomId(), ActionJoin, nil); code != "" {
 		c.send(errorFrame(code, "join not permitted"))
 		return
 	}
@@ -515,7 +531,7 @@ func (c *conn) handleLeave(leave *aetherv1.Leave) {
 // failure produces a frame. A commit to a room the client hasn't joined is refused NOT_JOINED.
 func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	room := commit.GetRoomId()
-	if code := c.authorize(ctx, room, ActionCommit); code != "" {
+	if code := c.authorize(ctx, room, ActionCommit, commit.GetBody()); code != "" {
 		c.send(nackFrame(room, commit.GetClientSeq(), nackReasonFor(code)))
 		return
 	}
@@ -558,9 +574,9 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 // ephemeral relay (set up at Join), like any other subscriber.
 func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	room := b.GetRoomId()
-	if code := c.authorize(ctx, room, ActionBroadcast); code != "" {
-		if code == codePermissionDenied {
-			c.send(errorFrame(code, "broadcast not permitted"))
+	if code := c.authorize(ctx, room, ActionBroadcast, b.GetBody()); code != "" {
+		if code == codePermissionDenied { // client_seq 0: a broadcast has none
+			c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED))
 		} // a transient authorization failure just drops the ephemeral (best-effort tier)
 		return
 	}
