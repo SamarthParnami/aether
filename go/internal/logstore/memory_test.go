@@ -10,6 +10,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/logstore/logstoretest"
 	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
@@ -124,4 +125,9 @@ func TestProp_LogPreservesOrderForReplay(t *testing.T) {
 			t.Fatalf("replay from log != replay direct:\n log=%v\n direct=%v", fromLog, fromDirect)
 		}
 	})
+}
+
+// The in-memory store passes the same conformance suite as every durable adapter.
+func TestMemoryConformance(t *testing.T) {
+	logstoretest.Run(t, func(*testing.T) logstore.LogStore { return logstore.NewMemory() })
 }

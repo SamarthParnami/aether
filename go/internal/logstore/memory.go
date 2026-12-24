@@ -38,7 +38,10 @@ func (m *Memory) room(roomID string) *memRoom {
 }
 
 // Append implements LogStore.
-func (m *Memory) Append(_ context.Context, roomID string, expectedSeq uint64, event *aetherv1.Event) error {
+func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq uint64, event *aetherv1.Event) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -52,7 +55,10 @@ func (m *Memory) Append(_ context.Context, roomID string, expectedSeq uint64, ev
 }
 
 // Read implements LogStore.
-func (m *Memory) Read(_ context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error) {
+func (m *Memory) Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -69,18 +75,28 @@ func (m *Memory) Read(_ context.Context, roomID string, fromSeq uint64) ([]*aeth
 }
 
 // Head implements LogStore.
-func (m *Memory) Head(_ context.Context, roomID string) (uint64, error) {
+func (m *Memory) Head(ctx context.Context, roomID string) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return uint64(len(m.room(roomID).events)), nil
 }
 
-// WriteSnapshot implements LogStore.
-func (m *Memory) WriteSnapshot(_ context.Context, roomID string, seq uint64, data []byte) error {
+// WriteSnapshot implements LogStore. Like the durable store, it keeps the snapshot with the highest
+// room_seq: an older snapshot arriving late never shadows a newer one.
+func (m *Memory) WriteSnapshot(ctx context.Context, roomID string, seq uint64, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	r := m.room(roomID)
+	if r.hasSnap && seq < r.snapSeq {
+		return nil
+	}
 	cp := make([]byte, len(data))
 	copy(cp, data)
 	r.snapData, r.snapSeq, r.hasSnap = cp, seq, true
@@ -88,7 +104,10 @@ func (m *Memory) WriteSnapshot(_ context.Context, roomID string, seq uint64, dat
 }
 
 // ReadSnapshot implements LogStore.
-func (m *Memory) ReadSnapshot(_ context.Context, roomID string) ([]byte, uint64, bool, error) {
+func (m *Memory) ReadSnapshot(ctx context.Context, roomID string) ([]byte, uint64, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, false, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
