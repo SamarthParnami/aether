@@ -57,6 +57,7 @@ aether/
 ├── 03-brief-leadership.md        # plain-language PM/leadership brief
 ├── 04-phase1-implementation-plan.md  # the PR-by-PR build plan + tooling/testing choices
 ├── 05-design-gateway.md          # gateway architecture (the G1–G11 PR plan)
+├── docs/09-cost.md               # running-cost model, per-component $/month, cost decisions + knobs
 │
 ├── proto/aether/v1/              # THE contract. buf lint + buf breaking gate every change.
 │   ├── aether.proto              #   client↔gateway WebSocket envelope (ClientMessage/ServerMessage)
