@@ -1,0 +1,25 @@
+# Clients (via the load balancer) may reach the WebSocket port; only aether-node pods may reach
+# the owner RPC port. Egress is left open: DynamoDB, Redis, the JWKS endpoint, DNS and peer RPC.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aether-node
+  labels:
+    app.kubernetes.io/name: aether-node
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aether-node
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aether-node
+      ports:
+        - port: rpc
+          protocol: TCP

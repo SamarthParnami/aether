@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aether
+  labels:
+    # AWS Load Balancer Controller: a new pod counts as ready only once its NLB target is healthy,
+    # so maxUnavailable: 0 really means no capacity gap at the load balancer during a rollout.
+    elbv2.k8s.aws/pod-readiness-gate-inject: enabled

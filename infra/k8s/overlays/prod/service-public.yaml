@@ -1,0 +1,49 @@
+# Client WebSocket through an NLB with a TLS listener (AWS Load Balancer Controller). Placeholder
+# certificate ARN.
+#
+# Why an NLB (docs/09-cost.md §4 #9): one WebSocket path needs no L7 routing; NLCUs are cheaper than
+# ALB LCUs (an ALB would cost ≈ $43/mo more at 1,000 classes); and with cross-zone load balancing
+# off there are no cross-AZ charges between the NLB and the pods ($0.01/GB each way). Cost
+# ≈ $54 / $157 / $672 a month at 200 / 1,000 / 5,000 classes ($0.0239/h + $0.006/NLCU-h, bytes are
+# the dominant NLCU dimension, + 3 public IPv4).
+#
+# Cross-zone off means each AZ's NLB node sends only to pods in its own AZ, so the AZs must hold
+# equal pod counts: the Deployment's hard zone spread (maxSkew 1) and the HPA's multiple-of-3
+# floor keep them even. If an AZ has no healthy pod, the NLB stops answering DNS for that AZ.
+#
+# TLS terminates at the NLB (ACM certificate, TLS 1.3 policy); the pods speak plain HTTP on 8080.
+# The health check is HTTP /readyz, so a draining pod leaves the target group as soon as its drain
+# starts; the deregistration delay is ≥ AETHER_DRAIN_TIMEOUT so the NLB never cuts a socket the node
+# is still closing gracefully.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aether-node-public
+  labels:
+    app.kubernetes.io/name: aether-node
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+    service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+    service.beta.kubernetes.io/aws-load-balancer-ssl-cert: arn:aws:acm:ap-south-1:123456789012:certificate/00000000-0000-0000-0000-000000000000
+    service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "443"
+    service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    service.beta.kubernetes.io/aws-load-balancer-backend-protocol: tcp
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-protocol: http
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-port: traffic-port
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-path: /readyz
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-interval: "5"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-timeout: "2"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-healthy-threshold: "2"
+    service.beta.kubernetes.io/aws-load-balancer-healthcheck-unhealthy-threshold: "2"
+    service.beta.kubernetes.io/aws-load-balancer-attributes: load_balancing.cross_zone.enabled=false
+    service.beta.kubernetes.io/aws-load-balancer-target-group-attributes: deregistration_delay.timeout_seconds=30,preserve_client_ip.enabled=true
+spec:
+  type: LoadBalancer
+  loadBalancerClass: service.k8s.aws/nlb
+  selector:
+    app.kubernetes.io/name: aether-node
+  ports:
+    - name: https
+      port: 443
+      targetPort: http
+      protocol: TCP

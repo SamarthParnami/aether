@@ -1,0 +1,187 @@
+# aether-node = gateway + room owner. Every pod termination is a re-homing event: the node drains on
+# SIGTERM (membership deregister → readyz=false → close sockets gradually → release leases) so
+# survivors claim its rooms at once instead of after the 6 s lease TTL (design §6.5, Q5).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aether-node
+  labels:
+    app.kubernetes.io/name: aether-node
+    app.kubernetes.io/component: node
+spec:
+  # Cost: 3 × 250m vCPU ≈ 0.75 vCPU ≈ $13/mo of c7g capacity (Mumbai c7g.xlarge $0.0982/h for
+  # 4 vCPU / 8 GiB ≈ $18 per vCPU-month). One pod per AZ is the minimum that survives losing an AZ
+  # (design §6.5). prod replaces this with an HPA (overlays/prod/hpa.yaml).
+  replicas: 3
+  revisionHistoryLimit: 5
+  # Rolling deploy mid-class: one pod at a time (maxSurge 1, maxUnavailable 0), so each step
+  # re-homes one pod's rooms and minReadySeconds lets them settle before the next pod drains.
+  minReadySeconds: 20
+  progressDeadlineSeconds: 900
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aether-node
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aether-node
+        app.kubernetes.io/component: node
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      serviceAccountName: aether-node
+      automountServiceAccountToken: false
+      # ≥ AETHER_DRAIN_TIMEOUT (25 s) + 5 s (NODE-CONTRACT), plus margin: the drain must finish
+      # before the kubelet's SIGKILL, or leases are left to expire (a 6 s freeze per room). No
+      # preStop hook: the binary itself turns /readyz false and waits 2 × AETHER_VIEW_REFRESH
+      # before it closes sockets, so load-balancer deregistration overlaps the drain. Sockets that
+      # still arrive get 503 + Retry-After and the SDK reconnects elsewhere.
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      # Hard spread over the 3 AZs (design §6.5): a dead AZ takes at most ceil(n/3) owners with it.
+      # minDomains: 3 keeps pods Pending rather than piling into 2 AZs if one has no nodes, so
+      # Karpenter provisions in the third. pod-template-hash spreads each rollout's pods too.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          minDomains: 3
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aether-node
+          matchLabelKeys:
+            - pod-template-hash
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aether-node
+          matchLabelKeys:
+            - pod-template-hash
+      # One node's death should cost one owner. Preferred, not required, so a short node supply
+      # delays nothing; the zone spread above is the hard rule.
+      affinity:
+        # No Spot for owners yet (docs/09-cost.md §4 #11): a reclaim is an owner failover at peak.
+        # On-demand costs ≈ $42/mo more at 1,000 classes. NotIn also matches nodes without the
+        # label, so this works on Karpenter, managed node groups and plain nodes alike.
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: karpenter.sh/capacity-type
+                    operator: NotIn
+                    values:
+                      - spot
+                  - key: eks.amazonaws.com/capacityType
+                    operator: NotIn
+                    values:
+                      - SPOT
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: aether-node
+      containers:
+        - name: aether-node
+          image: aether-node
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: rpc
+              containerPort: 9090
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: aether-node-config
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: AETHER_NODE_ID
+              value: $(POD_NAME)
+            # Published in every lease this node claims and in its membership row.
+            - name: AETHER_ADVERTISE_RPC_URL
+              value: http://$(POD_IP):9090
+            # The downward API cannot read node labels. Where the cluster copies the node's
+            # topology labels onto pods (KEP-4742, PodTopologyLabelsAdmission) this is the AZ;
+            # elsewhere it resolves to "" — allowed by NODE-CONTRACT: the zone is a topology hint
+            # (placement, chaos "kill an AZ"), never a correctness input. See infra/README.md.
+            - name: AETHER_ZONE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.labels['topology.kubernetes.io/zone']
+            # ~90% of the memory limit: the Go GC works harder before the kernel OOM-kills.
+            - name: GOMEMLIMIT
+              value: 460MiB
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 512Mi
+          # Not ready from drain start: the load balancer stops sending new sockets.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 2
+          # Process alive. Generous: a GC pause must not turn into a restart (= a re-home).
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 1
+            failureThreshold: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: secrets
+              mountPath: /etc/aether/secrets
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: secrets
+          secret:
+            secretName: aether-node-secrets
+            defaultMode: 0440
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

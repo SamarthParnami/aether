@@ -10,21 +10,30 @@
 ```
 infra/
 ├── validate.sh                  # offline checks — what CI's `infra` job runs
-└── terraform/                   # root module (one per environment, via tfvars)
-    ├── main.tf                  #   wires the modules
-    ├── variables.tf outputs.tf  #   inputs (existing VPC/EKS) · outputs incl. node_config
-    ├── providers.tf versions.tf #   aws ~> 6.75, terraform >= 1.11; .terraform.lock.hcl pinned
-    ├── backend.tf               #   S3 backend — commented-out example only
-    ├── terraform.tfvars.example #   placeholder inputs
-    ├── modules/
-    │   ├── dynamodb/            #   aether-log, -snapshots, -leases, -members
-    │   ├── redis/               #   ElastiCache fan-out cluster + its security group
-    │   └── node-iam/            #   pod role (IRSA or Pod Identity), least-privilege DynamoDB
-    └── tests/*.tftest.hcl       #   `terraform test` with a mock provider (no AWS)
+├── terraform/                   # root module (one per environment, via tfvars)
+│   ├── main.tf                  #   wires the modules
+│   ├── variables.tf outputs.tf  #   inputs (existing VPC/EKS) · outputs incl. node_config
+│   ├── providers.tf versions.tf #   aws ~> 6.75, random ~> 3.7, terraform >= 1.11; lock file pinned
+│   ├── backend.tf               #   S3 backend — commented-out example only
+│   ├── terraform.tfvars.example #   placeholder inputs
+│   ├── modules/
+│   │   ├── dynamodb/            #   aether-log, -snapshots, -leases, -members
+│   │   ├── dynamodb-endpoint/   #   the mandatory DynamoDB gateway VPC endpoint
+│   │   ├── redis/               #   optional Valkey fan-out cache + its security group + AUTH secret
+│   │   └── node-iam/            #   pod role (IRSA or Pod Identity), least privilege
+│   └── tests/*.tftest.hcl       #   `terraform test` with a mock provider (no AWS)
+└── k8s/                         # aether-node manifests (kustomize)
+    ├── base/                    #   Deployment, Services, PDB, NetworkPolicy, SA, Namespace, ConfigMap
+    ├── overlays/dev/            #   3 pods, debug logs, dev issuer, no load balancer
+    ├── overlays/prod/           #   HPA 6-24, 1 vCPU / 2Gi on Graviton, TLS NLB, readiness gates
+    ├── examples/                #   Secret example (placeholders; never commit real values)
+    ├── policy_check.py          #   design/contract rules on the rendered manifests
+    └── policy_check_test.py     #   proves each rule can fail
 ```
 
-The VPC, its subnets and the EKS cluster are **inputs**, never created here (`vpc_id`,
-`private_subnet_ids`, `node_security_group_ids`, `eks_oidc_provider_arn` or `eks_cluster_name`).
+The VPC (subnets, route tables, NAT gateways) and the EKS cluster are **inputs**, never created
+here (`vpc_id`, `private_route_table_ids`, `private_subnet_ids`, `node_security_group_ids`,
+`eks_oidc_provider_arn` or `eks_cluster_name`).
 
 ## What the Terraform builds
 
@@ -111,6 +120,22 @@ live in DynamoDB, so only the fan-out role exists; a second role would be a seco
 module, keeping blast radii apart. The design's sharded pub/sub (cluster mode, `SSUBSCRIBE`) is not
 needed at Phase 1 rates: one `t4g.small` primary handles far more publishes than 5,000 classes make.
 
+### DynamoDB gateway VPC endpoint — mandatory ([modules/dynamodb-endpoint](terraform/modules/dynamodb-endpoint/))
+
+Every DynamoDB request from a private subnet otherwise goes out through NAT at $0.056/GB processed:
+≈ $42/mo at 1,000 classes with the recommended request path, up to ≈ $1,178/mo with today's code
+(docs/09-cost.md §3.4). A gateway endpoint is **free**, and it also takes NAT off the write path, so
+a NAT failure cannot stall commits. So it is mandatory (§4 #13): the root creates one on
+`private_route_table_ids`, or — because a route table takes one gateway endpoint per service — takes
+the VPC's existing one as `existing_dynamodb_vpc_endpoint_id` and checks at plan that it is a
+DynamoDB **gateway** endpoint in `vpc_id` with route tables (an interface endpoint, an S3 endpoint
+or another VPC's endpoint is refused). Leaving both empty fails the plan.
+
+The endpoint keeps its default full-access policy on purpose: it serves every workload on those
+route tables, and least privilege lives on the pod role. Not done, on purpose: an
+`aws:SourceVpce` condition on the pod role. It would turn a routing mistake (a new node group on
+a route table without the endpoint) into a write outage instead of a NAT bill.
+
 ### IAM — the pod role ([modules/node-iam](terraform/modules/node-iam/))
 
 - `eks_auth_mode = "irsa"` (default): trust is `sts:AssumeRoleWithWebIdentity` from the cluster's
@@ -137,11 +162,119 @@ needed at Phase 1 rates: one `t4g.small` primary handles far more publishes than
   can use the key only via `kms:ViaService = dynamodb.<region>.amazonaws.com` from the tables'
   account (`kms:CallerAccount`). Change a list in the same PR that makes an adapter call a new API.
 
+## The Kubernetes manifests (infra/k8s)
+
+One Deployment, because one binary is both gateway and room owner (design 05 §2). Render with
+`kubectl kustomize infra/k8s/overlays/<dev|prod>`; nothing here has been applied to a cluster.
+
+- **3 AZs, hard.** A zone `topologySpreadConstraint` with `maxSkew: 1`, `DoNotSchedule` and
+  `minDomains: 3` (pods stay Pending rather than pile into two AZs, so Karpenter provisions in the
+  third), plus a soft per-node spread and pod anti-affinity: a dead AZ takes at most a third of
+  the owners, a dead node one.
+- **Clean drain, no preStop.** The binary drains on SIGTERM (deregister → `/readyz` false → wait
+  2 × view refresh → close sockets over `AETHER_DRAIN_CLOSE_SPREAD` → release leases).
+  `terminationGracePeriodSeconds: 40` ≥ `AETHER_DRAIN_TIMEOUT` (25 s) + 5 s, as NODE-CONTRACT
+  asks. Readiness is `/readyz`, liveness `/healthz` with ≥ 20 s of tolerance (a GC pause must not
+  turn into a restart, which is a re-home).
+- **Rolling deploy mid-class:** `maxSurge: 1`, `maxUnavailable: 0`, `minReadySeconds: 20`: one
+  pod's rooms re-home at a time and settle before the next pod drains. In prod, load-balancer pod
+  readiness gates (namespace label) make "ready" mean "healthy in the NLB target group".
+- **A real PodDisruptionBudget:** `maxUnavailable: 1` (an integer, see the Devtron trap below) and
+  `unhealthyPodEvictionPolicy: AlwaysAllow`.
+- **No Spot for owners** (docs/09-cost.md §4 #11): required node affinity `NotIn` Spot for both
+  Karpenter (`karpenter.sh/capacity-type`) and EKS managed node groups
+  (`eks.amazonaws.com/capacityType`). NotIn also matches nodes without the label. On-demand costs
+  ≈ $42/mo more at 1,000 classes and saves a reclaim-driven owner failover at peak.
+- **Graviton in prod** (`kubernetes.io/arch In [arm64]`, §4 #10: c7g is 45% cheaper than c7i).
+  The image must be published for `linux/arm64` (see Contract gaps).
+- **Sizes in Mi/Gi only**, whole numbers; memory request = limit; no CPU limit (CFS throttling
+  would stall the drain and the heartbeats); `GOMEMLIMIT` ≈ 90% of the limit.
+- **Env per NODE-CONTRACT** from a generated ConfigMap (`base/node.env`; a change rolls the pods),
+  plus `AETHER_NODE_ID=$(POD_NAME)` and `AETHER_ADVERTISE_RPC_URL=http://$(POD_IP):9090` from the
+  downward API. Secrets are files on a Secret volume (`/etc/aether/secrets`), never env values;
+  see `examples/secret.example.yaml`.
+- **`AETHER_ZONE`:** the downward API cannot read node labels. The Deployment reads
+  `metadata.labels['topology.kubernetes.io/zone']`, which is the AZ where the cluster copies node
+  topology labels onto pods (KEP-4742, `PodTopologyLabelsAdmission`), and `""` elsewhere. NODE-CONTRACT
+  allows `""`: the zone is a placement and chaos hint, never a correctness input. If an exact zone
+  is needed before that admission plugin is on, the binary can read it from IMDS
+  (`placement/availability-zone`) itself; an init container would need a shell image and IMDS
+  hop limit 2.
+- **Services:** `aether-node` (ClusterIP, port 80 → http) for in-cluster use; `aether-node-rpc`
+  (headless, `publishNotReadyAddresses`, 9090) because a draining owner still serves RPC for its
+  rooms until it releases their leases. Gateways dial the pod IP from the lease, not the Service.
+- **NetworkPolicy:** the WebSocket port from anywhere (the NLB), the RPC port only from aether-node
+  pods. Egress stays open (DynamoDB, the JWKS endpoint, DNS, peer RPC, the cache).
+- **ServiceAccount** with the IRSA annotation (placeholder role ARN; use the Terraform output
+  `node_role_arn`), `automountServiceAccountToken: false` (the node never calls the API server).
+- **Security:** Pod Security `restricted` on the namespace, non-root, read-only root filesystem,
+  all capabilities dropped, `RuntimeDefault` seccomp.
+- **HPA (prod only):** CPU 60%, min 6, max 24, scale up 100%/min, scale down one pod per 5 minutes
+  after 10 quiet minutes (each removal re-homes rooms).
+- **Client edge (prod only): an NLB with a TLS listener, cross-zone off** (docs/09-cost.md §4 #9),
+  via the AWS Load Balancer Controller: ip targets, ACM certificate on 443 (placeholder ARN), TLS
+  1.3 policy, HTTP health check on `/readyz` every 5 s, deregistration delay 30 s ≥ the drain.
+  Cross-zone off means each AZ's NLB node only sends to its own AZ's pods, so pod counts per AZ
+  must stay even: the hard zone spread and the multiple-of-3 HPA floor keep them so.
+
+### Kubernetes cost, next to each choice (Mumbai; docs/09-cost.md)
+
+| choice | value | ≈ $/month | gain |
+| --- | --- | --- | --- |
+| pod size (prod) | 1 vCPU / 2Gi | $18 per pod (c7g.xlarge $0.0982/h = $72 for 4 vCPU / 8 GiB) | the c7g 2 GiB/vCPU ratio strands no memory; small pods shrink what one crash re-homes at the same price per vCPU |
+| HPA floor | 6 pods | $108 | two owners per AZ: a crash re-homes 1/6 of the rooms, not 1/3; a lost AZ leaves 4 pods (+$54 over a floor of 3) |
+| HPA ceiling | 24 pods | ≤ $430 if pinned all month | covers the cost model's 6-node peak at 1,000 classes with a third to spare; it is the spend ceiling — raise it, never the floor, before a bigger launch |
+| dev | 3 × 250m / 512Mi | $13 | one pod per AZ, the minimum that survives an AZ |
+| On-demand, no Spot | — | +$42 at 1,000 classes (+$381 at 5,000) | no reclaim-driven owner failovers at peak (§4 #11) |
+| Graviton (arm64) | c7g | −45% vs c7i | the cheapest compute that keeps the k8s/Devtron platform (§4 #10) |
+| 3 AZs + N−1 headroom | — | +$248 at 1,000 classes | an AZ loss freezes ~1/3 of rooms briefly instead of a total outage (§4 #8) |
+| NLB, TLS listener, cross-zone off | — | $54 / $157 / $672 at 200 / 1,000 / 5,000 classes | an ALB would be +$43 at 1,000 with no use for L7; no cross-AZ LB data charges (§4 #9) |
+| PDB `maxUnavailable: 1` | — | $0 (node drains take a little longer) | voluntary disruptions re-home one owner at a time |
+| `AETHER_LOG_LEVEL=info` | info (debug only in dev) | debug fleet-wide ≥ $560 | — |
+| `AETHER_LEASE_TTL=6s` | 6 s | $230 of lease writes at 1,000 classes | 10 s saves $92 but adds 4 s to every hard-crash freeze (§4 #3) |
+
+### The network the cluster needs (inputs; documented, not created)
+
+- **3 AZs**, private subnets per AZ for the nodes and the cache, public subnets for the NLB.
+- **NAT: one gateway per AZ** (≈ $137/mo flat with the EIPs and image pulls, docs/09-cost.md
+  §3.4). The single-NAT alternative saves ≈ $89/mo, but when the NAT's AZ fails the other two AZs
+  lose egress too: Karpenter cannot pull images for the new nodes that re-homed rooms need,
+  exactly during an AZ loss, and JWKS refreshes fail. On a VPC shared with other workloads the
+  three NATs usually already exist ($0 incremental). With the DynamoDB gateway endpoint, NAT
+  carries only image pulls and the JWKS fetch — no data-path traffic.
+- **The DynamoDB gateway endpoint** on the private route tables (Terraform, above).
+- Optional, not done: an S3 gateway endpoint (also free) takes ECR image-layer pulls off NAT.
+
+### Devtron mapping
+
+Devtron deploys one app from a chart; map the manifests onto it like this (key names vary by
+chart version, so check the chart's values schema):
+
+| here | Devtron deployment template |
+| --- | --- |
+| one Deployment, worker-shaped rolling update (`maxSurge: 1`, `maxUnavailable: 0`, `minReadySeconds: 20`) | one app, rolling strategy with the same values; no blue-green (it would double-own rooms during the switch) |
+| `replicas: 3` (dev) / the HPA (prod, min 6, max 24, CPU 60%, the scale-down behaviour) | replica count / autoscaling block |
+| PDB `maxUnavailable: 1` | the PDB block with a **real integer**: Devtron's default `minAvailable: ""` renders a budget that protects nothing (design §6.5) |
+| requests/limits in `Mi`/`Gi` | resources: never `1.5G` or `512M` (decimal units, or fractional) |
+| `terminationGracePeriodSeconds: 40`, no preStop | the grace-period key; leave any default preStop sleep unset or subtract it from the grace |
+| probes `/readyz` (readiness) and `/healthz` (liveness, startup) | the probe blocks, port 8080 |
+| topology spread + anti-affinity + node affinity (no Spot, arm64 in prod) | the scheduling / affinity blocks (or raw YAML overrides) |
+| `node.env` ConfigMap | environment config (ConfigMap); secrets as a Secret mounted at `/etc/aether/secrets` |
+| ServiceAccount + IRSA annotation | service account name + annotations |
+| `aether-node-public` NLB Service | a LoadBalancer service with the same annotations; not the shared public ALB ingress |
+| headless `aether-node-rpc` | an extra service (ClusterIP `None`, `publishNotReadyAddresses: true`) |
+| NetworkPolicy | raw YAML (most charts have no block for it) |
+
+Check with `policy_check.py` on the chart's rendered output (`helm template …`) before the first
+deploy: it catches the Devtron traps above.
+
 ## How it maps to the design
 
 | design point                                    | where it lives                                                  |
 | ----------------------------------------------- | --------------------------------------------------------------- |
-| Mumbai `ap-south-1`, 3 AZs (§6.5, D6)           | `region` default; DynamoDB is regional; ≥3 subnets enforced for the cache |
+| Mumbai `ap-south-1`, 3 AZs (§6.5, D6)           | `region` default; hard zone spread with `minDomains: 3`; ≥3 subnets for the cache |
+| N−1 AZ headroom (Q9)                            | HPA CPU target 60%; floor a multiple of 3                       |
+| a pod termination is a re-homing event (Q5)     | drain within the grace period; PDB 1; one-at-a-time rollout     |
 | per-room log is the only truth (D2), PITR       | `aether-log` + `aether-snapshots`: PITR + deletion protection   |
 | conditional append = split-brain guard (§6.4)   | conditional `PutItem` granted on the log; no extra schema needed |
 | fencing token rises forever (§6.4)              | lease rows never deleted: no TTL, no Put/Delete grant, deletion protection |
@@ -177,29 +310,36 @@ knob.
 ## Validate
 
 ```bash
-infra/validate.sh          # or: task infra:validate   (needs terraform >= 1.11 on PATH)
+infra/validate.sh          # or: task infra:validate
 ```
 
-It runs, offline, with AWS credentials stripped from the environment:
+Needs `terraform` (≥ 1.11), `kubectl` (kustomize), `kubeconform` and `python3` with PyYAML on
+PATH. CI pins terraform 1.17.3, kubectl v1.38.0 and kubeconform v0.8.0 by checksum. It runs,
+offline, with AWS credentials stripped from the environment:
 
 1. `terraform fmt -check -recursive`
 2. `terraform init -backend=false` + `terraform validate` in the root (against the committed lock
    file, read-only) and in each module on its own
-3. `terraform test` — 37 runs in `terraform/tests/` against a **mock provider** (plan only; no
+3. `terraform test` — 51 runs in `terraform/tests/` against a **mock provider** (plan only; no
    credentials, no AWS calls). Module runs assert the table names, keys, billing, PITR and its
-   window, deletion protection and TTL; Valkey with cluster mode off, Multi-AZ failover, TLS, AUTH,
-   `noeviction`, no backups, security-group-only ingress, the write-only AUTH token in Secrets
-   Manager and its rotation, and the Serverless shape with its usage caps (and its refusal with the
-   current client); the IRSA and Pod Identity trusts, the
-   exact per-table grants and the KMS scoping. Root runs override the table ARNs at plan time. They
-   assert that the root wires every table, the KMS key, the namespace, the service account and the
-   auth mode into the role, and that the cache is off by default and feeds `AETHER_REDIS_ADDR` when
-   on (primary endpoint, or the Serverless endpoint), and that the pods may read exactly the AUTH
-   secret. They pin the costed defaults (when on, a `cache.m7g.large` primary + 1 replica). Bad inputs
-   are rejected: wildcard or missing table ARNs, IRSA without an OIDC provider, Pod Identity without
-   a cluster, an out-of-range PITR window, missing or malformed `allowed_account_ids`, fewer than 3
-   subnets, no VPC, zero replicas, a Redis 7 engine, an unknown shape, a fractional token version,
-   Serverless with the current client, the cache on without a VPC.
+   window, deletion protection and TTL; the DynamoDB gateway endpoint; Valkey with cluster mode
+   off, Multi-AZ failover, TLS, the write-only AUTH token in Secrets Manager and its rotation,
+   `noeviction`, no backups, security-group-only ingress, and the Serverless shape with its usage
+   caps (and its refusal with the current client); the IRSA and Pod Identity trusts, the exact
+   per-table and per-secret grants and the KMS scoping. Root runs override the ARNs at plan time
+   and assert that the root wires every table, the endpoint (created, or an existing one checked),
+   the KMS key, the namespace, the service account and the auth mode into the role, and that the
+   cache is off by default and feeds `AETHER_REDIS_ADDR` when on. Bad inputs are rejected: wildcard
+   or missing table or secret ARNs, IRSA without an OIDC provider, Pod Identity without a cluster,
+   an out-of-range PITR window, missing or malformed `allowed_account_ids`, no VPC, no route tables
+   and no existing endpoint, an existing endpoint of the wrong type, service or VPC, fewer than 3
+   subnets, zero replicas, a Redis 7 engine, an unknown shape, Serverless with the current client.
+4. `kubectl kustomize` of `base`, `overlays/dev` and `overlays/prod`, then `kubeconform -strict`
+   against Kubernetes 1.33 and 1.35 schemas (cached in `~/.cache/kubeconform`; a schema download
+   that fails on the network is retried, a manifest that fails validation never is), and
+   `policy_check.py` on each rendering: the rules in the section above, one line per violation.
+5. `policy_check_test.py`: the prod rendering passes, and 17 in-memory mutations (one guarantee each)
+   each make the matching rule fire — so a rule that silently stopped checking fails CI.
 
 CI runs the same script in the `infra` job (informational, not a required check).
 
@@ -216,11 +356,16 @@ None of this has been done; each step needs the owner's AWS access.
    AUTH token is created in Secrets Manager by the apply; give the pods a way to read it (they
    have the IAM grant) and the binary the TLS/AUTH settings below.
 5. `terraform init` → `terraform plan -var-file=<env>.tfvars` → review → `apply`.
-6. Not included, recommended before production: CloudWatch alarms on Redis `Evictions`,
-   `DatabaseMemoryUsagePercentage` and `CurrConnections`, and on DynamoDB throttled requests and
-   `SystemErrors`; a DynamoDB VPC gateway endpoint on the private route tables.
+6. Not included, recommended before production: CloudWatch alarms on the cache's `Evictions`,
+   `DatabaseMemoryUsagePercentage` and `CurrConnections` (when on), and on DynamoDB throttled
+   requests and `SystemErrors`.
+7. Kubernetes: install the AWS Load Balancer Controller (NLB Services, readiness gates); create
+   the ACM certificate and put its ARN in `overlays/prod/service-public.yaml`; put the Terraform
+   output `node_role_arn` in `base/serviceaccount.yaml`; create the `aether-node-secrets` Secret
+   (see `examples/`) from a secret store; publish an arm64 image and set its tag in
+   `base/kustomization.yaml`.
 
-### Contract gap to close in the binary
+### Contract gaps to close in the binary
 
 ElastiCache here requires TLS and, on the node shape, AUTH, but the runtime contract has only
 `AETHER_REDIS_ADDR`. The redisfanout client already has `NewURL("rediss://…")`; the binary needs
@@ -228,3 +373,8 @@ a way to build that URL without putting the token in an env var, e.g. (proposed 
 `AETHER_REDIS_TLS=true` and `AETHER_REDIS_PASSWORD_FILE=<file synced from the Secrets Manager
 secret>`. Until it has them, run with `AETHER_REDIS_ADDR` empty (direct push + log poll), which the
 contract already supports and the cost model recommends.
+
+The prod overlay runs on Graviton, so the release must publish a `linux/arm64` (ideally
+multi-arch) image. The Dockerfile (`go/cmd/aether-node`) builds for the build host's architecture
+(`GOOS=linux`, no `GOARCH`), so it needs `docker buildx build --platform linux/arm64,linux/amd64`
+(or `GOARCH=$TARGETARCH` with a `--platform=$BUILDPLATFORM` build stage) in the pipeline.

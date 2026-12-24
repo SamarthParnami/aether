@@ -1,0 +1,17 @@
+# Client WebSocket (/v1/ws) and health, in-cluster. prod fronts the pods with an NLB
+# (overlays/prod/service-public.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: aether-node
+  labels:
+    app.kubernetes.io/name: aether-node
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: aether-node
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP
