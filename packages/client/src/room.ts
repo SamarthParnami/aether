@@ -23,7 +23,11 @@
  *    proves). The timer breaks it. Only an explicit `close()` stops recovery and rejects what's live.
  *  - **Failed Join:** the gateway can reject a Join with an `Error` frame while leaving the socket
  *    OPEN (its no-owner path), so no drop is observed. A transient code re-dials through the backoff;
- *    `INVALID` is terminal and fails `connect()`.
+ *    `INVALID` and `PERMISSION_DENIED` are terminal and fail `connect()`.
+ *  - **Silent death:** sleep, a network switch or a dead middlebox leaves a socket that never closes
+ *    and never speaks. Every wait on the peer is therefore bounded by `responseTimeoutMs`: the
+ *    dial + Join, and a keepalive probe sent when the connection has been quiet for `keepAliveMs`.
+ *    {@link Room.checkConnection} runs the same probe at once, for "the laptop just woke" signals.
  *
  * Commits go out strictly ONE AT A TIME (see `sendHead`) — the owner's per-client high-water dedup
  * makes an out-of-order arrival unrecoverable, so a queue is the only safe shape. A commit that can
@@ -69,16 +73,28 @@ export interface RoomOptions {
   onEphemeral?: (originClientId: string, body: EphemeralBody) => void;
   /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing). */
   onStatus?: (live: boolean) => void;
-  /** Backoff before reconnect attempt `n` (0-based), in ms. Default: exponential 100ms→5s cap. */
+  /**
+   * Backoff before reconnect attempt `n` (0-based), in ms. Default: exponential 100ms→5s cap, with
+   * jitter so a whole class does not re-dial in the same instant after a server restart.
+   */
   reconnectDelayMs?: (attempt: number) => number;
   /** Interval to re-drive un-acked commits while any are outstanding, in ms. Default 5000; 0 disables. */
   commitRetryMs?: number;
   /**
    * How many times a single commit may be sent before it is rejected with a
    * {@link CommitUnconfirmedError}. Default 10; 0 means never give up (the pre-1.0 behaviour, which
-   * can loop forever against a commit the owner has already deduped).
+   * can loop forever against a commit the owner has already deduped). Only sends the server left
+   * unanswered count: time spent disconnected and sends Nacked `UNAVAILABLE` do not.
    */
   commitMaxAttempts?: number;
+  /** Probe a connection that has been silent this long, in ms. Default 15000; 0 disables. */
+  keepAliveMs?: number;
+  /**
+   * How long the server may take to answer before the connection is presumed dead and replaced, in
+   * ms. Default 10000; 0 disables. For the dial + Join it doubles per failed attempt (up to 60s), so
+   * a link too slow to deliver a large snapshot in time still gets through eventually.
+   */
+  responseTimeoutMs?: number;
 }
 
 /** Notified after each applied state change; read the latest via {@link Room.getState}. */
@@ -121,7 +137,20 @@ export class CommitUnconfirmedError extends Error {
   }
 }
 
-const defaultBackoff = (attempt: number): number => Math.min(5000, 100 * 2 ** attempt);
+const defaultBackoff = (attempt: number): number =>
+  Math.min(5000, 100 * 2 ** attempt) * (0.5 + Math.random() / 2);
+
+/** Ceiling on the growing dial + Join deadline. */
+const MAX_HANDSHAKE_MS = 60_000;
+/** Deadline for the probe behind {@link Room.checkConnection}: someone is looking at the screen. */
+const WAKE_PROBE_MS = 3000;
+
+type TimerName =
+  | 'reconnectTimer'
+  | 'retryTimer'
+  | 'handshakeTimer'
+  | 'keepAliveTimer'
+  | 'probeTimer';
 
 export class Room {
   private readonly dial: Dialer;
@@ -133,6 +162,8 @@ export class Room {
   private readonly reconnectDelayMs: (attempt: number) => number;
   private readonly commitRetryMs: number;
   private readonly commitMaxAttempts: number;
+  private readonly keepAliveMs: number;
+  private readonly responseTimeoutMs: number;
 
   private transport: Transport | undefined;
   private state: MaterializedState = emptyState();
@@ -144,10 +175,17 @@ export class Room {
 
   private closedByUser = false;
   private joinPending = false; // a Join is on the wire and no Joined has come back yet
+  private joined = false; // the CURRENT connection has answered our Join
   private inFlight: bigint | undefined; // the one commit currently on the wire (see sendHead)
   private reconnectAttempt = 0;
+  private gapStreak = 0; // consecutive reconnects forced by a room_seq gap, with nothing applied since
+  private heard = false; // a frame arrived since the last keepalive tick
+  private probeSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+  private keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
+  private probeTimer: ReturnType<typeof setTimeout> | undefined;
 
   private connecting: Promise<void> | undefined; // the one connect() promise; makes connect() idempotent
   private joinWaiter: Waiter | undefined;
@@ -165,6 +203,8 @@ export class Room {
     this.reconnectDelayMs = opts.reconnectDelayMs ?? defaultBackoff;
     this.commitRetryMs = opts.commitRetryMs ?? 5000;
     this.commitMaxAttempts = opts.commitMaxAttempts ?? 10;
+    this.keepAliveMs = opts.keepAliveMs ?? 15_000;
+    this.responseTimeoutMs = opts.responseTimeoutMs ?? 10_000;
   }
 
   /**
@@ -263,6 +303,21 @@ export class Room {
     });
   }
 
+  /**
+   * Verify the connection now instead of at the next keepalive. Call it when something suggests the
+   * link may have changed underneath us: the browser's `online`, or a tab becoming visible after the
+   * laptop slept. Waiting out a backoff → dials immediately; connected → probes, and replaces the
+   * connection if no answer comes. A no-op in every other state (dialing, closed).
+   */
+  checkConnection(): void {
+    if (this.reconnectTimer) {
+      this.clearTimer('reconnectTimer');
+      void this.openConnection();
+    } else if (this.joined) {
+      this.probe(Math.min(WAKE_PROBE_MS, this.responseTimeoutMs || WAKE_PROBE_MS));
+    }
+  }
+
   /** Stop reconnecting, close the connection, and reject anything in flight. Terminal. */
   close(): void {
     this.closedByUser = true;
@@ -288,18 +343,49 @@ export class Room {
     // but an orphaned socket stays wired to our handlers, and its eventual drop would clear the
     // pointer to the healthy one.
     this.transport?.close();
-    const t = this.dial();
-    this.transport = t;
+    this.dropTransport();
+    let t: Transport | undefined;
+    // Every callback below first checks that `t` is still THE transport. One we already gave up on
+    // (timed out, replaced) can still settle its open() or deliver a frame late, and acting on that
+    // would clear or corrupt the healthy connection that took its place.
+    const isCurrent = (): boolean => t !== undefined && this.transport === t;
     try {
+      t = this.dial();
+      this.transport = t;
+      this.armHandshakeTimer();
       await t.open({
-        onMessage: (d) => this.handle(decodeServerMessage(d)),
-        onClose: (r) => this.onTransportClose(r),
+        onMessage: (d) => {
+          if (isCurrent()) this.receive(d);
+        },
+        onClose: (r) => {
+          if (isCurrent()) this.onTransportClose(r);
+        },
       });
-      this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
+      if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
     } catch {
+      if (t && !isCurrent()) return;
       this.dropTransport(); // a failed dial must not leave a dead transport behind
       this.scheduleReconnect();
     }
+  }
+
+  /** Bound the dial + Join: neither a hung connect nor an unanswered Join produces any event. */
+  private armHandshakeTimer(): void {
+    if (this.responseTimeoutMs <= 0) return;
+    const deadline = Math.min(
+      Math.max(MAX_HANDSHAKE_MS, this.responseTimeoutMs),
+      this.responseTimeoutMs * 2 ** Math.min(this.reconnectAttempt, 16),
+    );
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = undefined;
+      this.replaceConnection(new Error('no answer to dial/Join in time'));
+    }, deadline);
+  }
+
+  /** Give up on the current connection ourselves (its own onClose stays silent) and re-dial. */
+  private replaceConnection(reason: Error): void {
+    this.transport?.close();
+    this.onTransportClose(reason);
   }
 
   private onTransportClose(reason?: Error): void {
@@ -316,11 +402,17 @@ export class Room {
    * Forget the current transport. Load-bearing for `ping()`, whose liveness check is
    * `this.transport`: leaving a dead transport in place made a ping issued while disconnected pass
    * the guard, park a waiter that never settled, and poison that ping id for the Room's lifetime.
-   * Also clears the in-flight marker so the next connection re-sends the head commit.
+   * Also clears the in-flight marker so the next connection re-sends the head commit, and every
+   * timer that belongs to this connection rather than to the Room.
    */
   private dropTransport(): void {
     this.transport = undefined;
     this.inFlight = undefined;
+    this.joined = false;
+    this.joinPending = false;
+    this.clearTimer('handshakeTimer');
+    this.clearTimer('keepAliveTimer');
+    this.clearTimer('probeTimer');
   }
 
   private scheduleReconnect(): void {
@@ -332,7 +424,37 @@ export class Room {
     }, delay);
   }
 
+  // ===== liveness =====
+
+  private armKeepAlive(): void {
+    this.clearTimer('keepAliveTimer');
+    if (this.keepAliveMs <= 0) return;
+    this.heard = false;
+    this.keepAliveTimer = setTimeout(() => {
+      this.keepAliveTimer = undefined;
+      if (!this.heard) this.probe(this.responseTimeoutMs);
+      this.armKeepAlive();
+    }, this.keepAliveMs);
+  }
+
+  /** Ask the server to say anything at all; ANY frame within the deadline proves the link works. */
+  private probe(deadlineMs: number): void {
+    if (deadlineMs <= 0) return;
+    this.clearTimer('probeTimer');
+    this.probeTimer = setTimeout(() => {
+      this.probeTimer = undefined;
+      this.replaceConnection(new Error('connection stopped responding'));
+    }, deadlineMs);
+    this.send({ case: 'ping', value: { id: `aether-keepalive-${++this.probeSeq}` } });
+  }
+
   // ===== message handling =====
+
+  private receive(data: Uint8Array): void {
+    this.heard = true;
+    this.clearTimer('probeTimer');
+    this.handle(decodeServerMessage(data));
+  }
 
   private handle(m: ServerMessage): void {
     switch (m.body.case) {
@@ -377,18 +499,19 @@ export class Room {
    * the Room sat un-joined forever on a healthy-looking socket, `connect()` never settled, and every
    * later commit drew `Nack{NOT_JOINED}`.
    *
-   * The gateway only emits two codes, and they split cleanly:
+   * The codes split cleanly:
    *   UNAVAILABLE — no reachable owner / snapshot fetch failed: transient, so drop this connection
    *                 and let the reconnect backoff ride out the re-home.
    *   INVALID     — malformed frame, missing or mismatched session_nonce: retrying cannot help, so
    *                 fail `connect()` and stop.
+   *   PERMISSION_DENIED — this principal may not enter this room: terminal for the same reason.
    * An unknown code is treated as transient: retrying is recoverable, giving up is not.
    */
   private onServerError(code: string, message: string): void {
     if (!this.joinPending || this.closedByUser) return;
     this.joinPending = false;
 
-    if (code === 'INVALID') {
+    if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       this.closedByUser = true; // terminal: stop recovery, this session can never join
       this.clearTimer('reconnectTimer');
       this.clearTimer('retryTimer');
@@ -414,7 +537,11 @@ export class Room {
   private onJoined(j: Joined): void {
     this.clientIdValue = j.clientId;
     this.joinPending = false;
-    this.reconnectAttempt = 0; // a successful join resets backoff
+    this.joined = true;
+    this.clearTimer('handshakeTimer');
+    this.armKeepAlive();
+    // A successful join resets backoff, unless each join only leads to another gap.
+    this.reconnectAttempt = this.gapStreak;
     if (j.snapshot) {
       // Fresh join, or a deep resume where our cursor fell below the log's floor: adopt the snapshot
       // wholesale as the new base. Copy each value (protobuf-es decodes `bytes` as a view aliasing the
@@ -449,12 +576,18 @@ export class Room {
     if (e.roomSeq < expected) return; // already applied — an idempotent replay
     if (e.roomSeq > expected) {
       // A gap: the log skipped ahead. Applying out of order would diverge from the Go reducer, so we
-      // surface it and wait — a reconnect re-Joins from the cursor and the gateway backfills.
+      // surface it and re-Join from the cursor, which makes the gateway backfill. The reconnect is
+      // ours to start: the socket is healthy, so nothing else would, and every later event would be
+      // refused as part of the same gap.
       this.onError?.('seq_gap', `expected room_seq ${expected}, got ${e.roomSeq}`);
+      if (this.closedByUser) return; // the app closed us from onError
+      this.gapStreak++;
+      this.replaceConnection(new Error('room_seq gap'));
       return;
     }
     if (e.body) fold(this.state, e.body);
     this.cursor = e.roomSeq;
+    this.gapStreak = 0;
     this.bump();
   }
 
@@ -471,6 +604,9 @@ export class Room {
     //                 a permanent write failure for a commit the server never refused on the merits.
     // Every other reason is a real refusal → terminal.
     if (n.reason === NackReason.UNAVAILABLE || n.reason === NackReason.NOT_JOINED) {
+      // The server answered "not now", which is not the silence commitMaxAttempts exists to bound.
+      // Counting it would turn a long re-home into a rejected write.
+      if (n.reason === NackReason.UNAVAILABLE) o.attempts -= 1;
       this.armRetry();
       return;
     }
@@ -511,6 +647,10 @@ export class Room {
    * one-op-in-flight-per-client contract the Go DST already models.
    */
   private sendHead(): void {
+    // Not joined → nothing would reach an owner, and counting it as an attempt would exhaust
+    // commitMaxAttempts during a long offline spell and reject a write nobody ever refused. The
+    // next Joined re-drives the queue.
+    if (!this.joined) return;
     if (this.inFlight !== undefined) return;
     const head = this.outstanding.entries().next();
     if (head.done) return;
@@ -578,7 +718,7 @@ export class Room {
     this.onStatus?.(live);
   }
 
-  private clearTimer(which: 'reconnectTimer' | 'retryTimer'): void {
+  private clearTimer(which: TimerName): void {
     const t = this[which];
     if (t !== undefined) {
       clearTimeout(t);
