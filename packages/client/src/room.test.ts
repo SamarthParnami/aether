@@ -1,13 +1,15 @@
 import {
   type ClientMessage,
   ClientMessageSchema,
+  EphemeralBodySchema,
+  EventBodySchema,
   type ServerMessage,
   ServerMessageSchema,
 } from '@aether/protocol';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { describe, expect, it, vi } from 'vitest';
 
-import { Room, type RoomOptions } from './room.js';
+import { MAX_BODY_BYTES, Room, type RoomOptions } from './room.js';
 import { memoryTransportPair, type ServerEnd } from './transport.js';
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -38,12 +40,12 @@ function joinedMsg(): ServerMessage {
   });
 }
 
-function eventMsg(roomSeq: bigint, key: string, value: string): ServerMessage {
+function eventMsg(roomSeq: bigint, key: string, value: string, roomId = 'r'): ServerMessage {
   return create(ServerMessageSchema, {
     body: {
       case: 'event',
       value: {
-        roomId: 'r',
+        roomId,
         roomSeq,
         originClientId: 'other',
         originClientSeq: 0n,
@@ -109,6 +111,14 @@ describe('Room', () => {
     expect(room.getVersion()).toBe(versionBefore + 1);
   });
 
+  it('applies an Event without a room id, which is how the server sends them', async () => {
+    const { room, server } = await joinedRoom();
+    sendServer(server, eventMsg(3n, 'slide', 'other room', 'r2')); // someone else's: ignored
+    sendServer(server, eventMsg(3n, 'slide', '8', ''));
+    await vi.waitFor(() => expect(room.currentSeq()).toBe(3n));
+    expect(dec(room.getState().get('slide'))).toBe('8');
+  });
+
   it('ignores an already-applied Event (room_seq ≤ cursor) — idempotent replay', async () => {
     const { room, server } = await joinedRoom();
     let notifications = 0;
@@ -157,5 +167,54 @@ describe('Room', () => {
     server.close(new Error('dropped'));
     await expect(ponged).rejects.toThrow(/dropped/);
     room.close(); // stop the reconnect loop this drop kicked off (see recovery.test.ts)
+  });
+
+  it('refuses a write that could never be delivered, so it cannot block the ones after it', async () => {
+    const onError = vi.fn();
+    const { room, server } = await joinedRoom({ onError });
+    const kv = (value: Uint8Array) =>
+      create(EventBodySchema, { kind: { case: 'kvSet', value: { key: 'k', value } } });
+    const overhead = toBinary(EventBodySchema, kv(new Uint8Array(MAX_BODY_BYTES - 100))).length;
+    const largest = MAX_BODY_BYTES - 100 + (MAX_BODY_BYTES - overhead);
+    expect(toBinary(EventBodySchema, kv(new Uint8Array(largest)))).toHaveLength(MAX_BODY_BYTES);
+
+    await expect(room.commit(kv(new Uint8Array(largest + 1)))).rejects.toThrow(RangeError);
+    await expect(room.commit(kv('text' as never))).rejects.toThrow(TypeError);
+    room.broadcast(
+      create(EphemeralBodySchema, {
+        kind: { case: 'kvSet', value: { key: 'k', value: new Uint8Array(MAX_BODY_BYTES) } },
+      }),
+    );
+    expect(onError).toHaveBeenCalledWith('bad_broadcast', expect.stringContaining('limit'));
+    expect(room.pendingCommits()).toBe(0);
+
+    void room.commit(kv(new Uint8Array(largest))).catch(() => undefined);
+    const msg = await recvClient(server); // the first frame since the Join
+    expect(msg.body.case === 'commit' && msg.body.value.clientSeq).toBe(1n);
+    room.close();
+  });
+
+  it('sends what was committed, even if the caller changes the object meanwhile', async () => {
+    const { room, server } = await joinedRoom({ commitRetryMs: 5 });
+    const payload = enc('a');
+    const body = create(EventBodySchema, {
+      kind: { case: 'kvSet', value: { key: 'k', value: payload } },
+    });
+    void room.commit(body).catch(() => undefined);
+    payload[0] = 'b'.charCodeAt(0); // the bytes in place…
+    if (body.kind.case === 'kvSet') body.kind.value.key = 'other'; // …and the object
+    const sent: string[] = [];
+    while (sent.length < 2) {
+      const { body: m } = await recvClient(server);
+      if (m.case === 'ping')
+        sendServer(
+          server,
+          create(ServerMessageSchema, { body: { case: 'pong', value: { id: m.value.id } } }),
+        );
+      if (m.case === 'commit' && m.value.body?.kind.case === 'kvSet')
+        sent.push(`${m.value.body.kind.value.key}=${dec(m.value.body.kind.value.value)}`);
+    }
+    expect(sent).toEqual(['k=a', 'k=a']);
+    room.close();
   });
 });
