@@ -62,7 +62,7 @@ class PointerSender {
   }
 
   readonly move = (x: number, y: number, slideIndex: number): void => {
-    if (!this.running) return;
+    if (!this.running || document.visibilityState === 'hidden') return;
     const { participantId } = this;
     const report = (): void =>
       this.broadcast({ kind: { case: 'cursor', value: { participantId, x, y, slideIndex } } });
@@ -108,7 +108,8 @@ export function useCursors(): ReadonlyMap<string, CursorPosition> {
     seenAt.set(from, Date.now());
     update((c) => {
       const old = c.get(from);
-      if (!hidden && old?.x === x && old.y === y && old.slideIndex === slideIndex) return false;
+      const same = old?.x === x && old.y === y && old.slideIndex === slideIndex;
+      if (!hidden && same && old.participantId === participantId) return false;
       c.delete(from); // the one moved last goes last
       if (!hidden) c.set(from, { participantId, x, y, slideIndex });
       return true;
