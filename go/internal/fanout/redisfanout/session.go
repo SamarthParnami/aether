@@ -47,6 +47,7 @@ type session struct {
 	sharded  bool
 	gen      uint64       // reconcile generations sent on this connection (session goroutine only)
 	lastRead atomic.Int64 // unix nanos of the last reply or message read off the connection
+	up       bool         // Redis has answered on this connection (guarded by Client.mu)
 }
 
 // pingToken is the PING payload that marks the end of reconcile generation gen. Redis answers a
@@ -163,7 +164,6 @@ func (c *Client) runSession() (wasUp bool, err error) {
 		}
 	}
 	c.mu.Unlock()
-	c.sessions.Add(1)
 
 	s.lastRead.Store(time.Now().UnixNano())
 	var readErr error
@@ -302,10 +302,17 @@ func (c *Client) readLoop(s *session) error {
 		s.lastRead.Store(time.Now().UnixNano())
 		switch m := msg.(type) {
 		case *redis.Message:
-			select {
-			case c.dispQ <- inMsg{channel: m.Channel, payload: m.Payload}:
+			l := c.laneOf(m.Channel)
+			switch {
+			case l == nil: // not a channel this package names
+			case len(m.Payload) > maxFrameLen:
+				c.malformed.Add(1) // over the cap: dropped before it is queued, let alone decoded
 			default:
-				c.dispatchDropped.Add(1)
+				select {
+				case l.dispQ <- inMsg{channel: m.Channel, payload: m.Payload}:
+				default:
+					l.dispatchDropped.Add(1) // only this tier's queue is full
+				}
 			}
 		case *redis.Pong:
 			if gen, ok := parsePingToken(m.Payload); ok {
@@ -322,6 +329,10 @@ func (c *Client) confirm(s *session, gen uint64) {
 	defer c.mu.Unlock()
 	if c.sess != s {
 		return // a stale reader from a finished session
+	}
+	if !s.up {
+		s.up = true
+		c.sessions.Add(1) // counted once Redis has answered on it, not when it was attempted
 	}
 	if c.state != stateUp {
 		if c.state == stateDown {

@@ -2,21 +2,33 @@ package redisfanout
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/testinfra"
 )
 
 // Tests in this file run against a PRIVATE redis-server process that the test owns, so it can do
-// what must never be done to the shared one: SIGKILL it, restart it empty, FLUSHALL it, and shrink
-// its pub/sub output buffer until it disconnects us. They need a redis-server binary — from
-// AETHER_TEST_REDIS_SERVER or PATH — and skip without one (CI's Redis is a service container the
-// job cannot kill; the proxy-based tests in degrade_test.go cover the same faults there).
+// what must never be done to the shared one: SIGKILL it, restart it empty, SIGSTOP it, FLUSHALL it.
+// They need a redis-server binary, from AETHER_TEST_REDIS_SERVER or PATH. Locally they skip
+// without one; with AETHER_REQUIRE_INTEGRATION=1 (CI) a missing binary FAILS them — CI supplies
+// the binary through AETHER_TEST_REDIS_SERVER, copied from the Redis service image (#88).
+//
+// Every (re)start checks that the server answering on the port is the process this test started
+// (INFO's process_id): the port is picked free and then handed to redis-server, and on a restart
+// it may meanwhile have gone to another Redis — which these tests must never FLUSHALL or freeze.
 
 const envRedisServer = "AETHER_TEST_REDIS_SERVER"
 
@@ -35,6 +47,9 @@ func startRedisServer(t *testing.T) *redisServer {
 	if bin == "" {
 		var err error
 		if bin, err = exec.LookPath("redis-server"); err != nil {
+			if testinfra.Required() {
+				t.Fatalf("no redis-server binary (set %s or put it on PATH): %v", envRedisServer, err)
+			}
 			t.Skipf("no redis-server binary (set %s or put it on PATH): %v", envRedisServer, err)
 		}
 	}
@@ -67,6 +82,10 @@ func (s *redisServer) start() {
 		if lastErr = s.waitReady(); lastErr == nil {
 			return
 		}
+		if errors.Is(lastErr, errForeign) {
+			s.kill()
+			s.t.Fatalf("redis-server on %s: %v", s.addr(), lastErr)
+		}
 		s.kill()
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -84,22 +103,57 @@ func (s *redisServer) waitReady() error {
 		default:
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		err = rc.Ping(ctx).Err()
+		var info string
+		info, err = rc.Info(ctx, "server").Result()
 		cancel()
 		if err == nil {
-			return nil
+			return s.isOurs(info)
 		}
 	}
 	return err
 }
 
-var errExited = &exec.ExitError{}
+// isOurs checks that the server that answered is the process this test started.
+func (s *redisServer) isOurs(info string) error {
+	want := strconv.Itoa(s.cmd.Process.Pid)
+	for _, line := range strings.Split(info, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "process_id:"); ok {
+			if v == want {
+				return nil
+			}
+			return fmt.Errorf("%w: process_id %s, ours is %s", errForeign, v, want)
+		}
+	}
+	return fmt.Errorf("%w: INFO has no process_id", errForeign)
+}
+
+var (
+	errExited  = errors.New("redis-server exited")
+	errForeign = errors.New("the port is held by a Redis this test did not start")
+)
+
+// stop freezes the server (SIGSTOP): sockets stay open and nothing answers — a hung Redis, or a
+// GC/failover pause. cont resumes it.
+func (s *redisServer) stop() {
+	s.t.Helper()
+	if err := s.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func (s *redisServer) cont() {
+	s.t.Helper()
+	if err := s.cmd.Process.Signal(syscall.SIGCONT); err != nil {
+		s.t.Fatal(err)
+	}
+}
 
 // kill SIGKILLs the server: no shutdown, no goodbye to clients — a crash.
 func (s *redisServer) kill() {
 	if s.cmd == nil || s.cmd.Process == nil {
 		return
 	}
+	_ = s.cmd.Process.Signal(syscall.SIGCONT) // a stopped process cannot be reaped until resumed
 	_ = s.cmd.Process.Kill()
 	<-s.done
 	s.cmd = nil
@@ -151,4 +205,38 @@ func TestRedisServerFlushAllIsHarmless(t *testing.T) {
 			}
 		},
 	})
+}
+
+// The #73 review's repro on a real process: Redis freezes (SIGSTOP) while the owner has a commit in
+// flight, a cursor storm overflows the publish queue, and a second commit follows. Before the tiers
+// had their own queues the storm took every slot and the commit was dropped (3 of 3 runs); now
+// only ephemerals drop and the commit reaches the other node once Redis resumes.
+func TestRedisServerFrozenDuringEphemeralFlood(t *testing.T) {
+	srv := startRedisServer(t)
+	a := newTestClient(t, srv.addr(), longTimeouts()...)
+	b := newTestClient(t, srv.addr(), longTimeouts()...)
+	room := uniqueRoom(t)
+	var atB recorder[uint64]
+	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { atB.add(e.GetRoomSeq()) }).Cancel()
+	defer b.Ephemerals().Subscribe(room, func(*aetherv1.Ephemeral) {}).Cancel()
+	waitHealthy(t, a)
+	waitSubscribed(t, b)
+	a.Events().Publish(room, ev(room, 1))
+	eventually(t, "B to get event 1 and A its reply", func() bool { return atB.len() == 1 && a.Stats().Published == 1 })
+
+	srv.stop()
+	a.Events().Publish(room, ev(room, 2))
+	eventually(t, "A's publisher to be held in a pipeline on the frozen Redis", func() bool {
+		return len(a.evq.pubQ) == 0
+	})
+	for j := range 5000 {
+		a.Ephemerals().Publish(room, eph(room, fmt.Sprint(j)))
+	}
+	a.Events().Publish(room, ev(room, 3))
+	st := a.Stats()
+	if st.PublishDropped-st.EventPublishDropped == 0 || st.EventPublishDropped != 0 {
+		t.Fatalf("stats %+v: want the flood to overflow and drop ephemerals only", st)
+	}
+	srv.cont()
+	eventually(t, "B to get event 3", func() bool { return slices.Contains(atB.snapshot(), 3) })
 }

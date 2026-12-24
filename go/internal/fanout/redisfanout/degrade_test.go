@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
@@ -38,6 +40,12 @@ type fault struct {
 	optsA, optsB []Option
 	down, up     func(t *testing.T, env faultEnv)
 	check        func(t *testing.T, env faultEnv)
+
+	// ownerBreakerOpens: the owner's publish breaker must open during the fault. The scenario
+	// waits for it (up to noticeWithin) before healing, so a breaker that never opens fails it.
+	// Healthy() alone cannot prove that: it also goes false when the subscription drops.
+	ownerBreakerOpens bool
+	noticeWithin      time.Duration // bound on noticing the fault and on the breaker opening (default waitFor)
 }
 
 type faultEnv struct {
@@ -129,6 +137,32 @@ func degradeOptions() []Option {
 // meeting this bound is only possible through Redis.
 const wakeWithin = time.Second
 
+// callBound is how long one commit or broadcast may take. A correct one takes microseconds; the
+// bound only has to sit far above CPU starvation on a loaded runner (seconds were seen at a load
+// average of 100) and far below the Redis timeouts of a scenario in which a hung Redis must not
+// reach the commit path (slowRedis: 10 s), so that a commit path waiting on Redis still fails.
+const callBound = 5 * time.Second
+
+// slowRedis gives a node Redis timeouts far above callBound, for the faults where Redis hangs
+// rather than refuses: a commit path that waited on Redis would wait the full 10 s.
+func slowRedis() []Option {
+	const d = 10 * time.Second
+	return []Option{WithCommandTimeout(d), WithRedisOptions(func(o *redis.Options) {
+		o.DialTimeout, o.ReadTimeout, o.WriteTimeout = d, d, d
+	})}
+}
+
+func eventuallyWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v waiting for %s", d, what)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
 // runOutageScenario drives two nodes through healthy → fault → recovered. addrA/addrB are the
 // Redis addresses each node dials (a per-node proxy lets a fault cut off just one of them).
 func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
@@ -154,7 +188,7 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 		if _, applied, err := rt.Commit(ctx, room, client, seq, kv(seq)); err != nil || !applied {
 			t.Fatalf("commit %d: applied=%v err=%v", seq, applied, err)
 		}
-		if d := time.Since(t0); d > time.Second {
+		if d := time.Since(t0); d > callBound {
 			t.Fatalf("commit %d took %v: the commit path waited on Redis", seq, d)
 		}
 	}
@@ -188,9 +222,13 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 	}
 
 	// (b) The fault.
+	notice := f.noticeWithin
+	if notice == 0 {
+		notice = waitFor
+	}
 	f.down(t, env)
 	if f.noticed != nil {
-		eventually(t, "the cut-off node(s) to notice Redis is gone", func() bool { return f.noticed(ca, cb) })
+		eventuallyWithin(t, notice, "the cut-off node(s) to notice Redis is gone", func() bool { return f.noticed(ca, cb) })
 	}
 	const during = 50
 	for i := 0; i < during; i++ {
@@ -207,6 +245,10 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 	pollB.upTo(t, "B polling reader during the fault (log poll)", seq, waitFor)
 	if !f.wakesStop {
 		wakeB.upTo(t, "B wake-only reader through a fault that must not stop wakes", seq, wakeWithin)
+	}
+
+	if f.ownerBreakerOpens {
+		eventuallyWithin(t, notice, "the owner's publish breaker to open", func() bool { return ca.Stats().BreakerOpens >= 1 })
 	}
 
 	// (c) Recovery, without restarting anything.
@@ -323,7 +365,7 @@ func broadcast(ctx context.Context, t *testing.T, rt *roomruntime.Runtime, room 
 	if err := rt.Broadcast(ctx, room, "a", ephBody(i)); err != nil {
 		t.Fatalf("broadcast %d: %v", i, err)
 	}
-	if d := time.Since(t0); d > time.Second {
+	if d := time.Since(t0); d > callBound {
 		t.Fatalf("broadcast %d took %v: the broadcast path waited on Redis", i, d)
 	}
 }
@@ -346,7 +388,7 @@ func TestRedisOutageThroughRuntime(t *testing.T) {
 	t.Run("redis killed then back (both nodes)", func(t *testing.T) {
 		pa, pb := newChaosProxy(t, addr), newChaosProxy(t, addr)
 		runOutageScenario(t, pa.addr, pb.addr, fault{
-			name: "kill", wakesStop: true, noticed: bothDown,
+			name: "kill", wakesStop: true, noticed: bothDown, ownerBreakerOpens: true,
 			down: func(*testing.T, faultEnv) { pa.Kill(); pb.Kill() },
 			up:   func(*testing.T, faultEnv) { pa.Heal(); pb.Heal() },
 		})
@@ -354,7 +396,10 @@ func TestRedisOutageThroughRuntime(t *testing.T) {
 	t.Run("redis hung (blackhole) then back", func(t *testing.T) {
 		pa, pb := newChaosProxy(t, addr), newChaosProxy(t, addr)
 		runOutageScenario(t, pa.addr, pb.addr, fault{
-			name: "freeze", wakesStop: true, noticed: bothDown,
+			name: "freeze", wakesStop: true, noticed: bothDown, ownerBreakerOpens: true,
+			// Redis hangs here, so the nodes get Redis timeouts far above callBound: a commit or
+			// broadcast that waited on Redis would take 10 s and fail. Noticing takes a timeout.
+			optsA: slowRedis(), optsB: slowRedis(), noticeWithin: 4 * waitFor,
 			down: func(*testing.T, faultEnv) { pa.Freeze(); pb.Freeze() },
 			up:   func(*testing.T, faultEnv) { pa.Thaw(); pb.Thaw() },
 		})
@@ -362,7 +407,7 @@ func TestRedisOutageThroughRuntime(t *testing.T) {
 	t.Run("owner partitioned from redis, reader node still connected", func(t *testing.T) {
 		pa := newChaosProxy(t, addr)
 		runOutageScenario(t, pa.addr, addr, fault{
-			name: "partition-owner", wakesStop: true, noticed: aDown,
+			name: "partition-owner", wakesStop: true, noticed: aDown, ownerBreakerOpens: true,
 			down: func(*testing.T, faultEnv) { pa.Kill() },
 			up:   func(*testing.T, faultEnv) { pa.Heal() },
 		})

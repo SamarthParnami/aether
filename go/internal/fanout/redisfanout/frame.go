@@ -25,7 +25,8 @@ func ephemeralChannel(roomID string) string { return channelPrefix + roomID + ep
 //
 //	byte 0      frameVersion
 //	bytes 1..8  origin — the publishing Client's id, big-endian uint64
-//	bytes 9..   the protobuf-marshalled aether.v1.Event / aether.v1.Ephemeral
+//	bytes 9..   the protobuf body: the whole aether.v1.Ephemeral on the ephemeral tier; on the
+//	            durable tier a wake-up, an aether.v1.Event carrying only room_seq (see eventWake)
 //
 // The origin is what lets a Client recognise its OWN publishes when Redis echoes them back: those
 // were already delivered in-process (direct push), so delivering the echo too would hand every
@@ -33,9 +34,15 @@ func ephemeralChannel(roomID string) string { return channelPrefix + roomID + ep
 // real duplicate on the ephemeral tier, which has no dedup. A reader drops any frame it doesn't
 // understand (short, or a newer version) rather than guess: the durable tier's log poll covers the
 // miss, and the ephemeral tier is lossy by contract.
+//
+// A body is at most maxBodyLen. The gateway caps a client frame at 1 MiB, so no legitimate message
+// is larger; a reader drops a bigger frame (counted as Malformed) rather than decode and hand on
+// whatever another process put on the channel, and a publisher never sends one.
 const (
 	frameVersion   = 1
 	frameHeaderLen = 1 + 8
+	maxBodyLen     = 1 << 20
+	maxFrameLen    = frameHeaderLen + maxBodyLen
 )
 
 var errBadFrame = errors.New("redisfanout: malformed frame")
@@ -51,7 +58,7 @@ func encodeFrame(origin uint64, body []byte) []byte {
 
 // decodeFrame splits a frame into its origin and protobuf body. The body aliases payload.
 func decodeFrame(payload []byte) (origin uint64, body []byte, err error) {
-	if len(payload) < frameHeaderLen || payload[0] != frameVersion {
+	if len(payload) < frameHeaderLen || len(payload) > maxFrameLen || payload[0] != frameVersion {
 		return 0, nil, errBadFrame
 	}
 	return binary.BigEndian.Uint64(payload[1:frameHeaderLen]), payload[frameHeaderLen:], nil

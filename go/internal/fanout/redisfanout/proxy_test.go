@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -31,6 +32,8 @@ type chaosProxy struct {
 	frozen bool
 	thaw   chan struct{} // closed on Thaw; replaced on Freeze
 	wg     sync.WaitGroup
+
+	accepted atomic.Int64 // connections clients have opened through the proxy
 }
 
 func newChaosProxy(t *testing.T, target string) *chaosProxy {
@@ -61,6 +64,7 @@ func (p *chaosProxy) serve(ln net.Listener) {
 			if err != nil {
 				return
 			}
+			p.accepted.Add(1)
 			p.wg.Add(1)
 			go func() {
 				defer p.wg.Done()
