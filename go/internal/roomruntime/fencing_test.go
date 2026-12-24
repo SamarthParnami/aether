@@ -1,0 +1,247 @@
+package roomruntime_test
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/fanout"
+	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/roomruntime"
+)
+
+// stallingLog parks the first Append of room_seq seq until release is closed — a writer frozen (a GC
+// pause, a stalled VM) after it has passed the ownership check and numbered its event, but before
+// the write reaches the store.
+type stallingLog struct {
+	logstore.LogStore
+	seq     uint64
+	once    atomic.Bool
+	arrived chan struct{}
+	release chan struct{}
+}
+
+func newStallingLog(inner logstore.LogStore, seq uint64) *stallingLog {
+	return &stallingLog{LogStore: inner, seq: seq, arrived: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (s *stallingLog) Append(ctx context.Context, roomID string, seq, epoch uint64, ev *aetherv1.Event) error {
+	if seq == s.seq && s.once.CompareAndSwap(false, true) {
+		close(s.arrived)
+		<-s.release
+	}
+	return s.LogStore.Append(ctx, roomID, seq, epoch, ev)
+}
+
+// The case fencing exists for. A is past its ownership check with its event numbered 2, and freezes
+// before the Append. Its lease lapses; B takes the room over and serves a Join at seq 1 — but writes
+// nothing, so seq 2 is still free and the conditional append alone would accept A's write when A
+// wakes. B's fence must make the log refuse it: A acked a write B never saw is a confirmed event the
+// owner's own view contradicts, and two owners writing one room.
+func TestFrozenWriterIsFencedAfterATakeover(t *testing.T) {
+	ctx := context.Background()
+	mem := logstore.NewMemory()
+	co := coord.NewMemory()
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	stall := newStallingLog(mem, 2)
+	node := func(id string, log logstore.LogStore) *roomruntime.Runtime {
+		return roomruntime.New(log, fanout.NewMemory(),
+			roomruntime.WithNodeID(id), roomruntime.WithAddr(id+".example:7001"),
+			roomruntime.WithCoordinator(co), roomruntime.WithClock(clk.now),
+			roomruntime.WithLeaseTTL(testTTL))
+	}
+	a, b := node("A", stall), node("B", mem)
+
+	mustCommit(t, a, "room", "x", 1) // seq 1, under A's token 1
+	frozen := make(chan error, 1)
+	go func() {
+		_, _, err := a.Commit(ctx, "room", "x", 2, kvBody("k", "frozen"))
+		frozen <- err
+	}()
+	<-stall.arrived // A is frozen between its ownership check and its Append of seq 2
+
+	clk.advance(testTTL + time.Second) // A's lease lapses while it is frozen
+	joined, err := b.Join(ctx, "room")
+	if err != nil {
+		t.Fatalf("B join after A's lease lapsed: %v", err)
+	}
+	if joined.GetCurrentSeq() != 1 {
+		t.Fatalf("B joined at seq %d, want 1", joined.GetCurrentSeq())
+	}
+	if l, ok, _ := co.Current(ctx, "room", clk.now()); !ok || l.Owner != "B" || l.Token != 2 {
+		t.Fatalf("directory after the takeover = %+v (held=%v), want B with token 2", l, ok)
+	}
+
+	close(stall.release) // A wakes and sends its Append of seq 2 at epoch 1
+	err = <-frozen
+	if !errors.Is(err, logstore.ErrFenced) || !errors.Is(err, roomruntime.ErrNotOwner) {
+		t.Fatalf("A's write after the takeover = %v, want it refused as ErrFenced and reported as "+
+			"ErrNotOwner (re-resolve and retry; never an ack)", err)
+	}
+	if head, _ := mem.Head(ctx, "room"); head != 1 {
+		t.Fatalf("log head = %d after the fenced write, want 1 — A's write landed", head)
+	}
+
+	// A ended its term: it serves and renews nothing for the room, so the directory stops sending
+	// requests there.
+	if a.HoldsLease("room") || len(a.LeaseRecords()) != 0 || len(a.MaterializedRooms()) != 0 {
+		t.Fatalf("deposed A still holds=%v records=%v rooms=%v", a.HoldsLease("room"), a.LeaseRecords(),
+			a.MaterializedRooms())
+	}
+
+	// The gateway's retry of A's commit lands once, at B, at the seq A tried.
+	ev, applied, err := b.Commit(ctx, "room", "x", 2, kvBody("k", "frozen"))
+	if err != nil || !applied || ev.GetRoomSeq() != 2 {
+		t.Fatalf("retry at B: ev=%v applied=%v err=%v, want applied at seq 2", ev, applied, err)
+	}
+	epochs, err := mem.ReadWithEpochs(ctx, "room", 0)
+	if err != nil || len(epochs) != 2 || epochs[0].Epoch != 1 || epochs[1].Epoch != 2 {
+		t.Fatalf("log epochs = %+v (err %v), want seq 1 at epoch 1 and seq 2 at epoch 2", epochs, err)
+	}
+}
+
+// A node that takes a room again under a new token must not serve the copy it materialized in an
+// earlier term: owners in between may have written. It rebuilds from the log after its fence.
+func TestANewTermRebuildsFromTheLogNotAStaleCopy(t *testing.T) {
+	ctx := context.Background()
+	c := newCluster(coord.NewMemory())
+	a, b := c.node("A"), c.node("B")
+
+	mustCommit(t, a, "room", "x", 1) // A materializes the room at seq 1
+	c.clk.advance(testTTL + time.Second)
+	mustCommit(t, b, "room", "y", 1) // B takes over: seqs 2 and 3
+	mustCommit(t, b, "room", "y", 2)
+	c.clk.advance(testTTL + time.Second)
+
+	joined, err := a.Join(ctx, "room") // A again, under token 3
+	if err != nil {
+		t.Fatalf("A join after B's lease lapsed: %v", err)
+	}
+	if joined.GetCurrentSeq() != 3 {
+		t.Fatalf("A rejoined at seq %d, want 3 — it served the copy from its earlier term", joined.GetCurrentSeq())
+	}
+	if got := a.FencedEpoch("room"); got != 3 {
+		t.Fatalf("A serves under fenced epoch %d, want 3", got)
+	}
+	mustCommit(t, a, "room", "x", 2) // and writes at the right seq, no conflict
+}
+
+// flakyFenceLog fails Fence while failing is set — the store not answering.
+type flakyFenceLog struct {
+	logstore.LogStore
+	failing atomic.Bool
+	fences  atomic.Int64
+}
+
+var errLogStore = errors.New("log store unreachable")
+
+func (f *flakyFenceLog) Fence(ctx context.Context, roomID string, epoch uint64) error {
+	f.fences.Add(1)
+	if f.failing.Load() {
+		return errLogStore
+	}
+	return f.LogStore.Fence(ctx, roomID, epoch)
+}
+
+// Nothing is served under a term whose fence did not land — including by the fast path that answers
+// from a fresh lease without asking the coordinator. Once the store answers, the next request fences
+// and serves; and the fence is once per term, not per request.
+func TestNothingIsServedUntilTheTermsFenceLands(t *testing.T) {
+	ctx := context.Background()
+	log := &flakyFenceLog{LogStore: logstore.NewMemory()}
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	a := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithClock(clk.now), roomruntime.WithLeaseTTL(testTTL))
+
+	log.failing.Store(true)
+	for i := range 3 { // the claim lands; the lease is fresh; still nothing is served
+		if _, err := a.Join(ctx, "room"); !errors.Is(err, errLogStore) {
+			t.Fatalf("join %d with the fence failing = %v, want the store error", i, err)
+		}
+		if err := a.Broadcast(ctx, "room", "x", cursor(1)); !errors.Is(err, errLogStore) {
+			t.Fatalf("broadcast %d with the fence failing = %v, want the store error", i, err)
+		}
+	}
+	if !a.HoldsLease("room") {
+		t.Fatal("A gave up a lease it holds because the log did not answer")
+	}
+
+	log.failing.Store(false)
+	mustCommit(t, a, "room", "x", 1)
+	before := log.fences.Load()
+	for i := range 5 {
+		mustCommit(t, a, "room", "x", uint64(i+2))
+	}
+	if got := log.fences.Load(); got != before {
+		t.Fatalf("fences = %d after 5 more commits in the same term, want %d — one per term", got, before)
+	}
+}
+
+// The other way a term ends at the log: the coordinator grants a token the log is already past (a
+// token regression, e.g. a lease table restored from a backup). The node must refuse to serve, and
+// hand the lease back so the directory does not keep naming it.
+func TestALeaseBelowTheLogsEpochIsNeverServed(t *testing.T) {
+	ctx := context.Background()
+	mem := logstore.NewMemory()
+	if err := mem.Fence(ctx, "room", 7); err != nil {
+		t.Fatal(err)
+	}
+	co := &countingCoord{Coordinator: coord.NewMemory()}
+	c := &cluster{log: &countingLog{LogStore: mem}, co: co, clk: &fakeClock{t: time.Unix(1000, 0)}}
+	a := c.node("A")
+
+	_, _, err := a.Commit(ctx, "room", "x", 1, kvBody("k", "v"))
+	if !errors.Is(err, roomruntime.ErrNotOwner) || !errors.Is(err, logstore.ErrFenced) {
+		t.Fatalf("commit under token 1 on a log fenced at 7 = %v, want ErrNotOwner + ErrFenced", err)
+	}
+	if got := c.owner(t, "room"); got != "" {
+		t.Fatalf("directory still names %q — the refused lease was not released", got)
+	}
+	if co.releases.Load() != 1 || len(a.LeaseRecords()) != 0 {
+		t.Fatalf("releases=%d records=%v, want one release and no record", co.releases.Load(), a.LeaseRecords())
+	}
+	if head, _ := mem.Head(ctx, "room"); head != 0 {
+		t.Fatalf("log head = %d, want 0", head)
+	}
+}
+
+// Clocks that disagree: A runs 4s slow, so when B (on time) finds A's lease expired and takes the
+// room — with a Join, writing nothing — A still sees more than half its lease left and answers from
+// memory without asking the coordinator. Both believe they own the room. A's write must be refused
+// by the log, not by the lease.
+func TestASlowClockedBelieverIsFenced(t *testing.T) {
+	ctx := context.Background()
+	mem := logstore.NewMemory()
+	co := coord.NewMemory()
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	slow := func() time.Time { return clk.now().Add(-4 * time.Second) }
+	node := func(id string, now func() time.Time) *roomruntime.Runtime {
+		return roomruntime.New(mem, fanout.NewMemory(),
+			roomruntime.WithNodeID(id), roomruntime.WithAddr(id+".example:7001"),
+			roomruntime.WithCoordinator(co), roomruntime.WithClock(now), roomruntime.WithLeaseTTL(6*time.Second))
+	}
+	a, b := node("A", slow), node("B", clk.now)
+
+	mustCommit(t, a, "room", "x", 1) // A's lease: until A-time +6s, which is real +2s
+	clk.advance(2 * time.Second)     // real +2s: expired for B; A-time is only -2s, 4s left
+	if _, err := b.Join(ctx, "room"); err != nil {
+		t.Fatalf("B join once the lease has lapsed by its clock: %v", err)
+	}
+	if !a.HoldsLease("room") || !b.HoldsLease("room") {
+		t.Fatalf("want both to believe they own the room: A=%v B=%v", a.HoldsLease("room"), b.HoldsLease("room"))
+	}
+
+	_, _, err := a.Commit(ctx, "room", "x", 2, kvBody("k", "v2"))
+	if !errors.Is(err, logstore.ErrFenced) || !errors.Is(err, roomruntime.ErrNotOwner) {
+		t.Fatalf("the slow believer's write = %v, want ErrFenced reported as ErrNotOwner", err)
+	}
+	if head, _ := mem.Head(ctx, "room"); head != 1 {
+		t.Fatalf("log head = %d, want 1", head)
+	}
+	if a.HoldsLease("room") {
+		t.Fatal("A still believes it owns the room after the log refused it")
+	}
+}
