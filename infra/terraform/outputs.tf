@@ -45,3 +45,8 @@ output "node_config" {
     AETHER_REDIS_ADDR                = var.enable_redis ? module.fanout_redis[0].addr : ""
   }
 }
+
+output "dynamodb_vpc_endpoint_id" {
+  description = "The DynamoDB gateway VPC endpoint the pods' DynamoDB traffic takes (created here, or the existing one)."
+  value       = var.existing_dynamodb_vpc_endpoint_id == null ? module.dynamodb_endpoint[0].id : data.aws_vpc_endpoint.existing_dynamodb[0].id
+}

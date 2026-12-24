@@ -46,13 +46,34 @@ variable "tags" {
 # --- Existing network and cluster (inputs, never created here) ---
 
 variable "vpc_id" {
-  description = "VPC of the existing EKS cluster. Required when enable_redis."
+  description = "VPC of the existing EKS cluster (for the DynamoDB gateway endpoint, and the fan-out cache when enable_redis)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^vpc-[0-9a-f]+$", var.vpc_id))
+    error_message = "vpc_id must look like vpc-0123456789abcdef0."
+  }
+}
+
+variable "private_route_table_ids" {
+  description = "Route tables of the private subnets the aether-node pods run in (one per AZ). The DynamoDB gateway endpoint is attached to them. Required unless existing_dynamodb_vpc_endpoint_id is set."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = var.existing_dynamodb_vpc_endpoint_id != null || length(var.private_route_table_ids) > 0
+    error_message = "The DynamoDB gateway VPC endpoint is mandatory (free; keeps $42-1,178/mo of DynamoDB traffic off NAT): give private_route_table_ids, or existing_dynamodb_vpc_endpoint_id if the VPC already has one."
+  }
+}
+
+variable "existing_dynamodb_vpc_endpoint_id" {
+  description = "A DynamoDB gateway endpoint the VPC already has (a route table takes only one per service). When set, none is created; the plan checks that it is a DynamoDB gateway endpoint in vpc_id."
   type        = string
   default     = null
 
   validation {
-    condition     = !var.enable_redis || var.vpc_id != null
-    error_message = "enable_redis needs vpc_id (and private_subnet_ids, node_security_group_ids)."
+    condition     = var.existing_dynamodb_vpc_endpoint_id == null || can(regex("^vpce-[0-9a-f]+$", var.existing_dynamodb_vpc_endpoint_id))
+    error_message = "existing_dynamodb_vpc_endpoint_id must look like vpce-0123456789abcdef0."
   }
 }
 

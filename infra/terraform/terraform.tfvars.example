@@ -5,6 +5,9 @@ environment         = "prod"
 allowed_account_ids = ["123456789012"]
 
 vpc_id                  = "vpc-0123456789abcdef0"
+private_route_table_ids = ["rtb-0aaaaaaaaaaaaaaa1", "rtb-0bbbbbbbbbbbbbbb2", "rtb-0ccccccccccccccc3"]
+# Or, if the VPC already has a DynamoDB gateway endpoint on those route tables:
+# existing_dynamodb_vpc_endpoint_id = "vpce-0123456789abcdef0"
 private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
 node_security_group_ids = ["sg-0123456789abcdef0"]
 

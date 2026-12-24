@@ -42,10 +42,18 @@ override_resource {
   values          = { arn = "arn:aws:dynamodb:ap-south-1:123456789012:table/aether-members" }
 }
 
+override_resource {
+  target          = module.dynamodb_endpoint[0].aws_vpc_endpoint.dynamodb
+  override_during = plan
+  values          = { id = "vpce-0c0ea7ed000000000" }
+}
+
 variables {
-  environment           = "test"
-  allowed_account_ids   = ["123456789012"]
-  eks_oidc_provider_arn = "arn:aws:iam::123456789012:oidc-provider/oidc.eks.ap-south-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE"
+  environment             = "test"
+  allowed_account_ids     = ["123456789012"]
+  vpc_id                  = "vpc-0123456789abcdef0"
+  private_route_table_ids = ["rtb-0aaaaaaaaaaaaaaa1", "rtb-0bbbbbbbbbbbbbbb2", "rtb-0ccccccccccccccc3"]
+  eks_oidc_provider_arn   = "arn:aws:iam::123456789012:oidc-provider/oidc.eks.ap-south-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B71EXAMPLE"
 }
 
 run "node_config_uses_contract_names" {
@@ -104,14 +112,11 @@ run "enable_redis_needs_a_token" {
   expect_failures = [var.redis_auth_token]
 }
 
-run "enable_redis_needs_a_vpc" {
+run "requires_a_vpc" {
   command = plan
 
   variables {
-    enable_redis            = true
-    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
-    node_security_group_ids = ["sg-0123456789abcdef0"]
-    redis_auth_token        = "placeholder-token-not-a-secret-0123"
+    vpc_id = null
   }
 
   expect_failures = [var.vpc_id]
@@ -132,6 +137,133 @@ run "serverless_redis_needs_no_token" {
     condition     = output.node_config["AETHER_REDIS_ADDR"] == "aether-fanout.serverless.example.aps1.cache.amazonaws.com:6379"
     error_message = "With Serverless, AETHER_REDIS_ADDR must be the Serverless endpoint host:port."
   }
+}
+
+run "dynamodb_endpoint_is_created_by_default" {
+  command = plan
+
+  assert {
+    condition     = length(module.dynamodb_endpoint) == 1 && length(data.aws_vpc_endpoint.existing_dynamodb) == 0
+    error_message = "Without an existing endpoint id the root must create the DynamoDB gateway endpoint."
+  }
+
+  assert {
+    condition     = toset(module.dynamodb_endpoint[0].route_table_ids) == toset(var.private_route_table_ids)
+    error_message = "The endpoint must be attached to every private route table given."
+  }
+
+  assert {
+    condition     = module.dynamodb_endpoint[0].service_name == "com.amazonaws.ap-south-1.dynamodb"
+    error_message = "The endpoint must serve DynamoDB in var.region."
+  }
+
+  assert {
+    condition     = output.dynamodb_vpc_endpoint_id == "vpce-0c0ea7ed000000000"
+    error_message = "dynamodb_vpc_endpoint_id must be the created endpoint."
+  }
+}
+
+run "dynamodb_endpoint_is_mandatory" {
+  command = plan
+
+  variables {
+    private_route_table_ids = []
+  }
+
+  expect_failures = [var.private_route_table_ids]
+}
+
+run "existing_dynamodb_endpoint_is_reused" {
+  command = plan
+
+  variables {
+    private_route_table_ids           = []
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Gateway"
+      service_name      = "com.amazonaws.ap-south-1.dynamodb"
+      vpc_id            = "vpc-0123456789abcdef0"
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+    }
+  }
+
+  assert {
+    condition     = length(module.dynamodb_endpoint) == 0
+    error_message = "With an existing endpoint the root must not create a second one (a route table takes one per service)."
+  }
+
+  assert {
+    condition     = output.dynamodb_vpc_endpoint_id == "vpce-0e1157140000000ab"
+    error_message = "dynamodb_vpc_endpoint_id must be the existing endpoint."
+  }
+}
+
+run "existing_endpoint_for_another_service_is_rejected" {
+  command = plan
+
+  variables {
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Gateway"
+      service_name      = "com.amazonaws.ap-south-1.s3"
+      vpc_id            = "vpc-0123456789abcdef0"
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+    }
+  }
+
+  expect_failures = [data.aws_vpc_endpoint.existing_dynamodb[0]]
+}
+
+run "existing_interface_endpoint_is_rejected" {
+  command = plan
+
+  variables {
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Interface"
+      service_name      = "com.amazonaws.ap-south-1.dynamodb"
+      vpc_id            = "vpc-0123456789abcdef0"
+      route_table_ids   = []
+    }
+  }
+
+  expect_failures = [data.aws_vpc_endpoint.existing_dynamodb[0]]
+}
+
+run "existing_endpoint_in_another_vpc_is_rejected" {
+  command = plan
+
+  variables {
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Gateway"
+      service_name      = "com.amazonaws.ap-south-1.dynamodb"
+      vpc_id            = "vpc-0fedcba9876543210"
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+    }
+  }
+
+  expect_failures = [data.aws_vpc_endpoint.existing_dynamodb[0]]
 }
 
 run "every_table_is_wired_into_its_own_statement" {

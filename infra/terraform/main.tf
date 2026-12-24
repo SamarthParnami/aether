@@ -1,6 +1,7 @@
-# aether Phase 1 data plane (design 01 §6.5): the DynamoDB tables that are the truth, the Redis
-# that accelerates fan-out, and the IAM role the aether-node pods use. The VPC and the EKS cluster
-# are inputs: this configuration never creates a cluster.
+# aether Phase 1 data plane (design 01 §6.5): the DynamoDB tables that are the truth, the
+# DynamoDB gateway endpoint that keeps their traffic off NAT, the optional Valkey that accelerates
+# fan-out, and the IAM role the aether-node pods use. The VPC (with its subnets, route tables and
+# NAT gateways) and the EKS cluster are inputs: this configuration never creates them.
 
 locals {
   tags = merge(
@@ -19,6 +20,33 @@ module "dynamodb" {
   name_prefix               = var.name_prefix
   kms_key_arn               = var.dynamodb_kms_key_arn
   pitr_recovery_period_days = var.dynamodb_pitr_recovery_period_days
+}
+
+# Mandatory (docs/09-cost.md §4 #13). Either create it on the pods' private route tables, or check
+# the one the VPC already has.
+module "dynamodb_endpoint" {
+  source = "./modules/dynamodb-endpoint"
+  count  = var.existing_dynamodb_vpc_endpoint_id == null ? 1 : 0
+
+  name            = var.name_prefix
+  region          = var.region
+  vpc_id          = var.vpc_id
+  route_table_ids = var.private_route_table_ids
+}
+
+data "aws_vpc_endpoint" "existing_dynamodb" {
+  count = var.existing_dynamodb_vpc_endpoint_id == null ? 0 : 1
+  id    = var.existing_dynamodb_vpc_endpoint_id
+
+  lifecycle {
+    postcondition {
+      condition = (self.vpc_endpoint_type == "Gateway" &&
+        self.service_name == "com.amazonaws.${var.region}.dynamodb" &&
+        self.vpc_id == var.vpc_id &&
+      length(self.route_table_ids) > 0)
+      error_message = "existing_dynamodb_vpc_endpoint_id must be a DynamoDB gateway endpoint in vpc_id, attached to at least one route table."
+    }
+  }
 }
 
 # One Valkey role: fan-out (durable wake + ephemeral channels). Leases live in DynamoDB
