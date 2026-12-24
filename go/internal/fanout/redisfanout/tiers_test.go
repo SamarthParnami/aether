@@ -67,10 +67,11 @@ func TestEphemeralFloodNeverCostsADurableWake(t *testing.T) {
 }
 
 // longTimeouts make a Client wait out a frozen proxy instead of timing out: the freeze, not a
-// timeout, decides when its in-flight pipeline completes.
+// timeout, decides when its in-flight pipeline completes. testOptions already does this; a test
+// that depends on it says so, and stays right if that default changes.
 func longTimeouts() []Option {
-	return []Option{WithCommandTimeout(waitFor), WithRedisOptions(func(o *redis.Options) {
-		o.ReadTimeout, o.WriteTimeout = waitFor, waitFor
+	return []Option{WithCommandTimeout(testRedisTimeout), WithRedisOptions(func(o *redis.Options) {
+		o.ReadTimeout, o.WriteTimeout = testRedisTimeout, testRedisTimeout
 	})}
 }
 
@@ -323,7 +324,7 @@ func TestWatchdogNoticesFrozenRedis(t *testing.T) {
 	addr := redisAddr(t)
 	px := newChaosProxy(t, addr)
 	a := newTestClient(t, addr)
-	b := newTestClient(t, px.addr)
+	b := newTestClient(t, px.addr, fastDetect()...)
 	room := uniqueRoom(t)
 	var got recorder[uint64]
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { got.add(e.GetRoomSeq()) }).Cancel()
@@ -335,7 +336,7 @@ func TestWatchdogNoticesFrozenRedis(t *testing.T) {
 	px.Freeze()
 	frozenAt := time.Now()
 	eventually(t, "B's watchdog to declare the frozen connection dead", func() bool { return !b.Healthy() })
-	t.Logf("frozen connection noticed after %v (ping interval 100ms + command timeout %v)", time.Since(frozenAt), testRedisTimeout)
+	t.Logf("frozen connection noticed after %v (ping interval 100ms + command timeout %v)", time.Since(frozenAt), fastDetectTimeout)
 	before := px.accepted.Load()
 	eventually(t, "B to try reconnecting into the freeze", func() bool { return px.accepted.Load() >= before+2 })
 	if s := b.Stats().Sessions; s != 1 {
