@@ -12,6 +12,24 @@
 //	token     N  fencing token; +1 on every takeover, kept through Release
 //
 // There is deliberately NO ttl attribute, and the table must not have DynamoDB TTL enabled.
+//
+// # Every write is conditional
+//
+// Requirement 4 on coord.Coordinator. The API this adapter uses has no PutItem and no DeleteItem.
+// Each write is one UpdateItem whose ConditionExpression the store checks against the item it holds
+// when the write lands:
+//
+//	Claim, re-claim  owner = me AND expiry_ms > now             → SET addr, expiry_ms
+//	Claim, takeover  no item OR no owner OR expiry_ms <= now    → SET owner, addr, expiry_ms, token+1
+//	Renew            owner = me AND expiry_ms > now             → SET expiry_ms
+//	Release          owner = me                                 → REMOVE owner, addr; expiry_ms = 0
+//
+// A limit, from the interface: Renew and Release name the holder by node id, not by token, because
+// they are not given one. A Release delayed in the network from this node's EARLIER term, landing
+// after the same node took the room again, frees the later term. That costs one early failover.
+// It cannot cost safety: the next owner's token is higher, and the log refuses the old term's
+// epoch. Closing it needs a token parameter on Release and Renew, which is an interface change.
+//
 // # Time
 //
 // The store has no clock in this design. Every condition compares the stored expiry_ms against the

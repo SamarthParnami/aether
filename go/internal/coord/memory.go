@@ -7,8 +7,8 @@ import (
 )
 
 // Memory is an in-memory Coordinator for tests and local development. Safe for concurrent
-// use. The durable implementation (DynamoDB conditional writes + TTL) lands later behind
-// this same interface.
+// use. The durable implementation is coord/dynamo (DynamoDB conditional writes, rows never
+// deleted), behind this same interface.
 //
 // It honours ctx like any other implementation: a cancelled context returns ctx.Err() rather than
 // an answer. An in-memory map cannot BLOCK, but that is a different question from whether the

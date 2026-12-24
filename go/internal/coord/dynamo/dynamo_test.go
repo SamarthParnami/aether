@@ -34,10 +34,12 @@ func at(d time.Duration) time.Time { return base.Add(d) }
 var semantic = dynamo.WithCallTimeout(20 * time.Second)
 
 // TestConformance runs the shared coord contract suite against DynamoDB Local, one table per case.
+// TestConformance runs the shared suite against DynamoDB Local. One table serves every case:
+// coordtest.Run puts each case's rooms under a prefix of their own.
 func TestConformance(t *testing.T) {
-	ep := testinfra.DynamoDBEndpoint(t)
-	api, _ := newClient(t, ep)
-	coordtest.Run(t, func(t *testing.T) coord.Coordinator { return dynamo.New(api, newTable(t, api), semantic) })
+	api, table, _ := local(t)
+	c := dynamo.New(api, table, semantic)
+	coordtest.Run(t, func(*testing.T) coord.Coordinator { return c })
 }
 
 // race runs one claim per node at the same instant and returns each racer's answer.
