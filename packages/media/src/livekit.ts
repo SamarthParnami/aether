@@ -18,7 +18,13 @@
  * `Room.off` is not in that reference. It comes from the emitter Room extends:
  * https://github.com/livekit/client-sdk-js/blob/main/src/room/CoreRoom.ts
  */
-import { listenerBag, type OpenSession, SessionProvider, type VendorEmitter } from './provider.js';
+import {
+  listenerBag,
+  type OpenSession,
+  type SessionOptions,
+  SessionProvider,
+  type VendorEmitter,
+} from './provider.js';
 import type { MediaProvider, MediaSource, MediaTrack, RemoteParticipant } from './types.js';
 
 /** The members of a LiveKit `TrackPublication` this adapter reads. */
@@ -93,12 +99,12 @@ function toParticipant(p: LiveKitParticipant): RemoteParticipant {
   return { id: p.identity, identity: p.identity, name: p.name, tracks };
 }
 
-export interface LiveKitProviderOptions {
+export interface LiveKitProviderOptions extends SessionOptions {
   /** Called once per connect; must return a new `Room` each time. */
   createRoom: () => LiveKitRoom;
 }
 
-export function liveKitProvider({ createRoom }: LiveKitProviderOptions): MediaProvider {
+export function liveKitProvider({ createRoom, ...options }: LiveKitProviderOptions): MediaProvider {
   const open: OpenSession = ({ url, token }, hooks) => {
     if (url === undefined) throw new Error('media: livekit needs credentials.url');
     const room = createRoom();
@@ -124,5 +130,5 @@ export function liveKitProvider({ createRoom }: LiveKitProviderOptions): MediaPr
       detach,
     };
   };
-  return new SessionProvider('livekit', open);
+  return new SessionProvider('livekit', open, options);
 }

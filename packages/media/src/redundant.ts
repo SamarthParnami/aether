@@ -13,7 +13,8 @@
  * epoch, so the first event in the room's log wins and the rest are stale.
  */
 import { Emitter } from './emitter.js';
-import { toError } from './provider.js';
+import { reportTo, toError } from './provider.js';
+import { defaultSchedule, type Schedule } from './schedule.js';
 import { EMPTY_SNAPSHOT } from './snapshot.js';
 import {
   type LocalMedia,
@@ -24,9 +25,6 @@ import {
   type RemoteParticipant,
 } from './types.js';
 
-/** Run `fn` after `ms`; the returned function cancels it. Injected so tests control time. */
-export type Schedule = (fn: () => void, ms: number) => () => void;
-
 export interface RedundantMediaOptions {
   primary: MediaProvider;
   standby: MediaProvider;
@@ -34,20 +32,38 @@ export interface RedundantMediaOptions {
   credentials: (provider: string) => MediaCredentials | Promise<MediaCredentials>;
   /** How long the active provider may be down before a failover is suggested. Default 8000. */
   graceMs?: number;
-  /** How long one attempt may take, credentials included, before it is abandoned. Default 15000. */
+  /**
+   * How long one attempt may take, credentials included, before it is abandoned. Default 15000. Time
+   * spent waiting for a host to let us in does not count.
+   */
   connectTimeoutMs?: number;
-  /** Wait before retry `n` (0-based), in ms. Default: exponential 500ms→10s cap. */
+  /** How long the vendor may try to recover by itself before we start a new session. Default 60000. */
+  reconnectTimeoutMs?: number;
+  /**
+   * The longest wait before retry `n` (0-based), in ms; jitter makes the real one 50–100% of it.
+   * Default: exponential 500ms→10s cap.
+   */
   retryDelayMs?: (attempt: number) => number;
+  /** How long a connection must last before `retryDelayMs` starts from 0 again. Default 30000. */
+  stableMs?: number;
+  /** For the jitter: a number in [0, 1). Default `Math.random`. */
+  random?: () => number;
   /** Failures nobody is awaiting: a connect attempt, a republish, a teardown. */
   onError?: (error: Error) => void;
   schedule?: Schedule;
 }
 
 /**
- * `reconnecting` covers both the vendor's own recovery and our retries. `removed` is final until
+ * `waiting` means a host has yet to let us in. `reconnecting` covers both the vendor's own recovery and our retries. `removed` is final until
  * {@link RedundantMedia.start}: the user was removed, or the room was closed.
  */
-export type RedundantMediaState = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'removed';
+export type RedundantMediaState =
+  | 'idle'
+  | 'connecting'
+  | 'waiting'
+  | 'connected'
+  | 'reconnecting'
+  | 'removed';
 
 /** The arguments for the {@link RedundantMedia.setActive} this client would like the room to make. */
 export interface FailoverSuggestion {
@@ -67,25 +83,28 @@ export interface RedundantMediaSnapshot {
   readonly remoteParticipants: readonly RemoteParticipant[];
 }
 
+type TimerKind = 'connect' | 'reconnect' | 'retry' | 'stable';
+
 /** One period on one provider. Replaced, never reused, so stale callbacks are easy to spot. */
 interface Run {
   readonly provider: MediaProvider;
-  /** Identity of the connect attempt in flight, if any. */
-  attempt: object | undefined;
+  /** Settles the connect attempt in flight, if any; also its identity. */
+  attempt: ((error?: Error) => void) | undefined;
   failures: number;
-  /** The connect timeout or the retry delay; never both. */
-  cancelTimer: (() => void) | undefined;
+  /** What we are waiting for, by connection state; see {@link RedundantMedia.syncTimer}. */
+  timer: { readonly kind: TimerKind; readonly cancel: () => void } | undefined;
   unsubscribe: () => void;
   online: boolean;
   wasOnline: boolean;
+  /** Identity of the vendor session, from when it first connects until it ends. */
+  session: object | undefined;
+  /** The local media when last connected. */
   lastLocal: LocalMedia;
+  /** Sources the user turned on during a drop, to be applied on recovery. */
+  readonly asked: Record<MediaSource, boolean>;
+  /** Our own calls in flight. */
   readonly pending: Record<MediaSource, number>;
 }
-
-const defaultSchedule: Schedule = (fn, ms) => {
-  const timer = setTimeout(fn, ms);
-  return () => clearTimeout(timer);
-};
 
 const NOTHING_ON: LocalMedia = EMPTY_SNAPSHOT.local;
 
@@ -95,6 +114,8 @@ export class RedundantMedia {
   private active: string;
   private epoch = 0;
   private intent = NOTHING_ON;
+  /** Counts the user's requests, so a late failure cannot overwrite a newer one. */
+  private readonly requests: Record<MediaSource, number> = { microphone: 0, camera: 0 };
   private removed = false;
   private suggestion: FailoverSuggestion | undefined;
   private cancelGrace: (() => void) | undefined;
@@ -108,7 +129,10 @@ export class RedundantMedia {
     this.opts = {
       graceMs: 8000,
       connectTimeoutMs: 15000,
+      reconnectTimeoutMs: 60000,
       retryDelayMs: (attempt) => Math.min(10000, 500 * 2 ** attempt),
+      stableMs: 30000,
+      random: Math.random,
       onError: () => {},
       schedule: defaultSchedule,
       ...opts,
@@ -125,7 +149,10 @@ export class RedundantMedia {
     this.update();
   }
 
-  /** Leave, and forget what the user had on. Resolves when the vendor has let go. */
+  /**
+   * Leave, and forget what the user had on. Both sources are told to stop before this returns; the
+   * promise settles when the vendor has let go, and rejects if it still has not after a few tries.
+   */
   async stop(): Promise<void> {
     this.intent = NOTHING_ON;
     this.removed = false;
@@ -150,7 +177,7 @@ export class RedundantMedia {
       this.active = provider;
       if (this.run) {
         // Not awaited: the old provider may be too broken to leave, and that must not hold us up.
-        this.endRun().catch((e: unknown) => this.opts.onError(toError(e)));
+        this.endRun().catch(this.report);
         this.begin();
       }
     } else if (this.run && !this.run.online) {
@@ -168,6 +195,7 @@ export class RedundantMedia {
     return this.setIntent(source, true);
   }
 
+  /** Turn a source off, at once, even while the connection is down or a publish is pending. */
   unpublish(source: MediaSource): Promise<void> {
     return this.setIntent(source, false);
   }
@@ -188,11 +216,13 @@ export class RedundantMedia {
       provider,
       attempt: undefined,
       failures: 0,
-      cancelTimer: undefined,
+      timer: undefined,
       unsubscribe: provider.subscribe(() => this.onProviderChange(run)),
       online: false,
       wasOnline: false,
+      session: undefined,
       lastLocal: NOTHING_ON,
+      asked: { microphone: false, camera: false },
       pending: { microphone: 0, camera: 0 },
     };
     this.run = run;
@@ -206,33 +236,27 @@ export class RedundantMedia {
     this.clearGrace();
     if (!run) return Promise.resolve();
     run.attempt = undefined;
-    run.cancelTimer?.();
+    this.setTimer(run, undefined);
     run.unsubscribe();
     return run.provider.disconnect();
   }
 
   private connect(run: Run): void {
-    const attempt = {};
     const settle = (error?: Error): void => {
-      if (run.attempt !== attempt) return; // timed out, or the run is over
+      if (run.attempt !== settle) return; // timed out, or the run is over
       run.attempt = undefined;
-      run.cancelTimer?.();
-      run.cancelTimer = undefined;
       if (error) {
-        run.provider.disconnect().catch((e: unknown) => this.opts.onError(toError(e)));
-        this.opts.onError(error);
+        run.provider.disconnect().catch(this.report);
+        this.report(error);
       }
       this.onProviderChange(run);
     };
     const establish = async (): Promise<void> => {
       const credentials = await this.opts.credentials(run.provider.name);
-      if (run.attempt === attempt) await run.provider.connect(credentials);
+      if (run.attempt === settle) await run.provider.connect(credentials);
     };
-    run.attempt = attempt;
-    run.cancelTimer = this.opts.schedule(
-      () => settle(new Error(`media: ${run.provider.name} connect timed out`)),
-      this.opts.connectTimeoutMs,
-    );
+    run.attempt = settle;
+    this.syncTimer(run);
     establish().then(
       () => settle(),
       (e: unknown) => settle(toError(e)),
@@ -244,45 +268,86 @@ export class RedundantMedia {
     const { state, endReason, local } = run.provider.getSnapshot();
     if (endReason === 'removed') {
       this.removed = true;
-      this.endRun().catch((e: unknown) => this.opts.onError(toError(e)));
-    } else if (state === 'connected') {
-      const cameOnline = !run.online;
-      run.online = run.wasOnline = true;
-      run.failures = 0;
-      this.clearGrace();
-      if (cameOnline) this.applyIntent(run);
-      else this.adoptRemoteMute(run, local);
-      run.lastLocal = local;
+      this.endRun().catch(this.report);
     } else {
-      run.online = false;
-      this.armGrace();
-      if (state === 'disconnected' && !run.attempt && !run.cancelTimer) {
-        run.cancelTimer = this.opts.schedule(() => {
-          run.cancelTimer = undefined;
-          this.connect(run);
-        }, this.opts.retryDelayMs(run.failures++));
+      if (state === 'connected') {
+        this.clearGrace();
+        this.reconcile(run, local);
+        run.online = run.wasOnline = true;
+      } else {
+        run.online = false;
+        if (state !== 'reconnecting') run.session = undefined;
+        if (state === 'waiting') this.clearGrace();
+        else this.armGrace();
       }
+      this.syncTimer(run);
     }
     this.update();
   }
 
-  private applyIntent(run: Run): void {
-    const { local } = run.provider.getSnapshot();
-    for (const source of MEDIA_SOURCES) {
-      if (local[source] === this.intent[source]) continue;
-      this.apply(run, source).catch((e: unknown) => this.opts.onError(toError(e)));
+  /** Each connection state waits for one thing. Entering a state starts its timer. */
+  private syncTimer(run: Run): void {
+    const { connectTimeoutMs, reconnectTimeoutMs, stableMs, retryDelayMs, random } = this.opts;
+    const { name } = run.provider;
+    switch (run.provider.getSnapshot().state) {
+      case 'connected':
+        if (run.failures === 0) return this.setTimer(run, undefined);
+        return this.setTimer(run, 'stable', stableMs, () => (run.failures = 0));
+      case 'waiting': // for a person, so there is no limit
+        return this.setTimer(run, undefined);
+      case 'reconnecting':
+        return this.setTimer(run, 'reconnect', reconnectTimeoutMs, () => {
+          run.provider.disconnect().catch(this.report); // its state change starts the retry
+          this.report(new Error(`media: ${name} did not recover`));
+        });
+      default:
+        if (run.attempt) {
+          return this.setTimer(run, 'connect', connectTimeoutMs, () =>
+            run.attempt?.(new Error(`media: ${name} connect timed out`)),
+          );
+        }
+        if (run.timer?.kind === 'retry') return;
+        this.setTimer(run, 'retry', retryDelayMs(run.failures) * (0.5 + random() / 2), () => {
+          run.failures++;
+          this.connect(run);
+        });
     }
   }
 
-  /**
-   * A source that went off while connected, without us asking, was turned off by a host or by the
-   * device going away. Drop the intent, or the next failover would undo a teacher's mute.
-   */
-  private adoptRemoteMute(run: Run, local: LocalMedia): void {
+  /** Replace the run's timer. One of the same kind keeps running. */
+  private setTimer(run: Run, kind: undefined): void;
+  private setTimer(run: Run, kind: TimerKind, ms: number, fn: () => void): void;
+  private setTimer(run: Run, kind: TimerKind | undefined, ms = 0, fn = (): void => {}): void {
+    if (run.timer?.kind === kind) return;
+    run.timer?.cancel();
+    run.timer = kind && {
+      kind,
+      cancel: this.opts.schedule(() => {
+        run.timer = undefined;
+        fn();
+      }, ms),
+    };
+  }
+
+  /** Connected: settle any difference between what the user wants and what is being sent. */
+  private reconcile(run: Run, local: LocalMedia): void {
+    const fresh = !run.session;
+    const recovered = !run.online;
+    run.session ??= {};
     for (const source of MEDIA_SOURCES) {
-      const wentOff = run.lastLocal[source] && !local[source];
-      if (wentOff && run.pending[source] === 0) this.setIntentValue(source, false);
+      const asked = run.asked[source];
+      run.asked[source] = false;
+      if (local[source] === this.intent[source]) continue;
+      const idle = run.pending[source] === 0;
+      if (local[source] ? recovered || idle : fresh || asked) {
+        this.apply(run, source).catch(this.report);
+      } else if (!local[source] && idle && (recovered || run.lastLocal[source])) {
+        // It went off without us asking: a host's mute, or the device went away. Drop the intent, or
+        // the next failover would undo a teacher's mute.
+        this.setIntentValue(source, false);
+      }
     }
+    run.lastLocal = local;
   }
 
   private setIntentValue(source: MediaSource, on: boolean): void {
@@ -290,20 +355,31 @@ export class RedundantMedia {
   }
 
   private async setIntent(source: MediaSource, wanted: boolean): Promise<void> {
+    const { run } = this;
+    const changed = this.intent[source] !== wanted;
+    this.requests[source]++;
     this.setIntentValue(source, wanted);
+    if (run && !run.online) {
+      // Already on and still sending: nothing to redo, and a host may mute it before we recover.
+      if (!wanted) run.asked[source] = false;
+      else if (changed || !run.provider.getSnapshot().local[source]) run.asked[source] = true;
+    }
     this.update();
-    if (this.run?.online) await this.apply(this.run, source);
+    // Only "on" waits for a drop to end.
+    if (run && (wanted ? run.online : run.session)) await this.apply(run, source);
   }
 
   private async apply(run: Run, source: MediaSource): Promise<void> {
     const wanted = this.intent[source];
+    const request = this.requests[source];
+    const { session } = run;
     run.pending[source]++;
     try {
       await (wanted ? run.provider.publish(source) : run.provider.unpublish(source));
     } catch (e) {
-      // The connection went, not the permission: the intent is applied when we are back online.
-      if (this.run !== run || !run.online) return;
-      if (wanted) this.setIntentValue(source, false);
+      // The session ended, so this was not a refusal: the intent is applied to the next one.
+      if (this.run !== run || run.session !== session) return;
+      if (wanted && this.requests[source] === request) this.setIntentValue(source, false);
       this.update();
       throw e;
     } finally {
@@ -311,8 +387,11 @@ export class RedundantMedia {
     }
   }
 
+  private readonly report = (e: unknown): void => reportTo(this.opts.onError, e);
+
   private armGrace(): void {
     if (this.cancelGrace || this.suggestion) return;
+    if (this.run?.provider.getSnapshot().state === 'waiting') return; // for a host, not a fault
     this.cancelGrace = this.opts.schedule(() => {
       this.cancelGrace = undefined;
       const { primary, standby } = this.opts;
@@ -329,9 +408,11 @@ export class RedundantMedia {
   }
 
   private compose(): RedundantMediaSnapshot {
-    const { local, remoteParticipants } = this.run?.provider.getSnapshot() ?? EMPTY_SNAPSHOT;
+    const provider = this.run?.provider.getSnapshot() ?? EMPTY_SNAPSHOT;
+    const { local, remoteParticipants } = provider;
     let state: RedundantMediaState = this.removed ? 'removed' : 'idle';
     if (this.run?.online) state = 'connected';
+    else if (provider.state === 'waiting') state = 'waiting';
     else if (this.run) state = this.run.wasOnline ? 'reconnecting' : 'connecting';
     return {
       active: this.active,

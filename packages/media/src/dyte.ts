@@ -16,14 +16,25 @@
  * - https://docs.dyte.io/web-core/participants/events and /participants/participant-object
  * - https://docs.dyte.io/web-core/room-metadata (mediaConnectionUpdate)
  *
- * The guides do not mention `off`, `joined.toArray()` or the roomLeft state `stageLeft`; those come
- * from the published types: https://unpkg.com/@dytesdk/web-core/dist/index.d.ts
+ * The guides do not mention `off`, `joined.toArray()`, the `waitlisted` event or the roomLeft state
+ * `stageLeft`; those come from the published types:
+ * https://unpkg.com/@dytesdk/web-core/dist/index.d.ts
  *
- * Dyte is now Cloudflare RealtimeKit (https://developers.cloudflare.com/realtime/realtimekit/).
- * Its client documents the same join/leave/self/participants/meta shape, but this adapter has not
- * been checked against it name by name.
+ * DYTE'S SDK IS END-OF-LIFE. The product is now Cloudflare RealtimeKit
+ * (https://developers.cloudflare.com/realtime/realtimekit/). Its client documents the same
+ * join/leave/self/participants/meta shape, but this adapter has not been checked against it name by
+ * name. Do that before relying on it.
+ *
+ * Unknown: does enableAudio() reject when permission is denied? The types also have a
+ * `mediaPermissionError` event. If it resolves instead, a refusal leaves the intent on.
  */
-import { listenerBag, type OpenSession, SessionProvider, type VendorEmitter } from './provider.js';
+import {
+  listenerBag,
+  type OpenSession,
+  type SessionOptions,
+  SessionProvider,
+  type VendorEmitter,
+} from './provider.js';
 import type { MediaProvider, MediaTrack, RemoteParticipant } from './types.js';
 
 /** The members of a Dyte participant this adapter reads. */
@@ -40,7 +51,7 @@ export interface DyteParticipant {
 }
 
 export interface DyteSelf extends VendorEmitter<
-  'roomJoined' | 'roomLeft' | 'audioUpdate' | 'videoUpdate'
+  'roomJoined' | 'roomLeft' | 'waitlisted' | 'audioUpdate' | 'videoUpdate'
 > {
   readonly roomJoined: boolean;
   readonly audioEnabled: boolean;
@@ -73,12 +84,12 @@ function toParticipant(p: DyteParticipant): RemoteParticipant {
   return { id: p.id, identity: p.customParticipantId ?? p.id, name: p.name, tracks };
 }
 
-export interface DyteProviderOptions {
+export interface DyteProviderOptions extends SessionOptions {
   /** Called once per connect; must return a new client each time, with mic and camera off. */
   createClient: (authToken: string) => Promise<DyteClient>;
 }
 
-export function dyteProvider({ createClient }: DyteProviderOptions): MediaProvider {
+export function dyteProvider({ createClient, ...options }: DyteProviderOptions): MediaProvider {
   const open: OpenSession = async ({ token }, hooks) => {
     const client = await createClient(token);
     const { self, meta } = client;
@@ -96,10 +107,12 @@ export function dyteProvider({ createClient }: DyteProviderOptions): MediaProvid
       onJoined();
       hooks.changed();
     });
+    listen(self, 'waitlisted', () => hooks.waiting(true));
     listen(self, 'roomLeft', ({ state }: { state: string }) => {
       if (state === 'disconnected') {
         // Documented as a temporary network loss: the SDK is still trying.
         away = true;
+        hooks.waiting(false); // if we were in the waiting room, we cannot tell that we still are
         hooks.changed();
       } else {
         // The rest (left, kicked, ended, rejected, connected-meeting, stageLeft) are decisions.
@@ -138,5 +151,5 @@ export function dyteProvider({ createClient }: DyteProviderOptions): MediaProvid
       detach,
     };
   };
-  return new SessionProvider('dyte', open);
+  return new SessionProvider('dyte', open, options);
 }

@@ -11,8 +11,8 @@ export {
   type RedundantMediaOptions,
   type RedundantMediaSnapshot,
   type RedundantMediaState,
-  type Schedule,
 } from './redundant.js';
+export type { Schedule } from './schedule.js';
 export {
   type EndReason,
   type LocalMedia,

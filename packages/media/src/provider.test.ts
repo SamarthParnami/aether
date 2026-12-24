@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 
 import { dyteProvider } from './dyte.js';
 import { liveKitProvider } from './livekit.js';
-import { flush } from './testing/clock.js';
+import { flush, ManualClock } from './testing/clock.js';
 import {
   type FakeClient,
   FakeDyteClient,
@@ -19,25 +19,35 @@ interface Rig<C extends FakeClient = FakeClient> {
   provider: MediaProvider;
   clients: C[];
   gates: VendorGates;
+  clock: ManualClock;
+  errors: string[];
 }
 
 function liveKitRig(): Rig<FakeLiveKitRoom> {
   const gates = new VendorGates();
+  const clock = new ManualClock();
+  const errors: string[] = [];
   const clients: FakeLiveKitRoom[] = [];
   const provider = liveKitProvider({
+    schedule: clock.schedule,
+    onError: (e) => errors.push(e.message),
     createRoom: () => {
       const room = new FakeLiveKitRoom(gates);
       clients.push(room);
       return room;
     },
   });
-  return { provider, clients, gates };
+  return { provider, clients, gates, clock, errors };
 }
 
 function dyteRig(prepare: (client: FakeDyteClient) => void = () => {}): Rig<FakeDyteClient> {
   const gates = new VendorGates();
+  const clock = new ManualClock();
+  const errors: string[] = [];
   const clients: FakeDyteClient[] = [];
   const provider = dyteProvider({
+    schedule: clock.schedule,
+    onError: (e) => errors.push(e.message),
     createClient: (token) => {
       const client = new FakeDyteClient(gates, token);
       prepare(client);
@@ -45,7 +55,7 @@ function dyteRig(prepare: (client: FakeDyteClient) => void = () => {}): Rig<Fake
       return Promise.resolve(client);
     },
   });
-  return { provider, clients, gates };
+  return { provider, clients, gates, clock, errors };
 }
 
 async function connected<C extends FakeClient>(rig: Rig<C>): Promise<Rig<C> & { client: C }> {
@@ -210,6 +220,86 @@ describe.each([
     expect(client.sending.microphone).toBe(0);
   });
 
+  it('turns a source off while its permission prompt is open', async () => {
+    const { provider, client, gates } = await connected(rig());
+    gates.publish.close();
+    const on = provider.publish('microphone');
+    await flush();
+    await provider.unpublish('microphone'); // does not wait for the prompt
+    expect(client.calls.at(-1)).toBe('microphone:off');
+    gates.publish.open();
+    await on;
+    expect(client.sending.microphone).toBe(0);
+    expect(provider.getSnapshot().local.microphone).toBe(false);
+  });
+
+  it('keeps a source on when off and on again overlap its prompt', async () => {
+    const { provider, client, gates } = await connected(rig());
+    gates.publish.close();
+    const first = provider.publish('microphone');
+    await flush();
+    const rest = [provider.unpublish('microphone'), provider.publish('microphone')];
+    gates.publish.open();
+    await Promise.all([first, ...rest]);
+    expect(client.sending.microphone).toBe(1);
+  });
+
+  it('stops sending before leaving, and tries a stuck leave again', async () => {
+    const { provider, client, gates, clock } = await connected(rig());
+    await provider.publish('microphone');
+    await provider.publish('camera');
+    gates.leave.close();
+    const leaving = provider.disconnect();
+    await flush();
+    expect(client.sending).toEqual({ microphone: 0, camera: 0 });
+    expect(client.inRoom).toBe(true);
+    await clock.advance(6000);
+    expect(client.calls.filter((c) => c === 'leave')).toHaveLength(2);
+    gates.leave.open();
+    await leaving;
+    expect(client.inRoom).toBe(false);
+    expect(clock.pending).toBe(0);
+  });
+
+  it('gives up on leaving after three tries, and says so', async () => {
+    const { provider, client, gates, clock } = await connected(rig());
+    await provider.publish('camera');
+    gates.leave.close();
+    const rejected = expect(provider.disconnect()).rejects.toThrow('timed out: leave');
+    await clock.advance(60_000);
+    await rejected;
+    expect(client.calls.filter((c) => c === 'leave')).toHaveLength(3);
+    expect(client.sending.camera).toBe(0);
+    expect(clock.pending).toBe(0);
+  });
+
+  it('tries again when a source will not turn off during a disconnect', async () => {
+    const { provider, client, gates, clock } = await connected(rig());
+    await provider.publish('camera');
+    gates.leave.close();
+    gates.unpublish.failWith(new Error('busy'));
+    provider.disconnect().catch(() => {});
+    await flush();
+    expect(client.sending.camera).toBe(1);
+    gates.unpublish.failWith(undefined);
+    await clock.advance(1000);
+    expect(client.sending.camera).toBe(0);
+  });
+
+  it('reports a device that starts after disconnect and will not turn off', async () => {
+    const { provider, client, gates, clock, errors } = await connected(rig());
+    gates.publish.close();
+    const publishing = expect(provider.publish('camera')).rejects.toThrow('disconnected');
+    await flush();
+    await provider.disconnect();
+    await publishing;
+    gates.unpublish.failWith(new Error('busy'));
+    gates.publish.open();
+    await clock.advance(60_000);
+    expect(client.sending.camera).toBe(1);
+    expect(errors).toEqual(['busy']);
+  });
+
   it('rejects publish when not connected or refused, and recovers from a refusal', async () => {
     const r = rig();
     await expect(r.provider.publish('camera')).rejects.toThrow('not connected');
@@ -360,6 +450,17 @@ describe('dyte adapter', () => {
     const { provider, clients } = dyteRig((c) => (c.waitingRoom = true));
     const connecting = provider.connect(CREDENTIALS);
     await flush();
+    expect(provider.getSnapshot().state).toBe('waiting');
+    clients[0]?.admit();
+    await connecting;
+    expect(provider.getSnapshot().state).toBe('connected');
+  });
+
+  it('stops waiting when the network drops in the waiting room', async () => {
+    const { provider, clients } = dyteRig((c) => (c.waitingRoom = true));
+    const connecting = provider.connect(CREDENTIALS);
+    await flush();
+    clients[0]?.leaveTemporarily();
     expect(provider.getSnapshot().state).toBe('connecting');
     clients[0]?.admit();
     await connecting;

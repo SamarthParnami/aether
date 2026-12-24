@@ -64,6 +64,7 @@ export class VendorGates {
   readonly join = new Gate();
   readonly leave = new Gate();
   readonly publish = new Gate();
+  readonly unpublish = new Gate();
 }
 
 /** What a test can do to, and see of, one vendor client. */
@@ -108,7 +109,7 @@ abstract class FakeBase {
 
   protected async doSet(source: MediaSource, on: boolean, changed: () => void): Promise<void> {
     this.calls.push(`${source}:${on ? 'on' : 'off'}`);
-    if (on) await this.gates.publish.pass();
+    await (on ? this.gates.publish : this.gates.unpublish).pass();
     this.sending[source] = on ? this.sending[source] + 1 : 0;
     changed();
   }
@@ -273,7 +274,8 @@ export class FakeDyteClient extends FakeBase implements DyteClient, FakeClient {
   async join(): Promise<void> {
     this.calls.push(`connect:${this.authToken}`);
     await this.gates.join.pass();
-    if (!this.waitingRoom) this.admit();
+    if (this.waitingRoom) this.selfEvents.emit('waitlisted');
+    else this.admit();
   }
 
   admit(): void {

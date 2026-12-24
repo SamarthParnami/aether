@@ -9,15 +9,21 @@ import { type FakeClient, FakeDyteClient, FakeLiveKitRoom, VendorGates } from '.
 const GRACE = 8000;
 const TIMEOUT = 15000;
 const RETRY = 1000;
+const RECOVERY = 60_000;
+const STABLE = 30_000;
 
 /** The real adapters over fake vendors, so provider and controller races are tested together. */
-function rig(overrides: Partial<RedundantMediaOptions> = {}) {
+function rig(
+  overrides: Partial<RedundantMediaOptions> = {},
+  prepareDyte: (client: FakeDyteClient) => void = () => {},
+) {
   const clock = new ManualClock();
   const gates = { livekit: new VendorGates(), dyte: new VendorGates() };
   const clients = { livekit: [] as FakeLiveKitRoom[], dyte: [] as FakeDyteClient[] };
   const errors: string[] = [];
   const media = new RedundantMedia({
     primary: liveKitProvider({
+      schedule: clock.schedule,
       createRoom: () => {
         const room = new FakeLiveKitRoom(gates.livekit);
         clients.livekit.push(room);
@@ -25,8 +31,10 @@ function rig(overrides: Partial<RedundantMediaOptions> = {}) {
       },
     }),
     standby: dyteProvider({
+      schedule: clock.schedule,
       createClient: (token) => {
         const client = new FakeDyteClient(gates.dyte, token);
+        prepareDyte(client);
         clients.dyte.push(client);
         return Promise.resolve(client);
       },
@@ -34,7 +42,10 @@ function rig(overrides: Partial<RedundantMediaOptions> = {}) {
     credentials: (provider) => ({ url: 'wss://sfu.test', token: provider }),
     graceMs: GRACE,
     connectTimeoutMs: TIMEOUT,
+    reconnectTimeoutMs: RECOVERY,
+    stableMs: STABLE,
     retryDelayMs: () => RETRY,
+    random: () => 1,
     onError: (e) => errors.push(e.message),
     schedule: clock.schedule,
     ...overrides,
@@ -174,6 +185,117 @@ describe('RedundantMedia: suggesting a failover', () => {
   });
 });
 
+describe('RedundantMedia: retrying', () => {
+  it('replaces a session that never recovers', async () => {
+    const { media, clock, last, clients, errors } = await started();
+    await media.publish('microphone');
+    const old = last('livekit');
+    old.drop();
+    await clock.advance(RECOVERY - 1);
+    expect(clients.livekit).toHaveLength(1);
+    await clock.advance(1);
+    expect(old.sending.microphone).toBe(0);
+    expect(errors).toEqual(['media: livekit did not recover']);
+    await clock.advance(RETRY);
+    expect(clients.livekit).toHaveLength(2);
+    expect(last('livekit').sending.microphone).toBe(1);
+    expect(media.getSnapshot().state).toBe('connected');
+  });
+
+  it('retries at the normal pace when the vendor itself gives up recovering', async () => {
+    const { media, clock, last } = await started();
+    await media.publish('microphone');
+    last('livekit').drop();
+    await flush();
+    last('livekit').end('failed');
+    await clock.advance(RETRY);
+    expect(last('livekit').sending.microphone).toBe(1);
+  });
+
+  it('lets a user wait for the host without a timeout or a suggestion', async () => {
+    const { media, clock, clients, last, errors } = rig({}, (c) => (c.waitingRoom = true));
+    media.setActive('dyte', 1);
+    media.start();
+    await media.publish('microphone');
+    await clock.advance(TIMEOUT * 20);
+    expect(media.getSnapshot()).toMatchObject({ state: 'waiting', failoverSuggested: undefined });
+    media.setActive('dyte', 2); // must not start the grace period either
+    await clock.advance(GRACE);
+    expect(media.getSnapshot().failoverSuggested).toBeUndefined();
+    expect(clients.dyte).toHaveLength(1);
+    expect(last('dyte').sending.microphone).toBe(0);
+    clients.dyte[0]?.admit();
+    await flush();
+    expect(media.getSnapshot().state).toBe('connected');
+    expect(last('dyte').sending.microphone).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  it('times out again if the network drops in the waiting room', async () => {
+    const { media, clock, clients, last } = rig({}, (c) => (c.waitingRoom = true));
+    media.setActive('dyte', 1);
+    media.start();
+    await media.publish('microphone');
+    await flush();
+    clients.dyte[0]?.leaveTemporarily();
+    await clock.advance(TIMEOUT + RETRY);
+    expect(clients.dyte).toHaveLength(2);
+    clients.dyte[1]?.admit();
+    await flush();
+    expect(last('dyte').sending.microphone).toBe(1);
+  });
+
+  it('backs off further while connections are short, and starts over after a stable one', async () => {
+    const attempts: number[] = [];
+    const { media, clock, last } = await started({
+      retryDelayMs: (n) => {
+        attempts.push(n);
+        return RETRY;
+      },
+    });
+    await media.publish('camera');
+    for (let i = 0; i < 3; i++) {
+      last('livekit').end('failed');
+      await clock.advance(RETRY);
+      await clock.advance(STABLE - 1);
+      expect(last('livekit').sending.camera).toBe(1);
+    }
+    expect(attempts).toEqual([0, 1, 2]);
+    await clock.advance(1);
+    last('livekit').end('failed');
+    expect(attempts).toEqual([0, 1, 2, 0]);
+  });
+
+  it('spreads retries out with jitter', async () => {
+    const { media, clock, last } = await started({ random: () => 0.5 });
+    await media.publish('camera');
+    last('livekit').end('failed');
+    await clock.advance(RETRY * 0.75 - 1);
+    expect(last('livekit').inRoom).toBe(false);
+    await clock.advance(1);
+    expect(last('livekit').sending.camera).toBe(1);
+  });
+
+  it('keeps retrying when onError throws', async () => {
+    let fail = true;
+    const { media, clock, last } = rig({
+      credentials: (p) => {
+        if (fail) throw new Error('token service down');
+        return { url: 'wss://sfu.test', token: p };
+      },
+      onError: () => {
+        throw new Error('bug in the app');
+      },
+    });
+    await media.publish('microphone');
+    media.start();
+    await clock.advance(RETRY);
+    fail = false;
+    await clock.advance(RETRY);
+    expect(last('livekit').sending.microphone).toBe(1);
+  });
+});
+
 describe('RedundantMedia: switching', () => {
   it('moves to the named provider and leaves the old one', async () => {
     const { media, inRoom, last } = await started();
@@ -240,19 +362,43 @@ describe('RedundantMedia: switching', () => {
   });
 
   it('is not held up by an old provider that never finishes leaving', async () => {
-    const { media, gates } = await started();
+    const { media, gates, last } = await started();
+    await media.publish('microphone');
+    await media.publish('camera');
+    const old = last('livekit');
     gates.livekit.leave.close();
     media.setActive('dyte', 1);
     await flush();
     expect(media.getSnapshot().state).toBe('connected');
+    expect(old.inRoom).toBe(true);
+    expect(old.sending).toEqual({ microphone: 0, camera: 0 });
+    expect(last('dyte').sending).toEqual({ microphone: 1, camera: 1 });
+  });
+
+  it('stop goes quiet at once even if the provider never finishes leaving', async () => {
+    const { media, clock, gates, last } = await started();
+    await media.publish('microphone');
+    await media.publish('camera');
+    gates.livekit.leave.close();
+    const rejected = expect(media.stop()).rejects.toThrow('timed out: leave');
+    await flush();
+    expect(last('livekit').sending).toEqual({ microphone: 0, camera: 0 });
+    await clock.advance(GRACE * 10);
+    await rejected;
   });
 
   it('reports an old provider that fails to leave', async () => {
-    const { media, gates, errors } = await started();
+    const { media, clock, gates, errors, last } = await started();
+    await media.publish('microphone');
+    const old = last('livekit');
     gates.livekit.leave.failWith(new Error('leave failed'));
     media.setActive('dyte', 1);
     await flush();
+    expect(old.sending.microphone).toBe(0);
+    expect(last('dyte').sending.microphone).toBe(1);
+    await clock.advance(GRACE);
     expect(errors).toEqual(['leave failed']);
+    expect(old.calls.filter((c) => c === 'leave')).toHaveLength(3);
   });
 
   it('leaves no one behind when switched during a connect', async () => {
@@ -346,16 +492,146 @@ describe('RedundantMedia: what the user had on', () => {
     expect(last('livekit').sending.microphone).toBe(1);
   });
 
-  it('applies on recovery what was asked for while down', async () => {
+  it.each(['livekit', 'dyte'] as const)(
+    '%s: while down, applies "off" at once and "on" only on recovery',
+    async (name) => {
+      const { media, last } = await started();
+      media.setActive(name, 1);
+      await flush();
+      await media.publish('microphone');
+      last(name).drop();
+      await flush();
+      await media.unpublish('microphone');
+      expect(last(name).sending.microphone).toBe(0);
+      await media.publish('camera');
+      expect(last(name).sending.camera).toBe(0);
+      last(name).recover();
+      await flush();
+      expect(last(name).sending).toEqual({ microphone: 0, camera: 1 });
+    },
+  );
+
+  it('tries "off" again on recovery if it failed while down', async () => {
+    const { media, gates, last } = await started();
+    await media.publish('microphone');
+    last('livekit').drop();
+    await flush();
+    gates.livekit.unpublish.failWith(new Error('busy'));
+    await expect(media.unpublish('microphone')).rejects.toThrow('busy');
+    expect(last('livekit').sending.microphone).toBe(1);
+    gates.livekit.unpublish.failWith(undefined);
+    last('livekit').recover();
+    await flush();
+    expect(last('livekit').sending.microphone).toBe(0);
+  });
+
+  it('stays off when the prompt is allowed after a drop and an "off"', async () => {
+    const { media, gates, last } = await started();
+    gates.livekit.publish.close();
+    const publishing = media.publish('microphone');
+    await flush();
+    last('livekit').drop();
+    await flush();
+    await media.unpublish('microphone');
+    last('livekit').recover();
+    await flush();
+    gates.livekit.publish.open();
+    await publishing;
+    await flush();
+    expect(last('livekit').sending.microphone).toBe(0);
+    expect(media.getSnapshot()).toMatchObject({
+      intent: { microphone: false },
+      local: { microphone: false },
+    });
+  });
+
+  it('ends on, once, when the prompt outlasts a drop with an "off" and an "on"', async () => {
+    const { media, gates, last } = await started();
+    gates.livekit.publish.close();
+    const publishing = media.publish('microphone');
+    await flush();
+    last('livekit').drop();
+    await flush();
+    await media.unpublish('microphone');
+    await media.publish('microphone');
+    last('livekit').recover();
+    await flush();
+    gates.livekit.publish.open();
+    await publishing;
+    await flush();
+    expect(last('livekit').sending.microphone).toBe(1);
+    expect(media.getSnapshot().intent.microphone).toBe(true);
+  });
+
+  it('keeps the newer publish when an older one is refused', async () => {
+    const { media, gates, last } = await started();
+    gates.livekit.publish.failWith(new Error('permission denied'));
+    const first = expect(media.publish('microphone')).rejects.toThrow('permission denied');
+    const second = media.publish('microphone');
+    await Promise.resolve().then(() => {}); // the first call has reached the vendor
+    gates.livekit.publish.failWith(undefined);
+    await Promise.all([first, second]);
+    expect(last('livekit').sending.microphone).toBe(1);
+    expect(media.getSnapshot().intent.microphone).toBe(true);
+    media.setActive('dyte', 1);
+    await flush();
+    expect(last('dyte').sending.microphone).toBe(1);
+  });
+
+  it("does not undo a host's mute made during a drop", async () => {
     const { media, last } = await started();
     await media.publish('microphone');
     last('livekit').drop();
     await flush();
-    await media.unpublish('microphone');
-    expect(last('livekit').sending.microphone).toBe(1);
+    last('livekit').muteLocal('microphone');
+    await flush();
     last('livekit').recover();
     await flush();
     expect(last('livekit').sending.microphone).toBe(0);
+    expect(media.getSnapshot().intent.microphone).toBe(false);
+  });
+
+  it("lets the user undo a host's mute made during a drop", async () => {
+    const { media, last } = await started();
+    await media.publish('microphone');
+    last('livekit').drop();
+    await flush();
+    last('livekit').muteLocal('microphone');
+    await flush();
+    await media.publish('microphone');
+    last('livekit').recover();
+    await flush();
+    expect(last('livekit').sending.microphone).toBe(1);
+  });
+
+  it('a repeated "on" during a drop does not undo a later mute', async () => {
+    const { media, last } = await started();
+    await media.publish('microphone');
+    last('livekit').drop();
+    await flush();
+    await media.publish('microphone'); // already on, so it changes nothing
+    last('livekit').muteLocal('microphone');
+    last('livekit').recover();
+    await flush();
+    expect(last('livekit').sending.microphone).toBe(0);
+  });
+
+  it('drops the intent when the user refuses during a drop', async () => {
+    const { media, gates, last } = await started();
+    gates.livekit.publish.close();
+    const refused = expect(media.publish('camera')).rejects.toThrow('permission denied');
+    await flush();
+    last('livekit').drop();
+    await flush();
+    gates.livekit.publish.failWith(new Error('permission denied'));
+    gates.livekit.publish.open();
+    await refused;
+    expect(media.getSnapshot().intent.camera).toBe(false);
+    gates.livekit.publish.failWith(undefined);
+    last('livekit').recover();
+    media.setActive('dyte', 1);
+    await flush();
+    expect(last('dyte').sending.camera).toBe(0);
   });
 
   it('sends once when publish is called twice', async () => {

@@ -1,4 +1,4 @@
-import type { Schedule } from '../redundant.js';
+import type { Schedule } from '../schedule.js';
 
 /** Let every already-runnable promise callback finish. */
 export const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));

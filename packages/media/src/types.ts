@@ -13,8 +13,16 @@ export interface MediaCredentials {
   readonly url?: string;
 }
 
-/** `reconnecting` means the vendor SDK is recovering by itself; `disconnected` means it is not. */
-export type MediaConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
+/**
+ * `waiting` means a host has yet to let us in. `reconnecting` means the vendor SDK is recovering by
+ * itself; `disconnected` means it is not.
+ */
+export type MediaConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'waiting'
+  | 'connected'
+  | 'reconnecting';
 
 /**
  * Why a session ended when we did not ask it to. `removed` is a decision (kicked, room closed, same
@@ -67,12 +75,19 @@ export interface MediaProvider {
   connect(credentials: MediaCredentials): Promise<void>;
   /**
    * Leave, from any state. The provider is `disconnected` and can be connected again as soon as this
-   * returns; the promise settles when the vendor has let go, and rejects if it failed to.
+   * returns, and both sources have been told to stop. The promise settles when the vendor has let go,
+   * and rejects if it still has not after a few tries.
    */
   disconnect(): Promise<void>;
-  /** Start sending. Idempotent. Rejects if not connected, or if the vendor or the user refuses. */
+  /**
+   * Start sending. Idempotent. Rejects if not connected, or if the vendor or the user refuses.
+   * Resolves without sending if {@link unpublish} is called before the source has started.
+   */
   publish(source: MediaSource): Promise<void>;
-  /** Stop sending. Idempotent. The vendor may keep a muted publication open underneath. */
+  /**
+   * Stop sending, at once, even while a publish is pending or the vendor is reconnecting. Idempotent.
+   * The vendor may keep a muted publication open underneath.
+   */
   unpublish(source: MediaSource): Promise<void>;
   /** `useSyncExternalStore` subscribe: called after each snapshot change; returns unsubscribe. */
   subscribe(onChange: () => void): () => void;
