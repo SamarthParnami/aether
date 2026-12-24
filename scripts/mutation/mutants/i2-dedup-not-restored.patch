@@ -1,0 +1,15 @@
+# guarantee: I2 exactly-once: a rebuilt owner restores the dedup high-water from the log
+# run: TestDST_Matrix
+diff --git a/go/internal/roomcore/recovery.go b/go/internal/roomcore/recovery.go
+index 0cf5e8a..29fc82f 100644
+--- a/go/internal/roomcore/recovery.go
++++ b/go/internal/roomcore/recovery.go
+@@ -58,7 +58,7 @@ func (r *Room) applyEvent(e *aetherv1.Event) {
+ 	if next := e.GetRoomSeq() + 1; next > r.nextSeq {
+ 		r.nextSeq = next
+ 	}
+-	if id := e.GetOriginClientId(); id != "" && e.GetOriginClientSeq() > r.dedup[id] {
++	if id := e.GetOriginClientId(); false && id != "" && e.GetOriginClientSeq() > r.dedup[id] { // MUTANT
+ 		r.dedup[id] = e.GetOriginClientSeq()
+ 	}
+ }

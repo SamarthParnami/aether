@@ -1,0 +1,49 @@
+# guarantee: I4 in order, gap-free: Tail reads events from the log; fan-out is only a wake-up
+# run: TestDST_Matrix
+diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
+index 3da4c9e..4a23702 100644
+--- a/go/internal/roomruntime/tail.go
++++ b/go/internal/roomruntime/tail.go
+@@ -50,10 +50,11 @@ func (r *Runtime) Tail(
+ 	// only signals "something changed" into a coalescing one-slot channel; the events are read from
+ 	// the log below.
+ 	wake := make(chan struct{}, 1)
+-	sub := r.fanout.Subscribe(roomID, func(*aetherv1.Event) {
++	bus := make(chan *aetherv1.Event, 4096) // MUTANT: stream what the bus delivers, in bus order
++	sub := r.fanout.Subscribe(roomID, func(ev *aetherv1.Event) {
+ 		select {
+-		case wake <- struct{}{}:
+-		default: // a wake is already pending — coalesce
++		case bus <- ev:
++		default:
+ 		}
+ 	})
+ 	defer sub.Cancel()
+@@ -98,8 +99,14 @@ func (r *Runtime) Tail(
+ 	defer ticker.Stop()
+ 
+ 	next := fromSeq + 1 // the next room_seq we owe the caller
++	caughtUp := false
+ 	for {
+-		events, err := r.log.Read(ctx, roomID, next-1) // events with room_seq > next-1
++		var events []*aetherv1.Event
++		var err error
++		if !caughtUp { // MUTANT: read the log once, then trust the bus
++			events, err = r.log.Read(ctx, roomID, next-1)
++			caughtUp = true
++		}
+ 		if err != nil {
+ 			return err
+ 		}
+@@ -111,6 +118,11 @@ func (r *Runtime) Tail(
+ 		}
+ 
+ 		select {
++		case ev := <-bus:
++			if err := send(ev); err != nil {
++				return err
++			}
++			next = ev.GetRoomSeq() + 1
+ 		case <-ctx.Done():
+ 			return ctx.Err()
+ 		case <-wake:

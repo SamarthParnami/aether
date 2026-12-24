@@ -1,0 +1,15 @@
+# guarantee: I2 exactly-once: (client_id, client_seq) dedup
+# run: TestDST_Matrix
+diff --git a/go/internal/roomcore/roomcore.go b/go/internal/roomcore/roomcore.go
+index ed3cac5..fb9bce0 100644
+--- a/go/internal/roomcore/roomcore.go
++++ b/go/internal/roomcore/roomcore.go
+@@ -43,7 +43,7 @@ func (r *Room) Seq() uint64 { return r.nextSeq - 1 }
+ // ignored: it returns (nil, false) and leaves state and seq untouched. This is what
+ // makes durable writes exactly-once across reconnect replays.
+ func (r *Room) Apply(clientID string, clientSeq uint64, body *aetherv1.EventBody) (*aetherv1.Event, bool) {
+-	if clientSeq <= r.dedup[clientID] {
++	if clientSeq < r.dedup[clientID] { // MUTANT: an exact resend of the last commit is applied again
+ 		return nil, false // duplicate
+ 	}
+ 

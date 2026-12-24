@@ -1,0 +1,21 @@
+# guarantee: I3 one owner: the log append is conditional (no overwrite, no gap)
+# run: TestDST_Matrix
+diff --git a/go/internal/logstore/memory.go b/go/internal/logstore/memory.go
+index dd8792c..7464e5e 100644
+--- a/go/internal/logstore/memory.go
++++ b/go/internal/logstore/memory.go
+@@ -44,9 +44,13 @@ func (m *Memory) Append(_ context.Context, roomID string, expectedSeq uint64, ev
+ 
+ 	r := m.room(roomID)
+ 	head := uint64(len(r.events))
+-	if expectedSeq != head+1 {
++	if expectedSeq == 0 {
+ 		return ErrConflict
+ 	}
++	if expectedSeq <= head { // MUTANT: overwrite instead of conflicting
++		r.events[expectedSeq-1] = proto.Clone(event).(*aetherv1.Event)
++		return nil
++	}
+ 	r.events = append(r.events, proto.Clone(event).(*aetherv1.Event))
+ 	return nil
+ }

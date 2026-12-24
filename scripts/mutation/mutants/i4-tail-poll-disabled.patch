@@ -1,0 +1,15 @@
+# guarantee: I4 every client catches up: Tail polls the log when no wake comes (fan-out dropped or wiped)
+# run: TestDST_Matrix
+diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
+index 3da4c9e..089aa87 100644
+--- a/go/internal/roomruntime/tail.go
++++ b/go/internal/roomruntime/tail.go
+@@ -94,7 +94,7 @@ func (r *Runtime) Tail(
+ 	// here while it is written on another node never wakes, never calls Reset, and never fails — so
+ 	// a re-homed room would survive such a fake entirely, and it would only surface once writes came
+ 	// home.
+-	ticker := time.NewTicker(r.tailPoll)
++	ticker := time.NewTicker(1000 * time.Hour) // MUTANT: no poll backstop
+ 	defer ticker.Stop()
+ 
+ 	next := fromSeq + 1 // the next room_seq we owe the caller

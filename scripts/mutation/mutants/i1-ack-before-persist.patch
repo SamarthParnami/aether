@@ -1,0 +1,17 @@
+# guarantee: I1/I2 ack-after-persist: a commit is confirmed only once its append landed
+# run: TestDST_Matrix
+diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
+index 2239c3f..4ab22da 100644
+--- a/go/internal/roomruntime/runtime.go
++++ b/go/internal/roomruntime/runtime.go
+@@ -250,8 +250,8 @@ func (r *Runtime) commitLocked(
+ 
+ 	// Ack-after-persist: the event is real only once the durable, conditional append wins.
+ 	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), ev); err != nil {
+-		delete(r.rooms, roomID) // stale/lost ownership — discard so the next access rebuilds
+-		return nil, false, err
++		delete(r.rooms, roomID) // MUTANT: confirm the commit although the append failed
++		return ev, true, nil
+ 	}
+ 	return ev, true, nil
+ }

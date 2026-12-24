@@ -1,0 +1,15 @@
+# guarantee: I3 one owner: a node that loses the claim stops writing
+# run: TestDST_Matrix
+diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
+index 2239c3f..7bb48e0 100644
+--- a/go/internal/roomruntime/runtime.go
++++ b/go/internal/roomruntime/runtime.go
+@@ -490,7 +490,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
+ 		// store that is already failing. Ambiguity freezes.
+ 		return coordErr(ctx, "claim", roomID, err)
+ 	}
+-	if !ok {
++	if !ok && false { // MUTANT: write without holding the lease
+ 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
+ 		delete(r.owned, roomID)
+ 		return ErrNotOwner

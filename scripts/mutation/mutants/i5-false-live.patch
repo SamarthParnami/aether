@@ -1,0 +1,24 @@
+# guarantee: I5 catch-up without a reload: LIVE only after an owner served the subscription (#79)
+# run: TestDST_Matrix
+diff --git a/go/internal/gateway/server.go b/go/internal/gateway/server.go
+index 527e3bd..512a65e 100644
+--- a/go/internal/gateway/server.go
++++ b/go/internal/gateway/server.go
+@@ -409,11 +409,15 @@ func (c *conn) streamRoom(
+ 	}
+ 	defer func() { _ = stream.Close() }()
+ 
+-	confirmed := false
++	confirmed := true // MUTANT: LIVE as soon as Subscribe returns
++	if *frozen {
++		c.signalRoomStatus(ctx, roomID, aetherv1.RoomStatus_STATUS_LIVE)
++		*frozen = false
++	}
+ 	for stream.Receive() {
+ 		msg := stream.Msg()
+ 		ev := msg.GetEvent()
+-		if !confirmed && (msg.GetReady() || ev != nil) {
++		if !confirmed && (msg.GetReady() || ev != nil) && false {
+ 			confirmed = true
+ 			if *frozen {
+ 				c.signalRoomStatus(ctx, roomID, aetherv1.RoomStatus_STATUS_LIVE)
