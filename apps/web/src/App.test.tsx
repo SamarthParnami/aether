@@ -141,6 +141,20 @@ it('a refused sign-in in mid-class says so, and offers another class', async () 
   expect(sam.page.getByRole('button', { name: 'Join' })).toBeTruthy();
 });
 
+it('a refusal says so if it cost someone a change', async () => {
+  const sam = await join('Sam', 'Student');
+  server.up = false;
+  server.dropAll();
+  await sam.click('Raise hand');
+  expect(sam.page.getByText('Will be sent when you’re back')).toBeTruthy();
+  server.up = true;
+  server.refuseSignIn = true;
+  await settle(20_000);
+  expect(sam.page.getByRole('heading').textContent).toContain('can’t join');
+  expect(sam.page.getByText(/Your last change may not have been saved/)).toBeTruthy();
+  expect(server.log('demo')).toHaveLength(0);
+});
+
 it('a teacher who is still joining cannot move the class to a guessed slide', async () => {
   const sam = await join('Sam', 'Student');
   const tara = await join('Tara', 'Teacher');
