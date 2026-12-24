@@ -1,3 +1,5 @@
+'use client';
+
 import {
   type ConnectionStatus,
   type Dialer,
@@ -15,7 +17,7 @@ import {
   useSyncExternalStore,
 } from 'react';
 
-const RoomContext = createContext<Room | undefined>(undefined);
+export const RoomContext = createContext<Room | undefined>(undefined);
 
 export interface RoomProviderProps {
   /** Changing it leaves the old room and joins the new one; no state carries over. */
@@ -107,15 +109,35 @@ export function useRoom(): Room {
   return room;
 }
 
+/** What the server rendered from: a room that never connected. Hydration must start from the same. */
+let blank: Room | undefined;
+const blankRoom = (): Room =>
+  (blank ??= new Room({
+    roomId: '',
+    dial: () => {
+      throw new Error('never connected');
+    },
+  }));
+
 /**
- * Read a value derived from the room's state. `select` must return the same reference while its
- * answer has not changed, and should itself be stable (module scope or `useCallback`).
+ * Read a value derived from the room. `select` must return the same reference while its answer has
+ * not changed, and a new one when it has. `getState()` itself is changed in place, so return
+ * something read from it (`room.getState().get(key)`), never the map.
  */
 export function useRoomSelector<T>(select: (room: Room) => T): T {
   const room = useRoom();
-  const subscribe = useCallback((fn: () => void) => room.subscribe(fn), [room]);
-  const snapshot = (): T => select(room);
-  return useSyncExternalStore(subscribe, snapshot, snapshot);
+  const subscribe = useCallback(
+    (fn: () => void) => {
+      const stops = [room.subscribe(fn), room.subscribeConnection(fn)];
+      return () => stops.forEach((stop) => stop());
+    },
+    [room],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => select(room),
+    () => select(blankRoom()),
+  );
 }
 
 export interface Connection {
@@ -133,12 +155,12 @@ export function useConnection(): Connection {
   const status = useSyncExternalStore(
     subscribe,
     () => room.status(),
-    () => room.status(),
+    () => blankRoom().status(),
   );
   const pendingCommits = useSyncExternalStore(
     subscribe,
     () => room.pendingCommits(),
-    () => room.pendingCommits(),
+    () => blankRoom().pendingCommits(),
   );
   return { status, pendingCommits, error: room.closeError() };
 }

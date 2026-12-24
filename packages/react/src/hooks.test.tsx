@@ -4,6 +4,8 @@ import { type EventBody, EventBodySchema, NackReason } from '@aether/protocol';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
 import { type ReactNode, StrictMode, useEffect, useState } from 'react';
+import { hydrateRoot, type Root } from 'react-dom/client';
+import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -15,8 +17,10 @@ import {
   useConnection,
   useEphemeral,
   useRoom,
+  useRoomSelector,
   useRoomState,
 } from './index.js';
+import { RoomContext } from './provider.js';
 import { FakeServer } from './testing/fakeServer.js';
 
 const event = (init: MessageInitShape<typeof EventBodySchema>): EventBody =>
@@ -423,6 +427,131 @@ describe('useRoomState', () => {
   });
 });
 
+describe('useRoomState, when something is wrong', () => {
+  it('starts afresh for a new key, whatever became of the write to the old one', async () => {
+    const { result, rerender } = renderHook(({ k }) => useRoomState<number>(k), {
+      wrapper: wrapper(),
+      initialProps: { k: 'a' },
+    });
+    await settle();
+    const setA = result.current[1];
+    server.refuse = () => NackReason.PERMISSION_DENIED;
+    act(() => void setA(1));
+    await settle();
+    server.refuse = undefined;
+    expect(result.current[2].error).toBeInstanceOf(NackError);
+    rerender({ k: 'b' });
+    expect(result.current[2]).toEqual({ pending: false, error: undefined });
+
+    act(() => void result.current[1](1));
+    expect(result.current[2].pending).toBe(true);
+    act(() => void setA(2)); // an old handler still holds this one
+    expect(result.current[2].pending).toBe(true);
+    await settle();
+    expect(result.current[2]).toEqual({ pending: false, error: undefined });
+    expect(result.current[0]).toBe(1);
+
+    act(() => void result.current[1](3));
+    rerender({ k: 'c' });
+    await settle(); // the write to b is confirmed after we moved on
+    act(() => void result.current[1](4));
+    expect(result.current[2].pending).toBe(true);
+    await settle();
+  });
+
+  it('reports a value or an updater that throws, and writes nothing', async () => {
+    const { result } = renderHook(() => useRoomState<unknown>('k'), { wrapper: wrapper() });
+    await settle();
+    const logged = server.log('r').length;
+    for (const bad of [
+      undefined,
+      1n,
+      () => {
+        throw new Error('no');
+      },
+    ]) {
+      let returned: unknown;
+      act(() => void (returned = result.current[1](bad)));
+      await expect(returned).rejects.toThrow();
+      expect(result.current[2].error).toBeInstanceOf(Error);
+      expect(result.current[2].pending).toBe(false);
+    }
+    act(() => void result.current[1](undefined)); // ignored: must not be an unhandled rejection
+    act(() => void result.current[1]('fine'));
+    await settle();
+    expect(result.current[0]).toBe('fine');
+    expect(result.current[2].error).toBeUndefined();
+    expect(server.log('r')).toHaveLength(logged + 1);
+  });
+
+  it('lets an updater replace bytes it cannot read', async () => {
+    const { result } = renderHook(() => useRoomState<number>('k'), { wrapper: wrapper() });
+    await settle();
+    act(() => {
+      server.append(
+        'r',
+        event({ kind: { case: 'kvSet', value: { key: 'k', value: new Uint8Array() } } }),
+      );
+    });
+    await settle();
+    expect(result.current[2].error?.message).toContain('decoded');
+    act(() => void result.current[1]((n) => (n ?? 10) + 1));
+    await settle();
+    expect(result.current[0]).toBe(11);
+  });
+});
+
+describe('server rendering', () => {
+  it('hydrates without a mismatch even after the room has gone live', async () => {
+    const View = (): ReactNode => {
+      const { status, pendingCommits } = useConnection();
+      const [value = 'none'] = useRoomState<string>('k');
+      return <p>{`${status} ${pendingCommits} ${value}`}</p>;
+    };
+    const room = new Room({ roomId: 'r', dial: server.dial });
+    const html = renderToString(
+      <RoomContext.Provider value={room}>
+        <View />
+      </RoomContext.Provider>,
+    );
+    expect(html).toContain('idle 0 none');
+    server.append('r', kv('k', 'v'));
+    await settle();
+    void room.connect();
+    await settle();
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    const mismatch = vi.fn();
+    let root: Root | undefined;
+    act(() => {
+      root = hydrateRoot(
+        div,
+        <RoomContext.Provider value={room}>
+          <View />
+        </RoomContext.Provider>,
+        { onRecoverableError: mismatch },
+      );
+    });
+    expect(mismatch).not.toHaveBeenCalled();
+    expect(div.textContent).toBe('live 0 v');
+    act(() => root?.unmount());
+    room.close();
+  });
+});
+
+describe('useRoomSelector', () => {
+  it('also follows the connection', async () => {
+    const { result } = renderHook(() => useRoomSelector((room) => room.status()), {
+      wrapper: wrapper(),
+    });
+    await settle();
+    expect(result.current).toBe('live');
+    server.up = false;
+    act(() => server.dropAll());
+    expect(result.current).toBe('reconnecting');
+  });
+});
+
 describe('useCommit', () => {
   it('a write to a room we left does not mark the new one as pending or failed', async () => {
     server.commits = false;
@@ -469,6 +598,33 @@ describe('ephemeral hooks', () => {
     send('later');
     await settle();
     expect(got.at(-1)).toBe('later'); // idle again: at once
+  });
+
+  it('keeps a waiting value when the interval changes', async () => {
+    const got: number[] = [];
+    const { result, rerender } = renderHook(
+      ({ ms }) => {
+        useEphemeral((_, b) => void (b.kind.case === 'cursor' && got.push(b.kind.value.x)));
+        return useBroadcast(ms);
+      },
+      { wrapper: wrapper(), initialProps: { ms: 100 } },
+    );
+    await settle();
+    const at = (x: number) => result.current({ kind: { case: 'cursor', value: { x, y: 0 } } });
+    at(1);
+    at(2);
+    rerender({ ms: 50 });
+    await settle(100);
+    expect(got).toEqual([1, 2]);
+    at(3);
+    await settle(50);
+    expect(got).toEqual([1, 2, 3]);
+    rerender({ ms: 0 });
+    await settle(100);
+    at(4);
+    at(5);
+    await settle();
+    expect(got).toEqual([1, 2, 3, 4, 5]);
   });
 
   it('calls the latest handler', async () => {

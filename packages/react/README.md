@@ -32,14 +32,16 @@ function Lesson() {
 ## Good to know
 
 - **A value changes once the room confirms it**, so every screen shows the same thing. Use `pending`
-  to show that a write is on its way. Updater functions see your own unconfirmed write.
+  to show that a write is on its way. Updater functions see the same hook's own
+  unconfirmed write, but not one made by another component.
 - **Setters return a promise you may ignore.** A failure shows up in `error` and is never an
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
 - **The server decides who may do what.** A refused write rejects with a `NackError`.
 - **A new `dial` function does not reconnect; a new `roomId` does.** To join as another user, change
   the provider's `key`.
-- **A page reload is a new client.** Its room state comes from the server, but writes that were still
-  pending are lost. Warn on `beforeunload` while `pendingCommits > 0`.
+- **Closing a room loses the writes it has not sent yet.** That is a page reload, unmounting the
+  provider, and changing its `roomId`. Wait for `pendingCommits` to reach 0 before you navigate away,
+  and warn on `beforeunload` until it does. Everything already confirmed comes back from the server.
 
 ## What it costs
 
