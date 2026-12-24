@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -85,11 +86,17 @@ func blackholeAddr(t *testing.T) string {
 }
 
 // With no Redis at all, a node is still a complete single-node bus: local subscribers get every
-// publish synchronously and in order, and nothing blocks.
+// publish synchronously and in order, and nothing blocks. Every Redis timeout is set to seconds, far
+// above scheduling noise on a loaded runner, so a Publish or Subscribe that waited on Redis even
+// once would blow the sub-second bounds asserted here (the blackhole never answers).
 func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
+	const redisWait = 5 * time.Second
 	for name, addr := range map[string]string{"refused": closedAddr(t), "blackhole": blackholeAddr(t)} {
 		t.Run(name, func(t *testing.T) {
-			c := New(addr, WithSubscribeWait(200*time.Millisecond), WithCommandTimeout(50*time.Millisecond))
+			c := New(addr, WithSubscribeWait(200*time.Millisecond), WithCommandTimeout(redisWait),
+				WithRedisOptions(func(o *redis.Options) {
+					o.DialTimeout, o.ReadTimeout, o.WriteTimeout = redisWait, redisWait, redisWait
+				}))
 			t.Cleanup(func() { _ = c.Close() })
 
 			start := time.Now()
@@ -110,7 +117,7 @@ func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
 					t.Fatalf("after Publish %d the local subscriber has %d; direct push must be synchronous", i, got.len())
 				}
 			}
-			if slowest > 50*time.Millisecond {
+			if slowest > time.Second {
 				t.Fatalf("slowest Publish took %v with Redis unavailable; Publish must never wait on Redis", slowest)
 			}
 			for i, s := range got.snapshot() {
