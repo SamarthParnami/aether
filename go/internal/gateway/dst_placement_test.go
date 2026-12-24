@@ -7,7 +7,9 @@ import (
 	mathrand "math/rand/v2"
 	"net"
 	"net/http"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -56,7 +58,7 @@ const (
 	placedTick      = 200 * time.Millisecond
 	placedResend    = time.Second // a client re-sends a commit that has had no answer for this long
 	placedBudget    = 2 * time.Minute
-	placedSeeds     = 60
+	placedSeeds     = 8 // per sweep in a plain `go test`; AETHER_DST_SEEDS raises it (see sweep)
 )
 
 // partNet is the in-memory network for a placement cluster. Like dstNet, but every gateway dials
@@ -928,10 +930,33 @@ func (r *placedRun) check(committed map[*dstClient]uint64) {
 	}
 }
 
+// sweep runs one subtest per seed. A plain `go test` runs a few seeds per sweep so the package stays
+// inside CI's default timeout under -race; a long run sets AETHER_DST_SEEDS (seeds per sweep) and
+// AETHER_DST_SEED_BASE (the first seed is base+1), e.g. AETHER_DST_SEEDS=1000 to sweep a thousand
+// new seeds a night. A seed that ever fails replays exactly by name: -run 'Test.../seed=N$' with
+// AETHER_DST_SEED_BASE=N-1 AETHER_DST_SEEDS=1, and is then kept as a permanent case here.
 func sweep(t *testing.T, seeds uint64, run func(t *testing.T, seed uint64)) {
-	for seed := uint64(1); seed <= seeds; seed++ {
+	base := envUint(t, "AETHER_DST_SEED_BASE", 0)
+	if n := envUint(t, "AETHER_DST_SEEDS", 0); n > 0 {
+		seeds = n
+	} else if testing.Short() {
+		seeds = min(seeds, 2)
+	}
+	for seed := base + 1; seed <= base+seeds; seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) { run(t, seed) })
 	}
+}
+
+func envUint(t *testing.T, name string, def uint64) uint64 {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseUint(v, 10, 64)
+	if err != nil {
+		t.Fatalf("%s=%q: %v", name, v, err)
+	}
+	return n
 }
 
 // W1: the placed owner is killed mid-write. Its lease lapses, the view drops it on the registration
