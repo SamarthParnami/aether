@@ -321,8 +321,7 @@ func (a *JWTAuthenticator) keyFunc(ctx context.Context) jwt.Keyfunc {
 			return nil, errors.New("token has a crit header (no extensions are understood)")
 		}
 		if typ, ok := t.Header["typ"]; ok {
-			s, isStr := typ.(string)
-			if !isStr || !(strings.EqualFold(s, "JWT") || strings.EqualFold(s, "at+jwt") || strings.EqualFold(s, "application/at+jwt")) {
+			if s, isStr := typ.(string); !isStr || !acceptedTyp(s) {
 				return nil, errors.New("token typ is not JWT or at+jwt")
 			}
 		}
@@ -347,6 +346,12 @@ func (a *JWTAuthenticator) keyFunc(ctx context.Context) jwt.Keyfunc {
 		}
 		return key.Key, nil
 	}
+}
+
+// acceptedTyp: a JWT access token (RFC 9068 at+jwt) or a plain JWT; anything else (dpop+jwt,
+// logout+jwt, …) is a different kind of token that merely shares the signing key.
+func acceptedTyp(s string) bool {
+	return strings.EqualFold(s, "JWT") || strings.EqualFold(s, "at+jwt") || strings.EqualFold(s, "application/at+jwt")
 }
 
 // principal maps verified claims to a Principal, reading exact keys with type checks.
