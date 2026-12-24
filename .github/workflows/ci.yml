@@ -80,6 +80,15 @@ jobs:
           done
           echo "DynamoDB Local did not come up" >&2
           exit 1
+      - name: Copy redis-server out of the Redis service image
+        # The Redis kill/restart and FLUSHALL tests start a private redis-server they can SIGKILL;
+        # the service container cannot be killed from a test. Copy the same build out of the
+        # service image (Debian-based, glibc) instead of installing a different version, and fail
+        # here if it does not run, so those tests can never skip silently in CI.
+        run: |
+          docker cp "${{ job.services.redis.id }}:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+          echo "AETHER_TEST_REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
       - name: Test (race)
         working-directory: go
         # -count=1: never serve a cached result. setup-go restores GOCACHE, and Go's test cache
