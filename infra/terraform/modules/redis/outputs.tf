@@ -29,3 +29,8 @@ output "security_group_id" {
   description = "Security group attached to the cache."
   value       = aws_security_group.this.id
 }
+
+output "auth_secret_arn" {
+  description = "Secrets Manager secret holding the AUTH token (deployment = node); null for Serverless."
+  value       = local.node ? aws_secretsmanager_secret.auth[0].arn : null
+}

@@ -6,7 +6,6 @@ variables {
   vpc_id                     = "vpc-0123456789abcdef0"
   subnet_ids                 = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
   allowed_security_group_ids = ["sg-0123456789abcdef0"]
-  auth_token                 = "placeholder-token-not-a-secret-0123"
 }
 
 run "node_valkey_cluster_off_multi_az_tls" {
@@ -41,14 +40,24 @@ run "node_valkey_cluster_off_multi_az_tls" {
   }
 
   assert {
-    condition     = aws_elasticache_replication_group.this[0].auth_token == var.auth_token
-    error_message = "The cache must require the AUTH token."
+    condition = (aws_elasticache_replication_group.this[0].auth_token == null &&
+      aws_elasticache_replication_group.this[0].auth_token_wo_version == 1 &&
+    aws_elasticache_replication_group.this[0].auth_token_update_strategy == "ROTATE")
+    error_message = "AUTH must be set write-only (never in state, no plain auth_token), versioned, and rotated without a gap."
   }
 
   assert {
-    condition = (aws_elasticache_replication_group.this[0].node_type == "cache.t4g.small" &&
+    condition = (length(aws_secretsmanager_secret.auth) == 1 &&
+      aws_secretsmanager_secret.auth[0].name == "aether-fanout/valkey-auth-token" &&
+      aws_secretsmanager_secret_version.auth[0].secret_string == null &&
+    aws_secretsmanager_secret_version.auth[0].secret_string_wo_version == aws_elasticache_replication_group.this[0].auth_token_wo_version)
+    error_message = "The token lives in Secrets Manager, written write-only at the same version the cache gets."
+  }
+
+  assert {
+    condition = (aws_elasticache_replication_group.this[0].node_type == "cache.m7g.large" &&
     aws_elasticache_replication_group.this[0].num_cache_clusters == 2)
-    error_message = "Default size must stay the costed one: cache.t4g.small primary + 1 replica (≈ $48/mo)."
+    error_message = "Default size must stay the costed one: cache.m7g.large primary + 1 replica (≈ $192/mo)."
   }
 
   assert {
@@ -76,6 +85,12 @@ run "eviction_disabled_and_cluster_off" {
     condition     = aws_elasticache_parameter_group.this[0].family == "valkey8"
     error_message = "Parameter group family must match the Valkey 8.x engine."
   }
+
+  assert {
+    condition = (aws_elasticache_replication_group.this[0].cluster_mode == "disabled" &&
+    aws_elasticache_replication_group.this[0].num_cache_clusters == 1 + var.replicas)
+    error_message = "Cluster mode must be off: one primary endpoint, sized by num_cache_clusters (no shards / num_node_groups)."
+  }
 }
 
 run "serverless_alternative" {
@@ -86,16 +101,17 @@ run "serverless_alternative" {
   }
 
   variables {
-    deployment = "serverless"
-    auth_token = null
+    deployment                 = "serverless"
+    serverless_client_verified = true
   }
 
   assert {
     condition = (length(aws_elasticache_serverless_cache.this) == 1 &&
       length(aws_elasticache_replication_group.this) == 0 &&
       length(aws_elasticache_parameter_group.this) == 0 &&
-    length(aws_elasticache_subnet_group.this) == 0)
-    error_message = "deployment = serverless creates only the Serverless cache (and its security group)."
+      length(aws_elasticache_subnet_group.this) == 0 &&
+    length(aws_secretsmanager_secret.auth) == 0)
+    error_message = "deployment = serverless creates only the Serverless cache and its security group (it has no AUTH token)."
   }
 
   assert {
@@ -160,7 +176,7 @@ run "rejects_fewer_than_three_subnets" {
   expect_failures = [var.subnet_ids]
 }
 
-run "rejects_an_auth_token_with_illegal_characters" {
+run "token_rotation_bumps_both_writes" {
   command = plan
 
   module {
@@ -168,13 +184,17 @@ run "rejects_an_auth_token_with_illegal_characters" {
   }
 
   variables {
-    auth_token = "has@at-and/slash-0123456789"
+    auth_token_version = 2
   }
 
-  expect_failures = [var.auth_token]
+  assert {
+    condition = (aws_elasticache_replication_group.this[0].auth_token_wo_version == 2 &&
+    aws_secretsmanager_secret_version.auth[0].secret_string_wo_version == 2)
+    error_message = "Rotation must send the new token to the cache and the secret in the same apply."
+  }
 }
 
-run "rejects_a_short_auth_token" {
+run "rejects_a_fractional_token_version" {
   command = plan
 
   module {
@@ -182,13 +202,13 @@ run "rejects_a_short_auth_token" {
   }
 
   variables {
-    auth_token = "short-token"
+    auth_token_version = 1.5
   }
 
-  expect_failures = [var.auth_token]
+  expect_failures = [var.auth_token_version]
 }
 
-run "node_deployment_needs_a_token" {
+run "serverless_is_refused_with_the_current_client" {
   command = plan
 
   module {
@@ -196,10 +216,10 @@ run "node_deployment_needs_a_token" {
   }
 
   variables {
-    auth_token = null
+    deployment = "serverless"
   }
 
-  expect_failures = [var.auth_token]
+  expect_failures = [var.deployment]
 }
 
 run "rejects_a_missing_vpc" {

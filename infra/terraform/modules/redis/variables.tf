@@ -40,7 +40,7 @@ variable "allowed_security_group_ids" {
 }
 
 variable "deployment" {
-  description = "\"node\": cache.t4g.small-class primary + replica, cluster mode off (≈ $48/mo). \"serverless\": ElastiCache Serverless Valkey (≈ $5-29/mo, cluster-mode endpoint)."
+  description = "\"node\": Valkey primary + replica, cluster mode off (≈ $192/mo on cache.m7g.large). \"serverless\": ElastiCache Serverless Valkey (≈ $5-29/mo; cluster-mode endpoint, verify the client first)."
   type        = string
   default     = "node"
 
@@ -48,16 +48,28 @@ variable "deployment" {
     condition     = contains(["node", "serverless"], var.deployment)
     error_message = "deployment must be \"node\" or \"serverless\"."
   }
+
+  validation {
+    condition     = var.deployment != "serverless" || var.serverless_client_verified
+    error_message = "Serverless Valkey exposes a cluster-mode endpoint, and the redisfanout client (#73/#83) has no cluster-mode slot routing. Use deployment = \"node\", or set serverless_client_verified = true once the client is verified against Serverless."
+  }
 }
 
-# Cost (Mumbai, Valkey, per node-hour): t4g.small $0.0328 (≈ $24/mo) · t4g.medium $0.0648 ·
-# m7g.large $0.1312. Pub/sub stores nothing, so it needs CPU and network, not RAM. t4g is burstable;
-# move to m7g.large (≈ $192/mo for the pair) only when gateway-side subscriptions make the
-# fan-out load sustained (docs/09-cost.md §3.2).
+# Cost (Mumbai, Valkey, per node-hour): m7g.large $0.1312 (pair ≈ $192/mo) · t4g.medium $0.0648 ·
+# t4g.small $0.0328 (pair ≈ $48/mo). Pub/sub stores nothing, so it needs CPU and network, not RAM.
+# The cache is only turned on once gateway-side subscriptions make fan-out load sustained through
+# class hours, and that is when a burstable t4g runs out of CPU credits and wakes slow down
+# (docs/09-cost.md §4 #2). t4g.small is fine for dev/staging.
+variable "serverless_client_verified" {
+  description = "Acknowledge that the node's Redis client works against a Serverless (cluster-mode) endpoint. The redisfanout client (#73/#83) has no cluster-mode slot routing, so deployment = \"serverless\" is refused until this is set after a verification."
+  type        = bool
+  default     = false
+}
+
 variable "node_type" {
-  description = "Cache node type (deployment = node)."
+  description = "Cache node type (deployment = node). Default cache.m7g.large ≈ $96/mo per node; cache.t4g.small ≈ $24 (dev/staging: CPU credits run out under sustained load)."
   type        = string
-  default     = "cache.t4g.small"
+  default     = "cache.m7g.large"
 }
 
 variable "engine_version" {
@@ -82,15 +94,14 @@ variable "replicas" {
   }
 }
 
-variable "auth_token" {
-  description = "AUTH token (deployment = node). Pass it from a secret store (e.g. TF_VAR_redis_auth_token), never commit it. It is stored in Terraform state, so the state backend must be encrypted."
-  type        = string
-  default     = null
-  sensitive   = true
+variable "auth_token_version" {
+  description = "Version of the AUTH token (deployment = node). The token is generated ephemeral and written write-only to the secret and the cache; bump this to rotate it (ROTATE keeps the old token valid until the pods have the new one)."
+  type        = number
+  default     = 1
 
   validation {
-    condition     = var.deployment != "node" || can(regex("^[!#-.0-?A-~]{16,128}$", var.auth_token))
-    error_message = "deployment \"node\" needs an auth_token of 16-128 printable ASCII characters without spaces, '\"', '/' or '@'."
+    condition     = var.auth_token_version >= 1 && floor(var.auth_token_version) == var.auth_token_version
+    error_message = "auth_token_version must be a whole number >= 1."
   }
 }
 

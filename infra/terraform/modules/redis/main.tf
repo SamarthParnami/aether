@@ -7,14 +7,25 @@
 # the log, so there are no backups. Eviction is disabled (design Q10): a full instance must fail
 # loudly and trip the node's degrade-to-direct-push path, not silently drop wake-ups.
 #
-# Two shapes (var.deployment), Mumbai on-demand, 730 h/month:
-#   node        cache.t4g.small Valkey, primary + 1 replica, Multi-AZ, cluster mode OFF
-#               ≈ 2 × $0.0328/h ≈ $48/mo. One non-cluster endpoint: matches the node's client.
+# Cluster mode is OFF (orchestrator decision on #63): the redisfanout client speaks to one
+# non-cluster endpoint (sharded pub/sub when the server has it, else classic), with no cluster-mode
+# slot routing.
+#
+# Two shapes (var.deployment), Mumbai on-demand, 730 h/month (docs/09-cost.md §3.2):
+#   node        Valkey primary + 1 replica, Multi-AZ, automatic failover, cluster mode off.
+#               cache.m7g.large (default): 2 × $0.1312/h ≈ $192/mo. Valkey is the same protocol as
+#               Redis OSS for ≈ $48/mo less ($239 for the Redis OSS pair). cache.t4g.small would be
+#               ≈ $48/mo, but its CPU credits run out under sustained class-hour pub/sub, which is
+#               exactly the load at which the cache gets turned on.
 #   serverless  ElastiCache Serverless Valkey: $0.054/GB-h with a 100 MB minimum (≈ $3.94/mo)
-#               + $0.0015 per million ECPU (≈ 1 per KB moved): ≈ $5 / $9 / $29 a month at
-#               200 / 1,000 / 5,000 classes. Cheapest, but its endpoint is cluster-mode: check the
-#               client before choosing it.
+#               + $0.0015 per million ECPU: ≈ $5 / $9 / $29 a month at 200 / 1,000 / 5,000 classes.
+#               Its endpoint is cluster-mode, which the redisfanout client (#73/#83) cannot route,
+#               so it is refused unless var.serverless_client_verified is set.
 # The 2-shard × 3-node r7g.large cluster first proposed would have cost ≈ $981/mo.
+#
+# The AUTH token never enters Terraform plan or state: it is generated ephemeral, written
+# write-only to a Secrets Manager secret and to the replication group, and read by the pods from
+# Secrets Manager (see the README). Bump var.auth_token_version to rotate it.
 
 locals {
   node       = var.deployment == "node"
@@ -70,6 +81,34 @@ resource "aws_vpc_security_group_ingress_rule" "clients" {
   tags                         = var.tags
 }
 
+# The token is ephemeral: generated at apply time, never stored in plan or state, and sent only
+# through write-only attributes to the secret and the cache. 64 alphanumeric characters: within
+# ElastiCache's 16-128 limit, and nothing to escape in a rediss:// URL. Secrets Manager costs
+# $0.40/secret-month + $0.05 per 10,000 reads.
+ephemeral "random_password" "auth" {
+  count = local.node ? 1 : 0
+
+  length  = 64
+  special = false
+}
+
+resource "aws_secretsmanager_secret" "auth" {
+  count = local.node ? 1 : 0
+
+  name                    = "${var.name}/valkey-auth-token"
+  description             = "aether ${var.name}: Valkey AUTH token (rediss://:<token>@<primary endpoint>:${var.port})"
+  recovery_window_in_days = 7
+  tags                    = var.tags
+}
+
+resource "aws_secretsmanager_secret_version" "auth" {
+  count = local.node ? 1 : 0
+
+  secret_id                = aws_secretsmanager_secret.auth[0].id
+  secret_string_wo         = ephemeral.random_password.auth[0].result
+  secret_string_wo_version = var.auth_token_version
+}
+
 resource "aws_elasticache_replication_group" "this" {
   count = local.node ? 1 : 0
 
@@ -86,8 +125,9 @@ resource "aws_elasticache_replication_group" "this" {
   cluster_mode       = "disabled"
   num_cache_clusters = 1 + var.replicas
 
-  # Cost: the replica doubles the bill (+$24/mo on t4g.small) and buys Multi-AZ automatic failover
-  # in seconds instead of a node replacement in minutes, spent on the slower degrade path.
+  # Cost: the replica doubles the bill (+$96/mo on m7g.large, +$24 on t4g.small) and buys Multi-AZ
+  # automatic failover in seconds instead of a node replacement in minutes spent on the slower
+  # degrade path.
   automatic_failover_enabled = true
   multi_az_enabled           = true
 
@@ -98,7 +138,8 @@ resource "aws_elasticache_replication_group" "this" {
   kms_key_id                 = var.kms_key_arn
   transit_encryption_enabled = true
   transit_encryption_mode    = "required"
-  auth_token                 = var.auth_token
+  auth_token_wo              = ephemeral.random_password.auth[0].result
+  auth_token_wo_version      = var.auth_token_version
   auth_token_update_strategy = "ROTATE"
 
   snapshot_retention_limit   = 0
