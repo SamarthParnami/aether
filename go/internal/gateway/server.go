@@ -37,6 +37,14 @@ const (
 	pingTimeout       = 10 * time.Second
 )
 
+// The outbound queue's split (see sendEvent): relayed Events and Ephemerals together hold at most
+// streamOutLimit slots, so controlReserve slots always stay free for Joined, Nack, RoomStatus, Pong
+// and Error frames. Ephemerals drop at ephemeralOutLimit, below streamOutLimit, so they drop first.
+const (
+	controlReserve = 8
+	streamOutLimit = outQueue - controlReserve
+)
+
 // defaultClientIDSecret is a DEV-ONLY HMAC key for client_id derivation, used only when no secret
 // is injected. Production must set a real cluster-wide secret via WithClientIDSecret — every
 // gateway must share it so a reconnect to any gateway derives the same id. Its use is warned about
@@ -125,6 +133,7 @@ func newConn(s *Server, principal Principal, ft frameConn) *conn {
 		principal: principal,
 		ft:        ft,
 		out:       make(chan *aetherv1.ServerMessage, outQueue),
+		slots:     make(chan struct{}, streamOutLimit),
 		ops:       make(chan *aetherv1.ClientMessage, opsQueue),
 		rooms:     map[string]context.CancelFunc{},
 	}
@@ -146,6 +155,7 @@ type conn struct {
 	clientID  string // derived at Join (HMAC of principal+nonce); the dedup identity for commits
 	ft        frameConn
 	out       chan *aetherv1.ServerMessage
+	slots     chan struct{}                // one token per relayed Event/Ephemeral in out (see sendEvent)
 	ops       chan *aetherv1.ClientMessage // decoded room frames awaiting the worker (Ping excluded)
 	cancel    context.CancelFunc
 
@@ -412,7 +422,7 @@ func (c *conn) streamRoom(
 
 	for stream.Receive() {
 		ev := stream.Msg().GetEvent()
-		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: ev}})
+		c.sendEvent(ctx, &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: ev}})
 		cursor = ev.GetRoomSeq()
 	}
 	return cursor, true
@@ -563,6 +573,9 @@ func (c *conn) writeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case m := <-c.out:
+			if m.GetEvent() != nil || m.GetEphemeral() != nil {
+				c.releaseSlot()
+			}
 			data, err := proto.Marshal(m)
 			if err != nil {
 				continue // a ServerMessage we built ourselves shouldn't fail to marshal
@@ -608,16 +621,72 @@ func (c *conn) send(m *aetherv1.ServerMessage) {
 	}
 }
 
+// sendEvent enqueues a relayed durable Event, WAITING for one of the streamOutLimit stream slots
+// instead of disconnecting on a full queue. It is the relay's only enqueue path, and it is what
+// paces a resumed client's catch-up to the client's own socket.
+//
+// Disconnecting here (send's policy) made a slow client's catch-up a loop: a resume makes the relay
+// stream the backlog at memory speed, the queue fills long before the socket drains it, the client
+// is cut, and it resumes from the same cursor, so the owner re-reads the whole remaining backlog
+// from the log. Each round got only as far as the socket buffer, which for a slow link is short of
+// the backlog; with no buffer it never progressed at all (TestSlowClientResumeCatchesUp).
+//
+// Waiting is safe because nothing else waits on this relay: while it waits it stops reading the
+// owner stream, so the backpressure enters the owner stream (HTTP/2 flow control) and parks only
+// THIS subscriber's Tail send. Tail sends outside the runtime lock and its fan-out wake is a
+// coalescing one-slot channel, so neither commits nor other subscribers stall.
+// FORWARD CAVEAT: once a SHARED Tail reader serves every subscriber of a room on a node (cost model,
+// one log read per room instead of per subscriber), a slow subscriber must never stall that shared
+// reader. It has to be detached from the shared feed and fall back to its own catch-up read from
+// the log, or this backpressure would freeze the whole room's delivery on that node.
+//
+// A client that stops draining altogether is still cut: the writer gives up after writeTimeout on a
+// single frame and the ping loop after pingTimeout, and either tears the connection down, which
+// cancels ctx and releases this wait. The controlReserve slots above streamOutLimit stay free for
+// control frames, so a waiting relay never makes a Nack, RoomStatus, Pong or Error overflow.
+func (c *conn) sendEvent(ctx context.Context, m *aetherv1.ServerMessage) {
+	select {
+	case c.slots <- struct{}{}:
+	case <-ctx.Done():
+		return // the relay is ending (Leave, disconnect); it re-subscribes from its cursor if it lives on
+	}
+	select {
+	case c.out <- m:
+	default:
+		// Only control frames past the reserve can fill the queue under a held slot: a client that
+		// is not reading at all. Same verdict as send.
+		c.releaseSlot()
+		c.cancel()
+	}
+}
+
+// releaseSlot returns a stream slot when the writer takes a relayed frame off the queue. It never
+// blocks, so a frame that skipped acquiring one cannot wedge the writer.
+func (c *conn) releaseSlot() {
+	select {
+	case <-c.slots:
+	default:
+	}
+}
+
 // sendEphemeral enqueues an ephemeral frame but DROPS it under outbound-queue pressure instead of
 // disconnecting (unlike send). Per design §9 ephemerals are dropped first under load, so a cursor
 // flood can neither starve committed events on the shared queue nor trip the slow-client disconnect.
+// An ephemeral takes a stream slot like an Event (never waiting for one), so the two together can
+// never eat into the controlReserve; it drops at ephemeralOutLimit, before Events start to wait.
 func (c *conn) sendEphemeral(m *aetherv1.ServerMessage) {
 	if len(c.out) >= ephemeralOutLimit {
 		return // reserve the top of the queue for events; drop the ephemeral (lossy by design)
 	}
 	select {
+	case c.slots <- struct{}{}:
+	default:
+		return // every stream slot is taken — drop
+	}
+	select {
 	case c.out <- m:
 	default: // racing fill — drop, never disconnect on an ephemeral
+		c.releaseSlot()
 	}
 }
 
