@@ -15,7 +15,7 @@ func TestJSONLRoundTrip(t *testing.T) {
 		{Kind: Event, Room: "r", Seq: 4, ClientID: "c2", ClientSeq: 9, Body: []byte{0x0a, 0x00}, Applied: true, At: 12345},
 		{Kind: Confirm, Room: "r", ClientSeq: 1, Seq: 5},
 		{Kind: Status, Room: "r", Live: true},
-		{Kind: Final, Room: "r", Seq: 5, State: map[string][]byte{"k": []byte("w")}},
+		{Kind: Final, Room: "r", Seq: 5, State: map[string][]byte{"k": []byte("w")}, RoomState: []byte{0x0a, 0x01}},
 	}
 	var buf bytes.Buffer
 	if err := WriteJSONL(&buf, recs); err != nil {
@@ -38,6 +38,12 @@ func TestJSONFieldNames(t *testing.T) {
 	var buf bytes.Buffer
 	_ = WriteJSONL(&buf, []Record{{Kind: Event, Room: "r", Seq: 1, ClientID: "c", ClientSeq: 2, Body: []byte("x"), Applied: true}})
 	want := `{"k":"event","room":"r","seq":1,"cid":"c","cseq":2,"body":"eA==","applied":true}` + "\n"
+	if buf.String() != want {
+		t.Fatalf("got  %s\nwant %s", buf.String(), want)
+	}
+	buf.Reset()
+	_ = WriteJSONL(&buf, []Record{{Kind: Final, Room: "r", Seq: 1, State: map[string][]byte{"k": []byte("v")}, RoomState: []byte("x")}})
+	want = `{"k":"final","room":"r","seq":1,"state":{"k":"dg=="},"rs":"eA=="}` + "\n"
 	if buf.String() != want {
 		t.Fatalf("got  %s\nwant %s", buf.String(), want)
 	}

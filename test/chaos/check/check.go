@@ -38,10 +38,12 @@ import (
 	"strconv"
 	"strings"
 
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/test/chaos/history"
+	"github.com/SamarthParnami/aether/test/chaos/reducer"
 )
 
 // LogEntry is one durable log row.
@@ -289,11 +291,11 @@ type commitKey struct {
 // roomLog is one room's log, indexed.
 type roomLog struct {
 	room    string
-	entries []LogEntry                 // sorted by Seq, valid or not
-	bySeq   map[uint64]*aetherv1.Event // decodable rows only
-	head    uint64                     // highest room_seq present (0 = empty)
-	commits map[commitKey][]uint64     // (origin_client_id, origin_client_seq) → seqs
-	folds   map[uint64]map[string][]byte
+	entries []LogEntry                     // sorted by Seq, valid or not
+	bySeq   map[uint64]*aetherv1.Event     // decodable rows only
+	head    uint64                         // highest room_seq present (0 = empty)
+	commits map[commitKey][]uint64         // (origin_client_id, origin_client_seq) → seqs
+	folds   map[uint64]*aetherv1.RoomState // memoized fold(upTo)
 }
 
 type checker struct {
@@ -309,7 +311,7 @@ func (c *checker) indexLog(room string, entries []LogEntry, requireEpoch bool) *
 		room:    room,
 		bySeq:   map[uint64]*aetherv1.Event{},
 		commits: map[commitKey][]uint64{},
-		folds:   map[uint64]map[string][]byte{},
+		folds:   map[uint64]*aetherv1.RoomState{},
 	}
 	for _, e := range entries {
 		if e.Seq != 0 { // room_seq 0 is the META row, never an event
@@ -405,38 +407,40 @@ func withKind(v Violation, k ViolationKind, detail string) Violation {
 	return v
 }
 
-// fold returns the log's materialized state after applying room_seq 1..upTo (memoized).
-func (rl *roomLog) fold(upTo uint64) map[string][]byte {
+// fold returns the log's materialized state after applying room_seq 1..upTo. Results are
+// memoized and built from the nearest lower memoized state, so many clients ending at the same
+// head (or snapshots at nearby seqs) cost one pass over the log. Callers must not mutate it.
+func (rl *roomLog) fold(upTo uint64) *aetherv1.RoomState {
 	if s, ok := rl.folds[upTo]; ok {
 		return s
 	}
-	state := map[string][]byte{}
+	var base *aetherv1.RoomState
+	var from uint64
+	for seq, s := range rl.folds {
+		if seq < upTo && (base == nil || seq > from) {
+			base, from = s, seq
+		}
+	}
+	state := reducer.Clone(base)
 	for _, e := range rl.entries {
+		if e.Seq <= from {
+			continue
+		}
 		if e.Seq > upTo {
 			break
 		}
 		if e.Event != nil {
-			FoldInto(state, e.Event.GetBody())
+			reducer.Fold(state, e.Event.GetBody())
 		}
 	}
 	rl.folds[upTo] = state
 	return state
 }
 
-// FoldInto applies one event body to a materialized state: the Phase-1 reducer, last-write-wins
-// KeyValueSet (mirrors go/internal/roomcore.fold and packages/protocol reducer.ts; other kinds are
-// ignored there too).
-func FoldInto(state map[string][]byte, body *aetherv1.EventBody) {
-	kv := body.GetKvSet()
-	if kv == nil {
-		return
-	}
-	state[kv.GetKey()] = bytes.Clone(kv.GetValue())
-}
-
-// FoldLog returns the state after applying entries with room_seq ≤ upTo, in room_seq order.
-func FoldLog(entries []LogEntry, upTo uint64) map[string][]byte {
-	rl := &roomLog{folds: map[uint64]map[string][]byte{}}
+// FoldLog returns the state after applying entries with room_seq ≤ upTo, in room_seq order, with
+// the harness's copy of the room reducer (package reducer, pinned to the golden vectors).
+func FoldLog(entries []LogEntry, upTo uint64) *aetherv1.RoomState {
+	rl := &roomLog{folds: map[uint64]*aetherv1.RoomState{}}
 	for _, e := range entries {
 		if e.Seq != 0 {
 			rl.entries = append(rl.entries, e)
@@ -444,6 +448,61 @@ func FoldLog(entries []LogEntry, upTo uint64) map[string][]byte {
 	}
 	slices.SortStableFunc(rl.entries, func(a, b LogEntry) int { return cmp.Compare(a.Seq, b.Seq) })
 	return rl.fold(upTo)
+}
+
+// clientStateDiff compares what a driver recorded (its entries, and its whole RoomState when it
+// recorded one) with the log's state ("" = equal). Every driver records entries; the classroom
+// fields are judged only for drivers that can produce them.
+func clientStateDiff(r *history.Record, want *aetherv1.RoomState) string {
+	if want == nil {
+		want = reducer.Empty()
+	}
+	if d := stateDiff(r.State, want.GetEntries()); d != "" {
+		return d
+	}
+	if len(r.RoomState) == 0 {
+		return ""
+	}
+	got := &aetherv1.RoomState{}
+	if err := proto.Unmarshal(r.RoomState, got); err != nil {
+		return "recorded room state does not decode: " + err.Error()
+	}
+	return roomStateDiff(got, want)
+}
+
+// roomStateDiff names the first field where two room states differ ("" = the same state).
+func roomStateDiff(got, want *aetherv1.RoomState) string {
+	if reducer.Equal(got, want) {
+		return ""
+	}
+	g, w := reducer.Clone(got), reducer.Clone(want)
+	if d := stateDiff(g.GetEntries(), w.GetEntries()); d != "" {
+		return "entries: " + d
+	}
+	field := func(name string, a, b proto.Message) string {
+		return fmt.Sprintf("%s = %s, log has %s", name, compactJSON(a), compactJSON(b))
+	}
+	switch {
+	case !proto.Equal(g.GetSlide(), w.GetSlide()):
+		return field("slide", g.GetSlide(), w.GetSlide())
+	case !proto.Equal(&aetherv1.RoomState{Mutes: g.GetMutes()}, &aetherv1.RoomState{Mutes: w.GetMutes()}):
+		return field("mutes", &aetherv1.RoomState{Mutes: g.GetMutes()}, &aetherv1.RoomState{Mutes: w.GetMutes()})
+	case !slices.Equal(g.GetRaisedHands(), w.GetRaisedHands()):
+		return fmt.Sprintf("raised_hands = %q, log has %q", g.GetRaisedHands(), w.GetRaisedHands())
+	default:
+		return field("overrides", g.GetOverrides(), w.GetOverrides())
+	}
+}
+
+func compactJSON(m proto.Message) string {
+	b, err := protojson.MarshalOptions{EmitUnpopulated: false}.Marshal(m)
+	if err != nil {
+		return fmt.Sprintf("<%v>", err)
+	}
+	if len(b) == 0 || string(b) == "{}" {
+		return "(none)"
+	}
+	return string(b)
 }
 
 // stateDiff describes the first difference between two states ("" = equal). A key present with an
@@ -737,12 +796,12 @@ func (c *checker) checkJoined(st *clientRoom, r *history.Record, v Violation) {
 	switch {
 	case r.Seq > head:
 		c.add(withKind(v, SnapshotMismatch, fmt.Sprintf("snapshot at room_seq %d beyond the durable head %d", r.Seq, head)))
-	case rl != nil || len(r.State) > 0:
-		var want map[string][]byte
+	case rl != nil || len(r.State) > 0 || len(r.RoomState) > 0:
+		var want *aetherv1.RoomState
 		if rl != nil {
 			want = rl.fold(r.Seq)
 		}
-		if d := stateDiff(r.State, want); d != "" {
+		if d := clientStateDiff(r, want); d != "" {
 			c.add(withKind(v, SnapshotMismatch, "snapshot state is not the log folded to its seq: "+d))
 		}
 	}
@@ -849,11 +908,11 @@ func (c *checker) checkEnd(client, room string, st *clientRoom, abandoned bool) 
 	if f.Seq != head || st.cursor != head {
 		c.add(withKind(v, NotCaughtUp, fmt.Sprintf("final cursor %d (applied up to %d), durable head %d", f.Seq, st.cursor, head)))
 	}
-	var want map[string][]byte
+	var want *aetherv1.RoomState
 	if rl != nil {
 		want = rl.fold(min(f.Seq, head))
 	}
-	if d := stateDiff(f.State, want); d != "" {
+	if d := clientStateDiff(f, want); d != "" {
 		c.add(withKind(v, StateDivergence, fmt.Sprintf("final state is not the log folded to %d: %s", min(f.Seq, head), d)))
 	}
 }

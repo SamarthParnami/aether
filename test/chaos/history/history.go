@@ -35,7 +35,8 @@ const (
 	Join Kind = "join"
 	// Joined is a Joined frame received. ClientID is the server-assigned client_id, Head is
 	// current_seq. If the frame carried a snapshot, Snapshot is true, Seq is the snapshot's
-	// room_seq and State its materialized state; the driver adopted it as its new base.
+	// room_seq, State its entries and RoomState (when the driver can produce it) the whole
+	// snapshot; the driver adopted it as its new base.
 	Joined Kind = "joined"
 	// Event is a durable Event received. Seq is room_seq, ClientID/ClientSeq are
 	// origin_client_id/origin_client_seq, Body the encoded EventBody. Applied reports whether the
@@ -69,7 +70,8 @@ const (
 	// Ephemeral is an Ephemeral frame received: ClientID = origin_client_id.
 	Ephemeral Kind = "eph"
 	// Final is the driver's end-of-run summary, emitted once the scenario is quiet: Seq = its
-	// cursor (highest applied room_seq), State = its materialized state.
+	// cursor (highest applied room_seq), State = its materialized entries, RoomState = its whole
+	// materialized state when the driver can produce it.
 	Final Kind = "final"
 	// Note is free-form driver commentary (Note).
 	Note Kind = "note"
@@ -90,11 +92,15 @@ type Record struct {
 	Applied   bool              `json:"applied,omitempty"`
 	Snapshot  bool              `json:"snap,omitempty"`
 	State     map[string][]byte `json:"state,omitempty"`
-	Live      bool              `json:"live,omitempty"`
-	Reason    string            `json:"reason,omitempty"`
-	Code      string            `json:"code,omitempty"`
-	Msg       string            `json:"msg,omitempty"`
-	Note      string            `json:"note,omitempty"`
+	// RoomState is the protobuf-encoded aether.v1.RoomState of the driver's full materialized state
+	// (entries plus the classroom fields), on Final and snapshot Joined records. Absent when the
+	// driver cannot produce it (e.g. an SDK that predates the classroom reducer).
+	RoomState []byte `json:"rs,omitempty"`
+	Live      bool   `json:"live,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	Code      string `json:"code,omitempty"`
+	Msg       string `json:"msg,omitempty"`
+	Note      string `json:"note,omitempty"`
 }
 
 // Client is one client driver's full history.

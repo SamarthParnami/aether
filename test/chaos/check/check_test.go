@@ -570,6 +570,7 @@ func cloneInput(in Input) Input {
 			if r.State != nil {
 				r.State = maps.Clone(r.State)
 			}
+			r.RoomState = bytes.Clone(r.RoomState)
 			recs[j] = r
 		}
 		out.Clients[i] = history.Client{Name: c.Name, Records: recs}
@@ -769,10 +770,10 @@ func TestFoldIsLastWriteWins(t *testing.T) {
 		{Room: "r", Seq: 0},                            // META: ignored
 		entry("r", 4, 1, "", 0, &aetherv1.EventBody{}), // a body of another (future) kind: ignored
 	}
-	if d := stateDiff(FoldLog(entries, 99), st("k", "2", "j", "")); d != "" {
+	if d := stateDiff(FoldLog(entries, 99).GetEntries(), st("k", "2", "j", "")); d != "" {
 		t.Fatal(d)
 	}
-	if d := stateDiff(FoldLog(entries, 1), st("k", "1")); d != "" {
+	if d := stateDiff(FoldLog(entries, 1).GetEntries(), st("k", "1")); d != "" {
 		t.Fatal(d)
 	}
 	// An empty value is present; an absent key is not.
