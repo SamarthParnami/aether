@@ -1,7 +1,7 @@
 # guarantee: I4 in order, gap-free: Tail reads events from the log; fan-out is only a wake-up
 # run: TestDST_Matrix
 diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
-index 3da4c9e..4a23702 100644
+index 9cb129c..09bcae7 100644
 --- a/go/internal/roomruntime/tail.go
 +++ b/go/internal/roomruntime/tail.go
 @@ -50,10 +50,11 @@ func (r *Runtime) Tail(
@@ -19,10 +19,10 @@ index 3da4c9e..4a23702 100644
  		}
  	})
  	defer sub.Cancel()
-@@ -98,8 +99,14 @@ func (r *Runtime) Tail(
- 	defer ticker.Stop()
+@@ -90,8 +91,14 @@ func (r *Runtime) Tail(
  
  	next := fromSeq + 1 // the next room_seq we owe the caller
+ 	ready := cfg.ready  // fired once, then nil
 +	caughtUp := false
  	for {
 -		events, err := r.log.Read(ctx, roomID, next-1) // events with room_seq > next-1
@@ -35,7 +35,7 @@ index 3da4c9e..4a23702 100644
  		if err != nil {
  			return err
  		}
-@@ -111,6 +118,11 @@ func (r *Runtime) Tail(
+@@ -114,6 +121,11 @@ func (r *Runtime) Tail(
  		}
  
  		select {
