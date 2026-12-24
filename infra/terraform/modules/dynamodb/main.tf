@@ -4,6 +4,15 @@
 # runs, the newest snapshot is the only record of the state below the log floor, so snapshots are
 # protected exactly like the log.
 #
+# log retention (docs/09-cost.md §4 #7): TTL is enabled on the attribute `expires_at`, but it is
+# inert unless the logstore adapter writes that attribute, which it does only when the owner sets
+# AETHER_LOG_RETENTION. That is unset by default, so nothing is ever deleted. Retention is a
+# product decision (audit period, DPDP minimisation for minors). When it is set, the adapter must
+# never stamp the META row (room_seq 0), and must never let an event expire unless a retained
+# snapshot covers it. Cost: keeping everything grows ≈ 51 GB/month at 1,000 classes, ≈ $26/month
+# more each month (storage $0.285 + PITR $0.228 per GB-month, Mumbai); 30-day retention holds it
+# at ≈ $19/month.
+#
 # leases: never deleted, so no TTL. A lease row's `token` is the room's fencing epoch on the log and
 # must rise forever; reaping the row would reset it to whatever the next claim seeds. Keeping every
 # row costs ~100 B per room ever leased: 10M rooms ≈ 1 GB ≈ $0.25/month of storage. (If coord writes
@@ -15,12 +24,12 @@
 # table only empties the fleet view until the next heartbeats: no PITR, no deletion protection.
 
 locals {
-  # pitr: point-in-time recovery · protect: deletion protection · ttl: DynamoDB TTL on `ttl`.
+  # pitr: point-in-time recovery · protect: deletion protection · ttl: DynamoDB TTL attribute, or null.
   tables = {
-    log       = { hash_key = "room_id", range_key = "room_seq", pitr = true, protect = true, ttl = false }
-    snapshots = { hash_key = "room_id", range_key = "snap_seq", pitr = true, protect = true, ttl = false }
-    leases    = { hash_key = "room_id", range_key = null, pitr = false, protect = true, ttl = false }
-    members   = { hash_key = "node_id", range_key = null, pitr = false, protect = false, ttl = true }
+    log       = { hash_key = "room_id", range_key = "room_seq", pitr = true, protect = true, ttl = "expires_at" }
+    snapshots = { hash_key = "room_id", range_key = "snap_seq", pitr = true, protect = true, ttl = null }
+    leases    = { hash_key = "room_id", range_key = null, pitr = false, protect = true, ttl = null }
+    members   = { hash_key = "node_id", range_key = null, pitr = false, protect = false, ttl = "ttl" }
   }
 }
 
@@ -53,9 +62,9 @@ resource "aws_dynamodb_table" "this" {
   }
 
   dynamic "ttl" {
-    for_each = each.value.ttl ? [1] : []
+    for_each = each.value.ttl == null ? [] : [each.value.ttl]
     content {
-      attribute_name = "ttl"
+      attribute_name = ttl.value
       enabled        = true
     }
   }

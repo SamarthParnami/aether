@@ -32,7 +32,7 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
 
 | table            | PK             | SK              | PITR | deletion protection | TTL attr |
 | ---------------- | -------------- | --------------- | ---- | ------------------- | -------- |
-| aether-log       | `room_id` (S)  | `room_seq` (N)  | on   | on                  | —        |
+| aether-log       | `room_id` (S)  | `room_seq` (N)  | on   | on                  | `expires_at` (inert by default) |
 | aether-snapshots | `room_id` (S)  | `snap_seq` (N)  | on   | on                  | —        |
 | aether-leases    | `room_id` (S)  | —               | off  | on                  | — (never deleted) |
 | aether-members   | `node_id` (S)  | —               | off  | off                 | `ttl`    |
@@ -40,6 +40,14 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
 - **log + snapshots are the truth** (design D2) — the only rows that cannot be rebuilt. Both get
   PITR (35 days by default) and deletion protection. Snapshots are protected like the log because
   once compaction raises the log floor, the newest snapshot is the only record of the state below it.
+- **Log retention is the owner's call, and it is off.** TTL is enabled on `expires_at`, but nothing
+  is deleted until the logstore adapter writes that attribute. The adapter does so only when
+  `AETHER_LOG_RETENTION` is set, and it is unset by default. Retention is a product decision: the
+  audit period, and DPDP data minimisation for minors. When it is turned on, two rules hold. The
+  META row (`room_seq` 0) is never stamped. No event may expire unless a retained snapshot covers
+  it, or resume and re-home would lose state. Cost (Mumbai, `docs/09-cost.md` §4 #7): keeping
+  everything adds ≈ 51 GB/month at 1,000 classes, so the bill grows by ≈ $26/month every month.
+  30 days of retention holds it at ≈ $19/month.
 - **leases are never deleted, so they have no TTL.** A lease row's `token` is the room's fencing
   epoch on the log and must rise forever. If a TTL reaped the row, the next claim would re-seed the
   token, and safety would then rest on the clock instead of on the stored value. Keeping every row
