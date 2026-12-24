@@ -24,8 +24,15 @@ module "dynamodb" {
 # One Redis role: fan-out (durable wake + ephemeral channels). Leases live in DynamoDB
 # (NODE-CONTRACT), so the design's separate coord/lease Redis is not needed. A second role would be
 # a second instance of this module, keeping blast radii apart (design D4).
+#
+# Off by default. Redis is an accelerator: with AETHER_REDIS_ADDR empty the node runs on direct
+# push + log poll, correct but slower. The default prod size (1 shard, 1 replica, m7g.large) costs
+# ≈ $230/mo. It earns that back once DynamoDB poll/wake reads cost more than that, roughly a few
+# thousand concurrent rooms. Today the binary can't speak TLS + AUTH + cluster mode yet (README),
+# so paying for it before then buys nothing.
 module "fanout_redis" {
   source = "./modules/redis"
+  count  = var.redis_enabled ? 1 : 0
 
   name                       = "${var.name_prefix}-fanout"
   vpc_id                     = var.vpc_id

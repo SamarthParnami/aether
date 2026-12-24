@@ -11,6 +11,12 @@ variable "name" {
 variable "vpc_id" {
   description = "VPC the EKS cluster runs in."
   type        = string
+
+  validation {
+    # A null vpc_id would put the security group in the account's default VPC.
+    condition     = can(regex("^vpc-[0-9a-f]+$", var.vpc_id))
+    error_message = "vpc_id must be a VPC id (vpc-...)."
+  }
 }
 
 variable "subnet_ids" {
@@ -33,10 +39,16 @@ variable "allowed_security_group_ids" {
   }
 }
 
+# Cost (on-demand, ~730 h/month, us-east-1 list prices as the reference; Mumbai is within ~10%):
+#   cache.t4g.small  ≈ $0.032/h ≈ $23/mo per node   burstable: dev only (CPU credits run out under load)
+#   cache.m7g.large  ≈ $0.158/h ≈ $115/mo per node  2 vCPU, 6.4 GiB: the default
+#   cache.r7g.large  ≈ $0.219/h ≈ $160/mo per node  memory-optimised: not worth it here
+# Pub/sub stores nothing, so the cluster is bound by CPU and network, not RAM. The m-family gives
+# the same 2 vCPU as r7g for ~28% less.
 variable "node_type" {
-  description = "Cache node type."
+  description = "Cache node type. Pub/sub is CPU/network-bound, not memory-bound, so general-purpose (m7g) beats memory-optimised (r7g) on cost."
   type        = string
-  default     = "cache.r7g.large"
+  default     = "cache.m7g.large"
 }
 
 variable "engine_version" {
@@ -56,10 +68,13 @@ variable "port" {
   default     = 6379
 }
 
+# Cost: each shard is (1 + replicas_per_shard) nodes. One m7g.large shard carries on the order of
+# 100k pub/sub messages/s, far more than Phase 1 needs. Cluster mode can add shards online when
+# EngineCPUUtilization stays above ~60%, so starting at 1 costs nothing in flexibility.
 variable "num_shards" {
-  description = "Number of shards (node groups). Sharded pub/sub spreads rooms across them by hash slot."
+  description = "Number of shards (node groups). Sharded pub/sub spreads rooms across them by hash slot; cluster mode reshards online, so start small."
   type        = number
-  default     = 2
+  default     = 1
 
   validation {
     condition     = var.num_shards >= 1 && var.num_shards <= 500
@@ -67,10 +82,14 @@ variable "num_shards" {
   }
 }
 
+# Cost: 1 replica doubles the node count (+$115/mo per m7g.large shard) and buys Multi-AZ automatic
+# failover in seconds instead of a node replacement in minutes, during which every room runs on
+# the slower degrade path. A 2nd replica (+$115/mo more) only adds tolerance of two simultaneous
+# failures of an accelerator that is never truth, so the default stops at 1.
 variable "replicas_per_shard" {
-  description = "Replicas per shard. 2 puts a copy of each shard in each of 3 AZs."
+  description = "Replicas per shard (>= 1 for Multi-AZ automatic failover). 1 keeps a copy in a second AZ."
   type        = number
-  default     = 2
+  default     = 1
 
   validation {
     condition     = var.replicas_per_shard >= 1 && var.replicas_per_shard <= 5

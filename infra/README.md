@@ -53,12 +53,16 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
 ### ElastiCache Redis — fan-out accelerator ([modules/redis](terraform/modules/redis/))
 
 One replication group, `aether-fanout`, for the durable wake channel (`aether:{room}:ev`) and the
-ephemeral channel (`aether:{room}:eph`):
+ephemeral channel (`aether:{room}:eph`). **It is off by default (`redis_enabled = false`).** Redis is
+only an accelerator: with `AETHER_REDIS_ADDR` empty the node runs on direct push plus log poll, which
+is correct, just slower. The binary also can't use this cluster yet (see the contract gap below).
+When it is on:
 
 - **Cluster mode enabled** — sharded pub/sub (`SSUBSCRIBE`) spreads rooms over shards by the
   `{room}` hash tag, so fan-out scales with subscribers, not cluster size (design §6.5).
-- **Multi-AZ with automatic failover**, 2 replicas per shard by default (a copy of each shard in
-  each of 3 AZs); at least 3 private subnets are required.
+- **Multi-AZ with automatic failover**: 1 shard × (primary + 1 replica) of `cache.m7g.large` by
+  default, on at least 3 private subnets. Shards are added online when CPU calls for it. See
+  [Cost](#cost).
 - **`maxmemory-policy noeviction`** in its own parameter group (design Q10): a full instance fails
   writes loudly — which trips the node's degrade-to-direct-push path — instead of silently evicting.
 - **TLS required** (`transit_encryption_mode = required`), at-rest encryption, **AUTH token** from
@@ -97,6 +101,26 @@ module, keeping blast radii apart.
 | eviction disabled on the stream instance (Q10)  | `noeviction` parameter group (tested)                           |
 | sharded pub/sub (§6.5)                          | cluster mode enabled (tested)                                   |
 
+## Cost
+
+These are estimates only, since nothing has been bought. They use on-demand list prices with
+us-east-1 as the reference (ap-south-1 runs ~10–15% higher) and 730 h per month. Reconcile them
+with `docs/09-cost.md`.
+
+| choice | default | ≈ monthly cost | what it buys / why this one |
+| --- | --- | --- | --- |
+| DynamoDB billing | `PAY_PER_REQUEST` | $0.625/M writes, $0.125/M reads, $0.25/GB | Durable events are low-frequency (~1 per 10 s per room), well under the ~15–20% steady utilisation where provisioned capacity wins. There is also no throttling cliff in a reconnect storm (Q11). |
+| PITR | log + snapshots only | ~$0.20/GB-month of those tables | 35-day restore of the only data that can't be rebuilt. Leases and members are soft state, so PITR there buys nothing. |
+| Redis on/off | **off** | $0 | The node is correct without it. Turn it on when DynamoDB poll/wake reads cost more than the cluster, roughly a few thousand concurrent rooms, and once the binary speaks TLS + AUTH + cluster mode. |
+| Redis node type | `cache.m7g.large` | ~$115 per node | Pub/sub stores nothing, so it needs CPU and network, not RAM. It has the same 2 vCPU as `r7g.large` (~$160) for ~28% less. `t4g` is burstable, so dev only. |
+| Redis shards | 1 | ×1 | ~100k msgs/s per shard is far above Phase 1. Cluster mode reshards online, so starting small costs no flexibility. |
+| Redis replicas | 1 per shard | +$115 | Multi-AZ automatic failover in seconds instead of minutes on the degrade path. A 2nd replica (+$115 more) only adds tolerance of a double failure of a non-truth cache. |
+| **Redis total when on** | | **≈ $230** | Compared with ≈ $960 for the 2-shard × 3-node `r7g.large` design-doc shape. |
+
+Watch item at scale: Redis pub/sub between AZs is billed as inter-AZ traffic (~$0.01/GB each way).
+That follows the message rate, not the cluster size, so it is a binary/placement concern. It is not
+a Terraform knob.
+
 ## Validate
 
 ```bash
@@ -108,14 +132,15 @@ It runs, offline, with AWS credentials stripped from the environment:
 1. `terraform fmt -check -recursive`
 2. `terraform init -backend=false` + `terraform validate` in the root (against the committed lock
    file, read-only) and in each module on its own
-3. `terraform test` — 20 runs in `terraform/tests/` against a **mock provider** (plan only; no
+3. `terraform test` — 25 runs in `terraform/tests/` against a **mock provider** (plan only; no
    credentials, no AWS calls). They assert the table names, keys, billing, PITR, deletion protection
    and TTL; Redis cluster mode, Multi-AZ failover, TLS, AUTH, `noeviction`, no backups and
    security-group-only ingress; the IRSA trust, the exact DynamoDB actions and table ARNs, the KMS
    scoping and the Pod Identity association; the `node_config` output; and that bad inputs (fewer
-   than 3 subnets, zero replicas, a short or illegal AUTH token, wildcard actions or tables, IRSA
-   without an OIDC provider, Pod Identity without a cluster, an out-of-range PITR window) are
-   rejected.
+   than 3 subnets, no VPC, zero replicas, a short or illegal AUTH token, Redis on without a token
+   or VPC, wildcard actions or tables, IRSA without an OIDC provider, Pod Identity without a
+   cluster, an out-of-range PITR window) are rejected. They also pin the costed Redis defaults
+   (off; when on, 1 shard × 2 nodes of `cache.m7g.large`).
 
 CI runs the same script in the `infra` job (informational, not a required check).
 
@@ -129,7 +154,8 @@ None of this has been done; each step needs the owner's AWS access.
    (State holds the Redis AUTH token.)
 3. Copy `terraform.tfvars.example` to `<env>.tfvars` (gitignored) and fill in the real VPC,
    subnets, node security group and OIDC provider ARN (or cluster name for Pod Identity).
-4. Generate the Redis AUTH token into a secret store; export it as `TF_VAR_redis_auth_token`.
+4. Only when turning Redis on (`redis_enabled = true`): generate the AUTH token into a secret
+   store and export it as `TF_VAR_redis_auth_token`.
 5. `terraform init` → `terraform plan -var-file=<env>.tfvars` → review → `apply`.
 6. Not included, recommended before production: CloudWatch alarms on Redis `Evictions`,
    `DatabaseMemoryUsagePercentage` and `CurrConnections`, and on DynamoDB throttled requests and

@@ -45,6 +45,13 @@ run "cluster_mode_multi_az_failover_tls" {
   }
 
   assert {
+    condition = (aws_elasticache_replication_group.this.node_type == "cache.m7g.large" &&
+      aws_elasticache_replication_group.this.num_node_groups == 1 &&
+    aws_elasticache_replication_group.this.replicas_per_node_group == 1)
+    error_message = "Default size must stay the costed one: 1 shard x (1 primary + 1 replica) of cache.m7g.large (≈ $230/mo)."
+  }
+
+  assert {
     condition     = aws_elasticache_replication_group.this.snapshot_retention_limit == 0
     error_message = "Redis is an accelerator, never truth: no backups to restore stale state from."
   }
@@ -136,6 +143,20 @@ run "rejects_a_short_auth_token" {
   }
 
   expect_failures = [var.auth_token]
+}
+
+run "rejects_a_missing_vpc" {
+  command = plan
+
+  module {
+    source = "./modules/redis"
+  }
+
+  variables {
+    vpc_id = null
+  }
+
+  expect_failures = [var.vpc_id]
 }
 
 run "rejects_zero_replicas" {
