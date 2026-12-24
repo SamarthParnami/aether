@@ -48,7 +48,6 @@ type mxClient struct {
 	slow      time.Duration // per-frame read delay: a very slow client
 	ephemeral bool          // also broadcasts cursor ephemerals
 	malformed bool          // occasionally sends broken frames (W26)
-	gwPref    int
 
 	mu         sync.Mutex
 	joinedOnce bool

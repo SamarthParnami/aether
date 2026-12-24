@@ -697,7 +697,7 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 		var stuck []string
 		for _, c := range cl.clients {
 			c.mu.Lock()
-			if !(c.joinedOnce && len(c.queue) == 0 && c.cursor == heads[c.room]) {
+			if !c.joinedOnce || len(c.queue) != 0 || c.cursor != heads[c.room] {
 				stuck = append(stuck, fmt.Sprintf("%s(cursor %d/%d, %d un-acked, joined=%v)",
 					c.name, c.cursor, heads[c.room], len(c.queue), c.joinedOnce))
 			}
