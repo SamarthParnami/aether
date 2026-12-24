@@ -55,7 +55,8 @@ function Lesson() {
 |---|---|
 | A quiet connection | One Ping per 30s, none while events flow |
 | Presence | One announcement per person per 30s, delivered to everyone: about 30 deliveries a second for a class of 30 |
-| A pointer | At most 10 a second while it moves, delivered to everyone; none when still |
+| Someone joins or reloads | Everyone answers once within 3s, in place of their next announcement |
+| A pointer | At most 10 a second while it moves and one per 8s while it rests on the slide, delivered to everyone |
 | `useBroadcast(ms)` | At most one per `ms` while it is called, each delivered to everyone. Always set `ms` for anything driven by the pointer |
 
 Render `useCursors()` in a component of its own: it re-renders on every pointer move.

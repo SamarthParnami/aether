@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useBroadcast, useEphemeral } from './ephemeral.js';
 import { useRoom } from './provider.js';
@@ -15,40 +15,50 @@ export interface CursorPosition {
 }
 
 /** A pointer that stops being reported is gone: its "hidden" may have been the message that got lost. */
-const EXPIRE_MS = 10_000;
+const EXPIRE_MS = 20_000;
+/** A pointer held still is reported this often, so that it does not count as gone. */
+const REPEAT_MS = 8000;
 /** 10 a second. Each one is delivered to the whole room; CSS can smooth the steps in between. */
 const DEFAULT_INTERVAL_MS = 100;
 
 /**
  * Report our pointer: `move(x, y, slideIndex)` on pointer moves, `hide()` when it leaves the slide.
- * Lossy and throttled; the last position of a burst is always sent.
+ * Lossy and throttled; the last position of a burst is always sent, and repeated while it stays.
  */
 export function useCursorSender(
   participantId: string,
   minIntervalMs = DEFAULT_INTERVAL_MS,
 ): { move: (x: number, y: number, slideIndex: number) => void; hide: () => void } {
   const broadcast = useBroadcast(minIntervalMs);
+  const repeat = useRef<ReturnType<typeof setInterval> | undefined>(undefined);
+  useEffect(() => () => clearInterval(repeat.current), [broadcast, participantId]);
   const move = useCallback(
-    (x: number, y: number, slideIndex: number) =>
-      broadcast({ kind: { case: 'cursor', value: { participantId, x, y, slideIndex } } }),
+    (x: number, y: number, slideIndex: number) => {
+      const report = (): void =>
+        broadcast({ kind: { case: 'cursor', value: { participantId, x, y, slideIndex } } });
+      clearInterval(repeat.current);
+      repeat.current = setInterval(report, REPEAT_MS);
+      report();
+    },
     [broadcast, participantId],
   );
-  const hide = useCallback(
-    () => broadcast({ kind: { case: 'cursor', value: { participantId, hidden: true } } }),
-    [broadcast, participantId],
-  );
+  const hide = useCallback(() => {
+    clearInterval(repeat.current);
+    broadcast({ kind: { case: 'cursor', value: { participantId, hidden: true } } });
+  }, [broadcast, participantId]);
   return { move, hide };
 }
 
 const NONE: ReadonlyMap<string, CursorPosition> = new Map();
 
 /**
- * Other people's pointers, by participant. Re-renders on every move, so use it in a small component
+ * The pointers of everyone else (and of our own other tabs), by participant; with two tabs, the one
+ * moved last. Re-renders on every move, so use it in a small component
  * that draws only the pointers.
  */
 export function useCursors(): ReadonlyMap<string, CursorPosition> {
   const room = useRoom();
-  const [state, setState] = useState({ room, cursors: NONE });
+  const [state, setState] = useState({ room, cursors: NONE }); // by connection
   const [seenAt] = useState(() => new Map<string, number>());
 
   const update = useCallback(
@@ -65,10 +75,11 @@ export function useCursors(): ReadonlyMap<string, CursorPosition> {
     if (body.kind.case !== 'cursor' || from === room.clientId()) return;
     const { participantId, x, y, slideIndex, hidden } = body.kind.value;
     if (participantId === '') return;
-    seenAt.set(participantId, Date.now());
-    update((c) =>
-      hidden ? c.delete(participantId) : c.set(participantId, { participantId, x, y, slideIndex }),
-    );
+    seenAt.set(from, Date.now());
+    update((c) => {
+      c.delete(from); // the one moved last goes last
+      if (!hidden) c.set(from, { participantId, x, y, slideIndex });
+    });
   });
 
   const any = state.room === room && state.cursors.size > 0;
@@ -79,9 +90,12 @@ export function useCursors(): ReadonlyMap<string, CursorPosition> {
       if (gone.length === 0) return;
       for (const id of gone) seenAt.delete(id);
       update((c) => gone.forEach((id) => c.delete(id)));
-    }, EXPIRE_MS / 2);
+    }, EXPIRE_MS / 4);
     return () => clearInterval(timer);
   }, [any, seenAt, update]);
 
-  return state.room === room ? state.cursors : NONE;
+  return useMemo(() => {
+    if (state.room !== room) return NONE;
+    return new Map([...state.cursors.values()].map((c) => [c.participantId, c]));
+  }, [state, room]);
 }

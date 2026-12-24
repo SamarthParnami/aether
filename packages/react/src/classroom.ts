@@ -12,7 +12,7 @@ import {
 } from '@aether/protocol';
 import { useCallback } from 'react';
 
-import { type CommitState, useCommit } from './commit.js';
+import { type CommitState, useCommit, useCommitScope } from './commit.js';
 import { useRoomSelector } from './provider.js';
 
 // Typed hooks for the durable classroom events. Who may write what is decided by the server: a
@@ -60,11 +60,11 @@ export function useMuted(
       [participantId],
     ),
   );
-  const [commit, state] = useCommit();
+  const [run, state] = useCommitScope(participantId);
   const set = useCallback(
     (value: boolean) =>
-      commit({ kind: { case: 'muteSet', value: { participantId, muted: value } } }),
-    [commit, participantId],
+      run(() => ({ kind: { case: 'muteSet', value: { participantId, muted: value } } })),
+    [run, participantId],
   );
   return [muted, set, { ...state, pin }];
 }
@@ -79,11 +79,11 @@ export function useHand(
       [participantId],
     ),
   );
-  const [commit, state] = useCommit();
+  const [run, state] = useCommitScope(participantId);
   const set = useCallback(
     (value: boolean) =>
-      commit({ kind: { case: 'handRaise', value: { participantId, raised: value } } }),
-    [commit, participantId],
+      run(() => ({ kind: { case: 'handRaise', value: { participantId, raised: value } } })),
+    [run, participantId],
   );
   return [raised, set, state];
 }

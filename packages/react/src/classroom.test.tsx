@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { NackReason, Role } from '@aether/protocol';
+import { EphemeralBodySchema, NackReason, Role, RoomStatus_Status } from '@aether/protocol';
+import { create } from '@bufbuild/protobuf';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -55,6 +56,12 @@ const person = (participantId: string, role = Role.STUDENT): Participant => ({
 });
 const ids = (r: { current: readonly Participant[] }): string[] =>
   r.current.map((p) => p.participantId);
+const hello = (from: string, who: Participant): void =>
+  server.ephemeral(
+    'r',
+    from,
+    create(EphemeralBodySchema, { kind: { case: 'presence', value: { ...who } } }),
+  );
 const presenceSent = (): number =>
   server.sockets
     .flatMap((s) => s.received)
@@ -123,6 +130,28 @@ describe('classroom hooks', () => {
     expect(result.current.admin.overrides).toBeUndefined();
   });
 
+  it('the outcome of a write about one person never shows on another', async () => {
+    server.refuse = () => NackReason.PERMISSION_DENIED;
+    const { result, rerender } = renderHook(
+      ({ id }) => ({ mute: useMuted(id), hand: useHand(id) }),
+      {
+        wrapper: inRoom,
+        initialProps: { id: 'a' },
+      },
+    );
+    await settle();
+    act(() => {
+      void result.current.mute[1](true);
+      void result.current.hand[1](true);
+    });
+    await settle();
+    expect(result.current.mute[2].error).toBeDefined();
+    expect(result.current.hand[2].error).toBeDefined();
+    rerender({ id: 'b' });
+    expect(result.current.mute[2].error).toBeUndefined();
+    expect(result.current.hand[2].error).toBeUndefined();
+  });
+
   it('a refused action shows its error and changes nothing', async () => {
     server.refuse = (body) =>
       body.kind.case === 'slideSet' ? NackReason.PERMISSION_DENIED : undefined;
@@ -170,13 +199,7 @@ describe('presence', () => {
     await settle();
     const seen = new Set<number>();
     for (let i = 0; i < 10; i++) {
-      server.ephemeral('r', 'c-slow', {
-        $typeName: 'aether.v1.EphemeralBody',
-        kind: {
-          case: 'presence',
-          value: { $typeName: 'aether.v1.Presence', ...person('slow'), leaving: false },
-        },
-      });
+      hello('c-slow', person('slow'));
       for (let s = 0; s < 60; s += 10) {
         await settle(10_000);
         seen.add(a.result.current.length);
@@ -229,6 +252,50 @@ describe('presence', () => {
     }
   });
 
+  it('nobody disappears while a quiet room stays frozen', async () => {
+    const a = renderHook(useParticipants, as(person('a')));
+    const b = renderHook(useParticipants, as(person('b')));
+    await settle(3000);
+    for (const socket of server.open())
+      socket.push({
+        case: 'roomStatus',
+        value: { roomId: 'r', status: RoomStatus_Status.FROZEN },
+      });
+    await settle();
+    const before = presenceSent();
+    await settle(300_000);
+    expect(presenceSent() - before).toBeGreaterThanOrEqual(2 * 9); // both keep announcing themselves
+    expect(ids(a.result)).toEqual(['a', 'b']);
+    expect(ids(b.result)).toEqual(['a', 'b']);
+    b.unmount(); // and someone who leaves still does so at once
+    await settle();
+    expect(ids(a.result)).toEqual(['a']);
+  });
+
+  it('waking up from sleep does not empty the room', async () => {
+    const a = renderHook(useParticipants, as(person('a')));
+    await settle(10_000);
+    renderHook(useParticipants, as(person('b')));
+    await settle(5000);
+    vi.setSystemTime(Date.now() + 300_000); // five minutes in which no timer ran
+    for (let s = 0; s < 60; s++) {
+      await settle(1000);
+      expect(ids(a.result)).toEqual(['a', 'b']);
+    }
+  });
+
+  it('someone still drops out while others keep joining', async () => {
+    const a = renderHook(useParticipants, as(person('a')));
+    await settle();
+    hello('c-gone', person('gone')); // and never again
+    for (let i = 0; i < 7; i++) {
+      renderHook(useParticipants, as(person(`j${i}`)));
+      await settle(20_000); // more often than we beat, so every beat of ours is an answer
+    }
+    expect(ids(a.result)).not.toContain('gone');
+    expect(ids(a.result)).toHaveLength(8);
+  });
+
   it('a changed name reaches the others', async () => {
     const a = renderHook(useParticipants, as(person('a')));
     let me = person('b');
@@ -241,6 +308,19 @@ describe('presence', () => {
     b.rerender();
     await settle();
     expect(a.result.current[1]?.displayName).toBe('Bee');
+  });
+
+  it('an answer to a newcomer replaces our next beat', async () => {
+    renderHook(useParticipants, as(person('a')));
+    await settle(27_000);
+    hello('c-new', person('new'));
+    await settle(3000); // our answer is out by now
+    const answered = presenceSent();
+    expect(answered).toBe(2);
+    await settle(26_000);
+    expect(presenceSent()).toBe(answered);
+    await settle(4000);
+    expect(presenceSent()).toBe(answered + 1);
   });
 
   it('says goodbye when the page goes away, and hello when it returns', async () => {
@@ -295,7 +375,8 @@ describe('cursors', () => {
     act(() => t.result.current.send.hide());
     await settle(100);
     expect(s.result.current.cursors.size).toBe(0);
-    await settle(100);
+    await settle(30_000);
+    expect(s.result.current.cursors.size).toBe(0); // and it stays gone
   });
 
   it('sends at most ten a second while the pointer moves', async () => {
@@ -316,9 +397,34 @@ describe('cursors', () => {
     const s = renderHook(() => useBoth('s'), { wrapper: inRoom });
     await settle();
     act(() => t.result.current.send.move(0, 0, 0));
-    await settle(9000);
+    await settle(120_000);
+    expect(s.result.current.cursors.size).toBe(1); // held still, it stays
+    const crashed = server.open()[0];
+    if (crashed) crashed.isOpen = false;
+    server.up = false;
+    await settle(12_000);
     expect(s.result.current.cursors.size).toBe(1);
-    await settle(7000);
+    await settle(16_000);
     expect(s.result.current.cursors.size).toBe(0);
+  });
+
+  it('two tabs of one person: the one moved last counts, and hiding it leaves the other', async () => {
+    const one = renderHook(() => useBoth('t'), { wrapper: inRoom });
+    const two = renderHook(() => useBoth('t'), { wrapper: inRoom });
+    const s = renderHook(() => useBoth('s'), { wrapper: inRoom });
+    await settle();
+    const move = async (tab: typeof one, x: number): Promise<void> => {
+      act(() => tab.result.current.send.move(x, 0, 0));
+      await settle(100);
+    };
+    await move(one, 0.25);
+    await move(two, 0.5);
+    expect(s.result.current.cursors.get('t')?.x).toBe(0.5);
+    await move(one, 0.75);
+    expect(s.result.current.cursors.get('t')?.x).toBe(0.75);
+    act(() => one.result.current.send.hide());
+    await settle(100);
+    expect(s.result.current.cursors.get('t')?.x).toBe(0.5);
+    expect(s.result.current.cursors.size).toBe(1);
   });
 });

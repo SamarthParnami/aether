@@ -39,16 +39,18 @@ export class PresenceTracker {
   private readonly peers = new Map<string, Participant & { seenAt: number }>();
   private readonly listeners = new Set<() => void>();
   private snapshot: readonly Participant[];
-  private beatTimer: ReturnType<typeof setInterval> | undefined;
+  private beatTimer: ReturnType<typeof setTimeout> | undefined;
+  private beatAt = 0;
   private answerTimer: ReturnType<typeof setTimeout> | undefined;
   private stops: (() => void)[] = [];
-  private live = false;
+  private joined = false;
+  private readonly initial: readonly Participant[];
 
   constructor(
     private readonly room: Room,
     private me: Participant,
   ) {
-    this.snapshot = [me];
+    this.snapshot = this.initial = [me];
   }
 
   start(): void {
@@ -57,7 +59,6 @@ export class PresenceTracker {
       room.subscribeEphemeral((from, body) => this.receive(from, body)),
       room.subscribeConnection(() => this.onConnection()),
     ];
-    this.beatTimer = setInterval(() => this.beat(), BEAT_MS);
     const leave = (): void => this.announce(true);
     const back = (): void => this.announce();
     window.addEventListener('pagehide', leave);
@@ -71,12 +72,12 @@ export class PresenceTracker {
 
   stop(): void {
     this.announce(true);
-    clearInterval(this.beatTimer);
+    clearTimeout(this.beatTimer);
     clearTimeout(this.answerTimer);
     this.answerTimer = undefined;
     for (const stop of this.stops) stop();
     this.stops = [];
-    this.live = false;
+    this.joined = false;
     this.peers.clear();
     this.publish();
   }
@@ -84,7 +85,7 @@ export class PresenceTracker {
   setMe(me: Participant): void {
     if (sameParticipant(me, this.me)) return;
     this.me = me;
-    if (this.live) this.announce();
+    if (this.joined) this.announce();
     this.publish();
   }
 
@@ -95,19 +96,31 @@ export class PresenceTracker {
 
   /** Everyone here, ourselves included, ordered by id; the same reference until that changes. */
   getSnapshot = (): readonly Participant[] => this.snapshot;
+  /** What a server renders: only ourselves. */
+  getServerSnapshot = (): readonly Participant[] => this.initial;
 
   private onConnection(): void {
-    const live = this.room.status() === 'live';
-    if (live === this.live) return;
-    this.live = live;
-    if (!live) return;
-    // We heard nothing while away, which says nothing about them: start their clocks again.
-    for (const peer of this.peers.values()) peer.seenAt = Date.now();
-    this.announce();
+    // `frozen` still carries lossy signals, and a quiet room can stay frozen for long.
+    const joined = ['live', 'frozen'].includes(this.room.status());
+    if (joined === this.joined) return;
+    this.joined = joined;
+    clearTimeout(this.beatTimer);
+    if (!joined) return;
+    this.forgive();
+    this.beat();
   }
 
+  /** We heard nothing while away or asleep, which says nothing about the others: start afresh. */
+  private forgive(): void {
+    for (const peer of this.peers.values()) peer.seenAt = Date.now();
+  }
+
+  /** Announce ourselves, drop the silent, and do it again in a while. */
   private beat(): void {
-    if (!this.live) return;
+    if (Date.now() - this.beatAt > EXPIRE_MS - BEAT_MS) this.forgive();
+    this.beatAt = Date.now();
+    clearTimeout(this.beatTimer);
+    this.beatTimer = setTimeout(() => this.beat(), BEAT_MS);
     this.announce();
     for (const [id, peer] of this.peers)
       if (Date.now() - peer.seenAt > EXPIRE_MS) this.peers.delete(id);
@@ -130,7 +143,7 @@ export class PresenceTracker {
   private answer(): void {
     this.answerTimer ??= setTimeout(() => {
       this.answerTimer = undefined;
-      this.announce();
+      if (this.joined) this.beat(); // in place of the next one, so an answer costs little extra
     }, Math.random() * ANSWER_MS);
   }
 
@@ -193,5 +206,5 @@ export function PresenceProvider({
 export function useParticipants(): readonly Participant[] {
   const tracker = useContext(PresenceContext);
   if (!tracker) throw new Error('useParticipants must be used inside <PresenceProvider>');
-  return useSyncExternalStore(tracker.subscribe, tracker.getSnapshot, tracker.getSnapshot);
+  return useSyncExternalStore(tracker.subscribe, tracker.getSnapshot, tracker.getServerSnapshot);
 }
