@@ -140,6 +140,11 @@ func presenceEphemeral(r aetherv1.Role, leaving bool) func(string) proto.Message
 	}
 }
 
+func presence(r aetherv1.Role) func(string) proto.Message { return presenceEphemeral(r, false) }
+
+// roleUndefined is a Role number events.proto does not define (a newer client, or a forged frame).
+const roleUndefined aetherv1.Role = 99
+
 // decisionTable is the package doc's table, row for row.
 var decisionTable = []row{
 	// Commit (EventBody).
@@ -164,12 +169,20 @@ var decisionTable = []row{
 	{ActionBroadcast, "kv_set", "set", targetNone, kvEphemeral, want(false, true, true)},
 	{ActionBroadcast, "cursor", "move", targetOwn, cursorEphemeral, want(true, true, true)},
 	{ActionBroadcast, "cursor", "move", targetOther, cursorEphemeral, want(false, false, true)},
-	{ActionBroadcast, "presence", "here-no-role", targetOwn, presenceEphemeral(aetherv1.Role_ROLE_UNSPECIFIED, false), want(true, true, true)},
+	// Presence: every role × every Role value (TestPresenceRowsCoverEveryRoleValue keeps this complete).
+	// Own presence may announce only ROLE_UNSPECIFIED or the sender's own role (tutor = ROLE_TEACHER);
+	// an admin's presence about someone else may state any defined role.
+	{ActionBroadcast, "presence", "role-unspecified", targetOwn, presence(aetherv1.Role_ROLE_UNSPECIFIED), want(true, true, true)},
+	{ActionBroadcast, "presence", "role-student", targetOwn, presence(aetherv1.Role_ROLE_STUDENT), want(true, false, false)},
+	{ActionBroadcast, "presence", "role-teacher", targetOwn, presence(aetherv1.Role_ROLE_TEACHER), want(false, true, false)},
+	{ActionBroadcast, "presence", "role-admin", targetOwn, presence(aetherv1.Role_ROLE_ADMIN), want(false, false, true)},
+	{ActionBroadcast, "presence", "role-undefined-99", targetOwn, presence(roleUndefined), want(false, false, false)},
 	{ActionBroadcast, "presence", "leaving", targetOwn, presenceEphemeral(aetherv1.Role_ROLE_UNSPECIFIED, true), want(true, true, true)},
-	{ActionBroadcast, "presence", "claims-student", targetOwn, presenceEphemeral(aetherv1.Role_ROLE_STUDENT, false), want(true, false, true)},
-	{ActionBroadcast, "presence", "claims-teacher", targetOwn, presenceEphemeral(aetherv1.Role_ROLE_TEACHER, false), want(false, true, true)},
-	{ActionBroadcast, "presence", "claims-admin", targetOwn, presenceEphemeral(aetherv1.Role_ROLE_ADMIN, false), want(false, false, true)},
-	{ActionBroadcast, "presence", "here-no-role", targetOther, presenceEphemeral(aetherv1.Role_ROLE_UNSPECIFIED, false), want(false, false, true)},
+	{ActionBroadcast, "presence", "role-unspecified", targetOther, presence(aetherv1.Role_ROLE_UNSPECIFIED), want(false, false, true)},
+	{ActionBroadcast, "presence", "role-student", targetOther, presence(aetherv1.Role_ROLE_STUDENT), want(false, false, true)},
+	{ActionBroadcast, "presence", "role-teacher", targetOther, presence(aetherv1.Role_ROLE_TEACHER), want(false, false, true)},
+	{ActionBroadcast, "presence", "role-admin", targetOther, presence(aetherv1.Role_ROLE_ADMIN), want(false, false, true)},
+	{ActionBroadcast, "presence", "role-undefined-99", targetOther, presence(roleUndefined), want(false, false, false)},
 	{ActionBroadcast, "presence", "leaving", targetOther, presenceEphemeral(aetherv1.Role_ROLE_UNSPECIFIED, true), want(false, false, true)},
 }
 
@@ -255,6 +268,34 @@ func TestEveryBodyKindHasAnExplicitDecision(t *testing.T) {
 		for name := range tier.rules {
 			if !members[name] {
 				t.Errorf("%s rule %q is not a member of %s.%s (renamed or removed?)", tier.action, name, tier.body.Name(), kindOneof)
+			}
+		}
+	}
+}
+
+// TestPresenceRowsCoverEveryRoleValue walks the Role enum by reflection: every defined value, and
+// one undefined value, needs a presence row about the sender and one about somebody else. A value
+// added to Role later fails this test until the table says what it means.
+func TestPresenceRowsCoverEveryRoleValue(t *testing.T) {
+	covered := map[target]map[aetherv1.Role]bool{targetOwn: {}, targetOther: {}}
+	for _, r := range decisionTable {
+		if r.tier == ActionBroadcast && r.kind == "presence" {
+			eb, _ := r.body(r.target.pid()).(*aetherv1.EphemeralBody)
+			covered[r.target][eb.GetPresence().GetRole()] = true
+		}
+	}
+	values := aetherv1.Role(0).Descriptor().Values()
+	need := []aetherv1.Role{roleUndefined}
+	for i := range values.Len() {
+		need = append(need, aetherv1.Role(values.Get(i).Number()))
+	}
+	if values.ByNumber(protoreflect.EnumNumber(roleUndefined)) != nil {
+		t.Fatalf("Role %d is defined now; pick another undefined number for roleUndefined", roleUndefined)
+	}
+	for _, tg := range []target{targetOwn, targetOther} {
+		for _, v := range need {
+			if !covered[tg][v] {
+				t.Errorf("no presence row for %s with role %v", tg, v)
 			}
 		}
 	}

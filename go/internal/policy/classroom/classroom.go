@@ -187,11 +187,18 @@ func decideCursor(c caller, kind proto.Message) Decision {
 
 func decidePresence(c caller, kind proto.Message) Decision {
 	p, _ := kind.(*aetherv1.Presence)
-	if d := ownUnlessAdmin(c, "presence", p.GetParticipantId()); !d.Allow || c.role == roleAdmin {
+	pid, claimed := p.GetParticipantId(), p.GetRole()
+	d := ownUnlessAdmin(c, "presence", pid)
+	switch {
+	case !d.Allow:
 		return d
-	}
-	// Presence.role is display-only, but a student announcing ROLE_TEACHER would show a tutor badge.
-	if claimed := p.GetRole(); claimed != aetherv1.Role_ROLE_UNSPECIFIED && claimed != c.role.proto() {
+	case claimed.Descriptor().Values().ByNumber(protoreflect.EnumNumber(claimed)) == nil:
+		return deny("presence announces a role events.proto does not define")
+	case !c.self(pid):
+		return d // an admin announcing someone else, whose role it may state
+	case claimed != aetherv1.Role_ROLE_UNSPECIFIED && claimed != c.role.proto():
+		// Own presence, every role: Presence.role is display-only, but a student announcing
+		// ROLE_TEACHER would show a tutor badge. Only ROLE_UNSPECIFIED or the sender's own role.
 		return deny("presence announces a role the subject does not hold")
 	}
 	return allow("own presence")

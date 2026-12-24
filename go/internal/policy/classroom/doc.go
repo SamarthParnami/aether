@@ -58,12 +58,15 @@
 //	kv_set          generic key/value        deny      allow     allow
 //	cursor          own                      allow     allow     allow
 //	cursor          other                    deny      deny      allow
-//	presence        own                      allow*    allow*    allow
+//	presence        own                      allow*    allow*    allow*
 //	presence        other                    deny      deny      allow
 //
 // * Presence.role is "for display only", but a student who announces ROLE_TEACHER would show up
-// with a tutor's badge. So a student or tutor may announce ROLE_UNSPECIFIED or their own role only
-// (student = ROLE_STUDENT, tutor = ROLE_TEACHER). The display name is not checked.
+// with a tutor's badge. So own presence may announce only ROLE_UNSPECIFIED or the sender's own role:
+// student = ROLE_STUDENT, tutor = ROLE_TEACHER, admin = ROLE_ADMIN. Any other value is denied, for
+// an admin too. An admin's presence about someone else may state any role events.proto defines (it
+// describes that person). A Role number events.proto does not define is denied for everyone. The
+// display name is not checked.
 //
 // # Cost
 //

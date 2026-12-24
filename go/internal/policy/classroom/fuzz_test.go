@@ -15,6 +15,8 @@ import (
 //   - nothing is allowed outside the subject's room scope;
 //   - a student is allowed only to join, or to send a hand, cursor or presence body about themselves;
 //   - only an admin is allowed an admin_override;
+//   - own presence announces only ROLE_UNSPECIFIED or the sender's own role, and no presence
+//     announces a Role number events.proto does not define;
 //   - every decision has a reason, and deciding twice gives the same answer.
 //
 // The seed corpus (every decision-table body, as every role) runs on every `go test`. Explore with:
@@ -77,7 +79,24 @@ func FuzzDecide(f *testing.F) {
 		if r == roleStudent && Action(action) != ActionJoin && aboutWhom(body) != id {
 			t.Fatalf("student %q allowed a body about %q: %v (%+v)", id, aboutWhom(body), body, d)
 		}
+		if eb, ok := body.(*aetherv1.EphemeralBody); ok && eb.GetPresence() != nil {
+			claimed := eb.GetPresence().GetRole()
+			if _, defined := aetherv1.Role_name[int32(claimed)]; !defined {
+				t.Fatalf("presence with undefined role %d allowed: %+v", claimed, d)
+			}
+			if aboutWhom(body) == id && claimed != aetherv1.Role_ROLE_UNSPECIFIED && claimed != honestRole[role] {
+				t.Fatalf("%s's own presence announcing %v allowed: %+v", role, claimed, d)
+			}
+		}
 	})
+}
+
+// honestRole is the Presence.role that describes each gateway role, written out independently of
+// the code under test.
+var honestRole = map[string]aetherv1.Role{
+	RoleStudent: aetherv1.Role_ROLE_STUDENT,
+	RoleTutor:   aetherv1.Role_ROLE_TEACHER,
+	RoleAdmin:   aetherv1.Role_ROLE_ADMIN,
 }
 
 // aboutWhom is the participant a hand, cursor or presence body names, and "" for any other body.
