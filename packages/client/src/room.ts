@@ -35,12 +35,16 @@
  * {@link CommitUnconfirmedError} rather than retrying forever.
  */
 import {
+  classroomFromRoomState,
+  type ClassroomState,
   ClientMessageSchema,
+  emptyClassroom,
   emptyState,
   type EphemeralBody,
   type Event,
   type EventBody,
   fold,
+  foldClassroom,
   type Joined,
   type MaterializedState,
   type Nack,
@@ -84,8 +88,9 @@ export interface RoomOptions {
    * How many times a single commit may be sent before it is rejected with a
    * {@link CommitUnconfirmedError}. Default 10; 0 means never give up (the pre-1.0 behaviour, which
    * can loop forever against a commit the owner has already deduped). A send counts only when the
-   * server demonstrably read it and still did not ack. Time offline, sends into a dead socket and
-   * `UNAVAILABLE` Nacks do not: a network failure must never reject a write.
+   * gateway demonstrably read it, in a LIVE room, and no ack followed. Time offline, sends into a dead
+   * socket and FROZEN time do not count, and an `UNAVAILABLE` Nack starts the count again. The one
+   * failure this cannot see is an owner that hangs behind a gateway still reporting LIVE.
    */
   commitMaxAttempts?: number;
   /**
@@ -96,8 +101,9 @@ export interface RoomOptions {
   keepAliveMs?: number;
   /**
    * How long the server may take to answer before the connection is presumed dead and replaced, in
-   * ms. Default 10000; 0 disables. For the dial + Join it doubles per failed attempt (up to 60s), so
-   * a link too slow to deliver a large snapshot in time still gets through eventually.
+   * ms. Default 10000; 0 disables. It doubles (up to 60s) each time it runs out, separately for the
+   * dial + Join and for an open connection, so a link too slow to move a large snapshot or write in
+   * time still gets it through eventually.
    */
   responseTimeoutMs?: number;
 }
@@ -165,10 +171,13 @@ export class CommitUnconfirmedError extends Error {
 const defaultBackoff = (attempt: number): number =>
   Math.min(5000, 100 * 2 ** attempt) * (0.5 + Math.random() / 2);
 
-/** Ceiling on the growing dial + Join deadline. */
-const MAX_HANDSHAKE_MS = 60_000;
+/** Ceiling on the growing response deadlines. */
+const MAX_RESPONSE_MS = 60_000;
 /** Deadline for the probe behind {@link Room.checkConnection}: someone is looking at the screen. */
 const WAKE_PROBE_MS = 3000;
+/** checkConnection() may cut a backoff short, but only to this long after the last drop. */
+const MIN_REDIAL_MS = 1000;
+const PROBE_PREFIX = 'aether-probe-';
 
 /** setTimeout fires AT ONCE for a delay it cannot represent, so "forever" has to mean "disabled". */
 const delayOrOff = (ms: number): number => (ms > 0 && ms <= 0x7fffffff ? ms : 0);
@@ -195,6 +204,7 @@ export class Room {
 
   private transport: Transport | undefined;
   private state: MaterializedState = emptyState();
+  private classroom: ClassroomState = emptyClassroom();
   private cursor = 0n; // highest applied room_seq — the resume point
   private version = 0; // bumped on every state change — the useSyncExternalStore snapshot (S5)
   private clientIdValue: string | undefined;
@@ -209,7 +219,10 @@ export class Room {
   private gapStreak = 0; // consecutive reconnects forced by a room_seq gap, with nothing applied since
   private heard = false; // a frame arrived since the last keepalive tick
   private commitPing: string | undefined; // the Ping sent right behind the head commit
-  private commitIgnored = false; // …and its Pong came back without the commit's ack
+  private commitRead = false; // …and its Pong came back, so the gateway has read the commit
+  private probeStreak = 0; // consecutive probe deadlines missed; each doubles the next one
+  private droppedAt = 0; // when the pending reconnect was scheduled…
+  private redialAt = 0; // …and when it is due
   private probeDueAt = 0; // when probeTimer fires
   private probeSeq = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -236,7 +249,7 @@ export class Room {
     this.onEphemeral = opts.onEphemeral;
     this.onStatus = opts.onStatus;
     this.reconnectDelayMs = opts.reconnectDelayMs ?? defaultBackoff;
-    this.commitRetryMs = opts.commitRetryMs ?? 5000;
+    this.commitRetryMs = delayOrOff(opts.commitRetryMs ?? 5000);
     this.commitMaxAttempts = opts.commitMaxAttempts ?? 10;
     this.keepAliveMs = delayOrOff(opts.keepAliveMs ?? 30_000);
     this.responseTimeoutMs = delayOrOff(opts.responseTimeoutMs ?? 10_000);
@@ -265,6 +278,14 @@ export class Room {
   /** The materialized room state (last-write-wins key/value). Treat as read-only. */
   getState(): ReadonlyMap<string, Uint8Array> {
     return this.state;
+  }
+
+  /**
+   * The classroom state (slide, mutes, raised hands, admin overrides). Immutable: the reference
+   * changes only when a snapshot is adopted or an event changes it, so it is safe to compare.
+   */
+  getClassroom(): ClassroomState {
+    return this.classroom;
   }
 
   /** The gateway-assigned client_id (stable across reconnects of this session), once joined. */
@@ -370,15 +391,21 @@ export class Room {
   /**
    * Verify the connection now instead of at the next keepalive. Call it when something suggests the
    * link may have changed underneath us: the browser's `online`, or a tab becoming visible after the
-   * laptop slept. Waiting out a backoff → dials immediately; connected → probes, and replaces the
-   * connection if no answer comes. A no-op in every other state (dialing, closed).
+   * laptop slept. Waiting out a backoff → dials now, or 1s after the drop if that was more recent (so
+   * calling this whenever the room goes down cannot turn into a dial loop); connected → probes, and
+   * replaces the connection if no answer comes. A no-op in every other state (dialing, closed).
    */
   checkConnection(): void {
     if (this.reconnectTimer) {
+      const now = Date.now();
+      const wait = Math.min(this.redialAt, this.droppedAt + MIN_REDIAL_MS) - now;
+      if (wait > 0) return this.armReconnect(wait);
       this.clearTimer('reconnectTimer');
       void this.openConnection();
     } else if (this.joined) {
-      this.probe(Math.min(WAKE_PROBE_MS, this.responseTimeoutMs || WAKE_PROBE_MS));
+      // A write still uploading delays the Pong, so it gets the full deadline.
+      const wake = this.inFlight === undefined ? WAKE_PROBE_MS : this.responseTimeoutMs;
+      this.probe(Math.min(wake, this.responseTimeoutMs || WAKE_PROBE_MS));
     }
   }
 
@@ -437,14 +464,21 @@ export class Room {
   /** Bound the dial + Join: neither a hung connect nor an unanswered Join produces any event. */
   private armHandshakeTimer(): void {
     if (this.responseTimeoutMs <= 0) return;
-    const deadline = Math.min(
-      Math.max(MAX_HANDSHAKE_MS, this.responseTimeoutMs),
-      this.responseTimeoutMs * 2 ** Math.min(this.reconnectAttempt, 16),
+    this.handshakeTimer = setTimeout(
+      () => {
+        this.handshakeTimer = undefined;
+        this.replaceConnection(new Error('no answer to dial/Join in time'));
+      },
+      this.patient(this.responseTimeoutMs, this.reconnectAttempt),
     );
-    this.handshakeTimer = setTimeout(() => {
-      this.handshakeTimer = undefined;
-      this.replaceConnection(new Error('no answer to dial/Join in time'));
-    }, deadline);
+  }
+
+  /** `ms` doubled per failure so far, up to the ceiling. */
+  private patient(ms: number, failures: number): number {
+    return Math.min(
+      Math.max(MAX_RESPONSE_MS, this.responseTimeoutMs),
+      ms * 2 ** Math.min(failures, 16),
+    );
   }
 
   /** Give up on the current connection ourselves (its own onClose stays silent) and re-dial. */
@@ -482,7 +516,13 @@ export class Room {
 
   private scheduleReconnect(): void {
     if (this.closedByUser || this.reconnectTimer) return;
-    const delay = this.reconnectDelayMs(this.reconnectAttempt++);
+    this.droppedAt = Date.now();
+    this.armReconnect(this.reconnectDelayMs(this.reconnectAttempt++));
+  }
+
+  private armReconnect(delay: number): void {
+    this.clearTimer('reconnectTimer');
+    this.redialAt = Date.now() + delay;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       void this.openConnection();
@@ -504,23 +544,29 @@ export class Room {
 
   /**
    * Ask the server to say anything at all; ANY frame within the deadline proves the link works.
-   * Returns the Ping's id, or undefined if none was sent because an earlier probe still covers it.
+   * Returns the Ping's id. With no deadline (0) it still asks, but nothing happens if no answer comes.
    */
-  private probe(deadlineMs: number): string | undefined {
-    if (deadlineMs <= 0) return undefined;
-    const dueAt = Date.now() + deadlineMs;
+  private probe(deadlineMs: number): string {
+    if (deadlineMs > 0) this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
+    const id = `${PROBE_PREFIX}${++this.probeSeq}`;
+    this.send({ case: 'ping', value: { id } });
+    return id;
+  }
+
+  private armProbeTimer(deadlineMs: number): void {
+    const now = Date.now();
+    const dueAt = now + deadlineMs;
     // A probe already waiting keeps its deadline unless this one is sooner. Extending it would let
-    // probes that repeat faster than they time out postpone the verdict forever.
-    if (this.probeTimer && this.probeDueAt <= dueAt) return undefined;
+    // probes that repeat faster than they time out postpone the verdict forever. One that should have
+    // fired already is a timer that slept with the laptop, so it does not count.
+    if (this.probeTimer && this.probeDueAt > now && this.probeDueAt <= dueAt) return;
     this.clearTimer('probeTimer');
     this.probeDueAt = dueAt;
     this.probeTimer = setTimeout(() => {
       this.probeTimer = undefined;
+      this.probeStreak++;
       this.replaceConnection(new Error('connection stopped responding'));
     }, deadlineMs);
-    const id = `aether-probe-${++this.probeSeq}`;
-    this.send({ case: 'ping', value: { id } });
-    return id;
   }
 
   // ===== message handling =====
@@ -553,7 +599,9 @@ export class Room {
         }
         break;
       case 'pong': {
-        if (m.body.value.id === this.commitPing) this.commitIgnored = true;
+        if (m.body.value.id === this.commitPing) this.commitRead = true;
+        // Frames arrive in order, so everything we had queued ahead of this probe got through too.
+        if (m.body.value.id.startsWith(PROBE_PREFIX)) this.probeStreak = 0;
         const w = this.pings.get(m.body.value.id);
         if (w) {
           this.pings.delete(m.body.value.id);
@@ -629,6 +677,9 @@ export class Room {
       this.state = emptyState();
       for (const [k, v] of Object.entries(j.snapshot.state?.entries ?? {}))
         this.state.set(k, v.slice());
+      this.classroom = j.snapshot.state
+        ? classroomFromRoomState(j.snapshot.state)
+        : emptyClassroom();
       // The cursor is exactly the snapshot's materialized point. We deliberately do NOT advance it to
       // j.current_seq: current_seq can be the log head, ahead of the snapshot, and the relay streams
       // the events between them — jumping the cursor there would silently drop that backfill.
@@ -665,7 +716,10 @@ export class Room {
       this.replaceConnection(new Error('room_seq gap'));
       return;
     }
-    if (e.body) fold(this.state, e.body);
+    if (e.body) {
+      fold(this.state, e.body);
+      this.classroom = foldClassroom(this.classroom, e.body);
+    }
     this.cursor = e.roomSeq;
     this.gapStreak = 0;
     this.bump();
@@ -684,9 +738,10 @@ export class Room {
     //                 a permanent write failure for a commit the server never refused on the merits.
     // Every other reason is a real refusal → terminal.
     if (n.reason === NackReason.UNAVAILABLE || n.reason === NackReason.NOT_JOINED) {
-      // UNAVAILABLE is an answer ("not now"), so it does not count towards commitMaxAttempts: a long
-      // re-home must not reject a write. NOT_JOINED does, since we hold a Joined that says otherwise.
-      if (n.reason === NackReason.NOT_JOINED) o.attempts += 1;
+      // UNAVAILABLE is an answer ("not now"), and it explains any silence before it, so the count
+      // starts again: a long re-home must not reject a write. NOT_JOINED counts, since we hold a
+      // Joined that says otherwise.
+      o.attempts = n.reason === NackReason.NOT_JOINED ? o.attempts + 1 : 0;
       this.armRetry();
       return;
     }
@@ -751,7 +806,7 @@ export class Room {
 
     this.inFlight = seq;
     this.commitPing = undefined;
-    this.commitIgnored = false;
+    this.commitRead = false;
     this.sendCommit(seq, o.body);
   }
 
@@ -768,15 +823,29 @@ export class Room {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       if (this.outstanding.size === 0) return;
-      const awaited = this.joined && this.inFlight !== undefined;
-      const head = this.outstanding.values().next().value;
-      if (head && awaited && this.commitIgnored) head.attempts += 1;
-      this.resendOutstanding();
-      // Someone is waiting on a write that went unanswered, so find out now whether the link is dead.
-      // Sent BEHIND the commit: frames arrive in order, so its Pong proves the server read the commit.
-      if (awaited) this.commitPing = this.probe(this.responseTimeoutMs);
+      this.chaseHead();
       this.armRetry(); // keep re-driving while anything is un-acked
     }, this.commitRetryMs);
+  }
+
+  /**
+   * The head commit has gone unanswered for a while. Ask with a Ping before re-sending it: frames
+   * arrive in order, so the Pong proves the gateway read the commit, and until it comes a second copy
+   * would only queue behind the first (doubling the upload on the links that can least afford it). A
+   * dead link is the probe deadline's job; the reconnect then re-sends.
+   */
+  private chaseHead(): void {
+    if (this.inFlight !== undefined) {
+      if (this.commitPing === undefined) {
+        this.commitPing = this.probe(this.responseTimeoutMs);
+        return;
+      }
+      if (!this.commitRead) return;
+      const head = this.outstanding.get(this.inFlight);
+      if (head && this.liveValue) head.attempts += 1;
+    }
+    this.resendOutstanding();
+    if (this.inFlight !== undefined) this.commitPing = this.probe(this.responseTimeoutMs);
   }
 
   private stopRetryIfDrained(): void {
