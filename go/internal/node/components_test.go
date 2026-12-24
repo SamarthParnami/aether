@@ -8,13 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
 	"github.com/SamarthParnami/aether/go/internal/membership"
@@ -271,40 +269,6 @@ func TestRoomsOwnedGauge(t *testing.T) {
 			m.claimErrors.Load(), m.releases.Load())
 	}
 }
-
-// Unary owner RPCs are bounded; streams are not (a Subscribe lives for the whole class).
-func TestUnaryDeadlineSparesStreams(t *testing.T) {
-	var sawDeadline sync.Map
-	inner := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		_, has := r.Context().Deadline()
-		sawDeadline.Store(r.URL.Path, has)
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
-	})
-	rt := unaryDeadline{next: inner, timeout: time.Second}
-	want := map[string]bool{
-		aetherv1connect.RoomServiceCommitProcedure:             true,
-		aetherv1connect.RoomServiceGetSnapshotProcedure:        true,
-		aetherv1connect.RoomServiceBroadcastProcedure:          true,
-		aetherv1connect.RoomServiceSubscribeProcedure:          false,
-		aetherv1connect.RoomServiceSubscribeEphemeralProcedure: false,
-	}
-	for path := range want {
-		resp, err := rt.RoundTrip(httptest.NewRequest(http.MethodPost, "http://owner"+path, nil))
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = resp.Body.Close()
-	}
-	for path, w := range want {
-		if got, _ := sawDeadline.Load(path); got != w {
-			t.Errorf("%s: deadline=%v, want %v", path, got, w)
-		}
-	}
-}
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // The exposition parses as Prometheus text and carries every series the soak and chaos suites
 // sample.

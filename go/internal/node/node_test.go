@@ -456,7 +456,7 @@ func TestStoppingRPCRefusesNewCallsOnOpenConnections(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	n := startNode(t, testConfig(t, "node-1", nil))
-	client := aetherv1connect.NewRoomServiceClient(newOwnerHTTPClient(time.Second, time.Second),
+	client := aetherv1connect.NewRoomServiceClient(newOwnerHTTPClient(time.Second),
 		"http://"+n.AdvertisedRPC())
 
 	if _, err := client.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: "r"})); err != nil {

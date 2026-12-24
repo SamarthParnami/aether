@@ -188,7 +188,8 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	locator := gateway.NewOwnerLocator(
 		localPlacement{Coordinator: leaseCoord, claim: claimVia(n.rt), now: now},
 		gateway.WithLocatorClock(now),
-		gateway.WithLocatorHTTPClient(newOwnerHTTPClient(cfg.LeaseTTL, cfg.RPCTimeout)),
+		gateway.WithLocatorHTTPClient(newOwnerHTTPClient(cfg.LeaseTTL)),
+		gateway.WithOwnerCallTimeout(cfg.RPCTimeout),
 	)
 	gwOpts := []gateway.ServerOption{gateway.WithObserver(gateway.Observer{
 		RoomStatus: n.m.observeRoomStatus,

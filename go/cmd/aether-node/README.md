@@ -56,7 +56,7 @@ its variable (exit code 2).
 | `AETHER_MEMBERSHIP_TTL` | 3× heartbeat | Must exceed the heartbeat interval. |
 | `AETHER_VIEW_REFRESH` | `2s` (dev `500ms`) | Gateway fleet-view refresh. The drain waits 2× this. |
 | `AETHER_DRAIN_CLOSE_SPREAD` | `5s` (dev `1s`) | Window over which the drain spaces out client socket closes. |
-| `AETHER_RPC_TIMEOUT` | `5s` | Per-call deadline on unary gateway→owner RPCs. Streams are exempt. |
+| `AETHER_RPC_TIMEOUT` | `5s` | Deadline on each unary gateway→owner RPC (Commit, GetSnapshot, Broadcast), via `gateway.WithOwnerCallTimeout`; the owner sees it as `Connect-Timeout-Ms`. Streams are exempt. The default sits 1s under the 6s lease TTL, so a commit stuck on a frozen owner is Nacked UNAVAILABLE about when that owner's lease lapses; keep it below `AETHER_LEASE_TTL`. |
 | `AETHER_MAX_ROOMS` | `0` | Per-node room cap (`0` = unlimited). |
 | `AETHER_RPC_MAX_STREAMS` | `10000` | HTTP/2 concurrent streams per RPC connection. |
 | `AETHER_LOG_LEVEL` / `AETHER_LOG_FORMAT` | `info` / `json` (dev `text`) | |
