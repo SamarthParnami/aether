@@ -35,7 +35,7 @@
 // (TLS: use NewURL with a rediss:// URL). It does not speak cluster mode, which would need one
 // subscription connection per shard. Only standalone Redis 7/8 has been tested (no AWS here).
 //
-// Cost of turning it on (ap-south-1 list prices, estimates): none $0; Serverless Valkey ~$9/mo at
+// Cost of turning it on (estimates from the cost model): none $0; Serverless Valkey ~$9/mo at
 // launch traffic; cache.t4g.small primary+replica ~$48/mo. What it buys over direct push alone is
 // only latency for streams left on a node that lost the room (see TestDefaultPathWithoutRedis).
 package redisfanout
