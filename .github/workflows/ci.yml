@@ -31,6 +31,26 @@ jobs:
   go:
     name: go
     runs-on: ubuntu-latest
+    # Real infrastructure for the adapter integration tests (DynamoDB logstore/coord/membership,
+    # Redis fan-out). Tests find them through AETHER_TEST_* and, because AETHER_REQUIRE_INTEGRATION
+    # is set, FAIL rather than skip when they are unreachable — so a broken service container can
+    # never turn the integration suite into a silent no-op. Locally, unset vars mean "skip".
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local:latest
+        ports: ["8000:8000"]
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
+      AETHER_TEST_REDIS_ADDR: localhost:6379
+      AETHER_REQUIRE_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +67,14 @@ jobs:
       - name: Build
         working-directory: go
         run: go build ./...
+      - name: Wait for DynamoDB Local
+        run: |
+          for i in $(seq 1 60); do
+            curl -s -o /dev/null http://localhost:8000 && exit 0
+            sleep 1
+          done
+          echo "DynamoDB Local did not come up" >&2
+          exit 1
       - name: Test (race)
         working-directory: go
         run: go test -race ./...
