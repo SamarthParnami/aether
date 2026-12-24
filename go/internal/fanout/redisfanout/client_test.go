@@ -43,6 +43,24 @@ func TestChannelNamesShareTheRoomsHashSlot(t *testing.T) {
 	}
 }
 
+func TestNewURL(t *testing.T) {
+	c, err := NewURL("rediss://user:secret@127.0.0.1:1/0", WithSubscribeWait(time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	o := c.cfg.redis
+	if o.Addr != "127.0.0.1:1" || o.Username != "user" || o.Password != "secret" || o.TLSConfig == nil {
+		t.Fatalf("NewURL options = addr %q user %q tls %v", o.Addr, o.Username, o.TLSConfig != nil)
+	}
+	if o.MaxRetries != -1 || o.DialTimeout != defaultIOTimeout {
+		t.Fatalf("NewURL lost the package defaults: retries %d dial %v", o.MaxRetries, o.DialTimeout)
+	}
+	if _, err := NewURL("http://nope"); err == nil {
+		t.Fatal("NewURL accepted a non-redis URL")
+	}
+}
+
 // closedAddr is a loopback address nothing listens on: every dial is refused at once.
 func closedAddr(t *testing.T) string {
 	t.Helper()

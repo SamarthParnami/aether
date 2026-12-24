@@ -26,8 +26,18 @@
 //
 // Channels are aether:{<room>}:ev (durable wake-ups) and aether:{<room>}:eph (ephemerals). Sharded
 // pub/sub (SPUBLISH/SSUBSCRIBE, Redis ≥ 7) is used when the server supports it, else classic
-// PUBLISH/SUBSCRIBE. The Client speaks to a single endpoint (standalone Redis or a cluster-mode-
-// disabled primary); a cluster-mode deployment would need one subscription connection per shard.
+// PUBLISH/SUBSCRIBE.
+//
+// Deployment. Redis is OPTIONAL: the launch configuration runs without it (no AETHER_REDIS_ADDR),
+// each node fanning out through its own in-memory buses, and is fully correct that way. This Client
+// is the opt-in accelerator. It speaks to ONE non-cluster endpoint: a standalone Redis/Valkey, an
+// ElastiCache primary (+replica) with cluster mode off, or an ElastiCache Serverless Valkey endpoint
+// (TLS: use NewURL with a rediss:// URL). It does not speak cluster mode, which would need one
+// subscription connection per shard. Only standalone Redis 7/8 has been tested (no AWS here).
+//
+// Cost of turning it on (ap-south-1 list prices, estimates): none $0; Serverless Valkey ~$9/mo at
+// launch traffic; cache.t4g.small primary+replica ~$48/mo. What it buys over direct push alone is
+// only latency for streams left on a node that lost the room (see TestDefaultPathWithoutRedis).
 package redisfanout
 
 import (
@@ -266,6 +276,20 @@ func New(addr string, opts ...Option) *Client {
 	go c.dispatchLoop()
 	go c.sessionLoop()
 	return c
+}
+
+// NewURL is New for a redis:// or rediss:// (TLS) URL, which carries credentials and TLS — what an
+// ElastiCache Serverless or in-transit-encrypted endpoint needs. Options apply after the URL, so
+// WithRedisOptions can still adjust what it set.
+func NewURL(rawURL string, opts ...Option) (*Client, error) {
+	u, err := redis.ParseURL(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("redisfanout: %w", err)
+	}
+	fromURL := WithRedisOptions(func(o *redis.Options) {
+		o.Username, o.Password, o.DB, o.TLSConfig = u.Username, u.Password, u.DB, u.TLSConfig
+	})
+	return New(u.Addr, append([]Option{fromURL}, opts...)...), nil
 }
 
 // Events returns the durable tier: committed events, used by roomruntime.Tail as wake-ups.
