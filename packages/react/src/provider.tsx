@@ -162,5 +162,10 @@ export function useConnection(): Connection {
     () => room.pendingCommits(),
     () => blankRoom().pendingCommits(),
   );
-  return { status, pendingCommits, error: room.closeError() };
+  const error = useSyncExternalStore(
+    subscribe,
+    () => room.closeError(),
+    () => undefined,
+  );
+  return { status, pendingCommits, error };
 }
