@@ -430,11 +430,14 @@ type dstClient struct {
 	sentAt     map[uint64]time.Time
 	problems   []string
 	reconnects int
-	joinErrors int      // Joins answered UNAVAILABLE
-	limit      uint64   // highest client_seq this client has been told to commit
-	resend     []uint64 // un-acked commits to re-send at once, queued by a Joined
-	lives      int      // RoomStatus LIVE frames received
-	frozen     bool     // the last RoomStatus was FROZEN
+	joinErrors int             // Joins answered UNAVAILABLE
+	limit      uint64          // highest client_seq this client has been told to commit
+	resend     []uint64        // un-acked commits to re-send at once, queued by a Joined
+	lives      int             // RoomStatus LIVE frames received
+	frozen     bool            // the last RoomStatus was FROZEN
+	loseAcks   bool            // fault: the socket dies as each own event arrives, once per commit
+	lostAck    map[uint64]bool // client_seqs whose ack has been lost once
+	dropConn   bool            // set by apply: close this connection once the frame is handled
 	pipe       *framePipe
 	stop       func()
 	gw         int
@@ -443,7 +446,7 @@ type dstClient struct {
 func newDSTClient(name, room string) *dstClient {
 	return &dstClient{
 		name: name, nonce: "nonce-" + name, room: room,
-		acked: map[uint64]bool{}, sentAt: map[uint64]time.Time{}, gw: -1,
+		acked: map[uint64]bool{}, sentAt: map[uint64]time.Time{}, lostAck: map[uint64]bool{}, gw: -1,
 	}
 }
 
@@ -534,9 +537,13 @@ func (cl *dstClient) read(ctx context.Context, pipe *framePipe, gen int) {
 		if cl.gen == gen {
 			cl.apply(&m)
 		}
-		resend := cl.resend
-		cl.resend = nil
+		resend, drop := cl.resend, cl.dropConn
+		cl.resend, cl.dropConn = nil, false
 		cl.mu.Unlock()
+		if drop {
+			go cl.disconnect() // not inline: disconnect waits for this connection to finish
+			return
+		}
 		cl.sendCommits(ctx, resend)
 	}
 }
@@ -586,6 +593,15 @@ func (cl *dstClient) apply(m *aetherv1.ServerMessage) {
 		}
 	case m.GetEvent() != nil:
 		ev := m.GetEvent()
+		if own := ev.GetOriginClientId() == cl.id; own && cl.loseAcks && !cl.lostAck[ev.GetOriginClientSeq()] {
+			// The commit is in the log, but the socket dies with its ack on the wire: the event is
+			// never applied here, and the client must find out by resuming — while it has already
+			// re-driven the commit on the new connection's Joined. Dedup alone keeps that one write.
+			cl.lostAck[ev.GetOriginClientSeq()] = true
+			cl.gen++ // nothing more from this connection
+			cl.dropConn = true
+			return
+		}
 		if ev.GetRoomSeq() != cl.cursor+1 {
 			cl.problem("event %d after cursor %d", ev.GetRoomSeq(), cl.cursor)
 			return
@@ -750,6 +766,7 @@ type placedConfig struct {
 	owners, gateways int
 	watchers         int  // 0: 2–4, seeded
 	divergent        bool // gw-1 misreads the directory and the fleet (see newPlacedCluster)
+	loseAcks         bool // the presenter's socket dies as each of its acks arrives (once per commit)
 }
 
 // placedScenario runs one seed: a setup client opens a never-claimed room through the gateways
@@ -792,6 +809,7 @@ func placedScenario(t *testing.T, seed uint64, cfg placedConfig, fault func(r *p
 			watchers = 2 + int(r.rng.Int64N(3))
 		}
 		r.presenter = newDSTClient("presenter", r.room)
+		r.presenter.loseAcks = cfg.loseAcks
 		r.clients = []*dstClient{r.presenter}
 		for i := range watchers {
 			r.clients = append(r.clients, newDSTClient(fmt.Sprintf("watcher-%d", i), r.room))
@@ -1035,6 +1053,20 @@ func TestDST_PlacementSplitHidesTheOwnerDoesNotPlace(t *testing.T) {
 func TestDST_PlacementDivergentGatewaysNeverMakeASecondOwner(t *testing.T) {
 	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
 		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2, divergent: true}, func(r *placedRun) {
+			if r.rng.Int64N(2) == 0 {
+				r.killOwner()
+			}
+		})
+	})
+}
+
+// W6/W7 with failover: every ack is lost on the wire once. The presenter's socket dies as each of
+// its own events arrives, so every commit is re-driven after it is already in the log, on a new
+// connection, often to a new owner (the room's owner is also killed mid-run on half the seeds).
+// Exactly-once rests entirely on dedup: the oracle's I1/I2 check sees every client_seq once.
+func TestDST_PlacementLostAcksAreResubmittedExactlyOnce(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2, loseAcks: true}, func(r *placedRun) {
 			if r.rng.Int64N(2) == 0 {
 				r.killOwner()
 			}
