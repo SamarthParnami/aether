@@ -8,6 +8,16 @@ output "dynamodb_table_arns" {
   value       = module.dynamodb.table_arns
 }
 
+output "redis_addr" {
+  description = "Fan-out Redis configuration endpoint as host:port (AETHER_REDIS_ADDR)."
+  value       = module.fanout_redis.addr
+}
+
+output "redis_security_group_id" {
+  description = "Security group on the Redis nodes."
+  value       = module.fanout_redis.security_group_id
+}
+
 output "node_role_arn" {
   description = "IAM role for the aether-node pods. With irsa it goes in the service account annotation eks.amazonaws.com/role-arn."
   value       = module.node_iam.role_arn
@@ -22,5 +32,6 @@ output "node_config" {
     AETHER_DYNAMODB_SNAPSHOT_TABLE   = module.dynamodb.table_names["snapshots"]
     AETHER_DYNAMODB_LEASE_TABLE      = module.dynamodb.table_names["leases"]
     AETHER_DYNAMODB_MEMBERSHIP_TABLE = module.dynamodb.table_names["members"]
+    AETHER_REDIS_ADDR                = module.fanout_redis.addr
   }
 }

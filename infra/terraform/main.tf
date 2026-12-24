@@ -1,5 +1,6 @@
-# aether Phase 1 data plane (design 01 §6.5): the DynamoDB tables that are the truth and the IAM
-# role the aether-node pods use. The EKS cluster is an input: this configuration never creates one.
+# aether Phase 1 data plane (design 01 §6.5): the DynamoDB tables that are the truth, the Redis
+# that accelerates fan-out, and the IAM role the aether-node pods use. The VPC and the EKS cluster
+# are inputs: this configuration never creates a cluster.
 
 locals {
   tags = merge(
@@ -18,6 +19,23 @@ module "dynamodb" {
   name_prefix               = var.name_prefix
   kms_key_arn               = var.dynamodb_kms_key_arn
   pitr_recovery_period_days = var.dynamodb_pitr_recovery_period_days
+}
+
+# One Redis role: fan-out (durable wake + ephemeral channels). Leases live in DynamoDB
+# (NODE-CONTRACT), so the design's separate coord/lease Redis is not needed. A second role would be
+# a second instance of this module, keeping blast radii apart (design D4).
+module "fanout_redis" {
+  source = "./modules/redis"
+
+  name                       = "${var.name_prefix}-fanout"
+  vpc_id                     = var.vpc_id
+  subnet_ids                 = var.private_subnet_ids
+  allowed_security_group_ids = var.node_security_group_ids
+  node_type                  = var.redis_node_type
+  engine_version             = var.redis_engine_version
+  num_shards                 = var.redis_num_shards
+  replicas_per_shard         = var.redis_replicas_per_shard
+  auth_token                 = var.redis_auth_token
 }
 
 module "node_iam" {

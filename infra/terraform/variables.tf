@@ -39,7 +39,22 @@ variable "tags" {
   default     = {}
 }
 
-# --- Existing EKS cluster (an input, never created here) ---
+# --- Existing network and cluster (inputs, never created here) ---
+
+variable "vpc_id" {
+  description = "VPC of the existing EKS cluster."
+  type        = string
+}
+
+variable "private_subnet_ids" {
+  description = "Private subnets, one per AZ (3 AZs), for the Redis nodes."
+  type        = list(string)
+}
+
+variable "node_security_group_ids" {
+  description = "Security groups the aether-node pods use (EKS node SG, or the pod SG with security groups for pods). They are granted Redis access."
+  type        = list(string)
+}
 
 variable "eks_auth_mode" {
   description = "How the pods get their IAM role: \"irsa\" or \"pod_identity\"."
@@ -83,4 +98,36 @@ variable "dynamodb_pitr_recovery_period_days" {
   description = "Point-in-time recovery window for the log and snapshot tables, in days (1-35)."
   type        = number
   default     = 35
+}
+
+# --- Redis ---
+
+variable "redis_node_type" {
+  description = "ElastiCache node type for the fan-out cluster."
+  type        = string
+  default     = "cache.r7g.large"
+}
+
+variable "redis_engine_version" {
+  description = "Redis engine version (7.x)."
+  type        = string
+  default     = "7.1"
+}
+
+variable "redis_num_shards" {
+  description = "Fan-out cluster shards."
+  type        = number
+  default     = 2
+}
+
+variable "redis_replicas_per_shard" {
+  description = "Replicas per shard; 2 gives one copy per AZ across 3 AZs."
+  type        = number
+  default     = 2
+}
+
+variable "redis_auth_token" {
+  description = "Redis AUTH token (16-128 chars). Supply it from a secret store, e.g. TF_VAR_redis_auth_token; never commit it. The same value goes into the aether-node Secret."
+  type        = string
+  sensitive   = true
 }
