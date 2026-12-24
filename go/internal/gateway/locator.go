@@ -54,6 +54,18 @@ type OwnerLocator struct {
 
 	mu      sync.Mutex
 	clients map[string]aetherv1connect.RoomServiceClient // owner addr -> pooled client
+
+	readMu sync.Mutex
+	reads  map[string]*dirRead // room -> the directory read in flight for it, shared by every caller
+}
+
+// dirRead is one directory read shared by every concurrent resolve of the same room. Its fields are
+// written once, before done is closed.
+type dirRead struct {
+	done  chan struct{}
+	lease coord.Lease
+	ok    bool
+	err   error
 }
 
 // LocatorOption configures an OwnerLocator.
@@ -102,6 +114,7 @@ func NewOwnerLocator(co coord.Coordinator, opts ...LocatorOption) *OwnerLocator 
 		httpClient:  &http.Client{},
 		callTimeout: DefaultOwnerCallTimeout,
 		clients:     map[string]aetherv1connect.RoomServiceClient{},
+		reads:       map[string]*dirRead{},
 	}
 	for _, opt := range opts {
 		opt(l)
@@ -134,11 +147,57 @@ func (l *OwnerLocator) Owner(
 // ErrDirectoryUnavailable wrapping the store's error, and then owned is meaningless — the one fact
 // OwnerOrPlace must never mistake for "unowned".
 func (l *OwnerLocator) lookup(ctx context.Context, roomID string, now time.Time) (string, bool, error) {
-	lease, ok, err := l.coord.Current(ctx, roomID, now)
+	lease, ok, err := l.current(ctx, roomID, now)
 	if err != nil {
 		return "", false, fmt.Errorf("%w: %w", ErrDirectoryUnavailable, err)
 	}
 	return lease.Addr, ok, nil
+}
+
+// current reads roomID's lease, sharing one directory read among every concurrent resolve of that
+// room on this gateway (a per-room singleflight).
+//
+// When an owner dies, every relay watching its rooms loses its stream in the same instant and
+// re-resolves within one retry window: a 200-student class is 200 reads of ONE directory item in
+// about 100 ms per gateway, aimed at the store at the worst moment — close to a single partition's
+// read ceiling, so a throttle (W12) would turn a failover into a freeze. Coalesced, a gateway sends
+// at most one read per room at a time, however many connections are asking (W17).
+//
+// The shared read runs detached from the caller that started it: a client that leaves mid-read must
+// not fail everyone else waiting on the same answer. It is bounded by the owner-call timeout instead,
+// so a hung store cannot pin the goroutine. Each caller still stops waiting when its own ctx ends.
+// A caller that arrives after a read was issued shares its answer, which is at most one read's
+// latency old — the same staleness any directory read already has.
+func (l *OwnerLocator) current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	l.readMu.Lock()
+	r, shared := l.reads[roomID]
+	if !shared {
+		r = &dirRead{done: make(chan struct{})}
+		l.reads[roomID] = r
+	}
+	l.readMu.Unlock()
+	if !shared {
+		go l.read(context.WithoutCancel(ctx), roomID, now, r)
+	}
+	select {
+	case <-r.done:
+		return r.lease, r.ok, r.err
+	case <-ctx.Done():
+		return coord.Lease{}, false, ctx.Err()
+	}
+}
+
+func (l *OwnerLocator) read(ctx context.Context, roomID string, now time.Time, r *dirRead) {
+	if l.callTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, l.callTimeout)
+		defer cancel()
+	}
+	r.lease, r.ok, r.err = l.coord.Current(ctx, roomID, now)
+	l.readMu.Lock()
+	delete(l.reads, roomID) // before done closes: a later caller starts a fresh read, never a stale one
+	l.readMu.Unlock()
+	close(r.done)
 }
 
 // Invalidate drops the pooled client for an owner address — the invalidation half of the pool the
