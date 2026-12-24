@@ -137,12 +137,16 @@ func TestSmokeJoinCommitDrain(t *testing.T) {
 		t.Fatalf("membership view has %d nodes, want this node", view.Len())
 	}
 
+	// The relay's Subscribe + SubscribeEphemeral, over h2c loopback. The echo proves the event stream
+	// is up; the ephemeral one is started concurrently and may land a moment later.
+	eventually(t, 5*time.Second, "both relay streams to be open", func() bool {
+		return scrape(t, n)["aether_rpc_streams_active"] == 2
+	})
 	m := scrape(t, n)
 	for name, want := range map[string]float64{
 		"aether_commits_total": 1, "aether_rooms_owned": 1, "aether_ws_connections": 1, "aether_ready": 1,
 		`aether_rpc_handled_total{procedure="/aether.v1.RoomService/GetSnapshot",code="ok"}`: 1,
 		`aether_rpc_handled_total{procedure="/aether.v1.RoomService/Commit",code="ok"}`:      1,
-		"aether_rpc_streams_active": 2, // the relay's Subscribe + SubscribeEphemeral, over h2c loopback
 	} {
 		if m[name] != want {
 			t.Errorf("metric %s = %v, want %v", name, m[name], want)
