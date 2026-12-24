@@ -59,12 +59,15 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if event.GetRoomSeq() != expectedSeq {
+		return ErrInvalidEvent // a caller bug, not lost ownership
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	r := m.room(roomID)
 	if epoch < r.epoch {
-		return ErrFenced // checked first: being deposed outranks a seq mismatch
+		return ErrFenced // checked before the seq: being deposed outranks a seq mismatch
 	}
 	if expectedSeq != uint64(len(r.events))+1 {
 		return ErrConflict
