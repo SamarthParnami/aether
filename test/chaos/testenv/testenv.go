@@ -15,6 +15,7 @@ package testenv
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -33,7 +34,9 @@ const (
 	envRequire     = "AETHER_REQUIRE_INTEGRATION"
 	envDynamoDBDir = "AETHER_DYNAMODB_LOCAL_DIR"
 
-	startTimeout = 30 * time.Second
+	// startTimeout bounds one start attempt. DynamoDB Local's JVM takes 12–60s to listen on a
+	// loaded machine; a shorter bound turned slow starts into spurious failures.
+	startTimeout = 120 * time.Second
 )
 
 // Required reports whether real services are mandatory (CI) rather than optional.
@@ -153,7 +156,7 @@ func startOnFreePort(tb testing.TB, name string, build func(port int) *exec.Cmd)
 			_ = cmd.Process.Kill()
 			<-exited
 		}
-		if err := waitReady(addr, exited); err != nil {
+		if err := waitReady(addr, cmd.Process.Pid, port, exited); err != nil {
 			stop()
 			lastErr = fmt.Errorf("%w; output: %s", err, out.String())
 			continue
@@ -165,7 +168,14 @@ func startOnFreePort(tb testing.TB, name string, build func(port int) *exec.Cmd)
 	return ""
 }
 
-func waitReady(addr string, exited <-chan error) error {
+// errPortTaken means another process is listening on the port picked for a service we started.
+var errPortTaken = errors.New("port taken by another process")
+
+// waitReady waits until process pid accepts connections on addr (port). A connect that succeeds
+// while pid is not the listener means someone else took the port between FreePort and our bind:
+// that is reported as errPortTaken (the caller retries on a new port), never as ready — or the
+// test would talk to a stranger's server.
+func waitReady(addr string, pid, port int, exited <-chan error) error {
 	deadline := time.Now().Add(startTimeout)
 	for time.Now().Before(deadline) {
 		select {
@@ -174,6 +184,13 @@ func waitReady(addr string, exited <-chan error) error {
 		default:
 		}
 		if waitTCP(addr, 200*time.Millisecond) == nil {
+			ours, err := listensOn(pid, port)
+			switch {
+			case err != nil:
+				return fmt.Errorf("checking who listens on %s: %w", addr, err)
+			case !ours:
+				return fmt.Errorf("%s: %w", addr, errPortTaken)
+			}
 			return nil
 		}
 		time.Sleep(50 * time.Millisecond)
