@@ -2,8 +2,12 @@ package testenv
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -71,5 +75,37 @@ func TestDynamoDBLocalCommandIsOffline(t *testing.T) {
 	}
 	if cmd.Dir != "/tmp/work" {
 		t.Errorf("working dir = %q, want the scratch dir", cmd.Dir)
+	}
+}
+
+// The bug this pins: a JVM takes tens of seconds to bind the port FreePort picked, and on a shared
+// machine another process can take that port meanwhile. A bare TCP connect then "succeeds", and
+// the test would run against a stranger's server. waitReady must say the port was taken instead.
+func TestWaitReadyRefusesAPortAnotherProcessHolds(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("ownership of a listening socket is checked through /proc")
+	}
+	stranger, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stranger.Close()
+	port := stranger.Addr().(*net.TCPAddr).Port
+
+	ours := exec.Command("sleep", "30") // started, alive, but never listening
+	if err := ours.Start(); err != nil {
+		t.Skip("no sleep binary:", err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- ours.Wait() }()
+	defer func() { _ = ours.Process.Kill(); <-exited }()
+
+	err = waitReady(stranger.Addr().String(), ours.Process.Pid, port, exited)
+	if !errors.Is(err, errPortTaken) {
+		t.Fatalf("waitReady = %v, want errPortTaken", err)
+	}
+	// …while the stranger itself is recognized as the listener.
+	if ok, err := listensOn(os.Getpid(), port); err != nil || !ok {
+		t.Fatalf("listensOn(self) = %v, %v; want true", ok, err)
 	}
 }
