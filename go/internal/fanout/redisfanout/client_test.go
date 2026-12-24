@@ -42,6 +42,34 @@ func TestFrameRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBackoffRange(t *testing.T) {
+	const dLo, dHi = 50 * time.Millisecond, 2 * time.Second
+	for _, c := range []struct{ lo, hi, wantLo, wantHi time.Duration }{
+		{0, 0, dLo, dHi},             // unset: the defaults
+		{-time.Second, -1, dLo, dHi}, // nonsense: the defaults, never a spin
+		{time.Nanosecond, time.Nanosecond, minBackoff, minBackoff},
+		{time.Second, time.Millisecond, time.Second, time.Second}, // hi below lo
+		{20 * time.Millisecond, time.Second, 20 * time.Millisecond, time.Second},
+	} {
+		if lo, hi := backoffRange(c.lo, c.hi, dLo, dHi); lo != c.wantLo || hi != c.wantHi {
+			t.Errorf("backoffRange(%v, %v) = %v, %v; want %v, %v", c.lo, c.hi, lo, hi, c.wantLo, c.wantHi)
+		}
+	}
+}
+
+// A zero reconnect backoff must not turn the reconnect loop into a spin against a Redis that
+// takes the dial and drops it. (Measured over a fixed window: what is tested is a rate.)
+func TestZeroBackoffDoesNotSpin(t *testing.T) {
+	addr, accepts := hangupAddr(t)
+	c := New(addr, WithReconnectBackoff(0, 0), WithSubscribeWait(time.Millisecond))
+	t.Cleanup(func() { _ = c.Close() })
+	defer c.Events().Subscribe("room", func(*aetherv1.Event) {}).Cancel()
+	time.Sleep(2 * time.Second)
+	if n := accepts.Load(); n > 20 {
+		t.Fatalf("%d connection attempts in 2s with a zero backoff: the reconnect loop spins", n)
+	}
+}
+
 func TestChannelNamesShareTheRoomsHashSlot(t *testing.T) {
 	if got := eventChannel("room-1"); got != "aether:{room-1}:ev" {
 		t.Fatalf("eventChannel = %q", got)
@@ -94,13 +122,14 @@ func blackholeAddr(t *testing.T) string {
 }
 
 // With no Redis at all, a node is still a complete single-node bus: local subscribers get every
-// publish synchronously and in order, and nothing blocks. Every Redis timeout is set to seconds, far
-// above scheduling noise on a loaded runner, so a Publish or Subscribe that waited on Redis even
-// once would blow the sub-second bounds asserted here (the blackhole never answers). The queues
-// hold only 8, so the publisher is stuck on the blackhole with them full for almost all of the
-// 2,000 publishes: an enqueue that waited for room, rather than dropping, would block.
+// publish synchronously and in order, and nothing blocks. Every Redis timeout is 30 s and no call
+// may take 10 s: a Publish or Subscribe that waited on the blackhole even once would take 30 s and
+// fail, while a correct one, which takes microseconds, still passes on a runner starved of CPU for
+// seconds at a time (2.8 s was seen at a load average of 100). The queues hold only 8, so the
+// publisher is stuck on the blackhole with them full for almost all of the 2,000 publishes: an
+// enqueue that waited for room, rather than dropping, would block.
 func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
-	const redisWait = 5 * time.Second
+	const redisWait, callBound = 30 * time.Second, 10 * time.Second
 	for name, addr := range map[string]string{"refused": closedAddr(t), "blackhole": blackholeAddr(t)} {
 		t.Run(name, func(t *testing.T) {
 			c := New(addr, WithSubscribeWait(200*time.Millisecond), WithCommandTimeout(redisWait),
@@ -114,24 +143,23 @@ func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
 			var got recorder[uint64]
 			sub := c.Events().Subscribe("room", func(e *aetherv1.Event) { got.add(e.GetRoomSeq()) })
 			defer sub.Cancel()
-			if d := time.Since(start); d > time.Second {
+			if d := time.Since(start); d > callBound {
 				t.Fatalf("Subscribe took %v with Redis unavailable; it must be bounded by the subscribe wait", d)
 			}
 
-			// The publishes run on their own goroutine under a watchdog, so a Publish that blocks
-			// fails here within seconds instead of hanging the package until its timeout.
+			// The publishes run on their own goroutine and the test watches the one in flight, so a
+			// Publish that blocks fails the test as soon as it has taken callBound, instead of after
+			// it returns (or never, hanging the package until its timeout).
 			const n = 2000
+			var inFlight atomic.Int64 // unix nanos the current Publish started; 0 between calls
 			var done atomic.Uint64
 			result := make(chan string, 1)
 			go func() {
 				for i := uint64(1); i <= n; i++ {
-					t0 := time.Now()
+					inFlight.Store(time.Now().UnixNano())
 					c.Events().Publish("room", ev("room", i))
 					c.Ephemerals().Publish("room", eph("room", fmt.Sprint(i)))
-					if d := time.Since(t0); d > time.Second {
-						result <- fmt.Sprintf("Publish %d took %v with Redis unavailable; Publish must never wait on Redis", i, d)
-						return
-					}
+					inFlight.Store(0)
 					if got.len() != int(i) {
 						result <- fmt.Sprintf("after Publish %d the local subscriber has %d; direct push must be synchronous", i, got.len())
 						return
@@ -140,13 +168,19 @@ func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
 				}
 				result <- ""
 			}()
-			select {
-			case msg := <-result:
-				if msg != "" {
-					t.Fatal(msg)
+			for waiting := true; waiting; {
+				select {
+				case msg := <-result:
+					if msg != "" {
+						t.Fatal(msg)
+					}
+					waiting = false
+				case <-time.After(10 * time.Millisecond):
+					if s := inFlight.Load(); s != 0 && time.Since(time.Unix(0, s)) > callBound {
+						t.Fatalf("Publish %d has been blocked for over %v with Redis unavailable; Publish must never wait on Redis",
+							done.Load()+1, callBound)
+					}
 				}
-			case <-time.After(waitFor):
-				t.Fatalf("Publish blocked with Redis unavailable: %d of %d returned within %v", done.Load(), n, waitFor)
 			}
 			for i, s := range got.snapshot() {
 				if s != uint64(i+1) {
@@ -184,6 +218,7 @@ func TestCrossNodeDelivery(t *testing.T) {
 		ephs := make(chan *aetherv1.Ephemeral, 1)
 		defer b.Events().Subscribe(room, func(e *aetherv1.Event) { events <- e }).Cancel()
 		defer b.Ephemerals().Subscribe(room, func(e *aetherv1.Ephemeral) { ephs <- e }).Cancel()
+		waitSubscribed(t, b)
 
 		// Across nodes the durable tier carries a wake-up: room and room_seq, nothing else.
 		a.Events().Publish(room, ev(room, 42))
@@ -226,6 +261,7 @@ func TestOwnPublishesDeliveredOnceLocally(t *testing.T) {
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { remote.add(e.GetRoomSeq()) }).Cancel()
 	ephsAtB := make(chan struct{}, 100)
 	defer b.Ephemerals().Subscribe(room, func(*aetherv1.Ephemeral) { ephsAtB <- struct{}{} }).Cancel()
+	waitSubscribed(t, a, b)
 
 	const n = 100
 	for i := uint64(1); i <= n; i++ {
@@ -259,6 +295,7 @@ func TestPublishOrderPreservedAcrossNodes(t *testing.T) {
 
 	var got recorder[uint64]
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { got.add(e.GetRoomSeq()) }).Cancel()
+	waitSubscribed(t, b)
 	const n = 1000
 	for i := uint64(1); i <= n; i++ {
 		a.Events().Publish(room, ev(room, i))
@@ -288,6 +325,7 @@ func TestRemoteDeliveryOrderAndPanicIsolation(t *testing.T) {
 			}
 		}).Cancel()
 	}
+	waitSubscribed(t, b)
 	a.Events().Publish(room, ev(room, 1))
 	a.Events().Publish(room, ev(room, 2))
 	eventually(t, "both deliveries to every subscriber", func() bool { return calls.len() == 8 })
@@ -311,11 +349,13 @@ func TestLiveOnlyAndCancel(t *testing.T) {
 
 	markers := make(chan uint64, 4)
 	defer b.Events().Subscribe(marker, func(e *aetherv1.Event) { markers <- e.GetRoomSeq() }).Cancel()
+	waitSubscribed(t, b)
 
 	a.Events().Publish(room, ev(room, 1)) // nobody on B listens yet: dropped
 	eventually(t, "A to hand seq 1 to Redis", func() bool { return a.Stats().Published == 1 })
 	var got recorder[uint64]
 	sub := b.Events().Subscribe(room, func(e *aetherv1.Event) { got.add(e.GetRoomSeq()) })
+	waitSubscribed(t, b)
 	a.Events().Publish(room, ev(room, 2))
 	eventually(t, "the live message", func() bool { return got.len() >= 1 })
 	if s := got.snapshot(); len(s) != 1 || s[0] != 2 {
@@ -380,6 +420,7 @@ func TestTiersStaySeparate(t *testing.T) {
 	ephs := make(chan *aetherv1.Ephemeral, 4)
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { events <- e }).Cancel()
 	defer b.Ephemerals().Subscribe(room, func(e *aetherv1.Ephemeral) { ephs <- e }).Cancel()
+	waitSubscribed(t, b)
 
 	a.Ephemerals().Publish(room, eph(room, "x"))
 	a.Events().Publish(room, ev(room, 1))
@@ -412,6 +453,7 @@ func TestResubscribesAfterConnectionKilled(t *testing.T) {
 	var got recorder[uint64]
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { got.add(e.GetRoomSeq()) }).Cancel()
 	defer b.Ephemerals().Subscribe(room, func(*aetherv1.Ephemeral) {}).Cancel()
+	waitSubscribed(t, b)
 	a.Events().Publish(room, ev(room, 1))
 	eventually(t, "the first delivery", func() bool { return got.len() == 1 })
 

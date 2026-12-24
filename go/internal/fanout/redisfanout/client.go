@@ -74,7 +74,24 @@ const (
 	defaultReconnectCeil  = 2 * time.Second
 	defaultIOTimeout      = 500 * time.Millisecond
 	subscribeChunk        = 256 // channels per (S)SUBSCRIBE command when re-subscribing in bulk
+
+	// minBackoff is the shortest wait between attempts at a dead Redis that any option can set:
+	// a zero or negative wait would make a retry loop spin, dialing as fast as the machine can.
+	minBackoff = 10 * time.Millisecond
 )
+
+// backoffRange sanitises a configured [lo, hi] retry-wait range: a non-positive bound means the
+// default, lo is at least minBackoff, and hi at least lo.
+func backoffRange(lo, hi, defLo, defHi time.Duration) (time.Duration, time.Duration) {
+	if lo <= 0 {
+		lo = defLo
+	}
+	if hi <= 0 {
+		hi = defHi
+	}
+	lo = max(lo, minBackoff)
+	return lo, max(hi, lo)
+}
 
 // ShardMode selects between sharded (SPUBLISH/SSUBSCRIBE) and classic pub/sub.
 type ShardMode int
@@ -130,7 +147,8 @@ func WithPingInterval(d time.Duration) Option { return func(c *config) { c.pingI
 // WithCommandTimeout bounds each publish pipeline and each (un)subscribe batch.
 func WithCommandTimeout(d time.Duration) Option { return func(c *config) { c.commandTimeout = d } }
 
-// WithReconnectBackoff sets the subscription connection's reconnect backoff range.
+// WithReconnectBackoff sets the subscription connection's reconnect backoff range. A non-positive
+// bound means the default; the floor is never below 10 ms.
 func WithReconnectBackoff(lo, hi time.Duration) Option {
 	return func(c *config) { c.reconnectFloor, c.reconnectCeil = lo, hi }
 }
@@ -250,6 +268,8 @@ func New(addr string, opts ...Option) *Client {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	cfg.reconnectFloor, cfg.reconnectCeil = backoffRange(cfg.reconnectFloor, cfg.reconnectCeil,
+		defaultReconnectFloor, defaultReconnectCeil)
 	if cfg.origin == 0 {
 		cfg.origin = randomOrigin()
 	}

@@ -35,9 +35,13 @@ func TestEphemeralFloodNeverCostsADurableWake(t *testing.T) {
 	var atB recorder[uint64]
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { atB.add(e.GetRoomSeq()) }).Cancel()
 	defer b.Ephemerals().Subscribe(room, func(*aetherv1.Ephemeral) {}).Cancel()
-	waitHealthy(t, a, b)
+	waitHealthy(t, a)
+	waitSubscribed(t, b)
 	a.Events().Publish(room, ev(room, 1)) // warms A's publishing connection and pub/sub mode
 	eventually(t, "B to get event 1", func() bool { return atB.len() == 1 })
+	// And A to have its reply: B can have the message while Redis's reply to A is still in the
+	// proxy, where the freeze would catch it and time event 1 out.
+	eventually(t, "A's publish of event 1 to complete", func() bool { return a.Stats().Published == 1 })
 
 	px.Freeze()
 	a.Events().Publish(room, ev(room, 2))
@@ -114,6 +118,7 @@ func TestSlowHandlerOnOneTierNeverStallsTheOther(t *testing.T) {
 			}
 
 			// Wedge the slow tier's dispatcher, then overflow its queue.
+			waitSubscribed(t, b)
 			publishSlow(0)
 			recv(t, wedged)
 			for i := 1; i <= 200; i++ {
@@ -236,7 +241,8 @@ func TestOversizedFramesDropped(t *testing.T) {
 	var atB, atA recorder[string]
 	defer b.Ephemerals().Subscribe(room, func(e *aetherv1.Ephemeral) { atB.add(e.GetOriginClientId()[:min(5, len(e.GetOriginClientId()))]) }).Cancel()
 	defer a.Ephemerals().Subscribe(room, func(e *aetherv1.Ephemeral) { atA.add(e.GetOriginClientId()[:min(5, len(e.GetOriginClientId()))]) }).Cancel()
-	waitHealthy(t, a, b)
+	waitHealthy(t, a)
+	waitSubscribed(t, b)
 	big := &aetherv1.Ephemeral{RoomId: room, OriginClientId: "huge-" + strings.Repeat("x", maxBodyLen)}
 
 	// Receive side: something else puts a well-formed but oversized frame on the channel.
@@ -321,14 +327,15 @@ func TestWatchdogNoticesFrozenRedis(t *testing.T) {
 	room := uniqueRoom(t)
 	var got recorder[uint64]
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { got.add(e.GetRoomSeq()) }).Cancel()
-	waitHealthy(t, a, b)
+	waitHealthy(t, a)
+	waitSubscribed(t, b)
 	a.Events().Publish(room, ev(room, 1))
 	eventually(t, "B to get event 1", func() bool { return got.len() == 1 })
 
 	px.Freeze()
 	frozenAt := time.Now()
 	eventually(t, "B's watchdog to declare the frozen connection dead", func() bool { return !b.Healthy() })
-	t.Logf("frozen connection noticed after %v (ping interval 100ms + command timeout 500ms)", time.Since(frozenAt))
+	t.Logf("frozen connection noticed after %v (ping interval 100ms + command timeout %v)", time.Since(frozenAt), testRedisTimeout)
 	before := px.accepted.Load()
 	eventually(t, "B to try reconnecting into the freeze", func() bool { return px.accepted.Load() >= before+2 })
 	if s := b.Stats().Sessions; s != 1 {
@@ -336,7 +343,7 @@ func TestWatchdogNoticesFrozenRedis(t *testing.T) {
 	}
 
 	px.Thaw()
-	waitHealthy(t, b)
+	waitSubscribed(t, b)
 	eventually(t, "B's channel to be re-subscribed", func() bool {
 		a.Events().Publish(room, ev(room, 2))
 		return slices.Contains(got.snapshot(), 2)
