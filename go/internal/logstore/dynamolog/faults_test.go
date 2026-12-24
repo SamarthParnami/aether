@@ -131,9 +131,13 @@ func TestSlowStoreIsBoundedByCallTimeout(t *testing.T) {
 		"ReadSnapshot": func(ctx context.Context) error { _, _, _, err := rig.store.ReadSnapshot(ctx, "r"); return err },
 	}
 	for name, call := range calls {
+		// The caller's own deadline is far beyond the budget, so a call that ignored the store's
+		// timeout would run to it and fail the elapsed-time check below, instead of hanging.
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		start := time.Now()
-		err := call(context.Background())
+		err := call(ctx)
 		took := time.Since(start)
+		cancel()
 		notSentinel(t, err, name)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("%s: err = %v, want errors.Is(err, context.DeadlineExceeded)", name, err)
