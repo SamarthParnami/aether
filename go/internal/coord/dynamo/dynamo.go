@@ -24,11 +24,14 @@
 //	Renew            owner = me AND expiry_ms > now             → SET expiry_ms
 //	Release          owner = me                                 → REMOVE owner, addr; expiry_ms = 0
 //
-// A limit, from the interface: Renew and Release name the holder by node id, not by token, because
-// they are not given one. A Release delayed in the network from this node's EARLIER term, landing
-// after the same node took the room again, frees the later term. That costs one early failover.
-// It cannot cost safety: the next owner's token is higher, and the log refuses the old term's
-// epoch. Closing it needs a token parameter on Release and Renew, which is an interface change.
+// A known limit, from the interface (kept as it is by decision; follow-up "Release/Renew take the
+// token"): Renew and Release name the holder by node id, not by token, because they are not given
+// one. A Release or Renew delayed in the network from this node's EARLIER term can land after the
+// same node took the room again, and then frees, or re-dates, the later term's lease. A Release, or
+// a Renew that pulls the expiry back, costs at most one early failover. A Renew with a longer ttl
+// than the current term used would delay one failover instead. Neither is unsafe: the hard guards
+// are unchanged. The log's epoch fence and conditional Append refuse a term whose token has been
+// superseded, whatever the lease says. (Renew has no production caller today.)
 //
 // # Time
 //
