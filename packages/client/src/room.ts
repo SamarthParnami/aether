@@ -693,7 +693,7 @@ export class Room {
   }
 
   private onEvent(e: Event): void {
-    // The owner leaves room_id empty on events: a connection carries one room, so none is needed.
+    // The owner leaves room_id empty on events. No ambiguity: each Room has a socket of its own.
     if (e.roomId !== '' && e.roomId !== this.roomId) return;
     // Fan-out is the ack: our own committed event returning resolves the outstanding commit. This runs
     // BEFORE the replay/gap gates below on purpose — the ack signals DURABILITY (the commit is in the
