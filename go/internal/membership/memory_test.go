@@ -7,10 +7,16 @@ import (
 	"time"
 
 	"github.com/SamarthParnami/aether/go/internal/membership"
+	"github.com/SamarthParnami/aether/go/internal/membership/membershiptest"
 )
 
 // t0 is an arbitrary, fixed base instant for the unit tests.
 var t0 = time.Unix(1000, 0)
+
+// TestMemoryConformance holds the in-memory registry to the same contract as the durable one.
+func TestMemoryConformance(t *testing.T) {
+	membershiptest.Run(t, func(*testing.T) membership.Registry { return membership.NewMemory() })
+}
 
 func mustView(t *testing.T, r *membership.Memory, now time.Time) membership.View {
 	t.Helper()
@@ -21,25 +27,42 @@ func mustView(t *testing.T, r *membership.Memory, now time.Time) membership.View
 	return v
 }
 
+func mustRegister(t *testing.T, r *membership.Memory, n membership.Node, now time.Time, ttl time.Duration) uint64 {
+	t.Helper()
+	epoch, err := r.Register(context.Background(), n, now, ttl)
+	if err != nil {
+		t.Fatalf("Register(%+v): %v", n, err)
+	}
+	return epoch
+}
+
 func TestHeartbeatIsVisibleUntilItExpires(t *testing.T) {
 	r := membership.NewMemory()
 	ctx := context.Background()
-	if err := r.Heartbeat(ctx, membership.Node{ID: "a", Addr: "10.0.0.1:7001"}, t0, 10*time.Second); err != nil {
+	// Registered with a short ttl, so it is the heartbeat's ttl that the view honours below.
+	epoch := mustRegister(t, r, membership.Node{ID: "a", Addr: "10.0.0.1:7001"}, t0, time.Second)
+	if err := r.Heartbeat(ctx, "a", epoch, t0, 10*time.Second); err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}
 
 	if got := mustView(t, r, t0.Add(9*time.Second)).Len(); got != 1 {
 		t.Errorf("view within ttl holds %d nodes, want 1", got)
 	}
-	// Expiry is evaluated caller-side against `now`, exactly as coord.Current does.
-	if got := mustView(t, r, t0.Add(10*time.Second)).Len(); got != 0 {
+	// Expiry is evaluated caller-side against `now`, exactly as coord.Current does. A fleet whose
+	// every registration has lapsed is reported, not silently empty.
+	v, err := r.View(ctx, t0.Add(10*time.Second))
+	if got := v.Len(); got != 0 {
 		t.Errorf("view at expiry holds %d nodes, want 0", got)
+	}
+	if !errors.Is(err, membership.ErrFleetExpired) {
+		t.Errorf("View at expiry error = %v, want ErrFleetExpired", err)
 	}
 }
 
-// TestHeartbeatRejectsUnroutableNode — the enforcement point for the hazard NewView also
-// defends against. A node with no address must never enter the fleet view.
-func TestHeartbeatRejectsUnroutableNode(t *testing.T) {
+// TestRegisterRejectsUnroutableNode — the enforcement point for the hazard NewView also
+// defends against. A node with no address must never enter the fleet view. (It was
+// TestHeartbeatRejectsUnroutableNode; Register is now the call that publishes a node.)
+func TestRegisterRejectsUnroutableNode(t *testing.T) {
 	r := membership.NewMemory()
 	ctx := context.Background()
 
@@ -47,9 +70,9 @@ func TestHeartbeatRejectsUnroutableNode(t *testing.T) {
 		{ID: "a", Addr: ""},
 		{ID: "", Addr: "10.0.0.1:7001"},
 	} {
-		err := r.Heartbeat(ctx, n, t0, 10*time.Second)
+		_, err := r.Register(ctx, n, t0, 10*time.Second)
 		if !errors.Is(err, membership.ErrInvalidNode) {
-			t.Errorf("Heartbeat(%+v) error = %v, want ErrInvalidNode", n, err)
+			t.Errorf("Register(%+v) error = %v, want ErrInvalidNode", n, err)
 		}
 	}
 
@@ -64,10 +87,10 @@ func TestHeartbeatRejectsUnroutableNode(t *testing.T) {
 func TestDeregisterTakesEffectImmediately(t *testing.T) {
 	r := membership.NewMemory()
 	ctx := context.Background()
-	_ = r.Heartbeat(ctx, membership.Node{ID: "a", Addr: "10.0.0.1:7001"}, t0, 10*time.Second)
-	_ = r.Heartbeat(ctx, membership.Node{ID: "b", Addr: "10.0.0.2:7001"}, t0, 10*time.Second)
+	epochA := mustRegister(t, r, membership.Node{ID: "a", Addr: "10.0.0.1:7001"}, t0, 10*time.Second)
+	mustRegister(t, r, membership.Node{ID: "b", Addr: "10.0.0.2:7001"}, t0, 10*time.Second)
 
-	if err := r.Deregister(ctx, "a", t0.Add(time.Second)); err != nil {
+	if err := r.Deregister(ctx, "a", epochA, t0.Add(time.Second)); err != nil {
 		t.Fatalf("Deregister: %v", err)
 	}
 
@@ -83,27 +106,58 @@ func TestDeregisterTakesEffectImmediately(t *testing.T) {
 
 func TestDeregisterUnknownNodeIsANoOp(t *testing.T) {
 	r := membership.NewMemory()
-	if err := r.Deregister(context.Background(), "never-registered", t0); err != nil {
+	if err := r.Deregister(context.Background(), "never-registered", 1, t0); err != nil {
 		t.Errorf("Deregister of an unknown node = %v, want nil", err)
 	}
 }
 
-// TestHeartbeatAfterDeregisterRejoins — an aborted drain must not need operator intervention to
-// clear.
-func TestHeartbeatAfterDeregisterRejoins(t *testing.T) {
+// TestHeartbeatAfterDeregisterDoesNotRevive is the un-drain trap, closed. It replaces
+// TestHeartbeatAfterDeregisterRejoins, which asserted the opposite: that a heartbeat after
+// Deregister brings the node back. That revival is exactly what let a heartbeat still in flight
+// during a drain silently undo it, so it now belongs to Register alone (next test).
+func TestHeartbeatAfterDeregisterDoesNotRevive(t *testing.T) {
 	r := membership.NewMemory()
 	ctx := context.Background()
 	n := membership.Node{ID: "a", Addr: "10.0.0.1:7001"}
 
-	_ = r.Heartbeat(ctx, n, t0, 10*time.Second)
-	_ = r.Deregister(ctx, "a", t0)
+	epoch := mustRegister(t, r, n, t0, 10*time.Second)
+	if err := r.Deregister(ctx, "a", epoch, t0); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
 	if got := mustView(t, r, t0).Len(); got != 0 {
 		t.Fatalf("view after deregister holds %d nodes, want 0", got)
 	}
 
-	_ = r.Heartbeat(ctx, n, t0.Add(time.Second), 10*time.Second)
+	err := r.Heartbeat(ctx, "a", epoch, t0.Add(time.Second), 10*time.Second)
+	if !errors.Is(err, membership.ErrNotRegistered) {
+		t.Errorf("Heartbeat after Deregister = %v, want ErrNotRegistered", err)
+	}
+	if got := mustView(t, r, t0.Add(2*time.Second)).Len(); got != 0 {
+		t.Errorf("view after a post-drain heartbeat holds %d nodes, want 0 (the drain was undone)", got)
+	}
+}
+
+// TestRegisterAfterDeregisterRejoins — an aborted drain must still not need operator
+// intervention to clear: the node calls Register, deliberately, and is back.
+func TestRegisterAfterDeregisterRejoins(t *testing.T) {
+	r := membership.NewMemory()
+	ctx := context.Background()
+	n := membership.Node{ID: "a", Addr: "10.0.0.1:7001"}
+
+	first := mustRegister(t, r, n, t0, 10*time.Second)
+	if err := r.Deregister(ctx, "a", first, t0); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
+	if got := mustView(t, r, t0).Len(); got != 0 {
+		t.Fatalf("view after deregister holds %d nodes, want 0", got)
+	}
+
+	second := mustRegister(t, r, n, t0.Add(time.Second), 10*time.Second)
+	if second <= first {
+		t.Errorf("rejoin epoch %d is not greater than the drained epoch %d", second, first)
+	}
 	if got := mustView(t, r, t0.Add(2*time.Second)).Len(); got != 1 {
-		t.Errorf("view after re-heartbeat holds %d nodes, want 1 (draining mark not cleared)", got)
+		t.Errorf("view after Register holds %d nodes, want 1 (draining mark not cleared)", got)
 	}
 }
 
@@ -111,11 +165,10 @@ func TestHeartbeatAfterDeregisterRejoins(t *testing.T) {
 // dialable at the new one, and the view must not leak map iteration order.
 func TestViewIsSortedAndReflectsTheLatestAddress(t *testing.T) {
 	r := membership.NewMemory()
-	ctx := context.Background()
 	for _, id := range []string{"c", "a", "b"} {
-		_ = r.Heartbeat(ctx, membership.Node{ID: id, Addr: "10.0.0.9:7001"}, t0, 10*time.Second)
+		mustRegister(t, r, membership.Node{ID: id, Addr: "10.0.0.9:7001"}, t0, 10*time.Second)
 	}
-	_ = r.Heartbeat(ctx, membership.Node{ID: "b", Addr: "10.0.0.2:7002"}, t0, 10*time.Second)
+	mustRegister(t, r, membership.Node{ID: "b", Addr: "10.0.0.2:7002"}, t0, 10*time.Second)
 
 	nodes := mustView(t, r, t0).Nodes()
 	if len(nodes) != 3 {
@@ -127,7 +180,7 @@ func TestViewIsSortedAndReflectsTheLatestAddress(t *testing.T) {
 		}
 	}
 	if got := nodes[1].Addr; got != "10.0.0.2:7002" {
-		t.Errorf("node b addr = %q, want the re-heartbeated address", got)
+		t.Errorf("node b addr = %q, want the re-registered address", got)
 	}
 }
 
@@ -136,8 +189,9 @@ func TestViewIsSortedAndReflectsTheLatestAddress(t *testing.T) {
 func TestRegistryFeedsPlacement(t *testing.T) {
 	r := membership.NewMemory()
 	ctx := context.Background()
+	epochs := map[string]uint64{}
 	for _, id := range []string{"owner-0", "owner-1", "owner-2"} {
-		_ = r.Heartbeat(ctx, membership.Node{ID: id, Addr: id + ":7001"}, t0, 10*time.Second)
+		epochs[id] = mustRegister(t, r, membership.Node{ID: id, Addr: id + ":7001"}, t0, 10*time.Second)
 	}
 
 	const room = "class-721363"
@@ -150,7 +204,7 @@ func TestRegistryFeedsPlacement(t *testing.T) {
 	}
 
 	// Drain the chosen node: placement must move, and must not pick it again.
-	if err := r.Deregister(ctx, primary.ID, t0); err != nil {
+	if err := r.Deregister(ctx, primary.ID, epochs[primary.ID], t0); err != nil {
 		t.Fatalf("Deregister: %v", err)
 	}
 	next, ok := mustView(t, r, t0).Primary(room)
@@ -159,5 +213,77 @@ func TestRegistryFeedsPlacement(t *testing.T) {
 	}
 	if next.ID == primary.ID {
 		t.Errorf("placement still selects the drained node %q", primary.ID)
+	}
+}
+
+// TestMemoryReapsAfterRetention — Memory used to keep every node it had ever seen. A row is now
+// reaped a retention after it lapses or is drained; a heartbeat for a reaped row is refused like
+// any unknown node, and registering again still yields a strictly greater epoch, because a fresh
+// row's epoch is seeded from the clock (which has moved on by at least the retention).
+func TestMemoryReapsAfterRetention(t *testing.T) {
+	const retention = time.Hour
+	r := membership.NewMemory(membership.WithRetention(retention))
+	ctx := context.Background()
+	n := membership.Node{ID: "a", Addr: "10.0.0.1:7001"}
+
+	first := mustRegister(t, r, n, t0, 10*time.Second)
+	lapsedAt := t0.Add(10 * time.Second)
+
+	// Just inside retention the lapsed row is still there: the view reports it, and the same
+	// incarnation can still resume.
+	if _, err := r.View(ctx, lapsedAt.Add(retention-time.Millisecond)); !errors.Is(err, membership.ErrFleetExpired) {
+		t.Fatalf("View inside retention = %v, want ErrFleetExpired (lapsed row still held)", err)
+	}
+
+	// At retention it is gone. The old epoch's heartbeat finds nothing to extend — asked FIRST,
+	// before any View has had the chance to physically evict the row, because a row past retention
+	// must read as absent whether or not anything has swept it yet (DynamoDB's sweeper runs when it
+	// likes). Then the view: no row at all, so empty with no error.
+	reaped := lapsedAt.Add(retention)
+	if err := r.Heartbeat(ctx, "a", first, reaped, 10*time.Second); !errors.Is(err, membership.ErrNotRegistered) {
+		t.Errorf("Heartbeat of a reaped row = %v, want ErrNotRegistered", err)
+	}
+	if v, err := r.View(ctx, reaped); err != nil || v.Len() != 0 {
+		t.Fatalf("View after retention = (%d nodes, %v), want (0, nil)", v.Len(), err)
+	}
+
+	second := mustRegister(t, r, n, reaped, 10*time.Second)
+	if second <= first {
+		t.Errorf("epoch after reap = %d, not greater than %d — a frozen old incarnation could match it", second, first)
+	}
+}
+
+// TestMemoryReapsDrainedRows — the drained-row leak specifically. Deregister keeps the row (so the
+// drain stays observable) for one retention counted from the DRAIN, not from the registration's
+// original expiry: a node registered for an hour and drained after a second is gone a retention
+// after the second, which is the same clock the durable registry's TTL attribute follows.
+func TestMemoryReapsDrainedRows(t *testing.T) {
+	const retention = time.Minute
+	r := membership.NewMemory(membership.WithRetention(retention))
+	ctx := context.Background()
+	n := membership.Node{ID: "a", Addr: "10.0.0.1:7001"}
+	epoch := mustRegister(t, r, n, t0, time.Hour)
+	if err := r.Deregister(ctx, "a", epoch, t0.Add(time.Second)); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
+
+	// Just inside retention the drained row is still held, so a rejoin continues its count.
+	inside := t0.Add(time.Second + retention - time.Millisecond)
+	if got := mustRegister(t, r, n, inside, 10*time.Second); got != epoch+1 {
+		t.Fatalf("rejoin inside retention: epoch = %d, want %d (the held row's next)", got, epoch+1)
+	}
+	if err := r.Deregister(ctx, "a", epoch+1, inside); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
+
+	// A retention after that drain, the row is gone: the next Register starts afresh, seeded from
+	// the clock, and is still strictly greater than everything the old row held.
+	reaped := inside.Add(retention)
+	again := mustRegister(t, r, n, reaped, 10*time.Second)
+	if want := membership.EpochSeed(reaped) + 1; again != want {
+		t.Errorf("epoch after the drained row's retention = %d, want %d (a fresh, clock-seeded row)", again, want)
+	}
+	if again <= epoch+1 {
+		t.Errorf("epoch after reaping the drained row = %d, want > %d", again, epoch+1)
 	}
 }

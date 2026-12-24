@@ -1,0 +1,634 @@
+// Package membershiptest holds the conformance suite every membership.Registry must pass.
+//
+// The in-memory registry and the DynamoDB one are run against the same Run, so the contract the
+// gateway and the node lifecycle build against is pinned once, in executable form, rather than
+// re-derived per implementation. It is a separate package rather than a _test.go file so the
+// durable adapter's tests, in another package, can call it.
+package membershiptest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"pgregory.net/rapid"
+
+	"github.com/SamarthParnami/aether/go/internal/membership"
+)
+
+// Factory returns a fresh, empty Registry. Run calls it once per subtest and once per property
+// check, so no case can observe another's rows.
+type Factory func(t *testing.T) membership.Registry
+
+// T0 is the suite's base instant: millisecond-aligned and recent, so a durable implementation's
+// TTL attribute gets realistic values. Every instant the suite passes is T0 plus whole
+// milliseconds, so a store that keeps expiry at millisecond resolution is exact here.
+var T0 = time.UnixMilli(1_767_225_600_000) // 2026-01-01T00:00:00Z
+
+const ttl = 10 * time.Second
+
+// Run holds newRegistry's registries to the membership.Registry contract.
+//
+// It assumes the registry keeps lapsed and drained rows for at least an hour (both
+// implementations default to 24h): no case advances time further than that, so reaping is never
+// in play and each case sees exactly the rows it wrote.
+func Run(t *testing.T, newRegistry Factory) {
+	t.Helper()
+	cases := []struct {
+		name string
+		fn   func(*testing.T, membership.Registry)
+	}{
+		{"RegisterIsVisibleUntilExpiry", testRegisterIsVisibleUntilExpiry},
+		{"RegisterRejectsUnroutableNode", testRegisterRejectsUnroutableNode},
+		{"FirstEpochIsSeededFromTheClock", testFirstEpochIsSeededFromTheClock},
+		{"ReRegisterStartsAGreaterEpochAndRepublishes", testReRegisterStartsAGreaterEpoch},
+		{"HeartbeatExtends", testHeartbeatExtends},
+		{"HeartbeatResumesALapsedRegistration", testHeartbeatResumesALapsedRegistration},
+		{"HeartbeatRefusesAnyOtherEpoch", testHeartbeatRefusesAnyOtherEpoch},
+		{"HeartbeatNeverCreatesARow", testHeartbeatNeverCreatesARow},
+		{"DeregisterIsImmediate", testDeregisterIsImmediate},
+		{"DeregisterUnknownIsANoOp", testDeregisterUnknownIsANoOp},
+		{"LateHeartbeatCannotUndoADrain", testLateHeartbeatCannotUndoADrain},
+		{"RegisterAfterDeregisterRejoins", testRegisterAfterDeregisterRejoins},
+		{"SupersededIncarnationIsFencedOut", testSupersededIncarnationIsFencedOut},
+		{"ViewIsSortedByIDWithOneRowPerNode", testViewIsSortedByID},
+		{"FleetExpiredOnlyWhenRegistrationsLapsed", testFleetExpired},
+		{"CancelledContextFailsAndChangesNothing", testCancelledContext},
+		{"ConcurrentNodesAreEachVisibleOnce", testConcurrentNodes},
+		{"ConcurrentRegisterOfOneIDLeavesOneCurrentEpoch", testConcurrentRegisterOfOneID},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) { c.fn(t, newRegistry(t)) })
+	}
+	t.Run("Prop_MatchesReferenceModel", func(t *testing.T) { propMatchesModel(t, newRegistry) })
+}
+
+// ms is d whole milliseconds after T0.
+func ms(d int) time.Time { return T0.Add(time.Duration(d) * time.Millisecond) }
+
+func register(t *testing.T, r membership.Registry, n membership.Node, now time.Time, ttl time.Duration) uint64 {
+	t.Helper()
+	epoch, err := r.Register(t.Context(), n, now, ttl)
+	if err != nil {
+		t.Fatalf("Register(%+v): %v", n, err)
+	}
+	return epoch
+}
+
+// heartbeat extends registration epoch of id by the suite's ttl, failing on any error.
+func heartbeat(t *testing.T, r membership.Registry, id string, epoch uint64, now time.Time) {
+	t.Helper()
+	if err := r.Heartbeat(t.Context(), id, epoch, now, ttl); err != nil {
+		t.Fatalf("Heartbeat(%q, %d): %v", id, epoch, err)
+	}
+}
+
+func deregister(t *testing.T, r membership.Registry, id string, epoch uint64, now time.Time) {
+	t.Helper()
+	if err := r.Deregister(t.Context(), id, epoch, now); err != nil {
+		t.Fatalf("Deregister(%q, %d): %v", id, epoch, err)
+	}
+}
+
+// view returns the view at now, failing on any error — including ErrFleetExpired, so a case that
+// expects lapsed rows must use expectFleetExpired instead.
+func view(t *testing.T, r membership.Registry, now time.Time) []membership.Node {
+	t.Helper()
+	v, err := r.View(t.Context(), now)
+	if err != nil {
+		t.Fatalf("View(%s): %v", now.Sub(T0), err)
+	}
+	return v.Nodes()
+}
+
+func expectFleetExpired(t *testing.T, r membership.Registry, now time.Time) {
+	t.Helper()
+	v, err := r.View(t.Context(), now)
+	if !errors.Is(err, membership.ErrFleetExpired) {
+		t.Fatalf("View(%s) error = %v, want ErrFleetExpired", now.Sub(T0), err)
+	}
+	if v.Len() != 0 {
+		t.Fatalf("View(%s) returned %d nodes alongside ErrFleetExpired, want the empty view", now.Sub(T0), v.Len())
+	}
+}
+
+func expectNotRegistered(t *testing.T, err error, what string) {
+	t.Helper()
+	if !errors.Is(err, membership.ErrNotRegistered) {
+		t.Fatalf("%s: error = %v, want ErrNotRegistered", what, err)
+	}
+}
+
+func ids(nodes []membership.Node) []string {
+	out := make([]string, len(nodes))
+	for i, n := range nodes {
+		out[i] = n.ID
+	}
+	return out
+}
+
+var (
+	nodeA = membership.Node{ID: "node-a", Addr: "10.0.0.1:7001", Zone: "az-1"}
+	nodeB = membership.Node{ID: "node-b", Addr: "10.0.0.2:7001", Zone: "az-2"}
+)
+
+func testRegisterIsVisibleUntilExpiry(t *testing.T, r membership.Registry) {
+	register(t, r, nodeA, T0, ttl)
+
+	if got := view(t, r, T0); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("view at registration = %+v, want exactly %+v (Addr and Zone published as given)", got, nodeA)
+	}
+	if got := view(t, r, ms(int(ttl/time.Millisecond)-1)); len(got) != 1 {
+		t.Fatalf("view 1ms before expiry holds %d nodes, want 1", len(got))
+	}
+	// At the expiry instant the registration has lapsed — the same half-open [now, now+ttl) that
+	// coord leases use.
+	expectFleetExpired(t, r, T0.Add(ttl))
+}
+
+func testRegisterRejectsUnroutableNode(t *testing.T, r membership.Registry) {
+	for _, n := range []membership.Node{
+		{ID: "node-a", Addr: ""},
+		{ID: "", Addr: "10.0.0.1:7001"},
+		{ID: "", Addr: "", Zone: "az-1"},
+	} {
+		if _, err := r.Register(t.Context(), n, T0, ttl); !errors.Is(err, membership.ErrInvalidNode) {
+			t.Errorf("Register(%+v) error = %v, want ErrInvalidNode", n, err)
+		}
+	}
+	if got := view(t, r, T0); len(got) != 0 {
+		t.Fatalf("rejected nodes landed in the view: %+v", got)
+	}
+	// Zone is optional.
+	register(t, r, membership.Node{ID: "node-z", Addr: "10.0.0.9:7001"}, T0, ttl)
+	if got := view(t, r, T0); len(got) != 1 || got[0].Zone != "" {
+		t.Fatalf("zone-less node view = %+v, want it registered with an empty Zone", got)
+	}
+}
+
+// The first epoch of a row must be ahead of the clock in milliseconds. This is what keeps epochs
+// strictly increasing across a TTL reap: a recreated row seeded from 1 could hand a new incarnation
+// the very epoch a frozen old one is still heartbeating with.
+func testFirstEpochIsSeededFromTheClock(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, ttl)
+	if floor := uint64(T0.UnixMilli()); epoch <= floor {
+		t.Fatalf("first epoch = %d, want > %d (now in Unix ms)", epoch, floor)
+	}
+}
+
+func testReRegisterStartsAGreaterEpoch(t *testing.T, r membership.Registry) {
+	first := register(t, r, nodeA, T0, ttl)
+	moved := membership.Node{ID: nodeA.ID, Addr: "10.9.9.9:7009", Zone: "az-9"}
+	second := register(t, r, moved, ms(1), ttl)
+	if second <= first {
+		t.Fatalf("re-register epoch %d is not greater than %d", second, first)
+	}
+	// Register is unconditional, so it must also work from a clock BEHIND the row's last write
+	// and still move the epoch forward.
+	third := register(t, r, moved, T0.Add(-time.Hour), 2*time.Hour)
+	if third <= second {
+		t.Fatalf("re-register from a lagging clock: epoch %d is not greater than %d", third, second)
+	}
+	if got := view(t, r, ms(2)); len(got) != 1 || got[0] != moved {
+		t.Fatalf("view after re-register = %+v, want only %+v (the newest registration)", got, moved)
+	}
+}
+
+func testHeartbeatExtends(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, time.Second)
+	heartbeat(t, r, nodeA.ID, epoch, ms(500))
+
+	if got := view(t, r, ms(500+10_000-1)); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("view just inside the heartbeat's ttl = %+v, want %+v", got, nodeA)
+	}
+	expectFleetExpired(t, r, ms(500+10_000))
+}
+
+// A registration that lapsed (the process stalled past its ttl) is the same incarnation coming
+// back when it heartbeats again: that is extension, not resurrection, and must work.
+func testHeartbeatResumesALapsedRegistration(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, time.Second)
+	expectFleetExpired(t, r, ms(2000))
+	heartbeat(t, r, nodeA.ID, epoch, ms(2000))
+	if got := view(t, r, ms(2001)); len(got) != 1 {
+		t.Fatalf("view after a lapsed registration's heartbeat holds %d nodes, want 1", len(got))
+	}
+}
+
+func testHeartbeatRefusesAnyOtherEpoch(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, ttl)
+	for _, wrong := range []uint64{0, epoch - 1, epoch + 1, epoch + 1000} {
+		err := r.Heartbeat(t.Context(), nodeA.ID, wrong, ms(5000), time.Hour)
+		expectNotRegistered(t, err, fmt.Sprintf("Heartbeat with epoch %d (current %d)", wrong, epoch))
+	}
+	// None of them extended anything: the registration still lapses at its own expiry.
+	expectFleetExpired(t, r, T0.Add(ttl))
+}
+
+func testHeartbeatNeverCreatesARow(t *testing.T, r membership.Registry) {
+	for _, epoch := range []uint64{0, 1, uint64(T0.UnixMilli()) + 1} {
+		err := r.Heartbeat(t.Context(), "ghost", epoch, T0, ttl)
+		expectNotRegistered(t, err, fmt.Sprintf("Heartbeat of an unknown node (epoch %d)", epoch))
+	}
+	// No row at all, live or lapsed or drained-but-counted: View is empty WITHOUT ErrFleetExpired,
+	// now and after any ttl the heartbeat might have written would have run out.
+	for _, at := range []time.Time{T0, T0.Add(ttl), T0.Add(time.Minute)} {
+		if got := view(t, r, at); len(got) != 0 {
+			t.Fatalf("a refused heartbeat created a row: view(%s) = %+v", at.Sub(T0), got)
+		}
+	}
+}
+
+func testDeregisterIsImmediate(t *testing.T, r membership.Registry) {
+	epochA := register(t, r, nodeA, T0, ttl)
+	epochB := register(t, r, nodeB, T0, ttl)
+
+	deregister(t, r, nodeA.ID, epochA, ms(1000))
+	// Well inside a's ttl — which is the point.
+	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != nodeB {
+		t.Fatalf("view right after Deregister(a) = %+v, want only %+v", got, nodeB)
+	}
+	// A drained row is not a LAPSED one: with every node drained the view is empty and calm.
+	deregister(t, r, nodeB.ID, epochB, ms(1000))
+	if got := view(t, r, ms(1000)); len(got) != 0 {
+		t.Fatalf("view with every node drained = %+v, want empty", got)
+	}
+	if got := view(t, r, T0.Add(time.Minute)); len(got) != 0 {
+		t.Fatalf("view long after the drain = %+v, want empty (and no ErrFleetExpired)", got)
+	}
+	// Deregister is idempotent.
+	deregister(t, r, nodeA.ID, epochA, ms(2000))
+}
+
+func testDeregisterUnknownIsANoOp(t *testing.T, r membership.Registry) {
+	deregister(t, r, "never-registered", 7, T0)
+	if got := view(t, r, T0); len(got) != 0 {
+		t.Fatalf("Deregister of an unknown node created a visible row: %+v", got)
+	}
+}
+
+// The un-drain race. The drain stops the heartbeat loop and then deregisters, but a heartbeat the
+// loop had already sent — stamped with an earlier now, its store write still in flight — lands
+// AFTER the Deregister. Whatever its timestamp, it must be refused and the node must stay out.
+func testLateHeartbeatCannotUndoADrain(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, ttl)
+	deregister(t, r, nodeA.ID, epoch, ms(2000))
+
+	for _, stamped := range []time.Time{ms(1000), ms(2000), ms(3000)} {
+		err := r.Heartbeat(t.Context(), nodeA.ID, epoch, stamped, ttl)
+		expectNotRegistered(t, err, fmt.Sprintf("late heartbeat stamped %s after a drain", stamped.Sub(T0)))
+	}
+	for _, at := range []time.Time{ms(3000), ms(5000), ms(11_000), T0.Add(time.Minute)} {
+		if got := view(t, r, at); len(got) != 0 {
+			t.Fatalf("the drain was undone: view(%s) = %+v", at.Sub(T0), got)
+		}
+	}
+}
+
+func testRegisterAfterDeregisterRejoins(t *testing.T, r membership.Registry) {
+	first := register(t, r, nodeA, T0, ttl)
+	deregister(t, r, nodeA.ID, first, ms(1000))
+
+	second := register(t, r, nodeA, ms(2000), ttl)
+	if second <= first {
+		t.Fatalf("rejoin epoch %d is not greater than the drained epoch %d", second, first)
+	}
+	if got := view(t, r, ms(2000)); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("view after rejoin = %+v, want %+v", got, nodeA)
+	}
+	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, first, ms(3000), ttl), "heartbeat of the drained epoch")
+	heartbeat(t, r, nodeA.ID, second, ms(3000))
+	// The old epoch's (late) drain must not drain the rejoined registration.
+	deregister(t, r, nodeA.ID, first, ms(4000))
+	if got := view(t, r, ms(4000)); len(got) != 1 {
+		t.Fatalf("a stale Deregister drained the rejoined node: view = %+v", got)
+	}
+}
+
+// Two processes claim one node id: the old one froze, the new one registered on a new address.
+// The newest registration wins the row outright, and the old incarnation — woken up — can neither
+// heartbeat its stale address back in nor drain its successor.
+func testSupersededIncarnationIsFencedOut(t *testing.T, r membership.Registry) {
+	old := register(t, r, nodeA, T0, ttl)
+	successor := membership.Node{ID: nodeA.ID, Addr: "10.0.7.7:7001", Zone: "az-3"}
+	current := register(t, r, successor, ms(500), ttl)
+
+	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(1000), time.Hour), "old incarnation's heartbeat")
+	deregister(t, r, nodeA.ID, old, ms(1000))
+
+	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != successor {
+		t.Fatalf("view after the old incarnation woke = %+v, want only the successor %+v", got, successor)
+	}
+	heartbeat(t, r, nodeA.ID, current, ms(2000))
+	// And the old heartbeat's 1h ttl did not land: the successor lapses on its own schedule.
+	expectFleetExpired(t, r, ms(2000).Add(ttl))
+}
+
+func testViewIsSortedByID(t *testing.T, r membership.Registry) {
+	order := []string{"node-c", "node-a", "node-d", "node-b"}
+	for i, id := range order {
+		register(t, r, membership.Node{ID: id, Addr: fmt.Sprintf("10.0.0.%d:7001", i+1)}, T0, ttl)
+	}
+	register(t, r, membership.Node{ID: "node-b", Addr: "10.0.0.99:7001"}, ms(1), ttl)
+
+	got := view(t, r, ms(1))
+	if want := []string{"node-a", "node-b", "node-c", "node-d"}; !slices.Equal(ids(got), want) {
+		t.Fatalf("view ids = %v, want %v (sorted, one row per node)", ids(got), want)
+	}
+	if got[1].Addr != "10.0.0.99:7001" {
+		t.Fatalf("node-b addr = %q, want the re-registered address", got[1].Addr)
+	}
+}
+
+func testFleetExpired(t *testing.T, r membership.Registry) {
+	// No rows at all: a fresh cluster, not an alert.
+	if got := view(t, r, T0); len(got) != 0 {
+		t.Fatalf("fresh registry view = %+v", got)
+	}
+	// Only drained rows: an orderly empty fleet, not an alert either.
+	drained := register(t, r, membership.Node{ID: "drained", Addr: "10.0.0.3:7001"}, T0, ttl)
+	deregister(t, r, "drained", drained, T0)
+	if got := view(t, r, ms(1)); len(got) != 0 {
+		t.Fatalf("drained-only view = %+v", got)
+	}
+	// A lapsed, undrained row with nothing live: the alertable case.
+	register(t, r, nodeA, T0, time.Second)
+	expectFleetExpired(t, r, ms(1000))
+	// Any live node turns it back into an ordinary view; the lapsed row is simply not in it.
+	register(t, r, nodeB, ms(1000), ttl)
+	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != nodeB {
+		t.Fatalf("view with one lapsed and one live node = %+v, want only %+v", got, nodeB)
+	}
+}
+
+func testCancelledContext(t *testing.T, r membership.Registry) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer cancelExpired()
+
+	if _, err := r.Register(cancelled, nodeA, T0, ttl); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Register with a cancelled ctx = %v, want context.Canceled", err)
+	}
+	if got := view(t, r, T0); len(got) != 0 {
+		t.Fatalf("a cancelled Register landed: %+v", got)
+	}
+
+	epoch := register(t, r, nodeB, T0, ttl)
+	if err := r.Heartbeat(cancelled, nodeB.ID, epoch, ms(1000), time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Heartbeat with a cancelled ctx = %v, want context.Canceled", err)
+	}
+	if err := r.Heartbeat(expired, nodeB.ID, epoch, ms(1000), time.Hour); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Heartbeat with an expired ctx = %v, want context.DeadlineExceeded", err)
+	}
+	if err := r.Deregister(cancelled, nodeB.ID, epoch, ms(1000)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Deregister with a cancelled ctx = %v, want context.Canceled", err)
+	}
+	if _, err := r.View(cancelled, ms(1000)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("View with a cancelled ctx = %v, want context.Canceled", err)
+	}
+	// Neither the heartbeat's 1h nor the drain landed: b is still live, and lapses on its own ttl.
+	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != nodeB {
+		t.Fatalf("after cancelled calls the view = %+v, want %+v (untouched)", got, nodeB)
+	}
+	expectFleetExpired(t, r, T0.Add(ttl))
+}
+
+// Many nodes registering, heartbeating and reading at once. Run under -race; every node must end
+// up visible exactly once at its own address, and no concurrent View may fail.
+func testConcurrentNodes(t *testing.T, r membership.Registry) {
+	const nodes, beats = 24, 4
+	ctx := t.Context()
+	var wg sync.WaitGroup
+	errs := make(chan error, nodes*(beats+2))
+	for i := range nodes {
+		wg.Go(func() {
+			n := membership.Node{ID: fmt.Sprintf("node-%02d", i), Addr: fmt.Sprintf("10.1.0.%d:7001", i)}
+			epoch, err := r.Register(ctx, n, T0, ttl)
+			if err != nil {
+				errs <- fmt.Errorf("Register(%s): %w", n.ID, err)
+				return
+			}
+			for b := range beats {
+				if err := r.Heartbeat(ctx, n.ID, epoch, ms(b+1), ttl); err != nil {
+					errs <- fmt.Errorf("Heartbeat(%s): %w", n.ID, err)
+				}
+				if _, err := r.View(ctx, ms(b+1)); err != nil {
+					errs <- fmt.Errorf("concurrent View: %w", err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+
+	got := view(t, r, ms(beats+1))
+	if len(got) != nodes {
+		t.Fatalf("view holds %d nodes, want %d: %v", len(got), nodes, ids(got))
+	}
+	for i, n := range got {
+		if want := fmt.Sprintf("node-%02d", i); n.ID != want || n.Addr != fmt.Sprintf("10.1.0.%d:7001", i) {
+			t.Fatalf("view[%d] = %+v, want %s at its own address", i, n, want)
+		}
+	}
+}
+
+// Racing Registers of ONE node id: every caller gets a distinct epoch, and exactly one of them —
+// the greatest — is the row's current registration. Every other racer's heartbeat is refused, so
+// two processes started with the same id cannot both stay registered.
+func testConcurrentRegisterOfOneID(t *testing.T, r membership.Registry) {
+	const racers = 16
+	ctx := t.Context()
+	epochs := make([]uint64, racers)
+	var wg sync.WaitGroup
+	for i := range racers {
+		wg.Go(func() {
+			n := membership.Node{ID: nodeA.ID, Addr: fmt.Sprintf("10.2.0.%d:7001", i)}
+			epoch, err := r.Register(ctx, n, T0, ttl)
+			if err != nil {
+				t.Errorf("racer %d Register: %v", i, err)
+			}
+			epochs[i] = epoch
+		})
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+
+	sorted := slices.Clone(epochs)
+	slices.Sort(sorted)
+	if len(slices.Compact(slices.Clone(sorted))) != racers {
+		t.Fatalf("racing Registers returned duplicate epochs: %v", sorted)
+	}
+	newest := sorted[racers-1]
+	for i, epoch := range epochs {
+		err := r.Heartbeat(ctx, nodeA.ID, epoch, ms(1), ttl)
+		switch {
+		case epoch == newest && err != nil:
+			t.Errorf("racer %d holds the newest epoch %d but its heartbeat failed: %v", i, epoch, err)
+		case epoch != newest && !errors.Is(err, membership.ErrNotRegistered):
+			t.Errorf("racer %d's superseded epoch %d heartbeat = %v, want ErrNotRegistered", i, epoch, err)
+		}
+	}
+	winner := slices.Index(epochs, newest)
+	if got := view(t, r, ms(1)); len(got) != 1 || got[0].Addr != fmt.Sprintf("10.2.0.%d:7001", winner) {
+		t.Fatalf("view = %+v, want only racer %d's address (the newest registration)", got, winner)
+	}
+}
+
+// --- model-based property ---------------------------------------------------------------------
+
+type modelRow struct {
+	node    membership.Node
+	epoch   uint64
+	expiry  time.Time
+	drained bool
+	old     []uint64 // epochs this row has held before (for stale heartbeats/drains)
+}
+
+type model map[string]*modelRow
+
+// view is what the registry must return at now: the live nodes in id order, and whether the
+// result must be ErrFleetExpired.
+func (m model) view(now time.Time) (live []membership.Node, fleetExpired bool) {
+	lapsed := false
+	for _, row := range m {
+		switch {
+		case row.drained:
+		case now.Before(row.expiry):
+			live = append(live, row.node)
+		default:
+			lapsed = true
+		}
+	}
+	slices.SortFunc(live, func(a, b membership.Node) int {
+		switch {
+		case a.ID < b.ID:
+			return -1
+		case a.ID > b.ID:
+			return 1
+		}
+		return 0
+	})
+	return live, len(live) == 0 && lapsed
+}
+
+// propMatchesModel drives one fresh registry per check through a random interleaving of
+// Register, Heartbeat (with the current, a superseded, or a never-issued epoch), Deregister and
+// View over a few node ids, with time moving forward, and checks every answer against a tiny
+// reference model of the contract. The number of checks is rapid's -rapid.checks flag.
+func propMatchesModel(t *testing.T, newRegistry Factory) {
+	ctx := context.Background()
+	nodeIDs := []string{"n0", "n1", "n2"}
+	addrs := []string{"10.0.0.1:7001", "10.0.0.2:7001", ""} // "" is an invalid registration
+	zones := []string{"", "az-1"}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		r := newRegistry(t)
+		m := model{}
+		now := T0
+
+		checkView := func(label string) {
+			want, wantExpired := m.view(now)
+			v, err := r.View(ctx, now)
+			if wantExpired {
+				if !errors.Is(err, membership.ErrFleetExpired) || v.Len() != 0 {
+					rt.Fatalf("%s: View = (%v, %v), want (empty, ErrFleetExpired)", label, v.Nodes(), err)
+				}
+				return
+			}
+			if err != nil {
+				rt.Fatalf("%s: View error %v, want %v", label, err, want)
+			}
+			if got := v.Nodes(); !slices.Equal(got, want) {
+				rt.Fatalf("%s: View = %v, want %v", label, got, want)
+			}
+		}
+
+		pickEpoch := func(row *modelRow) uint64 {
+			choice := rapid.IntRange(0, 3).Draw(rt, "epochChoice")
+			switch {
+			case row == nil:
+				return uint64(rapid.IntRange(0, 3).Draw(rt, "ghostEpoch"))
+			case choice == 1 && len(row.old) > 0:
+				return rapid.SampledFrom(row.old).Draw(rt, "staleEpoch")
+			case choice == 2:
+				return row.epoch + 1 // never issued
+			case choice == 3:
+				return 0
+			}
+			return row.epoch
+		}
+
+		steps := rapid.IntRange(1, 40).Draw(rt, "steps")
+		for step := range steps {
+			now = now.Add(time.Duration(rapid.IntRange(0, 4000).Draw(rt, "advanceMs")) * time.Millisecond)
+			id := rapid.SampledFrom(nodeIDs).Draw(rt, "id")
+			row := m[id]
+			lifetime := time.Duration(rapid.IntRange(1, 6000).Draw(rt, "ttlMs")) * time.Millisecond
+			label := fmt.Sprintf("step %d at +%s", step, now.Sub(T0))
+
+			switch rapid.IntRange(0, 3).Draw(rt, "op") {
+			case 0: // Register
+				n := membership.Node{
+					ID:   id,
+					Addr: rapid.SampledFrom(addrs).Draw(rt, "addr"),
+					Zone: rapid.SampledFrom(zones).Draw(rt, "zone"),
+				}
+				epoch, err := r.Register(ctx, n, now, lifetime)
+				if n.Addr == "" {
+					if !errors.Is(err, membership.ErrInvalidNode) {
+						rt.Fatalf("%s: Register(%+v) = %v, want ErrInvalidNode", label, n, err)
+					}
+					break
+				}
+				if err != nil {
+					rt.Fatalf("%s: Register(%+v): %v", label, n, err)
+				}
+				if row == nil {
+					if epoch <= uint64(now.UnixMilli()) {
+						rt.Fatalf("%s: first epoch %d not seeded above now (%d ms)", label, epoch, now.UnixMilli())
+					}
+					row = &modelRow{}
+					m[id] = row
+				} else {
+					if epoch <= row.epoch {
+						rt.Fatalf("%s: Register epoch %d not greater than the row's %d", label, epoch, row.epoch)
+					}
+					row.old = append(row.old, row.epoch)
+				}
+				row.node, row.epoch, row.expiry, row.drained = n, epoch, now.Add(lifetime), false
+			case 1: // Heartbeat
+				epoch := pickEpoch(row)
+				err := r.Heartbeat(ctx, id, epoch, now, lifetime)
+				if row != nil && epoch == row.epoch && !row.drained {
+					if err != nil {
+						rt.Fatalf("%s: Heartbeat(%s, current epoch %d): %v", label, id, epoch, err)
+					}
+					row.expiry = now.Add(lifetime)
+				} else if !errors.Is(err, membership.ErrNotRegistered) {
+					rt.Fatalf("%s: Heartbeat(%s, epoch %d) on %+v = %v, want ErrNotRegistered", label, id, epoch, row, err)
+				}
+			case 2: // Deregister
+				epoch := pickEpoch(row)
+				if err := r.Deregister(ctx, id, epoch, now); err != nil {
+					rt.Fatalf("%s: Deregister(%s, %d): %v", label, id, epoch, err)
+				}
+				if row != nil && epoch == row.epoch {
+					row.drained, row.expiry = true, now
+				}
+			case 3:
+				checkView(label)
+			}
+		}
+		checkView("final")
+	})
+}
