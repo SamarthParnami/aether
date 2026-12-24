@@ -61,6 +61,7 @@ must not move by itself.
 - On a switch or `stop()`, both sources are turned off first. Leaving then gets three tries of
   `leaveTimeoutMs` each. A failure goes to `onError`, or rejects `stop()`. Each provider also takes an
   `onError`, for a client that joins or starts a device after we have left and will not stop.
+- A client whose leave never succeeds stays subscribed for good, on purpose, to keep it quiet.
 
 ## Connection
 
@@ -80,6 +81,6 @@ controller then stays out until `start()` is called again.
   adapter would take that for a host's mute, and leave the source off.
 - Dyte: does the SDK rejoin by itself after a `roomLeft` with state `disconnected`? If not, recovery
   waits for `reconnectTimeoutMs`.
-- LiveKit: a host who revokes the right to publish makes the SDK unpublish the source. That is not
-  treated as a mute, because a full reconnect also unpublishes.
+- LiveKit: a host revoking the right to publish is not treated as a mute, so a failover would publish
+  again.
 - Both: is it safe to turn a source off while turning it on is still pending?

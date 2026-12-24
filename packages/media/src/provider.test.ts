@@ -286,18 +286,33 @@ describe.each([
     expect(client.sending.microphone).toBe(0);
   });
 
-  it('ends on when a stuck "off" lands after a newer "on"', async () => {
+  it('ends on when a slow "off" lands after a newer "on"', async () => {
     const { provider, client, gates, clock } = await connected(rig());
     await provider.publish('microphone');
     gates.unpublish.close();
     void provider.unpublish('microphone');
     const on = provider.publish('microphone');
-    await clock.advance(20_000); // long enough to stop waiting for the "off"
+    await clock.advance(4999);
+    gates.unpublish.open();
+    await on;
+    expect(client.sending.microphone).toBe(1);
+    expect(provider.getSnapshot().local.microphone).toBe(true);
+  });
+
+  it('takes an "off" that lands after we gave up on it for a mute', async () => {
+    const { provider, client, gates, clock } = await connected(rig());
+    const muted: string[] = [];
+    provider.on((e) => e.type === 'muted' && muted.push(e.source));
+    await provider.publish('microphone');
+    gates.unpublish.close();
+    void provider.unpublish('microphone');
+    const on = provider.publish('microphone');
+    await clock.advance(5000);
     await on;
     gates.unpublish.open();
     await flush();
-    expect(client.sending.microphone).toBe(1);
-    expect(provider.getSnapshot().local.microphone).toBe(true);
+    expect(client.sending.microphone).toBe(0);
+    expect(muted).toEqual(['microphone']);
   });
 
   it('does not fail an "off" stuck behind a prompt when nothing is being sent', async () => {

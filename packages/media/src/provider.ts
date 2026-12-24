@@ -79,7 +79,7 @@ interface SourceState {
   wasLocal: boolean;
   /** {@link SessionProvider.turnOff} runs in progress. */
   stopping: number;
-  /** Vendor "off" calls in flight, including ones we stopped waiting for. */
+  /** Vendor "off" calls in flight that we have not given up on. */
   offCalls: number;
   /** Settles when every earlier operation has. */
   queue: Promise<unknown>;
@@ -341,13 +341,20 @@ export class SessionProvider implements MediaProvider {
     source: MediaSource,
   ): Promise<void> {
     const s = session.sources[source];
+    const { schedule, leaveTimeoutMs } = this.opts;
+    let counted = true;
+    const uncount = (): void => {
+      if (counted) s.offCalls--;
+      counted = false;
+    };
     s.offCalls++;
+    // Past this, a mute counts as the host's, even if it is this call landing late: better off than on.
+    const cancel = schedule(uncount, leaveTimeoutMs);
     try {
       await vendor.setEnabled(source, false);
     } finally {
-      s.offCalls--;
-      // The user turned it on again while this call was stuck, so it landed on top of the "on".
-      if (s.wanted) this.queueOn(session, vendor, source, s.request).catch(this.report);
+      cancel();
+      uncount();
     }
   }
 

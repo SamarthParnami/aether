@@ -720,6 +720,23 @@ describe('RedundantMedia: what the user had on', () => {
     expect(last('dyte').sending.microphone).toBe(0);
   });
 
+  it('keeps a host\'s mute made after an abandoned "off"', async () => {
+    const { media, clock, gates, last } = await started();
+    await media.publish('microphone');
+    gates.livekit.unpublish.close();
+    void media.unpublish('microphone');
+    const on = media.publish('microphone');
+    await clock.advance(5000);
+    await on;
+    expect(last('livekit').sending.microphone).toBe(1);
+    last('livekit').muteLocal('microphone');
+    media.setActive('dyte', 1);
+    await flush();
+    expect(last('livekit').sending.microphone).toBe(0);
+    expect(last('dyte').sending.microphone).toBe(0);
+    expect(media.getSnapshot().intent.microphone).toBe(false);
+  });
+
   it("does not take someone else's mute for ours", async () => {
     const { media, last } = await started();
     await media.publish('microphone');
