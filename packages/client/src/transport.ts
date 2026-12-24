@@ -27,6 +27,19 @@ export interface Transport {
   close(): void;
 }
 
+/**
+ * Reject a dial with this when trying again cannot help: the user is signed out, or was removed from
+ * the class. The room then closes, with this as its `closeError()`, and rejects the writes it still
+ * holds. For anything that may pass, such as a sign-in service that is down, reject with any other
+ * error and the room keeps trying.
+ */
+export class SignInRefusedError extends Error {
+  constructor(message = 'sign-in refused', options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'SignInRefusedError';
+  }
+}
+
 /** Mints a fresh Transport per (re)connect attempt — the SDK never reuses a closed one. */
 export type Dialer = () => Transport;
 
@@ -57,8 +70,8 @@ export interface WebSocketTransportOptions {
  * `url` may be a function, called on every dial. That is where a short-lived credential belongs: a
  * browser cannot see that a handshake failed with 401, only that it failed, so the way back from an
  * expired token is to ask for a fresh URL each time rather than to react to the failure.
- * If the function rejects, that counts as a failed dial and is retried with backoff, silently: an app
- * that learns in there that its user is signed out for good must act on it itself.
+ * If the function rejects, that counts as a failed dial and is retried with backoff, silently. Reject
+ * with a {@link SignInRefusedError} to stop for good instead.
  */
 export function webSocketTransport(
   url: string | (() => string | Promise<string>),

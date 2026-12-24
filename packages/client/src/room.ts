@@ -59,7 +59,7 @@ import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufb
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
-import type { Dialer, Transport } from './transport.js';
+import { type Dialer, SignInRefusedError, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
 type ClientBody = NonNullable<MessageInitShape<typeof ClientMessageSchema>['body']>;
@@ -123,7 +123,7 @@ export type StateListener = () => void;
  *    until there is an owner again. Keep accepting writes: a quiet room can stay `frozen` after the
  *    failover is over, until the next event, and that event may be the user's own write.
  *  - `reconnecting` — was joined, lost the connection, and is getting it back on its own.
- *  - `closed` — terminal: `close()`, or a Join the server refused for good ({@link Room.closeError}).
+ *  - `closed` — terminal: `close()`, or a Join or sign-in refused for good ({@link Room.closeError}).
  */
 export type ConnectionStatus =
   | 'idle'
@@ -456,7 +456,13 @@ export class Room {
     this.shutDown(new Error('room closed'));
   }
 
-  /** The one way to `closed`: here, and when a Join is refused for good. */
+  /** The server or the sign-in said no for good. */
+  private refuse(err: Error): void {
+    this.closeErrorValue = err;
+    this.shutDown(err);
+  }
+
+  /** The one way to `closed`. */
   private shutDown(err: Error): void {
     if (this.closedByUser) return;
     this.closedByUser = true;
@@ -503,8 +509,9 @@ export class Room {
         },
       });
       if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
-    } catch {
+    } catch (err) {
       if (t && !isCurrent()) return;
+      if (err instanceof SignInRefusedError) return this.refuse(err);
       this.dropTransport(); // a failed dial must not leave a dead transport behind
       this.scheduleReconnect();
     }
@@ -689,8 +696,7 @@ export class Room {
 
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       // Terminal: this session can never join.
-      this.closeErrorValue = new Error(`join rejected: ${code}: ${message}`);
-      this.shutDown(this.closeErrorValue);
+      this.refuse(new Error(`join rejected: ${code}: ${message}`));
       return;
     }
 
