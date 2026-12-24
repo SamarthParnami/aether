@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -38,6 +39,7 @@ type gatedOwner struct {
 	mu         sync.Mutex
 	refuse     connect.Code // 0 = serve
 	old        bool
+	junk       bool // lead a served stream with an empty SubscribeResponse (neither event nor marker)
 	subscribes int
 	refused    int
 }
@@ -48,7 +50,7 @@ func (g *gatedOwner) Subscribe(
 ) error {
 	g.mu.Lock()
 	g.subscribes++
-	code, old := g.refuse, g.old
+	code, old, junk := g.refuse, g.old, g.junk
 	if code != 0 {
 		g.refused++
 	}
@@ -58,6 +60,11 @@ func (g *gatedOwner) Subscribe(
 	}
 	if old {
 		req.Msg.WantReady = false // an owner that predates the field never sees it
+	}
+	if junk {
+		if err := stream.Send(&aetherv1.SubscribeResponse{}); err != nil {
+			return err
+		}
 	}
 	return g.Server.Subscribe(ctx, req, stream)
 }
@@ -90,6 +97,7 @@ func serveHandler(h aetherv1connect.RoomServiceHandler) (*http.Client, func()) {
 type wire struct {
 	mu  sync.Mutex
 	got []string
+	at  []time.Time // fake time each entry arrived
 }
 
 func (w *wire) read(ctx context.Context, pipe *framePipe) {
@@ -115,8 +123,15 @@ func (w *wire) read(ctx context.Context, pipe *framePipe) {
 		}
 		w.mu.Lock()
 		w.got = append(w.got, s)
+		w.at = append(w.at, time.Now())
 		w.mu.Unlock()
 	}
+}
+
+func (w *wire) arrived(i int) time.Time {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.at[i]
 }
 
 func (w *wire) seen() []string {
@@ -251,18 +266,37 @@ func TestRelayKeepsBackingOffWhileTheNodeRefuses(t *testing.T) {
 }
 
 // A quiet room re-homed twice with nobody committing (W1, W2): each takeover's ready marker brings
-// LIVE with no event behind it, and the cursor survives the marker — the second re-subscribe resumes
-// from room_seq 1, so nothing is replayed twice and the next commit arrives exactly once.
+// LIVE with no event behind it, within the resubscribe's own round trip (the same fake instant as
+// the relay's first dial to the new owner — the in-memory network takes no fake time, so any wait for
+// an event or a retry would show), and the cursor survives the marker — the second re-subscribe
+// resumes from room_seq 1, so nothing is replayed twice and the next commit arrives exactly once.
 func TestRelayQuietRoomGoesLiveOnTheMarkerAcrossTwoTakeovers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		cl, gws := newDSTCluster(11, 3, 1)
+		cl, _ := newDSTCluster(11, 3, 0)
 		defer cl.stopAll()
 		if _, applied, err := cl.owners[0].Commit(ctx, "room", "A", 1, eventBody("k", "1")); err != nil || !applied {
 			t.Fatalf("seed commit: applied=%v err=%v", applied, err)
 		}
-		w := joinThrough(ctx, t, gws[0], "room", 1)
+		// The gateway dials through a transport that stamps each owner's first dial.
+		var dmu sync.Mutex
+		firstDial := map[string]time.Time{}
+		base := cl.net.httpClient().Transport.(*http.Transport)
+		stamped := &http.Client{Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, hostport string) (net.Conn, error) {
+				host, _, _ := net.SplitHostPort(hostport)
+				dmu.Lock()
+				if _, ok := firstDial[host]; !ok {
+					firstDial[host] = time.Now()
+				}
+				dmu.Unlock()
+				return base.DialContext(ctx, network, hostport)
+			},
+		}}
+		gw := NewServer(DevAuthenticator{Header: "X"},
+			NewOwnerLocator(cl.co, WithLocatorHTTPClient(stamped)), WithRand(newLockedRand(11)))
+		w := joinThrough(ctx, t, gw, "room", 1)
 		synctest.Wait()
 
 		want := []string{}
@@ -285,6 +319,13 @@ func TestRelayQuietRoomGoesLiveOnTheMarkerAcrossTwoTakeovers(t *testing.T) {
 			})
 			if got := w.seen(); !slices.Equal(got, want) {
 				t.Fatalf("after takeover %d the client saw %q, want %q", next, got, want)
+			}
+			dmu.Lock()
+			resubscribed, ok := firstDial[fmt.Sprintf("owner-%d", next)]
+			dmu.Unlock()
+			if live := w.arrived(len(want) - 1); !ok || !live.Equal(resubscribed) {
+				t.Fatalf("LIVE from owner-%d at %v, its resubscribe dialled at %v (ok=%v): want the same instant",
+					next, live, resubscribed, ok)
 			}
 		}
 
@@ -322,16 +363,13 @@ func TestRelayDeadOwnerWithALiveLeaseNeverSignalsLiveAndBacksOff(t *testing.T) {
 		mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
 		httpSrv := &http.Server{Handler: mux}
 		go func() { _ = httpSrv.Serve(ln) }()
-		var mu sync.Mutex
-		dials := 0
-		httpClient := &http.Client{Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				mu.Lock()
-				dials++
-				mu.Unlock()
-				return ln.dial(ctx)
-			},
+		// Count the relay's Subscribe calls at the client (a dead owner never sees them). Not dials:
+		// the paired ephemeral relay dials too, or not, depending on how far it got before its
+		// attempt was torn down, so dials per attempt are not fixed.
+		subs := &subscribeCounter{base: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.dial(ctx) },
 		}}
+		httpClient := &http.Client{Transport: subs}
 		srv := NewServer(DevAuthenticator{Header: "X"},
 			NewOwnerLocator(co, WithLocatorHTTPClient(httpClient)), WithRand(newLockedRand(5)))
 		w := joinThrough(ctx, t, srv, "room", 1)
@@ -340,15 +378,10 @@ func TestRelayDeadOwnerWithALiveLeaseNeverSignalsLiveAndBacksOff(t *testing.T) {
 		// Crash: the server and listener go, the lease stays (an hour of TTL left).
 		_ = httpSrv.Close()
 		_ = ln.Close()
-		mu.Lock()
-		before := dials
-		mu.Unlock()
+		before := subs.count()
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
-
-		mu.Lock()
-		attempts := dials - before
-		mu.Unlock()
+		attempts := subs.count() - before
 		if got := w.seen(); !slices.Equal(got, []string{"FROZEN"}) {
 			t.Fatalf("with the owner dead and its lease live the client saw %q, want just [FROZEN]", got)
 		}
@@ -357,8 +390,70 @@ func TestRelayDeadOwnerWithALiveLeaseNeverSignalsLiveAndBacksOff(t *testing.T) {
 		}
 		// Backoff 200ms doubling to a 5s cap, half-jittered: at most ~16 attempts in 30s.
 		if attempts < 3 || attempts > 20 {
-			t.Fatalf("%d dial attempts to a dead owner in 30s, want 3..20 (still retrying, but backing off)", attempts)
+			t.Fatalf("%d Subscribe attempts to a dead owner in 30s, want 3..20 (still retrying, but backing off)", attempts)
 		}
 		cancel()
 	})
+}
+
+// A SubscribeResponse with neither an event nor the marker (from some future or broken owner) is
+// skipped: it is not forwarded as an empty Event (cursor 0 at the client), and it confirms nothing,
+// so it brings no LIVE. Only the first real event does, here from an owner that sends no marker.
+func TestRelaySkipsAnEventlessNonMarkerResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		co := coord.NewMemory()
+		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithNodeID("owner"),
+			roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(time.Hour))
+		if _, applied, err := rt.Commit(ctx, "room", "A", 1, eventBody("k", "1")); err != nil || !applied {
+			t.Fatalf("seed commit: applied=%v err=%v", applied, err)
+		}
+		g := &gatedOwner{Server: ownerrpc.NewServer(rt), refuse: connect.CodeFailedPrecondition, old: true, junk: true}
+		httpClient, stop := serveHandler(g)
+		defer stop()
+		srv := NewServer(DevAuthenticator{Header: "X"},
+			NewOwnerLocator(co, WithLocatorHTTPClient(httpClient)), WithRand(newLockedRand(9)))
+		w := joinThrough(ctx, t, srv, "room", 1)
+		advanceUntil(t, 10*time.Second, "never froze", func() bool { return len(w.seen()) >= 1 })
+
+		g.set(0)
+		served := func() bool { n, refused := g.counts(); return n > refused }
+		advanceUntil(t, 30*time.Second, "the node never served", served)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if got := w.seen(); !slices.Equal(got, []string{"FROZEN"}) {
+			t.Fatalf("after an event-less, marker-less response the client saw %q, want just [FROZEN]", got)
+		}
+		if _, applied, err := rt.Commit(ctx, "room", "A", 2, eventBody("k", "2")); err != nil || !applied {
+			t.Fatalf("commit: applied=%v err=%v", applied, err)
+		}
+		advanceUntil(t, 30*time.Second, "event 2 never arrived", func() bool { return len(w.seen()) >= 3 })
+		if got, want := w.seen(), []string{"FROZEN", "LIVE", "ev 2"}; !slices.Equal(got, want) {
+			t.Fatalf("client saw %q, want %q", got, want)
+		}
+		cancel()
+	})
+}
+
+// subscribeCounter counts the event-stream Subscribe requests sent through it.
+type subscribeCounter struct {
+	base http.RoundTripper
+	mu   sync.Mutex
+	n    int
+}
+
+func (c *subscribeCounter) RoundTrip(req *http.Request) (*http.Response, error) {
+	if strings.HasSuffix(req.URL.Path, "/Subscribe") {
+		c.mu.Lock()
+		c.n++
+		c.mu.Unlock()
+	}
+	return c.base.RoundTrip(req)
+}
+
+func (c *subscribeCounter) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.n
 }
