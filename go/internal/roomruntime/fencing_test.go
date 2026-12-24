@@ -234,6 +234,7 @@ func TestASlowClockedBelieverIsFenced(t *testing.T) {
 	if !a.HoldsLease("room") || !b.HoldsLease("room") {
 		t.Fatalf("want both to believe they own the room: A=%v B=%v", a.HoldsLease("room"), b.HoldsLease("room"))
 	}
+	events := startReader(ctx, t, a, "room") // a reader the stale believer is still serving
 
 	_, _, err := a.Commit(ctx, "room", "x", 2, kvBody("k", "v2"))
 	if !errors.Is(err, logstore.ErrFenced) || !errors.Is(err, roomruntime.ErrNotOwner) {
@@ -245,6 +246,7 @@ func TestASlowClockedBelieverIsFenced(t *testing.T) {
 	if a.HoldsLease("room") {
 		t.Fatal("A still believes it owns the room after the log refused it")
 	}
+	endsWithNotOwner(t, events, "the log refusing A's term") // handed back to re-home at B
 }
 
 // A term the log refused stays refused even when handing its lease back fails: the lease is still

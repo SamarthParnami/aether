@@ -87,6 +87,9 @@ func TestDST_LeaseRenewal(t *testing.T) {
 	if total.takeoverOfFrozen == 0 {
 		t.Error("no room was ever taken over from a frozen owner — failover was never exercised")
 	}
+	if total.streamsEnded == 0 {
+		t.Error("no stream was ever ended by a lost ownership — the re-home signal was never exercised")
+	}
 	if total.livenessChecks == 0 {
 		t.Error("the liveness check never ran — every reader was disturbed")
 	}
@@ -111,6 +114,7 @@ type rnTeeth struct {
 	freezes, splits, lostAnswers    int
 	takeoverOfFrozen                int
 	livenessChecks                  int
+	streamsEnded                    int
 	readsOpened, commits            int
 }
 
@@ -124,6 +128,7 @@ func (a *rnTeeth) add(b rnTeeth) {
 	a.lostAnswers += b.lostAnswers
 	a.takeoverOfFrozen += b.takeoverOfFrozen
 	a.livenessChecks += b.livenessChecks
+	a.streamsEnded += b.streamsEnded
 	a.readsOpened += b.readsOpened
 	a.commits += b.commits
 }
@@ -208,9 +213,11 @@ type rnNode struct {
 }
 
 type rnReader struct {
-	room   string
-	node   *rnNode
-	opened time.Time
+	room    string
+	node    *rnNode
+	opened  time.Time
+	ended   <-chan struct{} // closed when the node's ownership ends under the stream
+	closeFn func()
 }
 
 func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
@@ -281,7 +288,24 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 			}
 		}
 		for r := range open {
-			if r.node.frozen || r.node.link.down || !r.node.disturbed.Before(r.opened) {
+			if r.node.frozen {
+				continue // a frozen process observes nothing until it wakes
+			}
+			select {
+			case <-r.ended:
+				// The node ended the stream because its ownership ended. Allowed only if something
+				// disturbed it; on a healthy node that is renewal failing.
+				if !r.node.link.down && r.node.disturbed.Before(r.opened) {
+					t.Fatalf("seed %d at %v after %s: %s ended an undisturbed reader on %s (opened %v)",
+						seed, now, what, r.node.id, r.room, r.opened)
+				}
+				teeth.streamsEnded++
+				r.closeFn()
+				delete(open, r)
+				continue
+			default:
+			}
+			if r.node.link.down || !r.node.disturbed.Before(r.opened) {
 				// Frozen, cut off, or disturbed since it opened: losing the room is allowed, not a
 				// renewal bug. Cut off counts even for a reader opened DURING the split — a request
 				// on a room whose confirmed lease has more than TTL/2 left is served without asking
@@ -356,8 +380,8 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 			}
 			n, ok := route(room)
 			if ok {
-				if err := n.rt.OpenStream(ctx, room); err == nil {
-					r := &rnReader{room: room, node: n, opened: s.Now()}
+				if ended, closeFn, err := n.rt.OpenStream(ctx, room); err == nil {
+					r := &rnReader{room: room, node: n, opened: s.Now(), ended: ended, closeFn: closeFn}
 					open[r] = true
 					teeth.readsOpened++
 					var closeIt func()
@@ -366,8 +390,10 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 							at(time.Second, "close-late "+room, closeIt)
 							return
 						}
-						r.node.rt.CloseStream(room)
-						delete(open, r)
+						if open[r] {
+							r.closeFn()
+							delete(open, r)
+						}
 					}
 					at(hold, "close "+room, closeIt)
 					return
@@ -440,7 +466,7 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 		n.frozen, n.link.down, n.link.loseP = false, false, 0
 	}
 	for r := range open {
-		r.node.rt.CloseStream(r.room)
+		r.closeFn()
 	}
 	for _, n := range nodes {
 		if err := n.rt.Shutdown(ctx); err != nil {

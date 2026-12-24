@@ -30,11 +30,14 @@ func (r *Runtime) MaterializedRooms() []string {
 
 // OpenStream / CloseStream are the registration Tail and TailEphemeral perform, exposed so the
 // single-threaded simulator can hold a "reader" open without a blocking goroutine.
-func (r *Runtime) OpenStream(ctx context.Context, roomID string) error {
-	return r.openStream(ctx, roomID)
+// ended is closed if the node's ownership of the room ends while the stream is open.
+func (r *Runtime) OpenStream(ctx context.Context, roomID string) (ended <-chan struct{}, closeFn func(), err error) {
+	set, err := r.openStream(ctx, roomID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return set.ended, func() { r.closeStream(roomID, set) }, nil
 }
-
-func (r *Runtime) CloseStream(roomID string) { r.closeStream(roomID) }
 
 // FencedEpoch returns the token this node last fenced the room's log at — the term it is serving
 // under — or 0 if it has none.

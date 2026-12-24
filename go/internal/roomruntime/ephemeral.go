@@ -54,24 +54,26 @@ func (r *Runtime) Broadcast(
 // and gets no catch-up. Two consequences follow from that:
 //   - The fan-out handler must never block the broadcaster (the bus delivers synchronously), so it
 //     hands off through a bounded channel and DROPS on overflow rather than applying backpressure.
-//   - There is no shared store to self-heal a mid-stream re-home, and — unlike the event relay —
-//     no INDEPENDENT re-home signal either: on re-home the old owner is usually still alive, so
-//     this stream stays open and SILENT (no error, no event, and no log to re-read). So nothing on
-//     the ephemeral path itself can trigger recovery. It works only because a client's ephemeral
-//     subscription is always PAIRED with an event subscription (Join sets up both): the event
-//     path's re-home detection (G10) is what must re-subscribe BOTH streams together, as a unit. So
-//     an ephemeral stream must never be opened without a paired event stream, or a re-home would
-//     silently strand it.
+//   - There is no shared store to self-heal a mid-stream re-home. What there is: when this node's
+//     ownership of the room ends and it KNOWS (the store says another node holds it, the log
+//     refused it, it was released, or the node is shutting down), the stream returns ErrNotOwner
+//     so the subscriber re-homes. Until then — a node frozen or cut off past its lease, which by
+//     definition learns nothing — the stream stays open and SILENT (no error, no event, and no log
+//     to re-read). For that window a client's ephemeral subscription must stay PAIRED with an event
+//     subscription (Join sets up both): the event path's re-home detection (G10) re-subscribes BOTH
+//     streams together, as a unit. So an ephemeral stream must never be opened without a paired
+//     event stream.
 //
 // Ownership is confirmed once at the start so the subscription lands on the node that actually
 // receives this room's broadcasts; a non-owner returns ErrNotOwner for the gateway to re-resolve.
 func (r *Runtime) TailEphemeral(
 	ctx context.Context, roomID string, send func(*aetherv1.Ephemeral) error,
 ) error {
-	if err := r.openStream(ctx, roomID); err != nil {
+	set, err := r.openStream(ctx, roomID)
+	if err != nil {
 		return err
 	}
-	defer r.closeStream(roomID) // registered like a durable Tail: an open stream keeps the lease renewed
+	defer r.closeStream(roomID, set) // registered like a durable Tail: an open stream keeps the lease renewed
 
 	// The handler runs in the broadcaster's goroutine, so it must not block: hand off to a bounded
 	// channel and drop on overflow (lossy by design).
@@ -88,6 +90,10 @@ func (r *Runtime) TailEphemeral(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-set.ended:
+			// Ownership moved: this node's bus no longer carries the room's broadcasts, and with no log
+			// behind this tier nothing else would ever tell the subscriber. Hand it back to re-home.
+			return termEnded(roomID)
 		case e := <-ch:
 			if err := send(e); err != nil {
 				return err

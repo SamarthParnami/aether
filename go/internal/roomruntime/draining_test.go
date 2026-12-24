@@ -402,18 +402,22 @@ func TestDrainDoesNotCutEstablishedReaders(t *testing.T) {
 	done := startReader(ctx, t, rt, "room")
 	poll := ts.next(t)
 
-	// The documented preStop sequence, which drops the room from owned.
+	// Draining alone refuses new rooms; it does not touch the ones being served.
 	rt.SetDraining(true)
-	if err := rt.Release(ctx, "room"); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
 	for range 3 {
 		c.clk.advance(testTTL / 3)
 		poll.settle(t)
 		rt.RenewOwned(ctx)
 	}
+	stillStreaming(t, done, "SetDraining")
 
-	stillStreaming(t, done, "preStop")
+	// Then the documented preStop step, Release, hands the room over — and with it the reader: it
+	// ends with ErrNotOwner, the gateway's cue to re-subscribe at the new owner. That is the
+	// migration; anything else (a context error, an internal one) would be a drop.
+	if err := rt.Release(ctx, "room"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	endsWithNotOwner(t, done, "Release during a drain")
 }
 
 // A negative cap is unlimited, not "refuse everything" — the gate is n > 0. Pinned because a

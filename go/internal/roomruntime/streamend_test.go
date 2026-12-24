@@ -1,0 +1,180 @@
+package roomruntime_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
+	"github.com/SamarthParnami/aether/go/internal/roomruntime"
+)
+
+// When a node's ownership of a room ends, its streams on that room are handed back with
+// ErrNotOwner so each gateway re-resolves and re-subscribes at the new owner. Left open, a durable
+// reader trails the new owner through the log poll — a poll late on every event — and an ephemeral
+// one goes silent for good, because that tier has no log to fall back on.
+
+func startEphemeralReader(ctx context.Context, t *testing.T, rt *roomruntime.Runtime, room string) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	opened := make(chan struct{})
+	go func() {
+		done <- rt.TailEphemeral(ctx, room, func(*aetherv1.Ephemeral) error {
+			select {
+			case <-opened:
+			default:
+				close(opened)
+			}
+			return nil
+		})
+	}()
+	// TailEphemeral has no catch-up, so prove the subscription is live with a broadcast of our own.
+	deadline := time.After(5 * time.Second)
+	for {
+		if err := rt.Broadcast(ctx, room, "probe", cursor(0)); err != nil {
+			t.Fatalf("probe broadcast: %v", err)
+		}
+		select {
+		case <-opened:
+			return done
+		case err := <-done:
+			t.Fatalf("ephemeral reader ended before it was established: %v", err)
+		case <-deadline:
+			t.Fatal("ephemeral reader never established")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+// The case renewal cannot see by itself: the node was cut off from the coordinator until its
+// confirmed lease ran out, so it no longer renews the room (Renew never gets to say "false"), and
+// another node took it over meanwhile. The first pass once the node can reach the directory again
+// asks about the room it is still streaming, and ends the streams — within one pass, both tiers.
+func TestStreamsEndWithinOnePassOfATakeover(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mem := coord.NewMemory()
+	cutOff := coordtest.New(mem) // A's link to the coordinator; B's is fine
+	c := newCluster(mem)
+	a, b := c.node("A", roomruntime.WithCoordinator(cutOff)), c.node("B")
+
+	mustCommit(t, a, "room", "x", 1)
+	events := startReader(ctx, t, a, "room")
+	ephemerals := startEphemeralReader(ctx, t, a, "room")
+
+	cutOff.FailAll(errors.New("dynamodb: unreachable"))
+	for i := range 4 { // past A's confirmed lease
+		c.clk.advance(testTTL / 3)
+		if stats := a.RenewOwned(ctx); stats.Ended != 0 {
+			t.Fatalf("pass %d, cut off: %+v — streams ended on no information", i, stats)
+		}
+	}
+	if a.HoldsLease("room") {
+		t.Fatal("A still believes it holds a lease it could not renew for over a TTL")
+	}
+
+	mustCommit(t, b, "room", "y", 1) // B takes the room over
+	cutOff.FailAll(nil)
+	if stats := a.RenewOwned(ctx); stats.Ended != 1 { // ONE pass after A can see again
+		t.Fatalf("first pass after the takeover: %+v, want the room's streams ended", stats)
+	}
+	endsWithNotOwner(t, events, "a takeover by another node")
+	endsWithNotOwner(t, ephemerals, "a takeover by another node (ephemeral tier)")
+}
+
+// While the directory cannot answer, a stream on a room whose lease lapsed is left alone — ending it
+// would aim every reader on the node at a coordinator that is already failing. Once the directory
+// answers that nobody owns the room, it is ended, so its gateway re-subscribes and the room gets an
+// owner again (a reader alone never claims).
+func TestAStreamOnALapsedRoomWaitsForTheDirectory(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	faulty := coordtest.New(coord.NewMemory())
+	c := newCluster(faulty)
+	a := c.node("A")
+
+	mustCommit(t, a, "room", "x", 1)
+	events := startReader(ctx, t, a, "room")
+
+	faulty.FailAll(errors.New("dynamodb: unreachable"))
+	for range 9 { // three lease lifetimes with no coordinator at all
+		c.clk.advance(testTTL / 3)
+		if stats := a.RenewOwned(ctx); stats.Ended != 0 {
+			t.Fatalf("pass with the directory down ended streams: %+v", stats)
+		}
+	}
+	stillStreaming(t, events, "a coordinator outage")
+
+	faulty.FailAll(nil)
+	if stats := a.RenewOwned(ctx); stats.Ended != 1 {
+		t.Fatalf("pass once the directory answers 'nobody': %+v, want the streams ended", stats)
+	}
+	endsWithNotOwner(t, events, "a room nobody owns")
+}
+
+// A stream on a room this node still owns (by the store) is never ended, whatever the node's own
+// bookkeeping lags behind.
+func TestAStreamIsNotEndedWhileTheDirectoryNamesThisNode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newCluster(coord.NewMemory())
+	a := c.node("A")
+
+	mustCommit(t, a, "room", "x", 1)
+	events := startReader(ctx, t, a, "room")
+	c.passTime(ctx, 4*testTTL, a)
+	stillStreaming(t, events, "healthy renewal")
+	if !a.HoldsLease("room") {
+		t.Fatal("A lost a room it was renewing")
+	}
+}
+
+// Losing a Claim — a request finds another node holding the room — ends the streams too.
+func TestStreamsEndWhenAClaimFindsAnotherOwner(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newCluster(coord.NewMemory())
+	a, b := c.node("A"), c.node("B")
+
+	mustCommit(t, a, "room", "x", 1)
+	events := startReader(ctx, t, a, "room")
+	c.clk.advance(testTTL + time.Second) // A stalled: no pass ran, its lease lapsed
+	mustCommit(t, b, "room", "y", 1)
+
+	if _, _, err := a.Commit(ctx, "room", "x", 2, kvBody("k", "v")); !errors.Is(err, roomruntime.ErrNotOwner) {
+		t.Fatalf("A commit after B took over = %v, want ErrNotOwner", err)
+	}
+	endsWithNotOwner(t, events, "a lost claim")
+}
+
+// Release hands each room's streams back as it goes, so a drain migrates readers one room at a time;
+// Shutdown ends whatever is left. Neither leaves a stream open on a node that no longer owns it.
+func TestReleaseAndShutdownEndStreams(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := newCluster(coord.NewMemory())
+	a := c.node("A")
+
+	mustCommit(t, a, "room-1", "x", 1)
+	mustCommit(t, a, "room-2", "x", 1)
+	r1 := startReader(ctx, t, a, "room-1")
+	e1 := startEphemeralReader(ctx, t, a, "room-1")
+	r2 := startReader(ctx, t, a, "room-2")
+	e2 := startEphemeralReader(ctx, t, a, "room-2")
+
+	if err := a.Release(ctx, "room-1"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	endsWithNotOwner(t, r1, "Release")
+	endsWithNotOwner(t, e1, "Release (ephemeral tier)")
+	stillStreaming(t, r2, "releasing a different room")
+
+	if err := a.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	endsWithNotOwner(t, r2, "Shutdown")
+	endsWithNotOwner(t, e2, "Shutdown (ephemeral tier)")
+}
