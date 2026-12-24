@@ -306,6 +306,16 @@ func TestRunSecondSignalExitsImmediately(t *testing.T) {
 	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("second signal took %v to exit", took)
 	}
+	// Run returns without waiting for the drain it started (a real process exits right after), but it
+	// cancels the drain's context, so the drain winds down instead of sleeping out its 4h budget.
+	// Drain is once-only: this call waits for the first one to return.
+	wound := make(chan struct{})
+	go func() { _ = n.Drain(context.Background()); close(wound) }()
+	select {
+	case <-wound:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drain abandoned by the second signal is still running 5s after Run returned")
+	}
 }
 
 // Running out of AETHER_DRAIN_TIMEOUT exits non-zero — and still releases the leases, because the
@@ -334,8 +344,8 @@ func TestRunDrainTimeoutExitsNonZeroButReleases(t *testing.T) {
 
 // Two nodes sharing a store form a cluster: a client on node-2 reaches the room node-1 owns over the
 // h2c owner RPC. Draining node-1 mid-class hands the room over — node-2's relay goes FROZEN, the
-// room re-homes onto node-2, the relay goes LIVE, and the next commit continues the sequence with
-// no gap and no duplicate. The client never re-joins.
+// room re-homes onto node-2, the next commit continues the sequence with no gap and no duplicate,
+// and the relay is LIVE again. The client never re-joins.
 func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -371,47 +381,48 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 		t.Fatalf("drain node-1: %v", err)
 	}
 
-	// The student behaves like the SDK: on a transient Nack it waits for the next LIVE and resubmits
-	// the same client_seq. (LIVE alone does not prove the re-home finished: the gateway signals it
-	// when a Subscribe is SENT, and a Connect server stream reports the owner's refusal only on its
-	// first Receive — so a re-home can flap FROZEN→LIVE→FROZEN→LIVE. Correctness does not depend on
-	// it; the resubmit is idempotent.)
-	sawFrozen, live := false, false
-	waitLive := func() {
-		for !live {
-			m := student.mustRecv(ctx)
+	// The student behaves like the SDK (packages/client room.ts): an un-acked commit is re-driven by a
+	// retry timer that fires whether the room is FROZEN or LIVE, and an UNAVAILABLE Nack just leaves it
+	// to that timer. Gating the resend on LIVE would deadlock in a quiet room: after a re-home the
+	// relay reports LIVE only once an event flows past its cursor (a Connect server stream returns
+	// from Subscribe at the owner's first send), and here that event is this very commit. An earlier
+	// version of this test did gate on LIVE and hung whenever the relay skipped the spurious LIVE a
+	// refusing owner can produce — 2 runs in 20 under -race.
+	frames := student.pump(ctx)
+	student.commit(ctx, "class", 2, "hand", "down")
+	retry := time.NewTicker(250 * time.Millisecond)
+	defer retry.Stop()
+	var statuses []aetherv1.RoomStatus_Status
+	for acked := false; !acked; {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("commit 2 never acked after the drain; statuses %v, seqs %v", statuses, seqs)
+		case <-retry.C:
+			student.commit(ctx, "class", 2, "hand", "down") // same client_seq: dedup makes it idempotent
+		case m, ok := <-frames:
+			if !ok {
+				t.Fatal("the student's socket on node-2 ended during node-1's drain")
+			}
 			switch {
-			case m.GetRoomStatus().GetStatus() == aetherv1.RoomStatus_STATUS_FROZEN:
-				sawFrozen = true
-			case m.GetRoomStatus().GetStatus() == aetherv1.RoomStatus_STATUS_LIVE:
-				live = true
 			case m.GetEvent() != nil:
 				seqs = append(seqs, m.GetEvent().GetRoomSeq())
+				acked = m.GetEvent().GetOriginClientSeq() == 2
+			case m.GetNack() != nil:
+				if m.GetNack().GetReason() != aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
+					t.Fatalf("commit after re-home rejected: %v", m.GetNack())
+				}
+			case m.GetRoomStatus() != nil:
+				statuses = append(statuses, m.GetRoomStatus().GetStatus())
 			}
 		}
 	}
-	waitLive()
-	if !sawFrozen {
-		t.Fatal("relay went LIVE without first reporting FROZEN")
+	// The relay must report the outage, and be LIVE again by the time the next event reaches the
+	// client (LIVE is queued ahead of the first event of a fresh subscription).
+	if len(statuses) == 0 || statuses[0] != aetherv1.RoomStatus_STATUS_FROZEN {
+		t.Fatalf("room statuses after the drain = %v, want FROZEN first", statuses)
 	}
-
-	student.commit(ctx, "class", 2, "hand", "down")
-	for acked := false; !acked; {
-		m := student.mustRecv(ctx)
-		switch {
-		case m.GetEvent() != nil:
-			seqs = append(seqs, m.GetEvent().GetRoomSeq())
-			acked = m.GetEvent().GetOriginClientSeq() == 2
-		case m.GetNack() != nil:
-			if m.GetNack().GetReason() != aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
-				t.Fatalf("commit after re-home rejected: %v", m.GetNack())
-			}
-			live = false
-			waitLive()
-			student.commit(ctx, "class", 2, "hand", "down")
-		case m.GetRoomStatus().GetStatus() == aetherv1.RoomStatus_STATUS_FROZEN:
-			live = false
-		}
+	if statuses[len(statuses)-1] != aetherv1.RoomStatus_STATUS_LIVE {
+		t.Fatalf("room statuses after the drain = %v, want LIVE before room_seq 2", statuses)
 	}
 	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != "node-2" {
 		t.Fatalf("after drain the class is owned by %+v, want node-2", l)

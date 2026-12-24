@@ -3,12 +3,15 @@ package node
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,12 +65,35 @@ func startNode(t *testing.T, cfg Config, opts ...Option) *Node {
 
 // testLogger routes node logs through t.Log so they appear only for failing tests.
 func testLogger(t *testing.T) *slog.Logger {
-	return slog.New(slog.NewTextHandler(tWriter{t}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	w := &tWriter{t: t, name: t.Name()}
+	t.Cleanup(w.close)
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelDebug}))
 }
 
-type tWriter struct{ t *testing.T }
+// tWriter is t.Log as an io.Writer. A write after the test's cleanup means a goroutine outlived its
+// test; t.Log then races with the testing package (and panics once the test is done), so the line
+// goes to stderr, flagged, instead of being dropped — a leak stays visible.
+type tWriter struct {
+	t    *testing.T
+	name string
 
-func (w tWriter) Write(p []byte) (int, error) {
+	mu   sync.Mutex
+	done bool
+}
+
+func (w *tWriter) close() {
+	w.mu.Lock()
+	w.done = true
+	w.mu.Unlock()
+}
+
+func (w *tWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.done {
+		_, _ = fmt.Fprintf(os.Stderr, "LATE LOG after %s ended (a goroutine outlived it): %s", w.name, p)
+		return len(p), nil
+	}
 	w.t.Helper()
 	w.t.Log(strings.TrimRight(string(p), "\n"))
 	return len(p), nil
@@ -136,6 +162,32 @@ func (c *wsClient) recv(ctx context.Context) (*aetherv1.ServerMessage, error) {
 		c.t.Fatal(err)
 	}
 	return &m, nil
+}
+
+// pump reads frames on a goroutine until the socket ends (then closes the channel), so a test can
+// wait on frames and a timer at once. Per-read timeouts are not an option: cancelling a
+// coder/websocket read ctx closes the socket. After pump, read only from its channel.
+func (c *wsClient) pump(ctx context.Context) <-chan *aetherv1.ServerMessage {
+	out := make(chan *aetherv1.ServerMessage, 64)
+	go func() {
+		defer close(out)
+		for {
+			_, data, err := c.ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			m := new(aetherv1.ServerMessage)
+			if proto.Unmarshal(data, m) != nil {
+				return
+			}
+			select {
+			case out <- m:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out
 }
 
 func (c *wsClient) mustRecv(ctx context.Context) *aetherv1.ServerMessage {
