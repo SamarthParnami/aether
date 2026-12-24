@@ -590,66 +590,69 @@ func racingClaimers(t *testing.T, c coord.Coordinator) {
 }
 
 // addrPublishedAtomically pins the Claim doc's promise that the directory never names an owner
-// together with an address that owner did not publish. Writers repeatedly take the room over,
-// each publishing an address derived from its own id, while a reader polls Current: every lease
-// the reader sees must pair an owner with that owner's address. An adapter that wrote owner and
-// addr in two steps shows up as a lease naming one node with another's address.
+// together with an address that owner did not publish. One writer hands the room from node to node,
+// each takeover starting exactly at the previous lease's expiry and publishing an address derived
+// from the new owner's id, while several readers poll Current at the writer's own now — so every
+// takeover is a window they can observe, not just the ones a racing clock happens to leave open.
+// Every lease a reader sees must pair an owner with that owner's address. An adapter that wrote
+// owner and addr in two steps shows up as a lease naming one node with another's address.
 func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 	const (
-		writers  = 4
-		attempts = 40
+		readers   = 4
+		takeovers = 200
+		step      = 5 * time.Millisecond
 	)
 	var (
-		clock   atomic.Int64 // milliseconds past base; each attempt lands past every earlier lease
-		wg      sync.WaitGroup
-		done    = make(chan struct{})
-		readErr = make(chan error, 1)
+		clock    atomic.Int64 // the writer's now, in ms past base
+		done     = make(chan struct{})
+		readerWG sync.WaitGroup
+		readErr  = make(chan error, readers)
 	)
-	const shortTTL = 5 * time.Millisecond
-
-	go func() {
-		defer close(readErr)
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			now := base.Add(time.Duration(clock.Load()) * time.Millisecond)
-			l, ok, err := c.Current(context.Background(), room, now)
-			if err != nil {
-				readErr <- fmt.Errorf("Current: %w", err)
-				return
-			}
-			if ok && !strings.HasPrefix(l.Addr, l.Owner+"@") {
-				readErr <- fmt.Errorf("directory named owner %q with address %q, which it never published", l.Owner, l.Addr)
-				return
-			}
-		}
-	}()
-
-	errs := make(chan error, writers)
-	for w := range writers {
-		wg.Add(1)
+	for range readers {
+		readerWG.Add(1)
 		go func() {
-			defer wg.Done()
-			owner := fmt.Sprintf("node-%d", w)
-			for i := range attempts {
-				now := base.Add(time.Duration(clock.Add(int64(shortTTL/time.Millisecond))) * time.Millisecond)
-				if _, _, err := c.Claim(context.Background(), room, owner, fmt.Sprintf("%s@%d", owner, i), now, shortTTL); err != nil {
-					errs <- fmt.Errorf("Claim: %w", err)
+			defer readerWG.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				now := base.Add(time.Duration(clock.Load()) * time.Millisecond)
+				l, ok, err := c.Current(context.Background(), room, now)
+				if err != nil {
+					readErr <- fmt.Errorf("Current: %w", err)
+					return
+				}
+				if ok && !strings.HasPrefix(l.Addr, l.Owner+"@") {
+					readErr <- fmt.Errorf("directory named owner %q with address %q, which it never published", l.Owner, l.Addr)
 					return
 				}
 			}
 		}()
 	}
-	wg.Wait()
-	close(done)
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
+
+	var writeErr error
+	for i := range takeovers {
+		owner := fmt.Sprintf("node-%d", i%4)
+		now := base.Add(time.Duration(clock.Add(int64(step/time.Millisecond))) * time.Millisecond)
+		l, ok, err := c.Claim(context.Background(), room, owner, fmt.Sprintf("%s@%d", owner, i), now, step)
+		if err != nil {
+			writeErr = fmt.Errorf("takeover %d by %s: %w", i, owner, err)
+			break
+		}
+		if !ok {
+			writeErr = fmt.Errorf("takeover %d by %s at the previous lease's expiry was refused: %+v", i, owner, l)
+			break
+		}
 	}
-	if err := <-readErr; err != nil {
+	close(done)
+	readerWG.Wait()
+	close(readErr)
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	for err := range readErr {
 		t.Fatal(err)
 	}
 }
