@@ -58,7 +58,8 @@ const (
 	placedTick      = 200 * time.Millisecond
 	placedResend    = time.Second // a client re-sends a commit that has had no answer for this long
 	placedBudget    = 2 * time.Minute
-	placedSeeds     = 4 // per sweep in a plain `go test`; AETHER_DST_SEEDS raises it (see sweep)
+	placedDirRead   = 10 * time.Millisecond // fake latency of one directory read (a DynamoDB GetItem)
+	placedSeeds     = 4                     // per sweep in a plain `go test`; AETHER_DST_SEEDS raises it (see sweep)
 )
 
 // partNet is the in-memory network for a placement cluster. Like dstNet, but every gateway dials
@@ -236,6 +237,7 @@ type placedOwner struct {
 
 type placedGateway struct {
 	name string
+	dir  *latentDir
 	srv  *Server
 	stop context.CancelFunc
 	dead bool
@@ -283,20 +285,58 @@ func newPlacedCluster(ctx context.Context, t *testing.T, seed uint64, cfg placed
 	}
 	for i := range gateways {
 		name := fmt.Sprintf("gw-%d", i)
-		var dir coord.Coordinator = store
+		var inner coord.Coordinator = store
 		var reg membership.Registry = c.reg
 		if cfg.divergent && i == 1 {
-			dir = &missedReads{Coordinator: store, rng: newLockedRand(seed*7 + 3)}
+			inner = &missedReads{Coordinator: store, rng: newLockedRand(seed*7 + 3)}
 			reg = hidingRegistry{Registry: c.reg, hide: hide}
 		}
+		dir := &latentDir{Coordinator: inner, inflight: map[string]int{}}
 		loc := NewOwnerLocator(dir, WithLocatorHTTPClient(c.net.client(name)), WithPlacement(reg, placedRefresh))
 		gwCtx, stop := context.WithCancel(ctx)
 		go loc.RunPlacement(gwCtx)
 		srv := NewServer(DevAuthenticator{Header: "X"}, loc, WithRand(newLockedRand(seed^uint64(i)+1)))
-		c.gws = append(c.gws, &placedGateway{name: name, srv: srv, stop: stop})
+		c.gws = append(c.gws, &placedGateway{name: name, dir: dir, srv: srv, stop: stop})
 	}
 	synctest.Wait() // every gateway has read the fleet once
 	return c
+}
+
+// latentDir is one gateway's directory: every read takes placedDirRead of fake time, and it records
+// the most reads of one room it ever had in flight at once (W17: a gateway coalesces them to one).
+type latentDir struct {
+	coord.Coordinator
+	mu       sync.Mutex
+	inflight map[string]int
+	peak     int
+	reads    int
+}
+
+func (d *latentDir) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	d.mu.Lock()
+	d.inflight[roomID]++
+	d.peak = max(d.peak, d.inflight[roomID])
+	d.reads++
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.inflight[roomID]--
+		d.mu.Unlock()
+	}()
+	t := time.NewTimer(placedDirRead)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+		return coord.Lease{}, false, ctx.Err()
+	}
+	return d.Coordinator.Current(ctx, roomID, now)
+}
+
+func (d *latentDir) stats() (peak, reads int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.peak, d.reads
 }
 
 // missedReads is a directory whose reads miss a live lease 30% of the time (seeded).
@@ -774,6 +814,9 @@ type placedConfig struct {
 // with the second burst still in flight. The run must then converge, and the oracle must hold.
 func placedScenario(t *testing.T, seed uint64, cfg placedConfig, fault func(r *placedRun)) {
 	synctest.Test(t, func(t *testing.T) {
+		// Runs last: a shared directory read runs detached from the callers that started it, so let
+		// any still in flight finish before the bubble ends.
+		defer time.Sleep(time.Second)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		room := fmt.Sprintf("class-%d", seed)
@@ -945,6 +988,14 @@ func (r *placedRun) check(committed map[*dstClient]uint64) {
 	}
 	if sorted := slices.Sorted(slices.Values(runs)); len(slices.Compact(sorted)) != len(runs) {
 		t.Fatalf("writers by room_seq run %v: a node wrote again after another took over (refused appends %s)", runs, refused)
+	}
+
+	// No read herd: a gateway never has two directory reads of the same room in flight (W17).
+	for _, g := range c.gws {
+		if peak, reads := g.dir.stats(); peak > 1 {
+			t.Fatalf("%s had %d directory reads of one room in flight at once (%d reads in all), want at most 1",
+				g.name, peak, reads)
+		}
 	}
 
 	// No herd: every node asked to claim the room was its primary at some point. With divergent
