@@ -35,11 +35,6 @@ const (
 	relayRetryCap     = 5 * time.Second        // backoff ceiling — bounds the sustained re-resolve rate per watcher
 	pingInterval      = 30 * time.Second
 	pingTimeout       = 10 * time.Second
-	// drainTimeout bounds how long a connection whose client has gone keeps serving the room frames
-	// it had already queued (see finishOps). A healthy owner answers in milliseconds, so this only
-	// fires on a hung one. Cost: nothing in steady state; at most one goroutine per closed
-	// connection for ≤1s, and owner calls the client had asked for anyway.
-	drainTimeout = time.Second
 )
 
 // defaultClientIDSecret is a DEV-ONLY HMAC key for client_id derivation, used only when no secret
@@ -159,31 +154,37 @@ type conn struct {
 	rooms map[string]context.CancelFunc // joined room -> its relay's cancel (ops-worker goroutine only)
 }
 
-func (c *conn) run(ctx context.Context) {
-	live, cancel := context.WithCancel(ctx)
+func (c *conn) run(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
 	c.cancel = cancel
 	defer cancel()
-	// The ops worker's owner calls run under opsCtx: a child of ctx (the server's lifetime — request
-	// context, node drain, shutdown), NOT of live. A failed write to the departed client, a missed
-	// pong or its closed socket cancels live, and must not cancel a call the client already made.
-	opsCtx, cancelOps := context.WithCancel(ctx)
+	// The ops worker's owner calls run under opsCtx: a child of parent (the server's lifetime —
+	// request context, node drain, shutdown), NOT of ctx. A failed write to the departed client, a
+	// missed pong or its closed socket cancels ctx, and must not cancel a call the client already made.
+	opsCtx, cancelOps := context.WithCancel(parent)
 	defer cancelOps()
 	readDone, opsDone := make(chan struct{}), make(chan struct{})
 
-	// The writer and the ping keepalive cancel live on exit: a wedged writer or a missed pong then
-	// unblocks the read loop (and any send) rather than deadlocking it.
+	// The writer and the ping keepalive cancel the shared context on exit: a wedged writer or a
+	// missed pong then unblocks the read loop (and any send) rather than deadlocking it.
 	c.wg.Add(3)
-	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(live) }()
-	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(live) }()
-	go func() { defer c.wg.Done(); defer close(opsDone); c.opsLoop(opsCtx, live, readDone) }()
+	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(ctx) }()
+	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(ctx) }()
+	go func() { defer c.wg.Done(); defer close(opsDone); c.opsLoop(opsCtx, ctx, readDone) }()
 
-	c.readLoop(live) // blocks until the client disconnects, errors, or the context is cancelled
-	cancel()         // stop the writer, the pinger and every relay: nothing more can reach the client
-	close(readDone)  // no frame will be queued again; the worker serves those that are, then exits
+	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled
+	cancel()        // stop the writer, the pinger and every relay: nothing more can reach the client
+	close(readDone) // no frame will be queued again; the worker serves those that are, then exits
 	c.finishOps(opsDone, cancelOps)
 	c.wg.Wait() // every loop and relay has exited before we close the socket
 	_ = c.ft.Close()
 }
+
+// drainTimeout bounds how long a connection whose client has gone keeps serving the room frames it
+// had already queued (see finishOps). A healthy owner answers in milliseconds, so it only fires on a
+// hung one. Cost: nothing in steady state; at most one goroutine per closed connection for ≤1s,
+// running owner calls the client had asked for anyway.
+const drainTimeout = time.Second
 
 // finishOps gives the ops worker at most drainTimeout to serve the frames the client queued before
 // it left, then cancels whatever owner call is still running. A client's last actions are usually
@@ -248,9 +249,10 @@ func (c *conn) enqueue(m *aetherv1.ClientMessage) {
 
 // opsLoop serves room frames in arrival order, OFF the read loop, so a slow owner RPC (a Join
 // snapshot, a Commit) can't stall frame reading. A single worker preserves per-connection order.
-// Owner calls run under ctx; relays started by a Join run under live. Once readDone is closed it
-// serves the frames already queued — the read loop is the only producer, so no new one can arrive —
-// and returns.
+// Owner calls run under ctx (run's opsCtx); relays started by a Join run under live, the
+// connection's context, which ends the moment the client is gone. Once readDone is closed it serves
+// the frames already queued — the read loop is the only producer, so no new one can arrive — and
+// returns.
 func (c *conn) opsLoop(ctx, live context.Context, readDone <-chan struct{}) {
 	for ctx.Err() == nil {
 		select {

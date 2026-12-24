@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
@@ -124,14 +126,24 @@ func newDrainCluster(
 	return log, NewServer(DevAuthenticator{Header: "X"}, NewOwnerLocator(co, WithLocatorHTTPClient(n.httpClient()))), stop
 }
 
-// startConn serves a gateway connection over ft. stop cancels the server's context for it (a node
-// drain or server shutdown); done is closed when the connection's run returns.
-func startConn(srv *Server, principal string, ft frameConn) (stop context.CancelFunc, done <-chan struct{}) {
+// startConn serves a gateway connection over ft for principal, signed in through the server's own
+// authenticator so it gets whatever room scope that grants. stop cancels the server's context for
+// the connection (a node drain or server shutdown); done is closed when the connection's run returns.
+func startConn(
+	t *testing.T, srv *Server, principal string, ft frameConn,
+) (stop context.CancelFunc, done <-chan struct{}) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X", principal)
+	p, err := srv.auth.Authenticate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("sign in %q: %v", principal, err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	d := make(chan struct{})
 	go func() {
 		defer close(d)
-		newConn(srv, Principal{ID: principal}, ft).run(ctx)
+		newConn(srv, p, ft).run(ctx)
 	}()
 	return cancel, d
 }
@@ -154,8 +166,10 @@ func waitDone(t *testing.T, done <-chan struct{}, d time.Duration) {
 }
 
 // connGoroutines counts the goroutines running connection code (run, its loops, its relays) or
-// started by it.
+// started by it. It first lets the bubble settle: a goroutine that has just called wg.Done is still
+// on its way out, and would otherwise be counted.
 func connGoroutines() int {
+	synctest.Wait()
 	buf := make([]byte, 1<<16)
 	for {
 		n := runtime.Stack(buf, true)
@@ -233,9 +247,10 @@ func drainScene(t *testing.T, leaverEnd frameConn, leaver *framePipe) (
 		owner.Server = s
 		return owner
 	})
-	watcher, hangUpWatcher := dialGateway(srv, "user-2")
+	watcher, watcherEnd := newFramePipe()
+	stopWatcher, watcherDone := startConn(t, srv, "user-2", watcherEnd)
 	joinFresh(t, watcher, "room")
-	stop, done := startConn(srv, "user-1", leaverEnd)
+	stop, done := startConn(t, srv, "user-1", leaverEnd)
 	leaverID = joinFresh(t, leaver, "room").GetClientId()
 	synctest.Wait() // every relay stream is open, so the watcher will see a live ephemeral
 
@@ -246,7 +261,14 @@ func drainScene(t *testing.T, leaverEnd frameConn, leaver *framePipe) (
 	if got := owner.parked.Load(); got != 1 {
 		t.Fatalf("%d calls at the owner, want 1: the Broadcast in flight and the Commit queued behind it", got)
 	}
-	return log, owner, watcher, leaverID, done, func() { stop(); hangUpWatcher(); owner.release(); stopOwner() }
+	return log, owner, watcher, leaverID, done, func() {
+		stop()
+		<-done
+		stopWatcher()
+		<-watcherDone
+		owner.release()
+		stopOwner()
+	}
 }
 
 // Test 1. The client hangs up with a Broadcast in flight and a Commit queued. Both still reach the
@@ -310,7 +332,7 @@ func TestDrain_HungOwnerIsBounded(t *testing.T) {
 		})
 		defer func() { owner.thaw(); stopOwner() }()
 		leaver, server := newFramePipe()
-		stop, done := startConn(srv, "user-1", server)
+		stop, done := startConn(t, srv, "user-1", server)
 		defer stop()
 		joinFresh(t, leaver, "room")
 		synctest.Wait()
@@ -348,7 +370,7 @@ func TestDrain_ServerShutdownEndsItAtOnce(t *testing.T) {
 		})
 		defer func() { owner.thaw(); stopOwner() }()
 		leaver, server := newFramePipe()
-		stop, done := startConn(srv, "user-1", server)
+		stop, done := startConn(t, srv, "user-1", server)
 		defer stop()
 		joinFresh(t, leaver, "room")
 
