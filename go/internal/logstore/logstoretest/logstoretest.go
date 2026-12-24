@@ -19,7 +19,8 @@
 //     particular, once a new owner's Fence returns the old owner cannot write even head+1.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
-//     that wraps the context's error, is never a lost-ownership error, and writes nothing — even
+//     that wraps the context's error, is never a lost-ownership error nor ErrUnavailable (the
+//     caller gave up; the store did not fail), and writes nothing — even
 //     when the write would also have failed (precedence: context, then the event's validity, then
 //     the fence, then the sequence).
 package logstoretest
@@ -535,6 +536,9 @@ func checkCtxErr(t *testing.T, err, want error, what string) {
 	}
 	if isLostOwnership(err) {
 		t.Fatalf("%s: a context error must not read as lost ownership: %v", what, err)
+	}
+	if errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("%s: the caller giving up must not read as the store being unavailable: %v", what, err)
 	}
 }
 

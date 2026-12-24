@@ -91,6 +91,30 @@ func (r *faultRig) assertLog(t *testing.T, room string, want ...*aetherv1.Event)
 	}
 }
 
+// wantUnavailable: the store itself failed (its own timeout, throttling, a 5xx, no answer). That
+// is ErrUnavailable, never a lost-ownership sentinel, and never a context error: the caller's
+// context was live, so "your deadline passed" would be a lie a gateway acts on.
+func wantUnavailable(t *testing.T, err error, what string) {
+	t.Helper()
+	notSentinel(t, err, what)
+	if !errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("%s: err = %v, want errors.Is(err, logstore.ErrUnavailable)", what, err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Fatalf("%s: err = %v matches a context error, but the caller's context was live", what, err)
+	}
+}
+
+// wantNotUnavailable: a failure a retry will not clear (a bad request, access denied, a corrupt
+// item) must not be reported as the store being briefly unavailable.
+func wantNotUnavailable(t *testing.T, err error, what string) {
+	t.Helper()
+	notSentinel(t, err, what)
+	if errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("%s: err = %v, want a plain error, not ErrUnavailable", what, err)
+	}
+}
+
 func mustOK(t *testing.T, err error, what string) {
 	t.Helper()
 	if err != nil {
@@ -110,15 +134,9 @@ func notSentinel(t *testing.T, err error, what string) {
 
 // ---- W11: DynamoDB slow ----------------------------------------------------------------------
 
-// A DynamoDB that stops answering cannot hold an owner hostage: every call returns within the
-// call timeout with a deadline error — never a sentinel — and nothing is written.
-func TestSlowStoreIsBoundedByCallTimeout(t *testing.T) {
-	t.Parallel()
-	const budget = 300 * time.Millisecond
-	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(budget))
-	rig.fh.setPlan(func(string, int, []byte) fault { return fault{delay: time.Hour} })
-
-	calls := map[string]func(context.Context) error{
+// everyCall is one call of each LogStore method against the rig's faulty store.
+func everyCall(rig *faultRig) map[string]func(context.Context) error {
+	return map[string]func(context.Context) error{
 		"Fence": func(ctx context.Context) error { return rig.store.Fence(ctx, "r", 1) },
 		"Append": func(ctx context.Context) error {
 			return rig.store.Append(ctx, "r", 1, 1, logstoretest.Event("r", 1, "w"))
@@ -130,7 +148,17 @@ func TestSlowStoreIsBoundedByCallTimeout(t *testing.T) {
 		},
 		"ReadSnapshot": func(ctx context.Context) error { _, _, _, err := rig.store.ReadSnapshot(ctx, "r"); return err },
 	}
-	for name, call := range calls {
+}
+
+// A DynamoDB that stops answering cannot hold an owner hostage: every call returns within the
+// call timeout with a deadline error — never a sentinel — and nothing is written.
+func TestSlowStoreIsBoundedByCallTimeout(t *testing.T) {
+	t.Parallel()
+	const budget = 300 * time.Millisecond
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(budget))
+	rig.fh.setPlan(func(string, int, []byte) fault { return fault{delay: time.Hour} })
+
+	for name, call := range everyCall(rig) {
 		// The caller's own deadline is far beyond the budget, so a call that ignored the store's
 		// timeout would run to it and fail the elapsed-time check below, instead of hanging.
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -138,10 +166,7 @@ func TestSlowStoreIsBoundedByCallTimeout(t *testing.T) {
 		err := call(ctx)
 		took := time.Since(start)
 		cancel()
-		notSentinel(t, err, name)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("%s: err = %v, want errors.Is(err, context.DeadlineExceeded)", name, err)
-		}
+		wantUnavailable(t, err, name+" past the store's own call timeout")
 		if took > budget+time.Second {
 			t.Fatalf("%s took %v under a %v call timeout", name, took, budget)
 		}
@@ -165,6 +190,35 @@ func TestSlowStoreHonoursCallerDeadline(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > time.Second {
 		t.Fatalf("Append = %v after %v, want a deadline error within ~100ms", err, time.Since(start))
 	}
+}
+
+// The other side of the line: when it is the CALLER's deadline that passes mid-call (the store's
+// own timeout is far off), every method reports context.DeadlineExceeded — the caller gave up —
+// and never ErrUnavailable, which would freeze a room over a client's impatience.
+func TestCallerDeadlineIsNotUnavailable(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(20*time.Second))
+	rig.fh.setPlan(func(string, int, []byte) fault { return fault{delay: time.Hour} })
+	for name, call := range everyCall(rig) {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		err := call(ctx)
+		cancel()
+		notSentinel(t, err, name)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%s past the caller's deadline: err = %v, want errors.Is(err, context.DeadlineExceeded)", name, err)
+		}
+		if errors.Is(err, logstore.ErrUnavailable) {
+			t.Fatalf("%s past the caller's deadline: err = %v must not be ErrUnavailable", name, err)
+		}
+	}
+	// And a caller that cancels mid-call gets context.Canceled, not ErrUnavailable.
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	err := rig.store.Append(ctx, "r", 1, 1, logstoretest.Event("r", 1, "w"))
+	if !errors.Is(err, context.Canceled) || errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("Append cancelled by the caller mid-call = %v, want context.Canceled and not ErrUnavailable", err)
+	}
+	rig.assertHead(t, "r", 0)
 }
 
 // A slow but answering DynamoDB (every request 5–25ms late, so concurrent requests also reorder)
@@ -271,7 +325,7 @@ func TestPersistentThrottlingFailsBounded(t *testing.T) {
 		})
 		start := time.Now()
 		err := rig.store.Append(context.Background(), "r", 1, 0, logstoretest.Event("r", 1, "w"))
-		notSentinel(t, err, "Append under persistent "+flt.typ)
+		wantUnavailable(t, err, "Append under persistent "+flt.typ)
 		if took := time.Since(start); took > budget+time.Second {
 			t.Fatalf("Append under persistent %s took %v (budget %v)", flt.typ, took, budget)
 		}
@@ -294,7 +348,7 @@ func TestMaxAttemptsCapsTransactionRetries(t *testing.T) {
 		}
 		return fault{}
 	})
-	notSentinel(t, rig.store.Append(bg(t), "r", 1, 0, logstoretest.Event("r", 1, "w")), "Append")
+	wantUnavailable(t, rig.store.Append(bg(t), "r", 1, 0, logstoretest.Event("r", 1, "w")), "Append still contended after every attempt")
 	if got := rig.fh.count("TransactWriteItems"); got != 3 {
 		t.Fatalf("%d attempts, want 3", got)
 	}
@@ -312,16 +366,26 @@ func TestRefusedWritesWriteNothing(t *testing.T) {
 	if err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "w")); err != nil {
 		t.Fatal(err)
 	}
-	for _, flt := range []*synthetic{internalError, unavailable, accessDenied, cancelled("ValidationError", "None")} {
+	for _, tc := range []struct {
+		flt       *synthetic
+		transient bool // a server error clears with time (ErrUnavailable); a bad request does not
+	}{
+		{internalError, true}, {unavailable, true}, {accessDenied, false}, {cancelled("ValidationError", "None"), false},
+	} {
+		flt := tc.flt
+		check := wantNotUnavailable
+		if tc.transient {
+			check = wantUnavailable
+		}
 		rig.fh.setPlan(func(op string, _ int, _ []byte) fault {
 			if op == "TransactWriteItems" || op == "UpdateItem" {
 				return fault{respond: flt}
 			}
 			return fault{}
 		})
-		notSentinel(t, rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w")), "Append refused by "+flt.typ)
-		notSentinel(t, rig.store.Fence(ctx, "r", 1), "Fence refused by "+flt.typ)
-		notSentinel(t, rig.store.WriteSnapshot(ctx, "r", 1, 0, []byte("s")), "WriteSnapshot refused by "+flt.typ)
+		check(t, rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w")), "Append refused by "+flt.typ)
+		check(t, rig.store.Fence(ctx, "r", 1), "Fence refused by "+flt.typ)
+		check(t, rig.store.WriteSnapshot(ctx, "r", 1, 0, []byte("s")), "WriteSnapshot refused by "+flt.typ)
 		if h, err := rig.store.Head(ctx, "r"); err != nil || h != 1 {
 			t.Fatalf("Head while writes are refused = %d, %v; reads must keep working", h, err)
 		}
@@ -363,7 +427,7 @@ func TestLostAnswerIsAnUnknownOutcome(t *testing.T) {
 			})
 			ctx := bg(t)
 			first := logstoretest.Event("r", 1, "w")
-			notSentinel(t, rig.store.Append(ctx, "r", 1, 0, first), "Append with a lost answer")
+			wantUnavailable(t, rig.store.Append(ctx, "r", 1, 0, first), "Append with a lost answer")
 			rig.assertHead(t, "r", 1) // it landed
 			if tc.fenceTo > 0 {
 				if err := rig.clean.Fence(ctx, "r", tc.fenceTo); err != nil {
@@ -566,9 +630,8 @@ func TestCorruptItemIsAnError(t *testing.T) {
 		if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: item}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := rig.store.Read(ctx, room, 0); err == nil {
-			t.Fatalf("%s: Read returned no error", name)
-		}
+		_, err := rig.store.Read(ctx, room, 0)
+		wantNotUnavailable(t, err, name+": Read")
 	}
 	// A corrupt META item is an error for Head and for classifying a rejected write.
 	if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: map[string]types.AttributeValue{

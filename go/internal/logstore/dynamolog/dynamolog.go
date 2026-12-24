@@ -165,8 +165,20 @@ func New(db API, tables Tables, opts ...Option) *Store {
 
 var _ logstore.LogStore = (*Store)(nil)
 
+// callerKey marks a context made by bounded with the caller's own context, so fail can tell the
+// caller giving up (its context done) from this store's own call timeout firing.
+type callerKey struct{}
+
 func (s *Store) bounded(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, s.callTimeout)
+	return context.WithTimeout(context.WithValue(ctx, callerKey{}, callerOf(ctx)), s.callTimeout)
+}
+
+// callerOf returns the caller's context behind a bounded one (or ctx itself).
+func callerOf(ctx context.Context) context.Context {
+	if c, ok := ctx.Value(callerKey{}).(context.Context); ok {
+		return c
+	}
+	return ctx
 }
 
 func num(v uint64) types.AttributeValue {
@@ -210,13 +222,45 @@ func bytesAttr(item map[string]types.AttributeValue, name string) ([]byte, error
 	return b.Value, nil
 }
 
-// ctxErr prefers the caller's own context error over whatever the SDK wrapped, so a cancelled or
-// expired call always satisfies errors.Is(err, ctx.Err()).
-func ctxErr(ctx context.Context, op string, err error) error {
-	if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
-		return fmt.Errorf("dynamolog: %s: %w (%w)", op, cerr, err)
+// fail turns a failed DynamoDB call into the error the caller sees. Each is an unknown outcome for
+// a write, and none is ErrConflict or ErrFenced:
+//   - the caller's own context is done: that context's error (Canceled, DeadlineExceeded), never
+//     ErrUnavailable — the caller gave up; the store did not fail;
+//   - this store's call timeout fired under a live caller: ErrUnavailable, with the deadline error
+//     deliberately left out of the chain, so errors.Is(err, context.DeadlineExceeded) is false. An
+//     RPC layer must not report "your deadline passed", and a gateway must not rank this node
+//     slow, for a store that did not answer;
+//   - throttling, a server error, or no answer at all (a transport failure): ErrUnavailable, with
+//     the cause kept;
+//   - anything else (a validation error, access denied): the plain error — a bug or a
+//     misconfiguration, not something a retry clears.
+func fail(ctx context.Context, op string, err error) error {
+	if cerr := callerOf(ctx).Err(); cerr != nil {
+		return fmt.Errorf("dynamolog: %s: %w (%v)", op, cerr, err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return fmt.Errorf("dynamolog: %s: %w: no answer within the call timeout (%v)", op, logstore.ErrUnavailable, err)
+	}
+	if unavailable(err) {
+		return fmt.Errorf("dynamolog: %s: %w: %w", op, logstore.ErrUnavailable, err)
 	}
 	return fmt.Errorf("dynamolog: %s: %w", op, err)
+}
+
+// unavailable reports whether err is DynamoDB (or the way to it) failing rather than the request
+// being wrong: throttling, a server error, or no API answer at all.
+func unavailable(err error) bool {
+	var api interface{ ErrorCode() string }
+	if !errors.As(err, &api) {
+		return true // no answer from DynamoDB: connection refused or reset, a garbled response, the SDK's retry quota
+	}
+	switch api.ErrorCode() {
+	case "ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded",
+		"InternalServerError", "ServiceUnavailable", "TransactionInProgressException":
+		return true
+	}
+	var status interface{ HTTPStatusCode() int }
+	return errors.As(err, &status) && status.HTTPStatusCode() >= 500
 }
 
 // Fence implements logstore.LogStore.
@@ -243,7 +287,7 @@ func (s *Store) Fence(ctx context.Context, roomID string, epoch uint64) error {
 	case errors.As(err, &ccf):
 		return fmt.Errorf("dynamolog: fence %q at epoch %d: %w", roomID, epoch, logstore.ErrFenced)
 	default:
-		return ctxErr(ctx, "fence "+roomID, err)
+		return fail(ctx, "fence "+roomID, err)
 	}
 }
 
@@ -298,7 +342,7 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 		// attempted. Which rejection depends on the stored epoch, as for any other bad seq.
 		meta, err := s.getItem(ctx, metaKey(roomID))
 		if err != nil {
-			return ctxErr(ctx, op, err)
+			return fail(ctx, op, err)
 		}
 		return s.rejected(ctx, op, rejection{roomID: roomID, epoch: epoch, meta: meta, seqErr: logstore.ErrConflict})
 	}
@@ -368,7 +412,7 @@ func (s *Store) transact(
 		}
 		var tce *types.TransactionCanceledException
 		if !errors.As(err, &tce) {
-			return ctxErr(ctx, op, err)
+			return fail(ctx, op, err)
 		}
 		reasons := tce.CancellationReasons
 		if reasonCode(reasons, 0) == codeConditionalCheckFailed {
@@ -383,11 +427,16 @@ func (s *Store) transact(
 			// disagree, which only an out-of-band edit can cause. Refuse, as a conflict.
 			return fmt.Errorf("dynamolog: %s: event item exists past META head: %w", op, logstore.ErrConflict)
 		}
-		if !transient(reasons) || attempt >= s.maxAttempts {
-			return ctxErr(ctx, fmt.Sprintf("%s (attempt %d)", op, attempt), err)
+		if !transient(reasons) {
+			return fmt.Errorf("dynamolog: %s: %w", op, err) // e.g. a validation reason: not retryable
+		}
+		if attempt >= s.maxAttempts {
+			// Still contended or throttled after every attempt: nothing was written (a cancelled
+			// transaction writes nothing), and the store is, for now, unavailable to this write.
+			return fmt.Errorf("dynamolog: %s (attempt %d): %w: %w", op, attempt, logstore.ErrUnavailable, err)
 		}
 		if err := sleep(ctx, backoff(attempt)); err != nil {
-			return ctxErr(ctx, op, err)
+			return fail(ctx, op, err)
 		}
 	}
 }
@@ -457,7 +506,7 @@ func (s *Store) rejected(ctx context.Context, op string, rj rejection) error {
 	if rj.ev != nil && rj.seq >= 1 && head >= rj.seq {
 		mine, err := s.alreadyWritten(ctx, rj)
 		if err != nil {
-			return ctxErr(ctx, op+": look for an earlier attempt's write", err)
+			return fail(ctx, op+": look for an earlier attempt's write", err)
 		}
 		if mine {
 			return nil
@@ -518,7 +567,7 @@ func (s *Store) Head(ctx context.Context, roomID string) (uint64, error) {
 		ExpressionAttributeNames: map[string]string{"#h": attrHead},
 	})
 	if err != nil {
-		return 0, ctxErr(ctx, "head "+roomID, err)
+		return 0, fail(ctx, "head "+roomID, err)
 	}
 	head, _, err := uintAttr(out.Item, attrHead)
 	if err != nil {
@@ -564,7 +613,7 @@ func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint6
 	for {
 		page, err := s.queryPage(ctx, in)
 		if err != nil {
-			return nil, ctxErr(ctx, fmt.Sprintf("read %q from %d", roomID, fromSeq), err)
+			return nil, fmt.Errorf("dynamolog: read %q from %d: %w", roomID, fromSeq, err) // classified by queryPage
 		}
 		for _, item := range page.Items {
 			e, err := decodeEvent(item)
@@ -585,7 +634,7 @@ func (s *Store) queryPage(ctx context.Context, in *dynamodb.QueryInput) (*dynamo
 	defer cancel()
 	out, err := s.db.Query(ctx, in)
 	if err != nil {
-		return nil, ctxErr(ctx, "query", err)
+		return nil, fail(ctx, "query", err)
 	}
 	return out, nil
 }
@@ -627,7 +676,7 @@ func (s *Store) ReadSnapshot(ctx context.Context, roomID string) ([]byte, uint64
 		ConsistentRead:            aws.Bool(true),
 	})
 	if err != nil {
-		return nil, 0, false, ctxErr(ctx, "read snapshot "+roomID, err)
+		return nil, 0, false, fail(ctx, "read snapshot "+roomID, err)
 	}
 	if len(out.Items) == 0 {
 		return nil, 0, false, nil

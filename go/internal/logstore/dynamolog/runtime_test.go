@@ -161,43 +161,94 @@ func seedCount(def int) int {
 	return def
 }
 
+// seeds is 1..seedCount(def) plus the permanent seeds: any seed that ever found a bug is kept and
+// always runs.
+func seeds(def int, permanent ...int) []int {
+	n := seedCount(def)
+	out := make([]int, 0, n+len(permanent))
+	for i := 1; i <= n; i++ {
+		out = append(out, i)
+	}
+	for _, p := range permanent {
+		if p > n {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// faultKinds are the write faults every ambiguous-outcome run must inject at least once.
+var faultKinds = []string{"lost", "lost-late", "refused", "throttled", "conflict"}
+
+func writeFault(kind string) fault {
+	switch kind {
+	case "lost":
+		return fault{lost: true}
+	case "lost-late":
+		return fault{lost: true, lostDelay: time.Hour}
+	case "refused":
+		return fault{respond: internalError}
+	case "throttled":
+		return fault{respond: throughputExceeded}
+	default: // "conflict"
+		return fault{respond: cancelled("TransactionConflict", "None")}
+	}
+}
+
 // Ambiguous and failed writes under a real owner. For each seed DynamoDB randomly loses the
 // answer to a write that landed (connection reset, or an answer later than the call timeout),
 // refuses writes and reads (500, 503, throttled — with the SDK's retries off, so every fault
 // reaches the owner) and cancels transactions for contention. Two clients keep resending until
 // acked. Afterwards no acked event is lost, none is applied twice, and a fresh owner converges.
 // AETHER_DYNAMO_SEEDS raises the seed count (the nightly run uses many).
+//
+// Every write fault kind is forced once, in a seed-chosen order on every third write from the
+// third, so no seed can pass without exercising each kind; the rest are random. Seeds 13, 21 and
+// 199 are permanent: before the forcing, they injected no refused write and failed the guard below
+// (the invariants held), found by a 200-seed sweep.
 func TestAmbiguousOutcomesExactlyOnce(t *testing.T) {
 	t.Parallel()
 	const perClient = 25
 	noRetry := []func(*dynamodb.Options){func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{} }}
-	for seed := 1; seed <= seedCount(12); seed++ {
+	for _, seed := range seeds(12, 13, 21, 199) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			t.Parallel()
 			rig := newFaultRig(t, noRetry, dynamolog.WithCallTimeout(time.Second))
 			var mu sync.Mutex
 			rng := rand.New(rand.NewPCG(uint64(seed), 0x5eed))
+			forced := map[int]string{} // write number -> the fault kind forced there
+			for i, k := range rng.Perm(len(faultKinds)) {
+				forced[3*(i+1)] = faultKinds[k]
+			}
 			faults := map[string]int{}
+			writes := 0
 			rig.fh.setPlan(func(op string, _ int, _ []byte) fault {
 				mu.Lock()
 				defer mu.Unlock()
+				if op == "TransactWriteItems" {
+					writes++
+					if k, ok := forced[writes]; ok {
+						faults[k]++
+						return writeFault(k)
+					}
+				}
 				p := rng.IntN(100)
 				switch {
 				case op == "TransactWriteItems" && p < 12:
 					faults["lost"]++
-					return fault{lost: true}
+					return writeFault("lost")
 				case op == "TransactWriteItems" && p < 18:
 					faults["lost-late"]++
-					return fault{lost: true, lostDelay: time.Hour}
+					return writeFault("lost-late")
 				case op == "TransactWriteItems" && p < 26:
 					faults["refused"]++
-					return fault{respond: internalError}
+					return writeFault("refused")
 				case op == "TransactWriteItems" && p < 32:
 					faults["throttled"]++
-					return fault{respond: throughputExceeded}
+					return writeFault("throttled")
 				case op == "TransactWriteItems" && p < 38:
 					faults["conflict"]++
-					return fault{respond: cancelled("TransactionConflict", "None")}
+					return writeFault("conflict")
 				case op == "Query" && p < 10:
 					faults["read-refused"]++
 					return fault{respond: unavailable}
@@ -224,8 +275,10 @@ func TestAmbiguousOutcomesExactlyOnce(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			t.Logf("seed %d: faults %v; commit errors seen by clients %d %v", seed, faults, cl.errs, cl.byError)
-			if faults["lost"]+faults["lost-late"] == 0 || faults["refused"] == 0 {
-				t.Fatalf("seed %d injected no ambiguous or no refused writes (%v): the run proves nothing", seed, faults)
+			for _, k := range faultKinds {
+				if faults[k] == 0 {
+					t.Fatalf("seed %d injected no %q write fault (%v): the run proves nothing", seed, k, faults)
+				}
 			}
 		})
 	}

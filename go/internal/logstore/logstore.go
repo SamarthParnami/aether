@@ -39,6 +39,18 @@ var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 // is not a lost-ownership error.
 var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expectedSeq")
 
+// ErrUnavailable wraps a failure of the store itself: it did not answer within the store's own
+// call timeout, throttled the call, failed with a server error, or could not be reached. For a
+// write the outcome is unknown (it may have landed); the log, re-read, is the answer. It is not a
+// lost-ownership error, and an RPC layer should report it as UNAVAILABLE (transient, retryable).
+//
+// It is distinct from the caller giving up. When the CALLER's context is done, a store returns
+// that context's error and never ErrUnavailable; when the store's own call timeout fires under a
+// live caller context, the error wraps ErrUnavailable and does NOT satisfy
+// errors.Is(err, context.DeadlineExceeded) — "the store did not answer" must not read as "the
+// caller's deadline passed" (a gateway would rank this node slow instead of freezing the room).
+var ErrUnavailable = errors.New("logstore: store unavailable")
+
 // LogStore is a durable, append-only, per-room ordered event log plus snapshot storage.
 //
 // Fencing: each room has a fencing epoch, 0 until first raised. Every write (Fence, Append,
@@ -53,8 +65,9 @@ var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expect
 // epoch it was stored under, succeeds without writing anything (see Append).
 //
 // Every method honours ctx: a cancelled or expired context yields an error wrapping ctx.Err(),
-// never ErrConflict or ErrFenced. An error from a write other than ErrConflict/ErrFenced means
-// the outcome is unknown (the write may or may not have landed); the log, re-read, is the answer.
+// never ErrConflict, ErrFenced or ErrUnavailable. An error from a write other than
+// ErrConflict/ErrFenced/ErrInvalidEvent means the outcome is unknown (the write may or may not
+// have landed); the log, re-read, is the answer. A store failure among those wraps ErrUnavailable.
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
