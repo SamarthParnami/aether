@@ -163,8 +163,8 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 ## Where to change what
 
 - **New event type** → add an additive oneof member in [events.proto](proto/aether/v1/events.proto),
-  regenerate, extend `roomcore.fold` **and** the TS `reducer.ts`, add a golden vector — both reducers
-  must stay in lockstep.
+  regenerate, extend `roomcore.fold` (`classroom.go`) **and** the TS `classroom.ts`, add a case to
+  `testdata/golden/classroom.json` — both reducers must stay in lockstep.
 - **New wire message / RPC** → [aether.proto](proto/aether/v1/aether.proto) /
   [owner.proto](proto/aether/v1/owner.proto) (additive only), regenerate, wire the handler in
   `gateway` / `ownerrpc`.

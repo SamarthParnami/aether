@@ -35,12 +35,16 @@
  * {@link CommitUnconfirmedError} rather than retrying forever.
  */
 import {
+  classroomFromRoomState,
+  type ClassroomState,
   ClientMessageSchema,
+  emptyClassroom,
   emptyState,
   type EphemeralBody,
   type Event,
   type EventBody,
   fold,
+  foldClassroom,
   type Joined,
   type MaterializedState,
   type Nack,
@@ -180,6 +184,7 @@ export class Room {
 
   private transport: Transport | undefined;
   private state: MaterializedState = emptyState();
+  private classroom: ClassroomState = emptyClassroom();
   private cursor = 0n; // highest applied room_seq — the resume point
   private version = 0; // bumped on every state change — the useSyncExternalStore snapshot (S5)
   private clientIdValue: string | undefined;
@@ -248,6 +253,14 @@ export class Room {
   /** The materialized room state (last-write-wins key/value). Treat as read-only. */
   getState(): ReadonlyMap<string, Uint8Array> {
     return this.state;
+  }
+
+  /**
+   * The classroom state (slide, mutes, raised hands, admin overrides). Immutable: the reference
+   * changes only when a snapshot is adopted or an event changes it, so it is safe to compare.
+   */
+  getClassroom(): ClassroomState {
+    return this.classroom;
   }
 
   /** The gateway-assigned client_id (stable across reconnects of this session), once joined. */
@@ -607,6 +620,9 @@ export class Room {
       this.state = emptyState();
       for (const [k, v] of Object.entries(j.snapshot.state?.entries ?? {}))
         this.state.set(k, v.slice());
+      this.classroom = j.snapshot.state
+        ? classroomFromRoomState(j.snapshot.state)
+        : emptyClassroom();
       // The cursor is exactly the snapshot's materialized point. We deliberately do NOT advance it to
       // j.current_seq: current_seq can be the log head, ahead of the snapshot, and the relay streams
       // the events between them — jumping the cursor there would silently drop that backfill.
@@ -643,7 +659,10 @@ export class Room {
       this.replaceConnection(new Error('room_seq gap'));
       return;
     }
-    if (e.body) fold(this.state, e.body);
+    if (e.body) {
+      fold(this.state, e.body);
+      this.classroom = foldClassroom(this.classroom, e.body);
+    }
     this.cursor = e.roomSeq;
     this.gapStreak = 0;
     this.bump();
