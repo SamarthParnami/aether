@@ -144,7 +144,7 @@ export interface Connection {
   status: ConnectionStatus;
   /** Writes made in this tab that are not confirmed durable yet; non-zero means "saving…". */
   pendingCommits: number;
-  /** Why the server refused this room for good, if it did. */
+  /** Why the server or the sign-in refused this room for good, if it did. */
   error: Error | undefined;
 }
 
