@@ -130,6 +130,17 @@ it('a class we may not join says so, and offers another', async () => {
   expect(sam.page.getByRole('button', { name: 'Join' })).toBeTruthy();
 });
 
+it('a refused sign-in in mid-class says so, and offers another class', async () => {
+  const sam = await join('Sam', 'Student');
+  server.refuseSignIn = true;
+  server.dropAll();
+  await settle();
+  expect(sam.page.getByRole('heading').textContent).toContain('can’t join');
+  expect(sam.page.getByText('Your sign-in was refused.')).toBeTruthy();
+  await sam.click('Choose another class');
+  expect(sam.page.getByRole('button', { name: 'Join' })).toBeTruthy();
+});
+
 it('a teacher who is still joining cannot move the class to a guessed slide', async () => {
   const sam = await join('Sam', 'Student');
   const tara = await join('Tara', 'Teacher');
