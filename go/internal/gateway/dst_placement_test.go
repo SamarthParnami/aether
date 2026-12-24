@@ -406,10 +406,16 @@ const (
 )
 
 // dstClient is a gateway client modelled on the SDK. It keeps a room_seq cursor and resumes from it
-// on every reconnect (never reloading), re-drives an un-acked commit when it is Nacked or unanswered
-// for placedResend regardless of FROZEN/LIVE, retries a refused Join, and records every event it
-// applies so the oracle can check it. Frames from a connection it has left are discarded, as a real
-// client drops a closed socket's frames.
+// on every reconnect (never reloading), retries a refused Join, and records every event it applies
+// so the oracle can check it. Frames from a connection it has left are discarded, as a real client
+// drops a closed socket's frames.
+//
+// Commits go out strictly one at a time, as the SDK's sendHead does: only the lowest un-acked
+// client_seq is ever on the wire, re-driven when it is Nacked, when it has gone unanswered for
+// placedResend (regardless of FROZEN/LIVE), and the moment a connection is Joined. One at a time is
+// load-bearing: the owner dedups on a per-client high-water mark, so a pipelined N+1 that lands while
+// N drew a transient Nack would make N permanently unappliable. (An earlier, pipelining version of
+// this client lost commits exactly that way once directory reads took time.)
 type dstClient struct {
 	name, nonce, room string
 
@@ -557,15 +563,12 @@ func (cl *dstClient) apply(m *aetherv1.ServerMessage) {
 		case j.GetCurrentSeq() != cl.cursor:
 			cl.problem("resumed from %d but Joined says %d", cl.cursor, j.GetCurrentSeq())
 		}
-		// Re-send every outstanding commit the moment the connection is joined, without waiting
-		// for the relay's replay: the SDK does, so a commit that landed just before a crash is
-		// submitted again while its event is still on the way, and only dedup keeps it exactly once.
-		now := time.Now()
-		for s := uint64(1); s <= cl.limit; s++ {
-			if !cl.acked[s] {
-				cl.sentAt[s] = now
-				cl.resend = append(cl.resend, s)
-			}
+		// Re-drive the head commit the moment the connection is joined, without waiting for the
+		// relay's replay: the SDK does, so a commit that landed just before a crash is submitted
+		// again while its event is still on the way, and only dedup keeps it exactly once.
+		if head, ok := cl.headLocked(); ok {
+			cl.sentAt[head] = time.Now()
+			cl.resend = append(cl.resend, head)
 		}
 	case m.GetError() != nil:
 		if cl.state == joinPending && m.GetError().GetCode() == "UNAVAILABLE" {
@@ -603,12 +606,10 @@ func (cl *dstClient) tick(ctx context.Context, upTo uint64) {
 	state, cursor := cl.state, cl.cursor
 	now := time.Now()
 	var send []uint64
-	if state == joinJoined {
-		for s := uint64(1); s <= upTo; s++ {
-			if at, sent := cl.sentAt[s]; !cl.acked[s] && (!sent || now.Sub(at) >= placedResend) {
-				cl.sentAt[s] = now
-				send = append(send, s)
-			}
+	if head, ok := cl.headLocked(); ok && state == joinJoined {
+		if at, sent := cl.sentAt[head]; !sent || now.Sub(at) >= placedResend {
+			cl.sentAt[head] = now
+			send = []uint64{head}
 		}
 	}
 	if state == joinFailed {
@@ -619,6 +620,17 @@ func (cl *dstClient) tick(ctx context.Context, upTo uint64) {
 		cl.write(ctx, joinMsg(cl.room, cursor, cl.nonce))
 	}
 	cl.sendCommits(ctx, send)
+}
+
+// headLocked is the lowest un-acked client_seq up to the client's limit: the one commit it may
+// have on the wire. Caller holds cl.mu.
+func (cl *dstClient) headLocked() (uint64, bool) {
+	for s := uint64(1); s <= cl.limit; s++ {
+		if !cl.acked[s] {
+			return s, true
+		}
+	}
+	return 0, false
 }
 
 func (cl *dstClient) numAcked() int {
