@@ -60,6 +60,8 @@ const (
 	defaultReconnectFloor = 50 * time.Millisecond
 	defaultReconnectCeil  = 2 * time.Second
 	defaultIOTimeout      = 500 * time.Millisecond
+	defaultBreakerFloor   = 100 * time.Millisecond
+	defaultBreakerCeil    = 5 * time.Second
 	subscribeChunk        = 256 // channels per (S)SUBSCRIBE command when re-subscribing in bulk
 )
 
@@ -88,6 +90,8 @@ type config struct {
 	reconnectFloor time.Duration
 	reconnectCeil  time.Duration
 	logger         *slog.Logger
+	breakerFloor   time.Duration
+	breakerCeil    time.Duration
 }
 
 // Option configures a Client.
@@ -127,6 +131,12 @@ func WithQueues(publish, dispatch int) Option {
 	return func(c *config) { c.publishQueue, c.dispatchQueue = publish, dispatch }
 }
 
+// WithBreakerCooldown sets the publish circuit breaker's cooldown range: how long remote publishes
+// are dropped after a failure before Redis is probed again (doubling per failed probe, up to hi).
+func WithBreakerCooldown(lo, hi time.Duration) Option {
+	return func(c *config) { c.breakerFloor, c.breakerCeil = lo, hi }
+}
+
 // WithLogger sets where state transitions (Redis lost / Redis back) are logged.
 func WithLogger(l *slog.Logger) Option { return func(c *config) { c.logger = l } }
 
@@ -139,6 +149,7 @@ type Stats struct {
 	Malformed       uint64 // frames or protobufs that failed to decode (dropped)
 	DispatchDropped uint64 // received messages dropped because the dispatch queue was full
 	Sessions        uint64 // subscription connections established (1 + reconnects)
+	BreakerOpens    uint64 // times the publish breaker opened (closed → open)
 }
 
 type outMsg struct {
@@ -166,6 +177,7 @@ type Client struct {
 	events *tier[*aetherv1.Event]
 	ephem  *tier[*aetherv1.Ephemeral]
 
+	brk   *breaker // publish-path circuit breaker; owned by publishLoop
 	pubQ  chan outMsg
 	dispQ chan inMsg
 	kick  chan struct{} // one-slot: the desired channel set changed
@@ -184,6 +196,7 @@ type Client struct {
 
 	published, publishDropped, received, echoes atomic.Uint64
 	malformed, dispatchDropped, sessions        atomic.Uint64
+	breakerOpens                                atomic.Uint64
 }
 
 // New returns a Client for the Redis at addr and starts its background goroutines. It does not
@@ -213,6 +226,8 @@ func New(addr string, opts ...Option) *Client {
 		reconnectFloor: defaultReconnectFloor,
 		reconnectCeil:  defaultReconnectCeil,
 		logger:         slog.Default(),
+		breakerFloor:   defaultBreakerFloor,
+		breakerCeil:    defaultBreakerCeil,
 	}
 	for _, o := range opts {
 		o(&cfg)
@@ -231,6 +246,7 @@ func New(addr string, opts ...Option) *Client {
 		ctx:     ctx,
 		cancel:  cancel,
 		done:    make(chan struct{}),
+		brk:     newBreaker(cfg.breakerFloor, cfg.breakerCeil, time.Now),
 		pubQ:    make(chan outMsg, max(cfg.publishQueue, 1)),
 		dispQ:   make(chan inMsg, max(cfg.dispatchQueue, 1)),
 		kick:    make(chan struct{}, 1),
@@ -258,10 +274,14 @@ func (c *Client) Events() fanout.Fanout { return c.events }
 // Ephemerals returns the best-effort ephemeral tier (cursors, presence, reactions).
 func (c *Client) Ephemerals() fanout.EphemeralFanout { return c.ephem }
 
-// Healthy reports whether the subscription connection is up, i.e. whether this node is currently
-// receiving other nodes' messages. It is for metrics and alerting only: readiness must NOT depend
-// on it, because a node without Redis is still fully correct (local direct push + the log poll).
+// Healthy reports whether this node is currently exchanging messages with other nodes through
+// Redis: the subscription connection is up AND the publish breaker is closed. It is for metrics and
+// alerting only — readiness must NOT depend on it, because a node without Redis is still fully
+// correct (local direct push + the log poll).
 func (c *Client) Healthy() bool {
+	if c.brk.open() {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.state == stateUp
@@ -277,6 +297,7 @@ func (c *Client) Stats() Stats {
 		Malformed:       c.malformed.Load(),
 		DispatchDropped: c.dispatchDropped.Load(),
 		Sessions:        c.sessions.Load(),
+		BreakerOpens:    c.breakerOpens.Load(),
 	}
 }
 
@@ -296,7 +317,7 @@ func (c *Client) Close() error {
 
 // enqueue hands a framed message to the publisher without ever blocking: a full queue drops it.
 func (c *Client) enqueue(channel string, msg proto.Message) {
-	if c.closed.Load() {
+	if c.closed.Load() || c.brk.open() { // breaker open: don't even marshal
 		c.publishDropped.Add(1)
 		return
 	}
@@ -313,11 +334,19 @@ func (c *Client) enqueue(channel string, msg proto.Message) {
 }
 
 // publishLoop drains the publish queue into pipelined batches, so a burst costs one round trip.
-// It is the only goroutine that publishes, so one node's messages reach Redis in Publish order.
+// It is the only goroutine that publishes, so one node's messages reach Redis in Publish order. It
+// also owns the circuit breaker: a failed batch opens it, and while it is open the loop waits out
+// the cooldown, discards whatever was queued before the outage, and probes Redis until it answers.
 func (c *Client) publishLoop() {
 	defer c.wg.Done()
 	batch := make([]outMsg, 0, max(c.cfg.publishBatch, 1))
 	for {
+		if c.brk.open() {
+			if !c.recoverPublishing() {
+				return
+			}
+			continue
+		}
 		select {
 		case <-c.done:
 			return
@@ -333,32 +362,71 @@ func (c *Client) publishLoop() {
 				break fill
 			}
 		}
-		c.sendBatch(batch)
+		if err := c.sendBatch(batch); err != nil {
+			c.publishDropped.Add(uint64(len(batch)))
+			if c.brk.failure() {
+				c.breakerOpens.Add(1)
+				c.cfg.logger.Warn("redisfanout: Redis publish failing; other nodes get no wake-ups until it recovers",
+					"addr", c.cfg.redis.Addr, "err", err)
+			}
+		} else {
+			c.published.Add(uint64(len(batch)))
+			c.brk.success()
+		}
 		clear(batch) // drop payload references while idle
 	}
 }
 
-func (c *Client) sendBatch(batch []outMsg) {
+// recoverPublishing runs one half-open cycle of the open breaker: wait out the cooldown, drop what
+// queued up behind the outage (stale wake-ups are worthless; the poll has covered them), then
+// PING. It reports false if the Client closed meanwhile.
+func (c *Client) recoverPublishing() bool {
+	timer := time.NewTimer(c.brk.probeIn())
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return false
+	case <-timer.C:
+	}
+	for drained := false; !drained; {
+		select {
+		case <-c.pubQ:
+			c.publishDropped.Add(1)
+		default:
+			drained = true
+		}
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.commandTimeout)
+	err := c.rdb.Ping(ctx).Err()
+	cancel()
+	if err != nil {
+		c.brk.failure()
+		return true
+	}
+	if c.brk.success() {
+		c.cfg.logger.Info("redisfanout: Redis publish restored", "addr", c.cfg.redis.Addr)
+	}
+	return true
+}
+
+func (c *Client) sendBatch(batch []outMsg) error {
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.commandTimeout)
 	defer cancel()
 	sharded, err := c.sharded(ctx)
-	if err == nil {
-		_, err = c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
-			for _, m := range batch {
-				if sharded {
-					p.SPublish(ctx, m.channel, m.payload)
-				} else {
-					p.Publish(ctx, m.channel, m.payload)
-				}
-			}
-			return nil
-		})
-	}
 	if err != nil {
-		c.publishDropped.Add(uint64(len(batch)))
-		return
+		return err
 	}
-	c.published.Add(uint64(len(batch)))
+	_, err = c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+		for _, m := range batch {
+			if sharded {
+				p.SPublish(ctx, m.channel, m.payload)
+			} else {
+				p.Publish(ctx, m.channel, m.payload)
+			}
+		}
+		return nil
+	})
+	return err
 }
 
 const (
