@@ -259,20 +259,57 @@ describe('Room under failures that raise no event', () => {
     room.close();
   });
 
-  it('an answered probe restores the normal deadline', async () => {
+  it('finds every dead socket within seconds, however many there were before', async () => {
     const { room, dials, at } = await live();
-    await vi.advanceTimersByTimeAsync(40_100); // silent: replaced after 30s + 10s
-    await at(1).accept();
-    at(1).answersPings = true;
-    at(1).joined(2n);
-    await vi.advanceTimersByTimeAsync(30_000); // this probe is answered
-    at(1).answersPings = false;
-    await vi.advanceTimersByTimeAsync(69_000); // one quiet tick, the next probe, 10s
-    expect(dials).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(1100);
-    expect(dials).toHaveLength(3);
+    let seq = 2n;
+    for (let i = 0; i < 7; i++) {
+      // A lively class: frames keep arriving, so no keepalive probe is ever needed.
+      for (let s = 0; s < 150; s += 10) {
+        at(i).event(++seq, 'peer', seq);
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      expect(dials).toHaveLength(i + 1);
+      room.checkConnection(); // woke up on a dead socket
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(dials).toHaveLength(i + 2);
+      await at(i + 1).accept();
+      at(i + 1).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1' } });
+    }
     room.close();
   });
+
+  it.each(['acked', 'read', 'refused'])(
+    'patience for a slow write ends once it is %s',
+    async (how) => {
+      const { room, dials, at } = await live({ keepAliveMs: 0 });
+      void room.commit(kvBody('a', '1')).catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(15_100); // one miss: the next deadline is 20s
+      await at(1).accept();
+      at(1).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1' } });
+      if (how === 'acked') {
+        at(1).event(3n, 'c1', 1n);
+        void room.commit(kvBody('a', '2')).catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(5000);
+      } else if (how === 'refused') {
+        at(1).deliver({
+          case: 'nack',
+          value: { roomId: 'r', clientSeq: 1n, reason: NackReason.UNSPECIFIED },
+        });
+        void room.commit(kvBody('a', '2')).catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(5000);
+      } else {
+        at(1).answersPings = true;
+        await vi.advanceTimersByTimeAsync(5000);
+        at(1).answersPings = false;
+        await vi.advanceTimersByTimeAsync(5000); // re-sent, and nobody answers this time
+      }
+      await vi.advanceTimersByTimeAsync(9900);
+      expect(dials).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(dials).toHaveLength(3);
+      room.close();
+    },
+  );
 
   it('a hung owner that then answers UNAVAILABLE does not use up the attempts', async () => {
     const { room, at } = await live({ keepAliveMs: 0, commitMaxAttempts: 3 });
@@ -290,17 +327,26 @@ describe('Room under failures that raise no event', () => {
     room.close();
   });
 
-  it('does not count attempts while the room is FROZEN', async () => {
+  it('a deduped write in a FROZEN quiet room still makes way for the next one', async () => {
     const { room, at } = await live({ keepAliveMs: 0, commitMaxAttempts: 3 });
     at(0).answersPings = true;
     at(0).deliver({
       case: 'roomStatus',
       value: { roomId: 'r', status: RoomStatus_Status.FROZEN },
     });
-    let outcome = 'pending';
-    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
-    await vi.advanceTimersByTimeAsync(300_000);
-    expect(outcome).toBe('pending');
+    // The new owner dedups commit 1 in silence. The gateway reports LIVE only when an event flows,
+    // and the only event left to come is commit 2.
+    at(0).onRead = (m) => {
+      if (m.body.case === 'commit' && m.body.value.clientSeq === 2n) at(0).event(3n, 'c1', 2n);
+    };
+    const first = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(
+      CommitUnconfirmedError,
+    );
+    let second = 'pending';
+    void room.commit(kvBody('a', '2')).then(() => (second = 'acked'));
+    await vi.advanceTimersByTimeAsync(60_000);
+    await first;
+    expect(second).toBe('acked');
     room.close();
   });
 
@@ -718,15 +764,32 @@ describe('Room under failures that raise no event', () => {
     room.close();
   });
 
-  it('checkConnection() ignores a deadline that passed while the timers slept', async () => {
-    const { room, dials, at } = await live({ responseTimeoutMs: 60_000 });
-    await vi.advanceTimersByTimeAsync(30_000); // keepalive probe pending for 60s
-    vi.setSystemTime(Date.now() + 3_600_000); // the wall clock moved on, the timer did not
+  it.each([-3_600_000, 3_600_000])(
+    'checkConnection() survives a clock change of %d ms',
+    async (by) => {
+      const { room, dials, at } = await live({ reconnectDelayMs: () => 60_000 });
+      at(0).handlers?.onClose();
+      vi.setSystemTime(Date.now() + by);
+      room.checkConnection();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(dials).toHaveLength(2);
+      await at(1).accept();
+      at(1).joined(2n);
+      await vi.advanceTimersByTimeAsync(30_000); // keepalive probe pending
+      vi.setSystemTime(Date.now() + by);
+      room.checkConnection();
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(at(1).closed).toBe(true);
+      room.close();
+    },
+  );
+
+  it('checkConnection() finds a dead socket under a write with no response deadline', async () => {
+    const { room, at } = await live({ responseTimeoutMs: 0 });
+    void room.commit(kvBody('a', '1')).catch(() => undefined);
     room.checkConnection();
     await vi.advanceTimersByTimeAsync(3000);
     expect(at(0).closed).toBe(true);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(dials).toHaveLength(2);
     room.close();
   });
 
