@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	maxFrameBytes     = 1 << 20 // per-frame read cap (1 MiB)
+	maxFrameBytes     = 128 << 10 // per-frame read cap; larger closes the socket 1009 (sizing: limits.go)
 	writeTimeout      = 10 * time.Second
 	outQueue          = 64                     // buffered outbound frames per connection
 	opsQueue          = 64                     // buffered inbound room frames awaiting the ops worker
@@ -259,6 +259,9 @@ func (c *conn) opsLoop(ctx context.Context) {
 // dispatch serves one room frame on the ops worker. Ping is handled inline on the read loop, so it
 // does not appear here. The ephemeral Broadcast tier is UNIMPLEMENTED until its gateway PR (G8c).
 func (c *conn) dispatch(ctx context.Context, m *aetherv1.ClientMessage) {
+	if !c.admit(m) { // malformed / oversized: answered, never forwarded
+		return
+	}
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ClientMessage_Join:
 		c.handleJoin(ctx, b.Join)
