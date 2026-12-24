@@ -306,13 +306,30 @@ func splitmix64(x uint64) uint64 {
 // new epoch) — that is how an aborted drain rejoins, how a frozen process comes back, and how a
 // node whose row was reaped during a long partition returns.
 //
-// # Recommended timings, and what they cost
+// # Timings, and what they cost
 //
-// RecommendedTTL, RecommendedHeartbeatInterval and RecommendedViewRefresh below are the values
-// the node binary should start from. A dead node stays placeable for up to one TTL (each
-// placement onto it costs one wasted RPC before the caller moves down the ranking), so a longer
-// TTL is cheaper in writes and slower to forget a corpse; the heartbeat runs at TTL/3 so one slow
-// or failed heartbeat does not drop a healthy node.
+// The timings belong to the caller (the node binary: AETHER_HEARTBEAT_INTERVAL, default 2s;
+// AETHER_MEMBERSHIP_TTL, default 3x that; AETHER_VIEW_REFRESH, default 2s). A dead node stays
+// placeable for up to one TTL, and each placement onto it costs one wasted RPC before the caller
+// moves down the ranking. So a longer TTL is cheaper in writes and slower to forget a corpse. The
+// heartbeat runs at TTL/3 so that one slow or failed heartbeat does not drop a healthy node.
+//
+// COST, assuming DynamoDB on-demand in us-east-1 at post-November-2024 prices ($0.625 per million
+// write request units, $0.125 per million read request units, a strongly consistent read costing
+// 1 RRU per 4 KB with a Scan billed on the total bytes it reads) and a 30-day month:
+//
+//   - Heartbeat: one ~150-byte UpdateItem (1 WRU) per node per interval. At 2s that is 1.3M writes
+//     per node-month, about $0.81 per node per month, or about $16/month for 20 nodes. At 5s
+//     (TTL 15s) it is $0.32 per node. What the 2s interval buys: a corpse is forgotten within 6s.
+//   - View: one strongly consistent Scan per gateway per refresh. Rows are ~150 bytes, so up to
+//     ~25 rows (live ones plus drained or lapsed ones not yet reaped) fit in one 4 KB read unit.
+//     At 2s that is 1 RRU per Scan, 1.3M RRU per gateway-month, about $0.16, or $3.24/month for
+//     20 gateways. Every further 25 retained rows adds that again, which is why retention defaults
+//     to an hour. An eventually consistent Scan would halve this (about $1.60/month saved at 20
+//     gateways), but the View could then still show a node for a moment after its Deregister,
+//     which is exactly the window the drain waits out. So the consistent read is kept.
+//   - Register and Deregister: one write each per process lifetime. Negligible. DynamoDB TTL
+//     deletes are free.
 type Registry interface {
 	// Register joins (or rejoins) the fleet: it publishes n live until now.Add(ttl), clears any
 	// drain mark, and starts a new registration epoch, strictly greater than any epoch the row has
@@ -353,36 +370,6 @@ var (
 	// lapsed without being drained — the signature of a reader clock running ahead, or of every
 	// node's heartbeat stalling at once, as opposed to a genuinely empty fleet.
 	ErrFleetExpired = errors.New("membership: every registration has lapsed")
-)
-
-// Recommended timings for the node binary. Cost assumption throughout: DynamoDB on-demand,
-// us-east-1, post-November-2024 prices — $0.625 per million write request units and $0.125 per
-// million read request units, a strongly consistent read costing 1 RRU per 4 KB (a Scan is billed
-// on the total bytes it reads), and a 30-day month.
-const (
-	// RecommendedTTL is how long one registration or heartbeat keeps a node in the view. It is
-	// also roughly how long a node that died without draining stays placeable.
-	RecommendedTTL = 15 * time.Second
-
-	// RecommendedHeartbeatInterval is TTL/3: a node survives two consecutive slow or failed
-	// heartbeats before it drops out.
-	//
-	// COST: one ~150-byte UpdateItem (1 WRU) per node per 5s = 518,400 writes per node-month
-	// ≈ $0.32 per node per month; a 20-node fleet ≈ 10.4M writes ≈ $6.50/month. Doubling the
-	// interval halves that and doubles how long a corpse stays placeable; at these prices the
-	// shorter detection is worth it.
-	RecommendedHeartbeatInterval = RecommendedTTL / 3
-
-	// RecommendedViewRefresh is how often each gateway re-reads the View.
-	//
-	// COST: one strongly consistent Scan per gateway per 5s. Rows are ~150 bytes, so up to ~25
-	// rows (live plus not-yet-reaped drained/lapsed ones) fit in one 4 KB read unit: 1 RRU per
-	// Scan = 518,400 RRU per gateway-month ≈ $0.065; 20 gateways ≈ $1.30/month. Every further
-	// 25 retained rows adds that again, which is why retention defaults to an hour, not a day.
-	// An eventually consistent Scan would halve it (~$0.65/month saved for 20 gateways) at the
-	// price of a View that can still show a node for a moment after its Deregister — exactly the
-	// window the drain waits out — so the consistent read is kept.
-	RecommendedViewRefresh = 5 * time.Second
 )
 
 // Registration is one registry row as a reader sees it: the node, its epoch, when it lapses, and

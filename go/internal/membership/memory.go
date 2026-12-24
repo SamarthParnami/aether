@@ -12,7 +12,7 @@ import (
 //
 // An hour, not a day: every retained row is scanned by every View until it is reaped, so a
 // rolling deploy that replaces 20 pods leaves 20 stale rows in every gateway's Scan for the
-// retention (see RecommendedViewRefresh for what that costs). What retention buys is a drain that
+// retention (see "Timings, and what they cost" on Registry). What retention buys is a drain that
 // stays observable for debugging, and the margin that keeps epochs monotonic across a reap (a
 // recreated row's epoch is seeded from the clock, so it must be reaped long after any skew) — an
 // hour is ample for both.
