@@ -250,33 +250,58 @@ func TestASlowClockedBelieverIsFenced(t *testing.T) {
 // A term the log refused stays refused even when handing its lease back fails: the lease is still
 // this node's at the coordinator, so the next request re-claims it under the SAME token — and that
 // must not count as "already fenced". It has to meet the log's refusal again, and serve nothing.
+// The log can refuse the term at either step: at the term's Fence, or at an Append after the
+// term's own Fence landed (the log was fenced higher behind its back).
 func TestARefusedTermIsNeverServedEvenIfItsReleaseFails(t *testing.T) {
-	ctx := context.Background()
-	mem := logstore.NewMemory()
-	if err := mem.Fence(ctx, "room", 7); err != nil {
-		t.Fatal(err)
-	}
-	faulty := coordtest.New(coord.NewMemory())
-	c := &cluster{log: &countingLog{LogStore: mem}, co: faulty, clk: &fakeClock{t: time.Unix(1000, 0)}}
-	a := c.node("A")
+	for _, tc := range []struct {
+		name    string
+		refused func(t *testing.T, ctx context.Context, mem *logstore.Memory, a *roomruntime.Runtime)
+	}{
+		{"at the fence", func(t *testing.T, ctx context.Context, mem *logstore.Memory, a *roomruntime.Runtime) {
+			if err := mem.Fence(ctx, "room", 7); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := a.Commit(ctx, "room", "x", 1, kvBody("k", "v")); !errors.Is(err, logstore.ErrFenced) {
+				t.Fatalf("commit on a log fenced above A's token = %v, want ErrFenced", err)
+			}
+		}},
+		{"at an append", func(t *testing.T, ctx context.Context, mem *logstore.Memory, a *roomruntime.Runtime) {
+			mustCommit(t, a, "room", "x", 1)
+			if got := a.FencedEpoch("room"); got != 1 {
+				t.Fatalf("fenced epoch = %d, want 1 — the term's own fence landed", got)
+			}
+			if err := mem.Fence(ctx, "room", 7); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := a.Commit(ctx, "room", "x", 2, kvBody("k", "v2")); !errors.Is(err, logstore.ErrFenced) {
+				t.Fatalf("append after the log was fenced above A's token = %v, want ErrFenced", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mem := logstore.NewMemory()
+			faulty := coordtest.New(coord.NewMemory())
+			c := &cluster{log: &countingLog{LogStore: mem}, co: faulty, clk: &fakeClock{t: time.Unix(1000, 0)}}
+			a := c.node("A")
 
-	faulty.FailRelease(errStore)
-	if _, _, err := a.Commit(ctx, "room", "x", 1, kvBody("k", "v")); !errors.Is(err, logstore.ErrFenced) {
-		t.Fatalf("commit on a log fenced above A's token = %v, want ErrFenced", err)
-	}
-	if got := c.owner(t, "room"); got != "A" {
-		t.Fatalf("directory owner = %q, want A still (its release failed)", got)
-	}
-	for i := range 3 {
-		if _, err := a.Join(ctx, "room"); !errors.Is(err, roomruntime.ErrNotOwner) {
-			t.Fatalf("join %d under the refused term = %v, want ErrNotOwner — it was served", i, err)
-		}
-	}
-	faulty.FailRelease(nil)
-	if err := a.Shutdown(ctx); err != nil {
-		t.Fatalf("Shutdown = %v, want the pending release retried", err)
-	}
-	if got := c.owner(t, "room"); got != "" {
-		t.Fatalf("directory owner after Shutdown = %q, want none", got)
+			faulty.FailRelease(errStore)
+			tc.refused(t, ctx, mem, a)
+			if got := c.owner(t, "room"); got != "A" {
+				t.Fatalf("directory owner = %q, want A still (its release failed)", got)
+			}
+			for i := range 3 {
+				if _, err := a.Join(ctx, "room"); !errors.Is(err, roomruntime.ErrNotOwner) {
+					t.Fatalf("join %d under the refused term = %v, want ErrNotOwner — it was served", i, err)
+				}
+			}
+			faulty.FailRelease(nil)
+			if err := a.Shutdown(ctx); err != nil {
+				t.Fatalf("Shutdown = %v, want the pending release retried", err)
+			}
+			if got := c.owner(t, "room"); got != "" {
+				t.Fatalf("directory owner after Shutdown = %q, want none", got)
+			}
+		})
 	}
 }
