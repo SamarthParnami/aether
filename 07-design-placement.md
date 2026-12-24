@@ -5,6 +5,9 @@
 > is in review. `file.go:line` references point at the code before P1, so line numbers have moved;
 > where this doc and the code disagree, trust the code.
 >
+> What the #51–#53 reviews changed is in [§11](#11-amendments-after-review-5153). Passages it
+> supersedes or amends stay as written and carry an inline *[§11.n]* pointer.
+>
 > Status when written: **design pass** (no code yet). Sequel to [05-design-gateway.md](05-design-gateway.md) —
 > which specified routing but assumed a claim already existed — and to
 > [06-design-dst.md](06-design-dst.md), whose exit gate this unblocks. It closes the last structural
@@ -90,7 +93,7 @@ verb; both are external placement.
 | Who claims | **The target node, for itself**, via `acquire` — through the RPC the gateway was already going to send | `Lease.Addr` is published only by `Claim` (`coord.go:35-41`). Claiming on another node's behalf would manufacture the "owns-but-not-dialable" window 05-design-gateway.md:56-63 rejects. |
 | Arbitration | **`coord.Claim`'s conditional write** — unchanged | One compare-and-set on one item (`memory.go:22-45`). Placement adds no new ownership primitive. |
 | Where it is wired | A **new `OwnerOrPlace`**; `Owner()` stays non-placing | Join/relay/commit opt in; `handleBroadcast` (`server.go:546`) deliberately does not (invariant 6: the lossy tier must never drive durable-tier work). |
-| Membership | **A second item type on the same DynamoDB table**, self-reported by each node | No new datastore, no new service, no K8s client. Empty/stale view ⇒ fall back to the co-located runtime, so membership is never load-bearing. |
+| Membership | **A second item type on the same DynamoDB table**, self-reported by each node | No new datastore, no new service, no K8s client. Empty/stale view ⇒ fall back to the co-located runtime, so membership is never load-bearing. *[Superseded, §11.1: an empty or stale view freezes.]* |
 | Redis | **Not involved** | CLAUDE.md: Redis is an accelerator, never load-bearing. See §6. |
 
 **The decision, in one paragraph.** When `coord.Current` names a live, routable owner, that lease wins
@@ -127,7 +130,8 @@ type Registry interface {
 ```
 
 Weight is `splitmix64(fnv1a64(nodeID || 0x00 || roomID))`; ties broken by `strings.Compare(ID)` so
-the ranking is total and order-stable. **Not `hash/maphash`** — its seed is per-process random, which
+the ranking is total and order-stable. *[Superseded by #52: the `0x00` separator is now an 8-byte
+length prefix, §11.5.]* **Not `hash/maphash`** — its seed is per-process random, which
 would give every gateway a different placement function. That is the single easiest way to get this
 design silently wrong, so a golden vector pins `Rank` in CI. FNV alone avalanches poorly on short
 similar strings (`owner-0`/`owner-1`), hence the finalizer. `now` is a parameter, never a hidden
@@ -209,7 +213,8 @@ with the pod holding live leases that name a dead address for a full TTL. It als
 
 **preStop ordering is load-bearing and silently wrong if reversed:** `Deregister` → wait 2× view
 refresh → set `draining` → `Release` each room → exit. Backwards, a gateway with a 1s-stale view
-re-places the room straight back onto the pod that is exiting.
+re-places the room straight back onto the pod that is exiting. *[Amended, §11.2: the order starts by
+stopping the heartbeat loop.]*
 
 ### 3.5 End to end
 
@@ -294,7 +299,7 @@ and rebuilds — at-most-one **effective** owner, exactly as invariant 4 defines
 on both nodes because `Tail` always reads events from the shared log and never from fan-out — the
 fan-out handler only signals a coalescing wake (`tail.go:47-53`) while the events come from
 `r.log.Read` (`tail.go:63`) — and its 3s poll (`runtime.go:41-48`) makes the loser's watchers pick up the
-winner's commits within one tick.
+winner's commits within one tick. *[§5 and §10 ask for the opposite; open question, §11.7.]*
 
 Observable damage is bounded to: one duplicate rebuild, one bumped token, ≤3s of extra read latency
 for watchers attached to the loser. Failover *timing* assumes TTL ≫ max inter-node skew — 10s against
@@ -350,7 +355,8 @@ Named plainly, because each one is a real cost of choosing this design.
 - **`Tail` never re-checks ownership** (one-shot `acquire`, `tail.go:37-42`, deliberately). A node that
   loses a placement race keeps serving its existing watchers a correct-but-≤3s-stale stream
   indefinitely, until those clients re-Join or commit. More placement means more of these. The fix is a
-  per-poll-tick ownership check in `tail.go` returning `ErrNotOwner`; this design owes it.
+  per-poll-tick ownership check in `tail.go` returning `ErrNotOwner`; this design owes it. *[It
+  contradicts §4.2; open question, §11.7.]*
 - **h2c becomes load-bearing sooner.** `WithLocatorHTTPClient`'s comment (`locator.go:36-46`) records
   that the default HTTP/1.1 transport gives one TCP conn per `Subscribe` stream with
   `MaxIdleConnsPerHost=2` starving unary reuse. Concentrating rooms multiplies gateway→owner streams
@@ -410,7 +416,8 @@ sustained — a permanent bill this design does not pay.
 **Gateway-directed claim via a new `AssumeOwnership` RPC — rejected, but half-adopted.** Its trigger
 discipline is the best of the four and **this design takes it**: the separate `OwnerOrPlace`,
 `Owner()` left non-placing, `handleBroadcast` excluded, the draining/capacity refusal, and the
-empty-view → local-runtime fallback. What is rejected is the *extra verb*. `AssumeOwnership` adds one
+empty-view → local-runtime fallback *(superseded, §11.1)*. What is rejected is the *extra verb*.
+`AssumeOwnership` adds one
 in-cluster round trip before the `GetSnapshot` the gateway is going to send anyway, and the target
 does its full `ensureRoom` log replay under `r.mu` inside `Assume` — so the client waits on the replay
 before the snapshot fetch even starts. That cost exists to buy proto purity, not latency. Worse, the
@@ -461,7 +468,7 @@ the slide" is a fact the server ordered and could refuse, rather than an update 
 
 Small, independently mergeable, lowest-risk first — the G1–G11 shape. Each names the invariant it
 proves and the test that proves it. Only **P6** changes observable behaviour, and it is the same diff
-that deletes the tests' external scaffolding.
+that deletes the tests' external scaffolding. *[Status of each item: §11.10.]*
 
 | # | PR | Invariant it proves | Test that proves it | Depends on |
 |---|----|---------------------|---------------------|-----------|
@@ -473,7 +480,7 @@ that deletes the tests' external scaffolding.
 | P6 | **wire it on** — `handleJoin`/`relay`/`handleCommit` → `OwnerOrPlace`; the bounded Join retry (05-design-gateway.md:190-192); the missing `Invalidate` at `server.go:290-294`. `handleBroadcast` unchanged. | **A client Joins a never-before-seen room through a gateway, with zero out-of-band setup, and gets `Joined`.** Impossible today. | That test — and the **deletions**: `dst_cluster_test.go:143`, `dst_commit_chaos_test.go:100`, `dst_commit_chaos_test.go:145`, `dst_chaos_test.go:102`'s owner-index placement. `TestJoinNoOwnerErrors` (`join_test.go:218-238`) is retargeted to "no placement source configured ⇒ UNAVAILABLE", which keeps the old behaviour under test. | P2, P4, P5 |
 | P7 | **DST faults + teeth** — heartbeat-aware `killOwner` (`dst_cluster_test.go:110`) so the view converges on the registration TTL rather than instantly; new `freezeView(gwIdx, d)` and `driftClock(nodeIdx, δ)`. | The interesting cases actually fire, and cannot silently stop firing. | New `chaosCounts`-style counters, each asserted `> 0` across the sweep: `placed`, `placeLost` (a hashed node lost the `Claim` race and the gateway re-resolved onto the winner), `penaltyFallback`, `staleViewFreeze`, `drainRefused`. The existing `conflict` counter must **increase** — the hard backstop being exercised more, not less. | P6 |
 | P8 | **de-duplicate the policy** — `roomruntime/dst_failover_test.go`'s `lowestAlive()` (`:139-146`, `:197`) becomes `view.Primary(room)`. Net-negative LOC. | The production placement function is what the bit-for-bit owner sweep exercises. | The existing 120-seed `TestDST_FailoverConvergence`, unchanged in assertions. | P3, P7 |
-| P9 | **`cmd/aether-node`** (the directory is empty but for `.gitkeep`) — heartbeat loop, readiness, preStop ordering: `Deregister` → wait 2× view refresh → `SetDraining` → `Release` → exit. | A rolling deploy re-places rooms onto survivors instead of onto the exiting pod. | A drain test in the DST harness: drain owner-0 and assert its rooms land elsewhere with no ping-pong and no lease naming the drained addr. | P4, P6 |
+| P9 | **`cmd/aether-node`** (the directory is empty but for `.gitkeep`) — heartbeat loop, readiness, preStop ordering: `Deregister` → wait 2× view refresh → `SetDraining` → `Release` → exit. *[Amended, §11.2.]* | A rolling deploy re-places rooms onto survivors instead of onto the exiting pod. | A drain test in the DST harness: drain owner-0 and assert its rooms land elsewhere with no ping-pong and no lease naming the drained addr. | P4, P6 |
 | P10 | **DynamoDB adapters** — `coord.Coordinator` + `membership.Registry` against one table (§9). | The in-memory semantics port exactly, including token monotonicity across release→reclaim. | The existing `coord/memory_test.go` contract tests (notably `TestTakeoverAfterExpiryBumpsToken:29` and `TestProp_AtMostOneOwnerAndMonotonicToken:88`) re-run against the adapter via a shared conformance suite. | P1, P3 |
 
 **Readiness must NOT gate on the registry.** Gating pod readiness on `len(view.Nodes) > 0` couples
@@ -482,12 +489,17 @@ once, the ALB drops all targets and a rollout stalls mid-way. Instead, an empty 
 `OwnerOrPlace` fall back to the **co-located local runtime's addr** (node = gateway + owner,
 05-design-gateway.md:52-56) — degrading to "the gateway that got the client places the room locally",
 which is worse placement but not an outage. That is what keeps membership off the load-bearing path.
+*[Superseded, §11.1, from "Instead" to the end of this paragraph: an empty or stale view freezes.
+#52 withdrew place-locally, because a store blip empties every gateway's view at once and N
+gateways would each place the room on themselves. The readiness rule in the first two sentences
+stands.]*
 
 ---
 
 ## 9. What this forces on the DynamoDB coord adapter
 
-The adapter lands next, so the interface must fit it. The strongest argument for this design against
+The adapter lands next, so the interface must fit it. *[The behavioural rules every durable adapter
+must meet on top of this schema are in §11.4.]* The strongest argument for this design against
 DynamoDB is negative: **it needs no Scan, no GSI, and no room registry.** A sweeper would have to
 answer "which rooms exist and are unowned", which `coord.Coordinator` (`coord.go:34-55`) and
 `logstore.LogStore` (`logstore.go:23-41`) simply cannot — there is no `List`/`Scan`, and `ensureRoom`
@@ -538,7 +550,9 @@ hits `Invalidate` + re-resolve (`server.go:367,524`).
 **Membership.** `Heartbeat` = one unconditional `PutItem` (a node owns its own row, no contention).
 `View` = one `Query(PK="node")` with `ConsistentRead: true` — a handful of ~100-byte items, ~1 RCU,
 and the strong read tightens the drain window that the preStop ordering depends on. `Deregister` =
-conditional `UpdateItem` setting `draining = true, expiry_ms = 0`. Expiry filtered caller-side, same
+conditional `UpdateItem` setting `draining = true, expiry_ms = 0`. *[§11.8, item 4: `Deregister`
+must leave `gc_ttl` at now + a grace period, never zero. §11.2: `Heartbeat` stops being an
+unconditional `PutItem` once `Register`/`Rejoin` is split out.]* Expiry filtered caller-side, same
 rule as the lease. The fixed `PK="node"` partition caps at 3000 RCU / 1000 WCU — fine to hundreds of
 nodes; shard to `node#<i mod 8>` with a fan-out Query well before that ever binds.
 
@@ -584,7 +598,8 @@ before the adapter, not after** — see §4.1.
   property of hash stability, not a guarantee: it breaks on any membership change, and it means a
   quiet room's token churns once per TTL, which matters once snapshots are token-fenced. The
   alternative (renew at ttl/3) costs ~150 WCU/s at 500 rooms, sustained, forever. Revisit when
-  snapshots land or when token churn shows up in metrics — not before.
+  snapshots land or when token churn shows up in metrics — not before. *[Overtaken by #53, which
+  renews on `Tail`'s poll tick. The per-room shape that replaces both is in §11.3.]*
 - **Snapshots are now a placement prerequisite in practice.** Every placement is a full log replay on
   the Join path, serialized under `r.mu`. This should be treated as part of this work, not after it —
   and it comes bundled with the `WriteSnapshot` token fence (§4.2).
@@ -601,10 +616,407 @@ before the adapter, not after** — see §4.1.
   Not needed to close the gap; worth doing before the read path grows more callers.
 - **`Tail`'s missing ownership re-check.** ~15 LOC: a per-poll-tick ownership check returning
   `ErrNotOwner` so a placement loser stops serving a lagging read path. Owed by this design (§5), not
-  scheduled here.
+  scheduled here. *[It contradicts §4.2; open question, §11.7.]*
 - **Lease TTL vs the documented failover floor.** `defaultLeaseTTL` is 10s (`runtime.go:39`) against
   01-design-backbone.md:236-238's ~6s expire / ~2s renew. Placement does not change the floor — a dead
   owner's lease must still lapse before anyone can take over — so the worst-case unroutable window is
   lease TTL + one relay retry ≈ 15s, comfortably inside the SDK's commit budget but well outside the
   documented target. Cutting the TTL is a separate decision with its own trade (false-positive
   takeovers under GC), and it should be made explicitly rather than discovered.
+
+---
+
+## 11. Amendments after review (#51–#53)
+
+Added after the reviews of #51 (P1), #52 (the fix to P3) and #53 (P4). Sections 1–10 are the August
+text and stay as written. Where a passage there no longer holds, it carries an inline pointer to the
+subsection here that replaces or amends it.
+
+Provenance tags, as in the reconstruction this section draws on (#56, closed unmerged):
+**[code]** means a comment or test on `main`, or on #53's head (`5bf1374`) where it says #53;
+**[#n]** means the description or a review thread of PR #n; **[inferred]** means this section's own
+reasoning, stated nowhere else. Untagged sentences restate the tagged ones around them. Where this
+section and the code disagree, trust the code.
+
+### 11.1 An empty or stale view freezes
+
+**Supersedes** §2's Membership row, §6's "empty-view → local-runtime fallback", and the
+place-locally text after §8's table. §3.2's sketch already freezes on a view that is not fresh
+(`if !fresh { … } // ambiguity ⇒ today's behaviour: freeze`). The other three passages contradicted
+it, and §3.2 is the one that stands.
+
+- **Why place-locally was withdrawn.** The usual cause of an empty view is the store blipping, and
+  that is fleet-wide. Every gateway degrades at the same moment, so N gateways each place room R on
+  themselves. The conditional `Append` still settles who wins, but "at most one wasted RPC" becomes
+  an N-way claim storm aimed at a store that is already unhealthy, which is the failure this layer
+  exists to avoid. **Ambiguity freezes.** [code: `membership` package doc; #52]
+- **What stands.** Pod readiness must not gate on the registry: one store blip would mark the whole
+  fleet unready at once and stall a rollout. [code]
+- **What the change costs.** [inferred] Membership becomes load-bearing for one thing only: placing a
+  room that has no live lease. Lease-first routing (§3.2) never consults the view, so an empty view
+  freezes the first Join of an unowned room and any room whose lease has lapsed. It does not touch a
+  class whose owner still holds the lease. The per-room renewal loop (§11.3) shrinks the second
+  group, because a watched room stops lapsing.
+- **Freeze on the wire.** [inferred: the mapping onto 05-design-gateway.md] It is the branch an
+  unreadable directory already takes. The relay signals `RoomStatus{FROZEN}`, Join answers with an
+  `UNAVAILABLE` error frame, and Commit is Nacked with `NACK_REASON_UNAVAILABLE`. Retries back off
+  with jitter, and the SDK re-submits once it sees `LIVE`.
+- **Empty against stale.** [inferred] §3.2's `ViewSource` returns `(View, fresh bool)`, and P5 picks
+  the age at which a view stops being fresh. Until then a gateway whose registry read failed may keep
+  ranking its last good view, because a stale entry costs a refusal or a dial failure, never a wrong
+  owner: the lease still decides. Past that age, it freezes.
+- **§3.2's sketch falls through to placement on any `Owner` error.** That predates P1. Since #51,
+  `Owner` returns `ErrDirectoryUnavailable` when the directory cannot be read at all, as distinct
+  from the definite `ErrNoOwner`, and "only a definite `ErrNoOwner` may ever authorize placement".
+  [code: `gateway/locator.go`] P5's row already tests that a coord error takes the freeze branch.
+
+### 11.2 Drain order, one `Drain()`, and a `Register`/`Rejoin` split
+
+**Amends** §3.4's preStop ordering and P9's row, both of which start at `Deregister`:
+
+```text
+1. stop the heartbeat loop            ← new; easy to omit and silently wrong if omitted
+2. Registry.Deregister(nodeID)        ← immediate; does not wait out the registration TTL
+3. wait 2× the view refresh interval  ← gateways converge on the node's absence
+4. Runtime.SetDraining(true)          ← refuse NEW rooms; catches whatever slipped through
+5. release each room                  ← survivors claim at once instead of after a lease TTL
+6. exit
+```
+
+[code: `membership.Registry.Deregister`; `Runtime.SetDraining` on #53]
+
+- **Why the heartbeat stops first.** `membership.Memory.Heartbeat` revives a deregistered node on
+  purpose, so that an aborted drain can rejoin without an operator clearing state. `Deregister` is
+  mandated to run while the node still serves, so a heartbeat is in flight by construction, and the
+  drain silently un-drains: `Deregister` returns nil, one `View` shows the node gone, and moments
+  later it is taking placements while it exits. [code] With the heartbeat still running, the wait in
+  step 3 is the window in which the node is *certain* to re-register. The #53 review traced it with a
+  30s registration TTL, a 10s heartbeat and a 5s refresh: the exiting pod was back in the view at
+  +10s, and placement for a new room picked it. [#53 review]
+- **One `Drain()`.** Steps 1–5 span two objects that know nothing about each other,
+  `membership.Registry` and `Runtime`, and an ordering rule that lives only in a doc comment
+  eventually gets broken. P9 wraps the sequence in a single `Drain(ctx)`, and preStop calls only
+  that. [#53 review] It belongs to whatever owns both the heartbeat loop and the runtime, which is
+  `cmd/aether-node` or a small package beside it. [inferred]
+- **The `Register`/`Rejoin` split.** This is the structural fix. Revival becomes an explicit
+  `Register` (start-up) or `Rejoin` (an aborted drain), separate from `Heartbeat`, which only extends
+  a live registration that is not draining. An in-flight heartbeat is then *structurally* unable to
+  un-drain, and step 1 becomes defence in depth instead of the only guard. It reshapes the `Registry`
+  interface, so #52 and #53 recorded it rather than deciding it in passing. [code:
+  `Registry.Deregister`] For §9 it means `Heartbeat` stops being an unconditional `PutItem` and
+  becomes an `UpdateItem` conditioned on `draining = false`, while `Register`/`Rejoin` takes over the
+  `PutItem`. [inferred]
+- **Aborting a drain** becomes `Rejoin` plus `SetDraining(false)`. `SetDraining` is reversible for
+  exactly this case, unlike `Shutdown`'s terminal `closed`. [code: #53; the pairing with `Rejoin` is
+  inferred]
+- **Step 5** is `Runtime.Shutdown` with a fresh, bounded context (§11.4), or a per-room release.
+  Whether the RPC server stops before or after it is still open (§11.8, item 7).
+- **Snapshots.** 01-design-backbone.md §6.5's preStop reads "stop writes → snapshot → release
+  lease". The snapshot step goes between 4 and 5 once snapshots exist, and it arrives with the
+  snapshot PR, not with P9. [inferred]
+
+### 11.3 Per-room renewal on `coord.Renew`, and how it fits P2's coalescing
+
+**Amends** §10's "Background lease renewal: deferred, deliberately". #53 overtook that deferral. A
+room held only by readers lost its lease after one TTL while the node kept streaming it, which made
+`WithMaxRooms` under-count, so `Tail`'s poll tick now renews. [code: #53] Renewal therefore exists
+already, and the open questions are its shape and its cost.
+
+**Where it stands.** The tick calls `acquire`, which is a `Claim`, but only while `holdsLocked` says
+the node still holds the room ("RENEW, never TAKE", §11.6). It is best-effort and never fatal. It
+runs once per subscriber: one room with 30 subscribers made 458 `Claim`s where about 15 were needed
+(about 31×). That is roughly 10 conditional writes per second per 30-student class, against the one
+row every gateway also reads to route, each taken under the node-wide mutex. [#53 review]
+
+**The two mechanisms answer different questions.** [inferred]
+
+- **P2's coalescing** answers "does *this serve* need a coord write?" `acquire` skips the `Claim`
+  while `now` is before `owned[room] − claimSkew`. That caps serve-driven writes at one per room per
+  (TTL − skew), however many Commits, Joins or ticks arrive.
+- **The renewal loop** answers "does a room that nobody writes to stay owned?" One loop per runtime,
+  not one per stream, walks the rooms that have a live stream and calls `coord.Renew` on each room
+  whose recorded expiry falls within `claimSkew` of now.
+
+**How they fit.** [inferred, apart from the tagged items]
+
+1. **P2 alone already removes most of the amplification.** The tick goes through `acquire`, so once
+   `acquire` coalesces, 30 subscribers' ticks inside one window make one `Claim`, not 30. That holds
+   only if some tick is sure to land in the last `claimSkew` of the lease. For a room with a single
+   subscriber, that needs `claimSkew` above the 3s poll interval. The loop is what fixes the
+   *shape*: points 3–7.
+2. **One record.** Both read and write `owned` (room → granted expiry, #53) under `r.mu`. Whichever
+   writes first moves the expiry forward, and the other then sees a fresh lease and skips. A room
+   served inside the window gets no extra `Renew`, and a watched quiet room gets exactly one write.
+   Coord writes per room stay at no more than one per (TTL − skew), whatever mix of serves and
+   readers it has. With the loop on a short period a 2s skew is enough (point 5), which gives about
+   62 writes/s at 500 rooms, §9's figure. Compare about 10 writes/s *per class* today, and §10's
+   ~150 WCU/s for renewing every room at ttl/3.
+3. **`Renew`, not `Claim`.** `Renew` is conditional on `owner = me AND expiry > now`, so it can extend
+   a lease and can never take one. It therefore never admits a room, so the admission gates never
+   apply to it, and it cannot undo a `Release`, because a released row has expiry 0. It also closes a
+   window that the tick's `holdsLocked` guard leaves open. Under clock skew, a node B running ahead
+   can take A's lease before A's own clock says it has lapsed. If B then releases it, during a drain
+   for instance, A's tick still sees `holdsLocked` as true, and its `Claim` takes the free row: a TAKE
+   through the renew path, with a token bump. `Renew` fails there, as it should. (`coord.go` already
+   reserves `Renew` for "a future background renewal loop that pins quiet rooms". [code])
+4. **A failed `Renew`.** `(false, nil)` means the room is not held. Drop `owned[room]`, and the
+   materialized room as `acquire` does on a lost claim, and do not re-claim: the next serve goes
+   through `acquire` and its gates. An error means the store did not answer. Keep the entry, retry on
+   the next tick, and never end a stream, for the reason #53 gives for `ErrCoordUnavailable` on the
+   tick. Since `Renew` is conditional, the loop can make the call outside `r.mu` and apply the result
+   under it, which keeps one more coord call out of the node-wide critical section (§11.8, item 11).
+5. **The timing constraint.** For a renewal to land before the lease lapses on *any* node's clock,
+   `claimSkew` must exceed the loop period plus the maximum inter-node clock skew plus the coord call
+   bound (§11.4, rule 1). The loop period can be short, because a tick with nothing due makes no coord
+   call. The write rate is set by `claimSkew`, not by the period.
+6. **What it renews.** Rooms with at least one live `Tail` or `TailEphemeral` stream. A room with no
+   streams and no serves lapses, as §10 intended, and should then leave `r.rooms` as well (§11.8,
+   item 6). `Renew` preserves the token and the addr, so watched rooms keep their token. That answers
+   §10's token-churn worry for the rooms that matter; an unwatched room still churns once per lapse.
+   Knowing which rooms have a live stream needs `Runtime` to count streams per room, which is the
+   same tracking §11.8, item 7, needs to stagger disconnects.
+7. **Then the tick stops renewing.** With the loop in place, `Tail` goes back to being a pure reader.
+   #53's tick renewal and its guard can go, and with them the per-reader coord calls inside the
+   mutex. [code: #53's `tail.go` expects the loop to move "renewal OFF this tick entirely"]
+8. **Lifecycle and seam.** `Runtime` has no goroutine lifecycle yet: `New` takes no `ctx`, and only
+   `Shutdown` stops anything. [#53; code: `roomruntime.New`] The loop needs a start and a stop. Its
+   timer must be drivable by the simulator, through a channel plus a stop func (§11.6). Unlike the
+   heartbeat in §11.2, its stop order relative to `Release` is not load-bearing, because `Renew`
+   cannot revive a released lease. [inferred]
+9. **Order.** Coalescing is a hard prerequisite for P10 (§9), and the loop must also land before P10,
+   because a hot key at about 10 writes/s per class is not something to discover with DynamoDB
+   attached. [#53] The two can ship together. The loop is not a numbered item; it travels with P2.
+
+### 11.4 Durable coord adapters: three rules, and the `Shutdown` context trap
+
+These come from the `Coordinator` doc on `main` (#51). §9 gives the DynamoDB items and expressions;
+these are the behavioural rules every durable adapter must meet on top of them. [code] (The heading
+in `coord.go` says "Two requirements" and then lists three. The list is the one to follow.)
+
+1. **Bound every call, well under the lease TTL.** `acquire` calls `Claim` first thing inside the
+   Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and Broadcast paths. A coord brownout
+   is slow, node-wide and correlated across every room. An unbounded retry budget inside that lock
+   turns it into a full node stall, and a stalled node cannot even answer "frozen". The timeout
+   belongs to the adapter; the requirement belongs to the interface. [code] For DynamoDB this means a
+   per-call deadline, with the SDK's retries budgeted to fit inside it: the SDK's standard retryer
+   backs off between attempts, and its defaults are not sized for a 10s lease. [inferred]
+2. **Honour `ctx`.** A cancelled context must produce an error, never a silent success. `Memory`
+   checks it although a map cannot block, and `coordtest.Faulty` lets a cancelled `ctx` win over an
+   armed fault, so the suite cannot go blind to a caller passing an already-dead context. [code]
+3. **`Claim` and `Renew` return the caller's `now` plus `ttl`,** never a timestamp from the store.
+   A claimant compares that expiry against its own clock to decide whether it still holds the room,
+   so a store-minted expiry would skew the comparison by the full inter-node offset. [code] Three
+   readers depend on it now: `holdsLocked`, P2's coalescing, and the renewal loop. The adapter is
+   naturally written the other way, and `Memory`'s `now.Add(ttl)` hides the coupling, so §9's `:exp`
+   has to be computed by the caller and passed in. [inferred]
+   `Current` is different. It returns the stored lease, whose expiry another node minted from its own
+   clock. That is "safe as a liveness test and unsafe as arithmetic": "how long until this lease
+   lapses" is answerable only to within the full inter-node skew. [code]
+
+**The `Shutdown(signalCtx)` trap.** The obvious wiring is wrong:
+
+```go
+ctx, _ := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+<-ctx.Done()     // ctx is now cancelled
+rt.Shutdown(ctx) // every coord.Release fails; every lease strands for a full TTL
+```
+
+It undoes `Shutdown`'s whole purpose on every rolling deploy, and the rooms are already dropped
+locally by the time the error comes back, so nothing is left to retry with. P9 must pass
+`context.WithTimeout(context.Background(), …)` sized under the lease TTL, and the same goes for
+`Drain()` (§11.2). [code: `Runtime.Shutdown`; pinned by
+`TestShutdownWithACancelledContextStrandsEveryLease`] Rule 2 is what lets a test see this. A fake
+that ignored `ctx` would release happily and pass, and the leases would strand only against
+DynamoDB. [code: the test's own comment]
+
+### 11.5 Membership after #52: dedup, hash framing, and clock skew
+
+- **Dedup is a total order over (ID, Addr), and the lowest `Addr` wins.** Rows for one node can
+  arrive in any page order, and a stable sort on ID alone keeps each gateway's own order. Two
+  gateways would then agree on the node set and still dial different processes for one node, because
+  placement dials `Node.Addr`, not `Node.ID`. Breaking the tie on `Addr` takes input order out of the
+  answer. [code: `NewView`] The rule is **deterministic but arbitrary**: the row actually wanted is
+  the newest registration, and nothing in `View` can tell which row that is. The fix belongs in the
+  durable layer, as a registration epoch with newest-wins or as rows keyed by node id so duplicates
+  cannot arise. [code] §9's membership item (SK = `<nodeID>`) is already the second of these. Under
+  it, a `Query` cannot return two rows for one id, so the lowest-`Addr` rule is a floor P10 should
+  never exercise, and P10's conformance suite can assert as much. [inferred]
+- **Hash framing.** §3.1's `splitmix64(fnv1a64(nodeID || 0x00 || roomID))` is superseded. FNV-1a's
+  XOR with `0x00` is an identity, so the separator reduces to a bare multiply, and a `0x00` byte
+  arriving in the input does exactly the same: `weight("a\x00", "b") == weight("a", "\x00b")`. That is
+  reachable by a client, because the room id comes off the wire and a protobuf string allows U+0000.
+  The weight is now FNV-1a over **`len(nodeID)` as 8 big-endian bytes**, then `nodeID`, then
+  `roomID`, through the same splitmix64 finalizer. Prefixing the first field is enough: once its
+  extent is fixed, the rest is `roomID` by construction. [code: `membership.fnv1a`] The golden vector
+  was re-goldened **once**, on purpose, before any `cmd/` or adapter existed. After P9 ships, a hash
+  change re-places the whole fleet at once, and the failing golden test is the point. [code:
+  `membership_test.go`]
+- **Membership clock skew is not bounded the way coord's is.** Expiry is written against the
+  heartbeating node's clock and evaluated against the reader's. A reader running ahead by more than
+  the registration TTL therefore sees every node as expired, which is an empty view. Nothing is
+  written, so there is no hard backstop: the failure is a silently unavailable fleet rather than an
+  unsafe one. [code: `Registry` doc] Under §11.1, that reader's gateway freezes every placement.
+  [inferred]
+- **"No rows" against "rows, all expired".** `View` returns `(empty, nil)` in both cases. A durable
+  registry should tell them apart, so that the skew case, and a fleet that has stopped heartbeating,
+  raise an alert instead of looking like a fresh cluster. [code] One shape for it: P10's `View` also
+  reports how many rows it read and how many it filtered out as expired, and "rows > 0, all expired"
+  feeds a counter once observability exists (§11.8, item 9). [inferred]
+
+### 11.6 What #53 changed (P4, in review)
+
+#53 implements P4 as planned: `SetDraining`, `WithMaxRooms`, and `ErrDraining`/`ErrAtCapacity`
+mapped to `RESOURCE_EXHAUSTED`. It went through six review rounds and a later commit (`5bf1374`).
+Most of the fixes below are pinned by a mutation the suite must catch, listed in #53's description.
+[#53]
+
+- **The gates apply to admission only.** A room the node already holds is served until it is
+  released. A blanket draining refusal would cut every live session the moment preStop fired, and a
+  cap that shed rooms would make load oscillate. `SetDraining` is reversible, unlike `Shutdown`'s
+  terminal `closed`, so an aborted preStop can return the node to service. `WithMaxRooms(0)`, the
+  default, is unlimited, and so is any negative value. [code: #53]
+- **`owned` maps room → lease expiry, not a bare set.** As a set, entries left only on `Release` or a
+  lost `Claim`, so a lapsed lease stayed counted: `WithMaxRooms(500)` would serve 500 classes one
+  after another and then refuse everything while holding no live leases. Counting live leases then
+  **under-counted** rooms held only by readers, which lost their lease after one TTL while the node
+  kept streaming them. `holdsLocked` treats a lapsed entry as not owned, and `pruneOwnedLocked` runs
+  only on the admission path and only when a cap is set. [code: #53]
+- **`Tail`'s tick renews, best-effort and never fatal.** On `ErrNotOwner` it keeps serving, per §4.2
+  and `TestTailPollSurvivesReHome`. On `ErrCoordUnavailable` it keeps serving, because not knowing
+  whether the node holds the lease is not evidence that it does not; returning there let a 120ms
+  store blip disconnect 20 of 20 established readers. On `ErrDraining` or `ErrAtCapacity` it keeps
+  serving, because those gate admission and the stream was admitted long ago. This makes
+  `tailPoll < leaseTTL` load-bearing. [code: #53]
+- **RENEW, never TAKE** (`5bf1374`). The tick renews only a room that `holdsLocked` says the node
+  still holds. Without the guard, a node's own reader could undo its `Release` within one poll, and a
+  node whose lease had lapsed could seize the room back from whoever re-homed it just because it still
+  had a reader. [code: #53] §11.3, point 3, records the skew window the guard leaves open.
+- **Caller cancellation is not coord unavailability** (`5bf1374`). `coordErr` wraps a failed coord
+  call in `ErrCoordUnavailable` only while the caller's `ctx` is live; when the caller has given up,
+  the error keeps its own meaning. `ownerrpc` maps `context.Canceled` to `CodeCanceled` and
+  `context.DeadlineExceeded` to `CodeDeadlineExceeded`, and checks both **after**
+  `ErrCoordUnavailable`, so an adapter's own per-call timeout under a live caller still reads as
+  `UNAVAILABLE`. [code: #53]
+- **One error mapper.** The five `ownerrpc` handlers share one `routingError`, because the codes are
+  a wire contract, and `callEachRPC` exercises every RPC that acquires, so a mapping forgotten in one
+  handler fails the suite. `ErrCoordUnavailable` now reaches clients as `UNAVAILABLE`; it used to
+  arrive as `INTERNAL`. [code: #53]
+- **Recorded, not fixed.** [code: #53]
+  - `Tail`'s poll cannot be driven by the simulator, because `time.NewTicker` ignores `WithClock`.
+    When the seam is built, with the renewal loop, it must be a channel plus a stop func. A fake built
+    as `&time.Ticker{C: ch}` survives `Stop` and then panics on `Reset`, which `tail.go` calls on
+    every fan-out wake. With the per-node bus the tests use, only a commit on the same node wakes the
+    tick, so a room written elsewhere never trips the panic. A shared bus wakes it on remote commits
+    too. [code: #53; the shared-bus case is from the #53 review]
+  - A renewal failure cannot be observed (`TODO(observability)`).
+  - The lease numbers are a 3s renewal and a 10s TTL, against 01 §6.4's ~2s and ~6s. TTL minus two
+    renewal intervals leaves 4s of absolute slack against 2s, and that is what matters, because GC
+    pauses and skew consume absolute time. The renew-to-expiry ratio (0.30 against 0.33) is not what
+    does the work.
+
+### 11.7 Open question: §4.2 against §5 and §10
+
+§4.2 says a placement loser's watchers keep reading correctly off the shared log and pick up the
+winner's commits within one poll tick. §5 and §10 say `Tail`'s missing ownership re-check is owed: a
+per-tick check returning `ErrNotOwner`, so that a loser stops serving. Both cannot hold. #53 follows
+§4.2, which `TestTailPollSurvivesReHome` pins and on which the best-effort renewal depends. It also
+records that reversing a tested guarantee needs a decision of its own, not one taken as a side effect
+of a capacity fix. [#53; code: `tail.go`] **This waits on the repo owner.**
+
+Points for whoever decides:
+
+- **The #53 author's reading**, offered rather than decided. §4.2 is right for the **durable** path,
+  where reads come from the shared log, so a loser is at most one tick stale and never wrong. §10's
+  concern really belongs to the **ephemeral** path. `TailEphemeral` has no log to re-read, so a
+  loser's ephemeral subscribers go quiet and nothing signals it. [#53]
+- **A shared Redis ephemeral bus removes most of that.** A loser subscribed to the room's channel
+  receives the winner's broadcasts too. What remains is a stream pair served from a node that no
+  longer owns the room until the client next re-resolves. [inferred]
+- **If a check is added, it should end the stream only on a definite answer:** `Current` naming a
+  *different* live owner, with a nil error. A coord error must never end it, or the 20-of-20 readers
+  regression (§11.6) comes back. [inferred]
+- **It constrains the drain ordering** (§11.8, item 7). Releasing first is attractive precisely
+  because a reader that outlives the release stays correct under §4.2. [#53 review]
+- **The renewal loop makes the question cleaner.** Once the loop owns renewal (§11.3, point 7), the
+  tick is a pure reader, and adding a check or not no longer touches capacity accounting.
+  [inferred]
+
+### 11.8 Items recorded as UNRESOLVED, and what each blocks
+
+| # | Item | Recorded at | Why it is open | Suggested direction | Blocks |
+|---|---|---|---|---|---|
+| 1 | **`Deregister` and `Heartbeat` race to un-drain** | `Registry.Deregister`, `Memory.Heartbeat` [code]; `SetDraining` [#53] | `Deregister` must run while the node still serves, so a heartbeat is in flight by construction, and `Heartbeat` revives the node. | Now: stop the heartbeat loop first (§11.2). Structurally: item 2. | P9 |
+| 2 | **Split `Register`/`Rejoin` out of `Heartbeat`** | the same sites | It reshapes the `Registry` interface, so #52 and #53 kept it out. | Make revival explicit, in its own PR together with `Drain()`; §9's `Heartbeat` becomes conditional (§11.2). | P9, P10 |
+| 3 | **`membership.Memory` never evicts** | #52 description | There is no `delete()`, so drained and expired rows stay forever and every `View()` scans them under the lock. Membership has no token, unlike coord, so reaping is safe after a grace period. [inferred] | One retention decision, shared with item 4. | P10 |
+| 4 | **DynamoDB TTL ignores timestamps more than five years in the past** | #50 review; #52 | An expiry of zero written into the TTL attribute is never reaped. | §9 already keeps `expiry_ms` (liveness, judged by the caller) apart from `gc_ttl` (the TTL attribute). `Deregister` writes `expiry_ms = 0` and `draining = true` and sets `gc_ttl` to now + grace, never zero. [inferred] | P10 |
+| 5 | **Renewal is amplified per subscriber** | `tail.go` [#53] | About 31×, or about 10 writes/s per 30-student class on one row. | P2's coalescing plus the per-room loop on `Renew` (§11.3). | P10 |
+| 6 | **`r.rooms` is never evicted** | #53 thread; `Runtime` | Materialized state outlives the lease the cap counts, so the cap bounds leases, not memory. Counting `r.rooms` instead would bring back the lifetime-counter bug. | Evict a room when its `owned` entry is pruned or the loop stops renewing it, or document the cap as a bound on leases. | Setting a real `WithMaxRooms` value |
+| 7 | **`Shutdown` ordering against reader streams** | `Runtime.Shutdown` [#53] | Server first: leases are still held when the server stops, so every gateway re-resolves onto a directory that still names this pod and backs off until the release lands or the TTL lapses. Release first: re-resolvers land on the live new owner, and readers keep working off the shared log. Either way nothing ends reader streams *during* the drain, so they all disconnect together at exit. | Cancel per-room stream contexts on release so disconnects are staggered. `Runtime` does not track those contexts today. Depends on §11.7. | P9 |
+| 8 | **Duplicates resolve to the lowest `Addr`** | `NewView` [code] | Deterministic but arbitrary; the newest registration is the row actually wanted. | A registration epoch, or id-keyed rows, which §9's schema already is (§11.5). | P10 |
+| 9 | **A renewal failure cannot be observed** | `TODO(observability)` in `tail.go` [#53] | The package has no logger or metrics. A renewal that never succeeds silently returns the node to under-counting. The same holds for `View`'s "no rows" against "all expired". | A counter once observability lands; the renewal loop gives it one home (§11.3). | Nothing |
+| 10 | **`Tail`'s poll cannot be driven by the simulator** | `tail.go` [#53] | `time.NewTicker` ignores `WithClock`, so the renewal tests sleep through real intervals. | Build the seam with the renewal loop, as a channel plus a stop func (§11.6). | The renewal loop; P7 |
+| 11 | **Coord calls run inside the Runtime-wide mutex** | the `Coordinator` doc [code]; `Runtime` | A brownout stalls the whole node, and `pruneOwnedLocked` is O(n) in the same critical section. | Rule 1 (bounded calls) now; the loop's `Renew` outside the lock (§11.3, point 4); per-room locking later. | P10 |
+| 12 | **The lease numbers differ from 01 §6.4** | `defaultLeaseTTL` [#53] | 3s and 10s against ~2s and ~6s. | Documented at the constant; revisit with P9's configuration. | Nothing |
+
+Items 2, 3–4 (one retention decision), 6, 7 and §11.7 are design calls that the review threads handed
+back to the repo owner. P9 and P10 cannot finish without the relevant ones. [#52, #53]
+
+### 11.9 P6: a transport `UNAVAILABLE` is not a server `UNAVAILABLE`
+
+Since #53, the owner answers `UNAVAILABLE` for `ErrCoordUnavailable`, meaning its store did not
+answer. [code: #53] The gateway should freeze and back off rather than walk down the ranking,
+because the next node uses the same store. [inferred, from §4.1] A dial or transport failure needs
+the opposite move: `Invalidate` the pooled client, penalize the address (§3.2), and then ask the next
+ranked node when placing, or re-resolve with backoff when routing to a lease owner.
+
+Connect reports both with the same code. In connect-go v1.20.0, the version `go/go.mod` pins, a
+failed `http.Client.Do` (connection refused, reset, TLS failure) is wrapped as
+`connect.NewError(CodeUnavailable, err)` in `duplex_http_call.go`. A non-200 response without a
+decodable Connect error body, such as a proxy's 503 page, gets a code from its HTTP status, also
+through `NewError`. Only an error decoded from the server's own error payload is built with
+`NewWireError`. So **`connect.IsWireError(err)` is the discriminator P6 needs.** [code: connect-go
+v1.20.0, `error.go`, `protocol_connect.go`, `protocol_grpc.go`]
+
+| What came back | `IsWireError` | The gateway's move |
+|---|---|---|
+| `UNAVAILABLE` sent by the owner (`ErrCoordUnavailable`) | true | Freeze and back off with jitter. No penalty; do not walk the ranking. |
+| `UNAVAILABLE` with no answer from the server (dial, reset, a proxy's 503) | false | `Invalidate` and penalize the address. Next ranked node if placing; re-resolve if routing to a lease. |
+| `CANCELED` or `DEADLINE_EXCEEDED`, with the gateway's own `ctx` done | false | Nothing about the node: no penalty, no retry. The client left. |
+| `DEADLINE_EXCEEDED` from a per-call deadline the gateway set, with the parent `ctx` live | either | Evidence about the node (it is slow), so treat it as a transport failure. |
+| `RESOURCE_EXHAUSTED` (`ErrDraining`, `ErrAtCapacity`) | true | Next ranked node. Never re-resolve, which would come back to the same node and spin. |
+| `FAILED_PRECONDITION` (`ErrNotOwner`, `logstore.ErrConflict`) | true | Re-resolve the directory. Never walk the ranking: the winner's lease now names the right node. |
+
+[inferred, apart from the codes and their meanings]
+
+Two cautions. [inferred]
+
+- **Check the caller's `ctx` first,** as `coordErr` does on the owner side (§11.6). connect-go turns
+  a cancelled context into a client-synthesized `CANCELED`, and penalizing a node for a client that
+  went away would push healthy nodes down the ranking every time a browser tab closes.
+- **A proxy that speaks Connect or gRPC errors** would read as a wire error, and the gateway would
+  freeze where it should penalize. A mesh sidecar that answers an upstream connect failure with
+  `grpc-status: 14` is one example. Nothing sits between gateway and owner today. If something ever
+  does, the owner should attach a typed error detail, an additive proto message that keeps
+  `buf breaking` green, and the gateway should key on that positive evidence rather than on
+  `IsWireError` alone. P6 may as well add the detail from the start.
+
+### 11.10 Status of P1–P10
+
+As of `main` at `4f64eab`, with #53 in review. The PR descriptions are in §8's table.
+
+| # | Item | Status | Amended in |
+|---|---|---|---|
+| P1 | errorful `Coordinator` | **merged** (#51) | §11.4 |
+| P2 | claim coalescing + `WithClaimSkew` | in progress | §11.3 |
+| P3 | `go/internal/membership` | **merged** (#50, then the fix #52) | §11.5 |
+| P4 | draining + capacity refusal | **in review** (#53) | §11.6 |
+| P5 | `OwnerOrPlace` + `WithPlacement` + penalty-on-`Invalidate` | in progress | §11.1 |
+| P6 | wire it on | in progress | §11.9 |
+| P7 | DST faults + teeth | in progress | §11.8, item 10 |
+| P8 | de-duplicate the policy | in progress | — |
+| P9 | `cmd/aether-node` | in progress | §11.2, §11.4 |
+| P10 | DynamoDB adapters | in progress | §11.4, §11.5, §11.8 |
+
+Not numbered: the per-room renewal loop on `coord.Renew` (§11.3). It travels with P2 and must land
+before P10. #53 was stacked on #51 because both rewrite `acquire`, even though §8 gives P4 no
+dependency. [#53]
