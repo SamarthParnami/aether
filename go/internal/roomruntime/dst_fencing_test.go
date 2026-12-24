@@ -161,6 +161,7 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 	for i := range rooms {
 		rooms[i] = fmt.Sprintf("room-%d", i)
 	}
+	violation := ""                 // the first broken invariant, found on whichever goroutine ran the Append
 	served := map[string]uint64{}   // highest epoch any node was acknowledged a Join/Commit under
 	byClient := map[string]*fzOp{}  // what each write's client knows
 	landedBy := map[string]uint64{} // client -> room_seq it landed at
@@ -179,10 +180,13 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 			n.skew = time.Duration(rng.Int63n(int64(2*fzMaxSkew)+1)) - fzMaxSkew
 		}
 		n.log = &fzLog{LogStore: mem}
+		// This can run on a frozen commit's own goroutine, where t.Fatal would only end that
+		// goroutine (and leave the simulator waiting on it forever); so it records the violation and
+		// the simulator's goroutine reports it after the event.
 		n.log.landed = func(room string, seq, epoch uint64) {
-			if epoch < served[room] {
-				t.Fatalf("seed %d at %v: %s landed %s seq %d at epoch %d, but a node was already "+
-					"acknowledged under epoch %d — a deposed term wrote after its successor served",
+			if epoch < served[room] && violation == "" {
+				violation = fmt.Sprintf("seed %d at %v: %s landed %s seq %d at epoch %d, but a node was "+
+					"already acknowledged under epoch %d — a deposed term wrote after its successor served",
 					seed, s.Now(), n.id, room, seq, epoch, served[room])
 			}
 			note("landed %s %s %d@%d", n.id, room, seq, epoch)
@@ -280,6 +284,9 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 	// finish applies a write's outcome. believed is whether the node held the room when the write was
 	// sent; frozen is whether the write froze in between.
 	finish := func(n *fzNode, op *fzOp, ev *aetherv1.Event, applied bool, err error, frozen bool) {
+		if violation != "" {
+			t.Fatal(violation)
+		}
 		switch {
 		case errors.Is(err, roomruntime.ErrNotOwner):
 			if errors.Is(err, logstore.ErrFenced) {
@@ -397,7 +404,9 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 		})
 	}
 
-	if steps := s.Run(5_000_000); steps == 5_000_000 {
+	if steps := s.Run(5_000_000); violation != "" {
+		t.Fatal(violation)
+	} else if steps == 5_000_000 {
 		t.Fatalf("seed %d: simulation hit the step cap", seed)
 	}
 
