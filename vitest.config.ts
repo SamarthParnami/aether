@@ -15,11 +15,12 @@ export default defineConfig({
     alias: {
       '@aether/protocol': src('protocol'),
       '@aether/client': src('client'),
+      '@aether/react': src('react'),
       '@aether/media': src('media'),
     },
   },
   test: {
-    include: ['packages/**/*.test.ts', 'apps/**/*.test.ts'],
+    include: ['packages/**/*.test.{ts,tsx}', 'apps/**/*.test.{ts,tsx}'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'lcov'],
