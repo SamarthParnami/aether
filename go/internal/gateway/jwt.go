@@ -590,16 +590,15 @@ func isAccessTokenPair(pair string) bool {
 	return false
 }
 
-// lenientUnescape decodes '+' and every well-formed %XX escape, leaving malformed ones as they are.
+// lenientUnescape decodes every well-formed %XX escape, leaving malformed ones as they are. ('+'
+// is left alone: it decodes to a space, and no key with a space can match access_token.)
 func lenientUnescape(s string) string {
-	if !strings.ContainsAny(s, "%+") {
+	if !strings.Contains(s, "%") {
 		return s
 	}
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
 		switch {
-		case s[i] == '+':
-			b.WriteByte(' ')
 		case s[i] == '%' && i+2 < len(s) && isHex(s[i+1]) && isHex(s[i+2]):
 			b.WriteByte(unhex(s[i+1])<<4 | unhex(s[i+2]))
 			i += 2

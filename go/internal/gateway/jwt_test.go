@@ -653,6 +653,7 @@ func TestJWTRedactsAccessTokenRawPairs(t *testing.T) {
 		{"escaped key", "access%5Ftoken=" + tok + "&room=r1", true, "room=r1"},
 		{"escaped key, bad escape in value", "access%5ftoken=" + tok + "%z&room=%41", false, "room=%41"},
 		{"key without value", "access_token&room=r1", false, "room=r1"},
+		{"key escaped at its end", "room=r1&access_toke%6E=" + tok, true, "room=r1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(http.MethodGet, "/v1/ws?"+tc.query, nil)
