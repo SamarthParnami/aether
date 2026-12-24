@@ -10,9 +10,10 @@
 //     for the same room_seq only one wins; the loser gets ErrConflict.
 //   - Epoch fencing: every write carries the writer's epoch (its coord lease token). Each room
 //     stores a fencing epoch that only ever rises. A write below it fails with ErrFenced. A new
-//     owner calls Fence with its token before serving, so from that moment the old owner can
+//     owner will call Fence with its token before serving, so from that moment the old owner can
 //     write nothing — not even the next room_seq, which the sequence guard alone would allow
-//     if the new owner has not written yet.
+//     if the new owner has not written yet. (This package provides the contract; roomruntime
+//     fences the log with its lease token before serving a new term, and writes at that token.)
 package logstore
 
 import (
@@ -32,14 +33,21 @@ var ErrConflict = errors.New("logstore: sequence conflict")
 // never retried by the store; the caller must stop acting as owner.
 var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 
+// ErrInvalidEvent is returned by Append when the event's room_seq is not expectedSeq: a caller
+// bug, refused so the log can never hand a client a cursor that disagrees with its position. It
+// is not a lost-ownership error.
+var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expectedSeq")
+
 // LogStore is a durable, append-only, per-room ordered event log plus snapshot storage.
 //
 // Fencing: each room has a fencing epoch, 0 until first raised. Every write (Fence, Append,
 // WriteSnapshot) at epoch e fails with ErrFenced if e is below it; a write that succeeds also
 // raises it to e, so a successful Append or WriteSnapshot is an implicit Fence. Consequently the
-// epochs recorded along a room's log never decrease. When a write would fail both checks,
-// ErrFenced is reported in preference to ErrConflict: being deposed is the more fundamental fact.
-// A rejected write changes nothing — not the log, not the snapshot, not the fencing epoch.
+// epochs recorded along a room's log never decrease. A rejected write changes nothing — not the
+// log, not the snapshot, not the fencing epoch.
+//
+// Precedence when several checks fail: a dead context first, then ErrInvalidEvent, then
+// ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
 //
 // Every method honours ctx: a cancelled or expired context yields an error wrapping ctx.Err(),
 // never ErrConflict or ErrFenced. An error from a write other than ErrConflict/ErrFenced means
@@ -47,13 +55,14 @@ var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
-	// epoch is already higher, and is idempotent for an equal epoch. A new owner calls it with
-	// its lease token before it serves the room.
+	// epoch is already higher, and is idempotent for an equal epoch. A new owner is meant to call
+	// it with its lease token before it serves the room (wired in roomruntime separately).
 	Fence(ctx context.Context, roomID string, epoch uint64) error
 
 	// Append writes event as room_seq == expectedSeq on behalf of a writer at epoch. It fails
 	// with ErrFenced if epoch is below the room's fencing epoch, otherwise with ErrConflict
-	// unless expectedSeq is exactly one past the current head (no gaps, no overwrite).
+	// unless expectedSeq is exactly one past the current head (no gaps, no overwrite). The
+	// event's own room_seq must equal expectedSeq, or ErrInvalidEvent.
 	Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error
 
 	// Read returns events with room_seq > fromSeq, in ascending order.
@@ -63,9 +72,12 @@ type LogStore interface {
 	Head(ctx context.Context, roomID string) (uint64, error)
 
 	// WriteSnapshot stores an opaque snapshot blob taken at room_seq seq, fenced exactly like
-	// Append (ErrFenced below the room's fencing epoch). The blob is produced by the owner (a
-	// serialized roomcore snapshot); logstore treats it as bytes. A later write at the same seq
-	// replaces the earlier one.
+	// Append (ErrFenced below the room's fencing epoch, checked before anything about seq). The
+	// blob is produced by the owner (a serialized roomcore snapshot); logstore treats it as
+	// bytes. A later write at the same seq replaces the earlier one; a write below the stored
+	// snapshot's seq is accepted but never shadows it — and, like any successful write, still
+	// raises the fencing epoch. A snapshot describes a log prefix: callers must not write one at
+	// a seq above the log's head (stores do not check this), and a snapshot never moves the head.
 	WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error
 
 	// ReadSnapshot returns the snapshot with the highest room_seq written so far, and that

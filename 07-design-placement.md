@@ -303,12 +303,12 @@ NTP-synced nodes at <100ms is two orders of margin.
 **What placement genuinely worsens: exposure, not the hole.** Pre-placement an unowned-looking room
 received no traffic, so nobody was there to race. Post-placement a divergent view actively
 manufactures a second claimant, so takeovers go from rare to routine — and every takeover bumps the
-fencing token (`memory.go:33`). Today that is free: the token is fetched and discarded, with the
-rationale on record at `runtime.go:237-242`. It stops being free the moment snapshots land, because
-`logstore.WriteSnapshot` (`logstore.go:34-36`) is an **unconditional overwrite**. **Hard prerequisite:
-`Runtime` must retain the granted lease per room and `WriteSnapshot` must take a token, conditional
-on `token >= stored_token`, *before* snapshots ship.** Shipping placement and unfenced snapshots
-together is the one combination that breaks invariant 4.
+fencing token (`memory.go:33`). The log store enforces it: `Append` and `WriteSnapshot` carry an
+epoch and refuse a write below the stored one with `logstore.ErrFenced`, and `Fence` raises it.
+`Runtime` keeps the granted lease per room, `Fence`s the log with its token before serving a new
+term, and passes the token as the epoch on every write, so a zombie owner can write neither an
+event nor a snapshot once the new owner has fenced. That was the hard prerequisite for snapshots:
+shipping placement and unfenced snapshots together is the one combination that breaks invariant 4.
 
 ---
 
