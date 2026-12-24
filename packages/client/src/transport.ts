@@ -53,48 +53,59 @@ export interface WebSocketTransportOptions {
  * through `onTransportClose`, delivering an `onStatus(false)` to an app that had just torn the room
  * down, and every behaviour test (which runs on the memory pair) validated different semantics from
  * the transport that actually ships.
+ *
+ * `url` may be a function, called on every dial. That is where a short-lived credential belongs: a
+ * browser cannot see that a handshake failed with 401, only that it failed, so the way back from an
+ * expired token is to ask for a fresh URL each time rather than to react to the failure.
  */
-export function webSocketTransport(url: string, opts: WebSocketTransportOptions = {}): Transport {
+export function webSocketTransport(
+  url: string | (() => string | Promise<string>),
+  opts: WebSocketTransportOptions = {},
+): Transport {
   const Ctor = opts.WebSocketCtor ?? globalThis.WebSocket;
   let ws: WebSocket | undefined;
   let opened = false;
   let closed = false;
   let closedByUs = false;
+  let opening = false;
+
+  const dial = (target: string, h: TransportHandlers): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const sock = new Ctor(target);
+      sock.binaryType = 'arraybuffer';
+      ws = sock;
+      sock.onopen = () => {
+        opened = true;
+        resolve();
+      };
+      sock.onmessage = (ev: MessageEvent) => {
+        if (ev.data instanceof ArrayBuffer) h.onMessage(new Uint8Array(ev.data));
+      };
+      sock.onclose = () => {
+        closed = true;
+        // Before open → settle open() as a failure, even if it was our own close() that got here
+        // first; after a live connection → a drop, reported only when we did not initiate it.
+        if (!opened) reject(new Error('websocket closed before open'));
+        else if (!closedByUs) h.onClose();
+      };
+      // Pre-open error rejects open() once; post-open, onclose is the drop path (this reject is a no-op).
+      sock.onerror = () => {
+        if (!opened) reject(new Error('websocket error'));
+      };
+    });
+
   return {
-    open: (h) =>
-      new Promise<void>((resolve, reject) => {
-        // Single-use, like the WebSocket it wraps: a transport that was closed (or already opened)
-        // must not quietly construct a second socket that nothing will ever close.
-        if (closed) {
-          reject(new Error('transport: closed before open'));
-          return;
-        }
-        if (ws) {
-          reject(new Error('transport: already opened'));
-          return;
-        }
-        const sock = new Ctor(url);
-        sock.binaryType = 'arraybuffer';
-        ws = sock;
-        sock.onopen = () => {
-          opened = true;
-          resolve();
-        };
-        sock.onmessage = (ev: MessageEvent) => {
-          if (ev.data instanceof ArrayBuffer) h.onMessage(new Uint8Array(ev.data));
-        };
-        sock.onclose = () => {
-          closed = true;
-          if (closedByUs) return; // we initiated it — don't report our own close back to the SDK
-          // After a live connection → a drop (onClose); before open → settle open() as a failure.
-          if (opened) h.onClose();
-          else reject(new Error('websocket closed before open'));
-        };
-        // Pre-open error rejects open() once; post-open, onclose is the drop path (this reject is a no-op).
-        sock.onerror = () => {
-          if (!opened) reject(new Error('websocket error'));
-        };
-      }),
+    open: async (h) => {
+      // Single-use, like the WebSocket it wraps: a transport that was closed (or already opened)
+      // must not quietly construct a second socket that nothing will ever close.
+      if (closed) throw new Error('transport: closed before open');
+      if (opening) throw new Error('transport: already opened');
+      opening = true;
+      if (typeof url === 'string') return dial(url, h);
+      const target = await url();
+      if (closed) throw new Error('transport: closed before open'); // closed while fetching the url
+      return dial(target, h);
+    },
     send: (data) => {
       if (closed || !ws) throw new Error('transport: send before open or after close');
       ws.send(data);

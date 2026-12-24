@@ -100,6 +100,26 @@ export interface RoomOptions {
 /** Notified after each applied state change; read the latest via {@link Room.getState}. */
 export type StateListener = () => void;
 
+/**
+ * Where a Room is in its life, finer than live/not-live so a UI can say the right thing:
+ *  - `idle` — `connect()` not called yet.
+ *  - `connecting` — first dial + Join still under way; there is no state to show.
+ *  - `live` — joined; events are flowing.
+ *  - `frozen` — connected, but the room's owner is failing over; reads are current, writes wait.
+ *  - `reconnecting` — was joined, lost the connection, and is getting it back on its own.
+ *  - `closed` — terminal: `close()`, or a Join the server refused for good ({@link Room.closeError}).
+ */
+export type ConnectionStatus =
+  | 'idle'
+  | 'connecting'
+  | 'live'
+  | 'frozen'
+  | 'reconnecting'
+  | 'closed';
+
+/** Receives another client's broadcast (and our own, echoed back). Lossy: best-effort only. */
+export type EphemeralListener = (originClientId: string, body: EphemeralBody) => void;
+
 /** Rejection of a {@link Room.commit} the server refused, carrying the wire {@link NackReason}. */
 export class NackError extends Error {
   constructor(readonly reason: NackReason) {
@@ -192,6 +212,10 @@ export class Room {
   private readonly pings = new Map<string, Waiter>();
   private readonly outstanding = new Map<bigint, Outstanding>(); // client_seq → un-acked commit
   private readonly listeners = new Set<StateListener>();
+  private readonly connectionListeners = new Set<StateListener>();
+  private readonly ephemeralListeners = new Set<EphemeralListener>();
+  private statusValue: ConnectionStatus = 'idle';
+  private closeErrorValue: Error | undefined;
 
   constructor(opts: RoomOptions) {
     this.dial = opts.dial;
@@ -222,6 +246,7 @@ export class Room {
     this.connecting = new Promise<void>((resolve, reject) => {
       this.joinWaiter = { resolve, reject };
     });
+    this.setStatus('connecting');
     void this.openConnection();
     return this.connecting;
   }
@@ -246,6 +271,21 @@ export class Room {
     return this.liveValue;
   }
 
+  /** Where the connection stands; observe changes with {@link subscribeConnection}. */
+  status(): ConnectionStatus {
+    return this.statusValue;
+  }
+
+  /** Commits issued but not yet confirmed durable. Non-zero means "saving…". */
+  pendingCommits(): number {
+    return this.outstanding.size;
+  }
+
+  /** Why the server refused this Room for good; undefined unless that is what closed it. */
+  closeError(): Error | undefined {
+    return this.closeErrorValue;
+  }
+
   /** A monotonically increasing state version; changes iff {@link getState} changed. */
   getVersion(): number {
     return this.version;
@@ -255,6 +295,18 @@ export class Room {
   subscribe(fn: StateListener): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  /** Subscribe to changes of {@link status} or {@link pendingCommits}; returns an unsubscribe. */
+  subscribeConnection(fn: StateListener): () => void {
+    this.connectionListeners.add(fn);
+    return () => this.connectionListeners.delete(fn);
+  }
+
+  /** Subscribe to received broadcasts, alongside any `onEphemeral`; returns an unsubscribe. */
+  subscribeEphemeral(fn: EphemeralListener): () => void {
+    this.ephemeralListeners.add(fn);
+    return () => this.ephemeralListeners.delete(fn);
   }
 
   /**
@@ -275,6 +327,7 @@ export class Room {
       this.outstanding.set(seq, { body, resolve, reject, attempts: 0 });
       this.sendHead(); // queued behind any earlier un-acked commit — see sendHead
       this.armRetry();
+      this.notifyConnection();
     });
   }
 
@@ -332,6 +385,7 @@ export class Room {
     this.pings.clear();
     rejectAll(this.outstanding.values(), err);
     this.outstanding.clear();
+    this.setStatus('closed', true);
   }
 
   // ===== connection lifecycle =====
@@ -473,6 +527,8 @@ export class Room {
       case 'ephemeral':
         if (m.body.value.roomId === this.roomId && m.body.value.body) {
           this.onEphemeral?.(m.body.value.originClientId, m.body.value.body);
+          for (const fn of this.ephemeralListeners)
+            fn(m.body.value.originClientId, m.body.value.body);
         }
         break;
       case 'pong': {
@@ -524,6 +580,8 @@ export class Room {
       this.pings.clear();
       rejectAll(this.outstanding.values(), err);
       this.outstanding.clear();
+      this.closeErrorValue = err;
+      this.setStatus('closed', true);
       return;
     }
 
@@ -614,6 +672,7 @@ export class Room {
     this.stopRetryIfDrained();
     o.reject(new NackError(n.reason));
     this.sendHead();
+    this.notifyConnection();
   }
 
   private onRoomStatus(rs: RoomStatus): void {
@@ -632,6 +691,7 @@ export class Room {
       this.stopRetryIfDrained();
       o.resolve();
       this.sendHead(); // the next queued commit may now go out
+      this.notifyConnection();
     }
   }
 
@@ -663,6 +723,7 @@ export class Room {
       o.reject(new CommitUnconfirmedError(seq));
       this.stopRetryIfDrained();
       this.sendHead(); // unblock whatever queued behind it
+      this.notifyConnection();
       return;
     }
 
@@ -713,9 +774,26 @@ export class Room {
   }
 
   private setLive(live: boolean): void {
-    if (this.liveValue === live) return;
-    this.liveValue = live;
-    this.onStatus?.(live);
+    if (this.liveValue !== live) {
+      this.liveValue = live;
+      this.onStatus?.(live);
+    }
+    // Not live is either a failover behind a healthy connection or a lost connection, and before
+    // the first Joined it is still just "connecting".
+    if (live) this.setStatus('live');
+    else if (this.joined) this.setStatus('frozen');
+    else if (this.clientIdValue !== undefined) this.setStatus('reconnecting');
+  }
+
+  private setStatus(next: ConnectionStatus, force = false): void {
+    if (this.closedByUser) next = 'closed'; // onStatus may have closed us mid-transition
+    if (this.statusValue === next && !force) return;
+    this.statusValue = next;
+    this.notifyConnection();
+  }
+
+  private notifyConnection(): void {
+    for (const fn of this.connectionListeners) fn();
   }
 
   private clearTimer(which: TimerName): void {
