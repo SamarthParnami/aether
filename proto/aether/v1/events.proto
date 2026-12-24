@@ -4,41 +4,129 @@ package aether.v1;
 
 option go_package = "github.com/SamarthParnami/aether/go/gen/aether/v1;aetherv1";
 
-// EventBody is the payload of a durable, ordered event.
+// participant_id, wherever it appears in this file, is the APPLICATION's identity for a person. It
+// outlives a connection: the same person on a new tab, device or session keeps it. It is NOT
+// client_id, which the gateway derives per session and which exists only for commit dedup.
 //
-// For Phase 1 we carry a single GENERIC event (KeyValueSet) — enough to exercise
-// the backbone (ordering, dedup, snapshot/replay, convergence) without committing
-// to feature semantics. Phase 2 adds the real catalog (SlideSet, Mute, HandRaise,
-// AdminOverride, …) as additional oneof members — purely additive, so `buf
-// breaking` stays green.
+// The reducers that fold these events (Go roomcore, TypeScript @aether/protocol) do NOT check
+// permission. Whatever is in the log is applied. A server must reject an unauthorised commit BEFORE
+// it is appended.
+
+// EventBody is the payload of a durable, ordered event. New kinds are added as oneof members only,
+// so `buf breaking` stays green. A reducer that does not know a kind leaves its state unchanged.
 message EventBody {
   oneof kind {
-    KeyValueSet kv_set = 1; // generic Phase-1 test event
-    // Phase 2: SlideSet slide_set = 2; Mute mute = 3; ...
+    KeyValueSet kv_set = 1; // generic key/value
+    SlideSet slide_set = 2;
+    MuteSet mute_set = 3;
+    HandRaise hand_raise = 4;
+    AdminOverride admin_override = 5;
   }
 }
 
-// EphemeralBody is the payload of a lossy, unordered broadcast (cursors, presence).
-// Phase 1 uses the same generic KeyValueSet; Phase 2 adds Cursor/Presence/…
+// EphemeralBody is the payload of a lossy, unordered broadcast. It never reaches the log or RoomState.
 message EphemeralBody {
   oneof kind {
-    KeyValueSet kv_set = 1; // generic Phase-1 ephemeral
-    // Phase 2: Cursor cursor = 2; Presence presence = 3; ...
+    KeyValueSet kv_set = 1; // generic key/value
+    Cursor cursor = 2;
+    Presence presence = 3;
   }
 }
 
-// KeyValueSet is the generic Phase-1 event/ephemeral: "set key = value".
-// The Phase-1 reducer folds these into RoomState as last-write-wins by room_seq.
+// KeyValueSet is the generic event/ephemeral: "set key = value".
+// Folded into RoomState.entries as last-write-wins by room_seq.
 message KeyValueSet {
   string key = 1;
   bytes value = 2;
 }
 
-// RoomState is the materialized room state carried in a Snapshot.
+// SlideSet moves the room to a slide. Last write wins.
+message SlideSet {
+  string deck_id = 1;
+  uint32 slide_index = 2; // zero-based
+}
+
+// MuteSet sets one participant's mute state. Last write wins per participant.
+message MuteSet {
+  string participant_id = 1; // empty = no-op
+  bool muted = 2;
+}
+
+// HandRaise raises or lowers one participant's hand. Raising a raised hand keeps its place.
+message HandRaise {
+  string participant_id = 1; // empty = no-op
+  bool raised = 2;
+}
+
+// AdminOverride forces a value on top of the ordinary state, or releases a forced value.
 //
-// Phase 1: a generic last-write-wins key/value map produced by folding KeyValueSet
-// events. Phase 2 adds typed fields (current_slide, raised_hands, mutes, …)
-// additively alongside the map.
+// It is an overlay: ordinary events keep folding underneath while a value is pinned, so a release
+// brings back the LATEST ordinary value, not the one from when the pin was set.
+message AdminOverride {
+  string reason = 1; // for audit; kept with the pin
+  oneof action {
+    SlideSet slide = 2; // pin the slide
+    MuteSet mute = 3; // pin one participant's mute state
+    OverrideRelease release = 4;
+  }
+}
+
+// OverrideRelease removes exactly one pin. Releasing something that is not pinned is a no-op.
+message OverrideRelease {
+  oneof target {
+    bool slide = 1; // a marker: only true releases; false is a no-op
+    string mute_participant_id = 2;
+  }
+}
+
+// Cursor is a participant's pointer over a slide.
+message Cursor {
+  string participant_id = 1;
+  float x = 2; // normalised to the slide: 0 = left, 1 = right
+  float y = 3; // normalised to the slide: 0 = top, 1 = bottom
+  uint32 slide_index = 4; // zero-based
+  bool hidden = 5; // the pointer left the slide
+}
+
+// Presence announces that a participant is here, or is leaving.
+message Presence {
+  string participant_id = 1;
+  string display_name = 2;
+  Role role = 3; // for display only; never an authorisation input
+  bool leaving = 4;
+}
+
+// Role is what a participant is in the room.
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_STUDENT = 1;
+  ROLE_TEACHER = 2;
+  ROLE_ADMIN = 3;
+}
+
+// RoomState is the materialized room state carried in a Snapshot: the fold of every durable event.
+//
+// `slide` and `mutes` are the ordinary values. A reader must let a pin in `overrides` win over them.
 message RoomState {
   map<string, bytes> entries = 1;
+  SlideSet slide = 2; // absent until the first SlideSet
+  map<string, bool> mutes = 3; // by participant_id; an unmute is stored as an explicit false
+  repeated string raised_hands = 4; // participant_ids, in the order the hands went up
+  Overrides overrides = 5; // ABSENT when nothing is pinned, never present-but-empty
+}
+
+// Overrides holds the values an admin has pinned.
+message Overrides {
+  SlideOverride slide = 1; // absent when the slide is not pinned
+  map<string, MuteOverride> mutes = 2; // by participant_id; only pinned participants
+}
+
+message SlideOverride {
+  SlideSet slide = 1;
+  string reason = 2;
+}
+
+message MuteOverride {
+  bool muted = 1;
+  string reason = 2;
 }
