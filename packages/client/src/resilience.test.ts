@@ -4,6 +4,7 @@ import {
   type EventBody,
   EventBodySchema,
   NackReason,
+  RoomStatus_Status,
   type ServerMessage,
   ServerMessageSchema,
 } from '@aether/protocol';
@@ -26,6 +27,10 @@ class ManualTransport implements Transport {
   readonly sent: ClientMessage[] = [];
   closed = false;
   answersPings = false; // a healthy gateway does; most tests here want a dead one
+  rttMs = 0; // how long an answered Ping takes
+  uploadMs: ((m: ClientMessage) => number) | undefined; // a slow uplink: frames queue one after another
+  onRead: ((m: ClientMessage) => void) | undefined; // the server has the whole frame
+  private uplinkFreeAt = 0;
   lifetimeMs: number | undefined; // dial → our own close()
   private readonly dialedAt = Date.now();
   private settle: { resolve: () => void; reject: (e: Error) => void } | undefined;
@@ -39,10 +44,18 @@ class ManualTransport implements Transport {
   send(data: Uint8Array): void {
     const m = fromBinary(ClientMessageSchema, data);
     this.sent.push(m);
-    if (this.answersPings && m.body.case === 'ping') {
-      const { id } = m.body.value;
-      queueMicrotask(() => this.deliver({ case: 'pong', value: { id } }));
-    }
+    this.uplinkFreeAt = Math.max(this.uplinkFreeAt, Date.now()) + (this.uploadMs?.(m) ?? 0);
+    const wait = this.uplinkFreeAt - Date.now();
+    if (wait > 0) setTimeout(() => this.read(m), wait);
+    else queueMicrotask(() => this.read(m));
+  }
+  private read(m: ClientMessage): void {
+    if (this.closed) return;
+    this.onRead?.(m);
+    if (!this.answersPings || m.body.case !== 'ping') return;
+    const pong = { case: 'pong', value: { id: m.body.value.id } } as const;
+    if (this.rttMs > 0) setTimeout(() => this.deliver(pong), this.rttMs);
+    else this.deliver(pong);
   }
   close(): void {
     this.closed = true;
@@ -185,6 +198,140 @@ describe('Room under failures that raise no event', () => {
     expect(outcome).toBe('pending');
     await vi.advanceTimersByTimeAsync(2000);
     expect(outcome).toBe(CommitUnconfirmedError.name);
+    expect(at(0).closed).toBe(false);
+    room.close();
+  });
+
+  // The owner has already deduped commit 1, so it stays silent for good; commit 2 must still go out.
+  it.each<[string, Partial<RoomOptions>, number, number]>([
+    ['a round trip longer than the retry', { commitRetryMs: 500 }, 600, 0],
+    ['the default retry and a 6s round trip', {}, 6000, 0],
+    ['no response deadline', { responseTimeoutMs: 0 }, 50, 0],
+    ['an app that checks the connection on every tick', {}, 50, 5000],
+  ])('an ignored commit never blocks the queue: %s', async (_, opts, rttMs, checkEveryMs) => {
+    const { room, at } = await live({ commitMaxAttempts: 3, keepAliveMs: 0, ...opts });
+    at(0).answersPings = true;
+    at(0).rttMs = rttMs;
+    const checks = checkEveryMs
+      ? setInterval(() => room.checkConnection(), checkEveryMs)
+      : undefined;
+    const ignored = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(
+      CommitUnconfirmedError,
+    );
+    void room.commit(kvBody('a', '2')).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(120_000);
+    await ignored;
+    expect(
+      at(0)
+        .of('commit')
+        .some((m) => m.body.case === 'commit' && m.body.value.clientSeq === 2n),
+    ).toBe(true);
+    expect(at(0).closed).toBe(false);
+    clearInterval(checks);
+    room.close();
+  });
+
+  it('gets a write through an uplink that needs longer than the deadline', async () => {
+    const { room, dials, at } = await live();
+    const wire = (t: ManualTransport): void => {
+      t.answersPings = true;
+      t.uploadMs = (m) => (m.body.case === 'commit' ? 35_000 : 0);
+      t.onRead = (m) => {
+        if (m.body.case === 'commit') t.event(3n, 'c1', m.body.value.clientSeq);
+      };
+    };
+    wire(at(0));
+    let outcome = 'pending';
+    void room.commit(kvBody('a', 'big')).then(() => (outcome = 'acked'));
+    for (let i = 0; i < 200 && outcome === 'pending'; i++) {
+      const n = dials.length;
+      await vi.advanceTimersByTimeAsync(1000);
+      if (dials.length > n) {
+        wire(at(n));
+        await at(n).accept();
+        at(n).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1' } });
+      }
+    }
+    expect(outcome).toBe('acked');
+    expect(dials.length).toBeLessThanOrEqual(3); // 15s, 25s, then enough
+    // One copy per connection: a second would only have queued behind the first.
+    for (const t of dials) expect(t.of('commit')).toHaveLength(1);
+    room.close();
+  });
+
+  it('an answered probe restores the normal deadline', async () => {
+    const { room, dials, at } = await live();
+    await vi.advanceTimersByTimeAsync(40_100); // silent: replaced after 30s + 10s
+    await at(1).accept();
+    at(1).answersPings = true;
+    at(1).joined(2n);
+    await vi.advanceTimersByTimeAsync(30_000); // this probe is answered
+    at(1).answersPings = false;
+    await vi.advanceTimersByTimeAsync(69_000); // one quiet tick, the next probe, 10s
+    expect(dials).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(dials).toHaveLength(3);
+    room.close();
+  });
+
+  it('a hung owner that then answers UNAVAILABLE does not use up the attempts', async () => {
+    const { room, at } = await live({ keepAliveMs: 0, commitMaxAttempts: 3 });
+    at(0).answersPings = true;
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
+    for (let i = 0; i < 20; i++) {
+      await vi.advanceTimersByTimeAsync(12_000);
+      at(0).deliver({
+        case: 'nack',
+        value: { roomId: 'r', clientSeq: 1n, reason: NackReason.UNAVAILABLE },
+      });
+    }
+    expect(outcome).toBe('pending');
+    room.close();
+  });
+
+  it('does not count attempts while the room is FROZEN', async () => {
+    const { room, at } = await live({ keepAliveMs: 0, commitMaxAttempts: 3 });
+    at(0).answersPings = true;
+    at(0).deliver({
+      case: 'roomStatus',
+      value: { roomId: 'r', status: RoomStatus_Status.FROZEN },
+    });
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(outcome).toBe('pending');
+    room.close();
+  });
+
+  it('commitRetryMs: Infinity means never, not constantly', async () => {
+    const { room, at } = await live({ keepAliveMs: 0, commitRetryMs: Infinity });
+    void room.commit(kvBody('a', '1')).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(at(0).of('commit')).toHaveLength(1);
+    expect(at(0).of('ping')).toHaveLength(0);
+    room.close();
+  });
+
+  it('holds a write back until the Join is answered', async () => {
+    const { room, at } = setup();
+    void room.connect();
+    await at(0).accept();
+    void room.commit(kvBody('a', '1')).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(at(0).of('commit')).toHaveLength(0);
+    at(0).joined(2n);
+    expect(at(0).of('commit')).toHaveLength(1);
+    room.close();
+  });
+
+  it('a wake-up during a slow upload does not cut the upload off', async () => {
+    const { room, at } = await live();
+    at(0).answersPings = true;
+    at(0).uploadMs = (m) => (m.body.case === 'commit' ? 6000 : 0);
+    void room.commit(kvBody('a', 'big')).catch(() => undefined);
+    room.checkConnection();
+    await vi.advanceTimersByTimeAsync(7000);
     expect(at(0).closed).toBe(false);
     room.close();
   });
@@ -536,6 +683,50 @@ describe('Room under failures that raise no event', () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(dials).toHaveLength(1);
     expect(room.isLive()).toBe(true);
+    room.close();
+  });
+
+  it('checkConnection() on every drop does not become a dial loop', async () => {
+    const ref: { room?: Room } = {};
+    const h = setup({
+      onStatus: (l) => !l && ref.room?.checkConnection(),
+      reconnectDelayMs: () => 5000,
+    });
+    const room = (ref.room = h.room);
+    void room.connect();
+    for (let ms = 0; ms < 10_000; ms += 10) {
+      const t = h.dials.at(-1);
+      if (t && !t.closed && !t.of('join').length) {
+        await t.accept();
+        t.joined(2n);
+        t.closed = true;
+        t.handlers?.onClose(); // accepted, then dropped
+      }
+      await vi.advanceTimersByTimeAsync(10);
+    }
+    expect(h.dials.length).toBeGreaterThan(5); // sooner than the 5s backoff…
+    expect(h.dials.length).toBeLessThan(12); // …but about once a second
+    room.close();
+  });
+
+  it('checkConnection() never postpones a dial that is due sooner', async () => {
+    const { room, dials, at } = await live({ reconnectDelayMs: () => 200 });
+    at(0).handlers?.onClose();
+    room.checkConnection();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(dials).toHaveLength(2);
+    room.close();
+  });
+
+  it('checkConnection() ignores a deadline that passed while the timers slept', async () => {
+    const { room, dials, at } = await live({ responseTimeoutMs: 60_000 });
+    await vi.advanceTimersByTimeAsync(30_000); // keepalive probe pending for 60s
+    vi.setSystemTime(Date.now() + 3_600_000); // the wall clock moved on, the timer did not
+    room.checkConnection();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(at(0).closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(dials).toHaveLength(2);
     room.close();
   });
 
