@@ -84,7 +84,7 @@ jobs:
         # The Redis kill/restart and FLUSHALL tests start a private redis-server they can SIGKILL;
         # the service container cannot be killed from a test. Copy the same build out of the
         # service image (Debian-based, glibc) instead of installing a different version, and fail
-        # here if it does not run, so those tests can never skip silently in CI.
+        # here, loudly, if the copied binary does not run on this runner.
         run: |
           docker cp "${{ job.services.redis.id }}:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-server"
           "$RUNNER_TEMP/redis-server" --version
@@ -95,6 +95,18 @@ jobs:
         # keys on the env a test reads but not on whether the service it dials is alive, so an
         # unchanged integration package would report a cached `ok` against a dead container.
         run: go test -race -count=1 ./...
+      - name: Prove the private-redis-server tests ran
+        working-directory: go
+        # `go test ./...` without -v prints `ok` for a package whether its tests passed or skipped,
+        # so run the two tests that need AETHER_TEST_REDIS_SERVER verbosely and fail on any SKIP.
+        # (GitHub's bash runs with -eo pipefail, so a failing go test fails the step through tee.)
+        run: |
+          go test -race -count=1 -v -run '^TestRedisServer' ./internal/fanout/redisfanout/ | tee "$RUNNER_TEMP/redis-server-tests.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/redis-server-tests.log"; then
+            echo "the private-redis-server tests skipped in CI" >&2
+            exit 1
+          fi
+          test "$(grep -c -- '--- PASS: TestRedisServer' "$RUNNER_TEMP/redis-server-tests.log")" -ge 2
       - name: Lint
         working-directory: go
         run: |
