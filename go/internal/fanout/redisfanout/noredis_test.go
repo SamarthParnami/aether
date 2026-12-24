@@ -64,19 +64,24 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 	localA.upTo(t, "A local reader", 2, waitFor)
 	ephAtA := startEphTail(ctx, t, a, room, "a")
 
-	// A busy stretch on the owner: every commit and broadcast reaches its own streams at once.
-	const n = 200
-	for i := 1; i <= n; i++ {
-		commit(a, "a", uint64(i+1)) // room_seq i+2
-		broadcast(ctx, t, a, room, i)
+	// A busy stretch on the owner: every commit and broadcast reaches its own streams at once. The
+	// ephemeral tier is lossy by design for a stream that falls a whole backlog (64) behind, so the
+	// broadcasts go in bursts of 25 that the reader drains before the next: a reader that keeps up
+	// must then get every one. (A burst larger than the backlog may drop any message, and did.)
+	const n, burstLen = 200, 25
+	for i := 1; i <= n; i += burstLen {
+		for j := i; j < i+burstLen; j++ {
+			commit(a, "a", uint64(j+1)) // room_seq j+2
+			broadcast(ctx, t, a, room, j)
+		}
+		for j := i; j < i+burstLen; j++ {
+			if got := ephValue(recvEph(t, ephAtA, "A local ephemeral")); got != fmt.Sprint(j) {
+				t.Fatalf("A's local ephemeral %d = %q: lost, duplicated or reordered", j, got)
+			}
+		}
 	}
 	final := uint64(n + 2)
 	localA.upTo(t, "A local reader (direct push)", final, wakeWithin)
-	for i := 1; i <= n; i++ {
-		if got := ephValue(recvEph(t, ephAtA, "A local ephemeral")); got != fmt.Sprint(i) {
-			t.Fatalf("A's local ephemeral %d = %q: lost, duplicated or reordered", i, got)
-		}
-	}
 	select {
 	case e := <-ephAtA:
 		t.Fatalf("A's local ephemeral stream got an extra message %q", ephValue(e))
