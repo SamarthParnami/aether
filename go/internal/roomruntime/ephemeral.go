@@ -64,12 +64,10 @@ func (r *Runtime) Broadcast(
 func (r *Runtime) TailEphemeral(
 	ctx context.Context, roomID string, send func(*aetherv1.Ephemeral) error,
 ) error {
-	r.mu.Lock()
-	err := r.acquire(ctx, roomID)
-	r.mu.Unlock()
-	if err != nil {
+	if err := r.openStream(ctx, roomID); err != nil {
 		return err
 	}
+	defer r.closeStream(roomID) // registered like a durable Tail: an open stream keeps the lease renewed
 
 	// The handler runs in the broadcaster's goroutine, so it must not block: hand off to a bounded
 	// channel and drop on overflow (lossy by design).

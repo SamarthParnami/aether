@@ -48,7 +48,7 @@ type Lease struct {
 // unanswered directory read must not be rendered as "unowned", because that reads as permission to
 // place) is this layer's own conclusion, not something §6.4 states.
 //
-// # Two requirements on any durable implementation
+// # Three requirements on any durable implementation
 //
 // 1. BOUND EVERY CALL, well under the lease TTL. Not a suggestion: roomruntime.acquire calls Claim
 // as the first thing inside the Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and
@@ -58,7 +58,9 @@ type Lease struct {
 // store brownout into a full node stall, and this layer's whole thesis is that ambiguity should
 // freeze rather than storm — which assumes the node can still answer in order to say "frozen".
 // Convoyed behind one mutex it cannot. The timeout belongs to the implementation; the requirement
-// belongs here, where the interface is set.
+// belongs here, where the interface is set. (Renew is called OUTSIDE that lock — the runtime's
+// renewal pass copies its work list under the lock and renews without it — but the bound still
+// matters there: an unbounded Renew delays every other room's renewal in the same pass.)
 //
 // 2. HONOUR ctx. A cancelled context must produce an error, never a silent success. Memory checks
 // ctx for this reason even though an in-memory map cannot block: a cancelled context means the
@@ -91,11 +93,10 @@ type Coordinator interface {
 	// Renew extends owner's lease. Returns false (ownership lost) if owner is not the
 	// current unexpired holder.
 	//
-	// RESERVED — it has no production call site and is not expected to gain one. Ownership is
-	// renewed by claim-on-serve (Claim is idempotent for the current holder and re-affirms addr),
-	// so a reader should not assume a renew path exists. It is kept for a future background
-	// renewal loop that pins quiet rooms; such a loop would still re-Claim if it needs to update
-	// addr (see Memory.Renew).
+	// Unlike Claim it can NEVER TAKE a room — not a free one, not a lapsed one, not one just
+	// released — which is why roomruntime's background renewal loop uses it rather than Claim: a
+	// loop that renewed by claiming would re-take a room the moment it was handed back. It keeps
+	// the published Addr (see Memory.Renew); re-affirming addr is the serve path's Claim's job.
 	Renew(ctx context.Context, roomID, owner string, now time.Time, ttl time.Duration) (Lease, bool, error)
 
 	// Release relinquishes ownership if owner holds it — a graceful handoff on shutdown,

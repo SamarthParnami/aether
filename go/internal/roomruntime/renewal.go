@@ -1,0 +1,270 @@
+package roomruntime
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/SamarthParnami/aether/go/internal/coord"
+)
+
+// Ticker is the seam for the package's two timers: the background renewal loop (Start) and Tail's
+// log-poll backstop. The default wraps time.Ticker; a test or simulator injects its own with
+// WithTicker so neither timer has to be waited out in real time.
+//
+// It is an interface rather than func(time.Duration) *time.Ticker on purpose: a fake *time.Ticker
+// has to be built as &time.Ticker{C: ch}, outside NewTicker, and on go1.26 that accepts Stop but
+// panics on Reset — which Tail calls on every fan-out wake. Such a fake would survive construction
+// and teardown and die on the first commit into the room.
+type Ticker interface {
+	C() <-chan time.Time
+	Reset(d time.Duration)
+	Stop()
+}
+
+type realTicker struct{ t *time.Ticker }
+
+func newRealTicker(d time.Duration) Ticker { return realTicker{time.NewTicker(d)} }
+
+func (t realTicker) C() <-chan time.Time   { return t.t.C }
+func (t realTicker) Reset(d time.Duration) { t.t.Reset(d) }
+func (t realTicker) Stop()                 { t.t.Stop() }
+
+// WithTicker replaces the ticker factory used by the renewal loop and by Tail's poll. Tests use it
+// to fire ticks by hand; production keeps the default.
+func WithTicker(newTicker func(time.Duration) Ticker) Option {
+	return func(r *Runtime) {
+		if newTicker != nil {
+			r.newTicker = newTicker
+		}
+	}
+}
+
+// WithLeaseParallelism bounds how many coord calls a renewal pass and Shutdown keep in flight at
+// once (default defaultLeaseParallelism). 1 runs them one at a time, in room-id order, on the
+// calling goroutine — what a seeded simulator wants, since then no goroutine is started at all and
+// a fault schedule drawn from the seed is consumed in a fixed order. A non-positive n keeps the
+// default.
+func WithLeaseParallelism(n int) Option {
+	return func(r *Runtime) {
+		if n > 0 {
+			r.leaseParallelism = n
+		}
+	}
+}
+
+// RenewStats reports what one RenewOwned pass did — for tests, the simulator's teeth checks, and the
+// counters observability will want (a renewal that never succeeds is otherwise invisible).
+type RenewStats struct {
+	Renewed int // leases the store extended
+	Lost    int // the store said we do not hold it: the room was dropped
+	Unknown int // the store did not answer: kept, served on the lease already confirmed
+	Expired int // records no lease of ours can still be behind: dropped with their rooms
+}
+
+// Start begins the background renewal loop: every TTL/3 it runs RenewOwned. It is a no-op if the
+// loop is already running or the node has been shut down. Shutdown stops it; so does Stop.
+//
+// The loop is what keeps a room with readers and no writers owned. Without it ownership is renewed
+// only by claim-on-serve on the request paths, so such a room lapses one TTL after its last write
+// while this node keeps streaming it — and the capacity cap stops seeing it. The binary must call
+// Start; a simulator calls RenewOwned on its own schedule instead.
+//
+// TTL/3 leaves room for two missed renewals before a held lease lapses, and the ticker reads the
+// monotonic clock, as the coord package note asks of renewal scheduling.
+func (r *Runtime) Start() {
+	r.loopMu.Lock()
+	defer r.loopMu.Unlock()
+	if r.loopStop != nil {
+		return
+	}
+	r.mu.Lock()
+	closed := r.closed
+	r.mu.Unlock()
+	if closed {
+		return
+	}
+
+	interval := r.ttl / 3
+	if interval <= 0 {
+		interval = r.ttl
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	tick := r.newTicker(interval)
+	r.loopStop, r.loopDone = cancel, done
+
+	go func() {
+		defer close(done)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C():
+				r.RenewOwned(ctx)
+			}
+		}
+	}()
+}
+
+// Stop ends the background renewal loop and waits for an in-flight pass to finish (its coord calls
+// see a cancelled context, so it finishes promptly — an unanswered Renew is "unknown", never a
+// loss). Idempotent; safe if Start was never called. A stopped loop can be started again.
+func (r *Runtime) Stop() {
+	r.loopMu.Lock()
+	defer r.loopMu.Unlock()
+	if r.loopStop == nil {
+		return
+	}
+	r.loopStop()
+	<-r.loopDone
+	r.loopStop, r.loopDone = nil, nil
+}
+
+// RenewOwned runs one renewal pass, synchronously: it extends, via coord.Renew, the lease of every
+// room this node holds that has a live stream on it, and drops every record no lease of ours can
+// still be behind. The background loop calls it every TTL/3; a single-threaded simulator calls it
+// directly on its own clock, which is why it is exported.
+//
+// Renew rather than Claim, because Renew CANNOT TAKE a room: it extends a lease this node holds and
+// fails otherwise. A renewal driven by Claim would re-take a room the moment it was released or
+// lapsed, so a reader would undo a graceful Release within one interval, and a node that lost a room
+// would grab it back just for having a reader on it.
+//
+// Per room, never per subscriber: one Renew per held room per pass, however many students are
+// watching it. And never under the node-wide lock: the work list is copied under it, the Renews go
+// out without it (WithLeaseParallelism at a time), and the answers are written back under it —
+// otherwise a coord brownout would convoy every commit on the node behind one renewal pass.
+//
+// What each answer means:
+//   - renewed: the confirmed expiry moves to now+ttl.
+//   - false: the store says this node does not hold it — the room is dropped (record and
+//     materialized state). Streams on it keep reading the shared log, which stays correct.
+//   - error: the store did not answer. We do NOT know we lost it, so nothing is dropped and serving
+//     continues on the expiry already confirmed — ambiguity freezes, it does not cut. The record
+//     notes the lease might now run to now+ttl, so Shutdown still releases it.
+//
+// A room with no stream is not renewed: it stays owned for the rest of the lease its last request
+// claimed, then lapses. That is deliberate — the class is over — and it is what bounds owned (and
+// with it the materialized rooms) on a long-lived node.
+func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
+	var stats RenewStats
+
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return stats
+	}
+	now := r.now()
+	stats.Expired = r.pruneLocked(now)
+	type job struct {
+		roomID string
+		token  uint64
+	}
+	var jobs []job
+	for _, roomID := range sortedKeys(r.owned) {
+		if r.active[roomID] > 0 && r.holdsLocked(roomID, now) {
+			jobs = append(jobs, job{roomID, r.owned[roomID].token})
+		}
+	}
+	r.mu.Unlock()
+
+	type answer struct {
+		lease coord.Lease
+		ok    bool
+		err   error
+	}
+	answers := make([]answer, len(jobs))
+	r.forEachBounded(len(jobs), func(i int) {
+		lease, ok, err := r.coord.Renew(ctx, jobs[i].roomID, r.nodeID, now, r.ttl)
+		answers[i] = answer{lease, ok, err}
+	})
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, j := range jobs {
+		rec := r.owned[j.roomID]
+		if rec == nil || rec.token != j.token {
+			// Released, lost or re-granted while the Renew was in flight: the newer record is the
+			// truth and this answer is about a lease it has already replaced.
+			continue
+		}
+		a := answers[i]
+		switch {
+		case a.err != nil:
+			stats.Unknown++
+			rec.extendMaybe(now.Add(r.ttl))
+		case !a.ok:
+			stats.Lost++
+			delete(r.owned, j.roomID)
+			delete(r.rooms, j.roomID)
+		default:
+			stats.Renewed++
+			if a.lease.Expiry.After(rec.held) {
+				rec.held = a.lease.Expiry
+			}
+			rec.extendMaybe(a.lease.Expiry)
+		}
+	}
+	return stats
+}
+
+// openStream admits a Tail/TailEphemeral stream: it confirms ownership exactly like a write and
+// registers the stream, so renewal passes keep the room's lease while it is open. Every successful
+// openStream must be paired with closeStream.
+func (r *Runtime) openStream(ctx context.Context, roomID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := r.acquire(ctx, roomID); err != nil {
+		return err
+	}
+	r.active[roomID]++
+	return nil
+}
+
+func (r *Runtime) closeStream(roomID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active[roomID] <= 1 {
+		delete(r.active, roomID)
+		return
+	}
+	r.active[roomID]--
+}
+
+// forEachBounded calls fn(0..n-1) with at most leaseParallelism calls in flight, returning when all
+// have. With a parallelism of 1 it runs them in order on the caller's goroutine.
+func (r *Runtime) forEachBounded(n int, fn func(i int)) {
+	p := min(r.leaseParallelism, n)
+	if p <= 1 {
+		for i := range n {
+			fn(i)
+		}
+		return
+	}
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for range p {
+		wg.Go(func() {
+			for i := range next {
+				fn(i)
+			}
+		})
+	}
+	for i := range n {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}

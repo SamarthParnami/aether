@@ -149,13 +149,11 @@ func TestShutdownReportsFailedReleases(t *testing.T) {
 //
 //	ctx, _ := signal.NotifyContext(ctx, syscall.SIGTERM); <-ctx.Done(); rt.Shutdown(ctx)
 //
-// Against coord.Memory this looks perfect — it ignores ctx entirely, so every release "succeeds"
-// and the handover appears instant. Against anything that honours ctx (every durable store) each
-// release fails, the rooms are dropped locally anyway, and every lease strands for a full TTL.
-// That is #49's whole guarantee gone, silently, on every rolling deploy.
-//
-// The test exists because the failure is invisible to the rest of the suite: it takes a coordinator
-// that reads ctx, which is exactly what coordtest.Faulty now provides.
+// Against a coordinator that ignored ctx this would look perfect — every release "succeeds" and the
+// handover appears instant. Against anything that honours ctx (every durable store, and now
+// coord.Memory and coordtest.Faulty too) each release fails and every lease strands for a full TTL.
+// That is #49's whole guarantee gone, silently, on every rolling deploy — so the caller must at
+// least be told.
 func TestShutdownWithACancelledContextStrandsEveryLease(t *testing.T) {
 	rt, _, _ := oneNode(t)
 	rooms := []string{"room-1", "room-2"}
