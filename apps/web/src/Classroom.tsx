@@ -1,0 +1,314 @@
+import { NackError } from '@aether/client';
+import { NackReason, Role } from '@aether/protocol';
+import {
+  type Participant,
+  useAdminOverride,
+  useCommit,
+  useConnection,
+  useCursors,
+  useCursorSender,
+  useHand,
+  useMuted,
+  useParticipants,
+  useRaisedHands,
+  useRoom,
+  useRoomSelector,
+  useSlide,
+} from '@aether/react';
+import { type PointerEvent, type ReactNode, useEffect } from 'react';
+
+import { DECK_ID, SLIDES } from './deck.js';
+import type { Session } from './session.js';
+
+interface Props {
+  session: Session;
+  onLeave: () => void;
+}
+
+export function Classroom({ session, onLeave }: Props): ReactNode {
+  const { status, error } = useConnection();
+  const seq = useRoomSelector((room) => room.currentSeq());
+  const clientId = useRoomSelector((room) => room.clientId());
+
+  useConsoleHandle();
+
+  if (status === 'closed') {
+    return (
+      <main className="notice" data-status={status}>
+        <h1>You can’t join this class</h1>
+        <p>{error ? 'Your account has no access to it.' : 'The class was closed.'}</p>
+        <button onClick={onLeave}>Choose another class</button>
+      </main>
+    );
+  }
+  return (
+    // The data attributes are for tests and for support: two screens with one seq show one state.
+    <div className="classroom" data-status={status} data-seq={String(seq)} data-client={clientId}>
+      <Header session={session} onLeave={onLeave} />
+      <main>
+        <Stage session={session} />
+        {session.role === 'student' ? <StudentControls me={session.participantId} /> : null}
+        {session.role === 'tutor' ? <SlideControls /> : null}
+        {session.role === 'admin' ? <AdminControls /> : null}
+      </main>
+      <People session={session} />
+    </div>
+  );
+}
+
+/** `aether` in the browser console, for debugging: inspect the room, or write to it by hand. */
+function useConsoleHandle(): void {
+  const room = useRoom();
+  const [commit] = useCommit();
+  useEffect(() => {
+    const write = (key: string, value: unknown): Promise<void> =>
+      commit({
+        kind: {
+          case: 'kvSet',
+          value: { key, value: new TextEncoder().encode(JSON.stringify(value)) },
+        },
+      });
+    Object.assign(window, { aether: { room, write, commit } });
+    return () => void Reflect.deleteProperty(window, 'aether');
+  }, [room, commit]);
+}
+
+const STATUS_TEXT = {
+  idle: 'Joining…',
+  connecting: 'Joining…',
+  live: 'Live',
+  frozen: 'Catching up…',
+  reconnecting: 'Reconnecting…',
+  closed: 'Closed',
+} as const;
+
+function Header({ session, onLeave }: Props): ReactNode {
+  const { status, pendingCommits } = useConnection();
+  const [muted] = useMuted(session.participantId);
+
+  // A write that is not confirmed yet would be lost with the page.
+  useEffect(() => {
+    if (pendingCommits === 0) return;
+    const warn = (e: BeforeUnloadEvent): void => e.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [pendingCommits]);
+
+  return (
+    <header>
+      <h1>{session.room}</h1>
+      <span className={`pill ${status}`} role="status" data-testid="status">
+        {STATUS_TEXT[status]}
+      </span>
+      {pendingCommits > 0 ? (
+        <span className="pill" data-testid="saving">
+          {status === 'live' ? 'Saving…' : 'Will be sent when you’re back'}
+        </span>
+      ) : null}
+      <span className="spacer" />
+      <span data-testid="my-mic">{muted ? 'You’re muted' : 'Your mic is on'}</span>
+      <strong>{session.displayName}</strong>
+      <button onClick={onLeave}>Leave</button>
+    </header>
+  );
+}
+
+function Stage({ session }: { session: Session }): ReactNode {
+  const [slide, , { pin }] = useSlide();
+  const index = Math.min(slide?.slideIndex ?? 0, SLIDES.length - 1);
+  const { move, hide } = useCursorSender(session.participantId);
+  const points = session.role !== 'student';
+
+  const onMove = (e: PointerEvent<HTMLElement>): void => {
+    const box = e.currentTarget.getBoundingClientRect();
+    move((e.clientX - box.left) / box.width, (e.clientY - box.top) / box.height, index);
+  };
+  return (
+    <section
+      className="stage"
+      data-testid="slide"
+      data-index={index}
+      {...(points && { onPointerMove: onMove, onPointerLeave: hide })}
+    >
+      <h2>{SLIDES[index]?.title}</h2>
+      <p>{SLIDES[index]?.body}</p>
+      <footer>
+        {index + 1} / {SLIDES.length}
+        {pin ? <span className="pill pinned">Held by an admin{reason(pin.reason)}</span> : null}
+      </footer>
+      <Pointers slideIndex={index} />
+    </section>
+  );
+}
+
+function Pointers({ slideIndex }: { slideIndex: number }): ReactNode {
+  const cursors = useCursors();
+  const names = new Map(useParticipants().map((p) => [p.participantId, p.displayName]));
+  return [...cursors.values()]
+    .filter((c) => c.slideIndex === slideIndex)
+    .map((c) => (
+      <span
+        key={c.participantId}
+        className="pointer"
+        data-testid="pointer"
+        style={{ left: `${c.x * 100}%`, top: `${c.y * 100}%` }}
+      >
+        {names.get(c.participantId) ?? c.participantId}
+      </span>
+    ));
+}
+
+function SlideControls(): ReactNode {
+  const [slide, setSlide, { error, pin }] = useSlide();
+  // The ordinary slide, not the pinned one: a teacher keeps moving their own place under a pin.
+  const mine = useRoomSelector((room) => room.getClassroom().slide)?.slideIndex ?? 0;
+  const go = (slideIndex: number): void => void setSlide({ deckId: DECK_ID, slideIndex });
+  return (
+    <div className="controls">
+      <button onClick={() => go(mine - 1)} disabled={mine <= 0}>
+        Previous
+      </button>
+      <button
+        className="primary"
+        onClick={() => go(mine + 1)}
+        disabled={slide !== undefined && mine >= SLIDES.length - 1}
+      >
+        Next
+      </button>
+      {pin ? <span>Your slide ({mine + 1}) shows when the admin releases it.</span> : null}
+      <Failure error={error} />
+    </div>
+  );
+}
+
+function StudentControls({ me }: { me: string }): ReactNode {
+  const [raised, setRaised, { error }] = useHand(me);
+  return (
+    <div className="controls">
+      <button className="primary" aria-pressed={raised} onClick={() => void setRaised(!raised)}>
+        {raised ? 'Lower hand' : 'Raise hand'}
+      </button>
+      <Failure error={error} />
+    </div>
+  );
+}
+
+function AdminControls(): ReactNode {
+  const { overrides, pinSlide, releaseSlide, error } = useAdminOverride();
+  return (
+    <div className="controls">
+      <label>
+        Hold everyone on slide{' '}
+        <select
+          value={overrides?.slide?.slideIndex ?? ''}
+          onChange={(e) =>
+            void (e.target.value === ''
+              ? releaseSlide()
+              : pinSlide({ deckId: DECK_ID, slideIndex: Number(e.target.value) }, ''))
+          }
+        >
+          <option value="">Nobody is held</option>
+          {SLIDES.map((s, i) => (
+            <option key={s.title} value={i}>
+              {i + 1}. {s.title}
+            </option>
+          ))}
+        </select>
+      </label>
+      <Failure error={error} />
+    </div>
+  );
+}
+
+const ROLE_TEXT: Partial<Record<Role, string>> = {
+  [Role.TEACHER]: 'Teacher',
+  [Role.ADMIN]: 'Admin',
+};
+
+function People({ session }: { session: Session }): ReactNode {
+  const people = useParticipants();
+  const hands = useRaisedHands();
+  const names = new Map(people.map((p) => [p.participantId, p.displayName]));
+  return (
+    <aside>
+      {hands.length > 0 ? (
+        <>
+          <h2>Hands up</h2>
+          <ol data-testid="hands">
+            {hands.map((id) => (
+              <RaisedHand
+                key={id}
+                id={id}
+                name={names.get(id)}
+                canLower={session.role !== 'student'}
+              />
+            ))}
+          </ol>
+        </>
+      ) : null}
+      <h2>In class ({people.length})</h2>
+      <ul data-testid="people">
+        {people.map((p) => (
+          <Person key={p.participantId} person={p} viewer={session} />
+        ))}
+      </ul>
+    </aside>
+  );
+}
+
+function RaisedHand({
+  id,
+  name,
+  canLower,
+}: {
+  id: string;
+  /** Undefined while they are not in the room. */
+  name: string | undefined;
+  canLower: boolean;
+}): ReactNode {
+  const [, setRaised] = useHand(id);
+  return (
+    <li data-id={id}>
+      ✋ {name ?? id} {name === undefined ? <small>(away)</small> : null}
+      {canLower ? <button onClick={() => void setRaised(false)}>Lower</button> : null}
+    </li>
+  );
+}
+
+function Person({ person, viewer }: { person: Participant; viewer: Session }): ReactNode {
+  const { participantId: id } = person;
+  const [muted, setMuted, { pin, error }] = useMuted(id);
+  const admin = useAdminOverride();
+  return (
+    <li data-id={id} data-muted={muted}>
+      <span>
+        {person.displayName}
+        {id === viewer.participantId ? ' (you)' : ''} <small>{ROLE_TEXT[person.role]}</small>
+      </span>
+      <span title={muted ? 'Muted' : 'Mic on'}>{muted ? '🔇' : '🎙️'}</span>
+      {viewer.role === 'tutor' ? (
+        <button onClick={() => void setMuted(!muted)} disabled={pin !== undefined}>
+          {muted ? 'Unmute' : 'Mute'}
+        </button>
+      ) : null}
+      {viewer.role === 'admin' ? (
+        <button onClick={() => void (pin ? admin.releaseMute(id) : admin.pinMute(id, true, ''))}>
+          {pin ? 'Release' : 'Keep muted'}
+        </button>
+      ) : null}
+      <Failure error={error ?? admin.error} />
+    </li>
+  );
+}
+
+function Failure({ error }: { error: Error | undefined }): ReactNode {
+  if (!error) return null;
+  const denied = error instanceof NackError && error.reason === NackReason.PERMISSION_DENIED;
+  return (
+    <span className="failure" role="alert">
+      {denied ? 'You’re not allowed to do that.' : 'That didn’t go through. Please try again.'}
+    </span>
+  );
+}
+
+const reason = (text: string): string => (text ? `: ${text}` : '');

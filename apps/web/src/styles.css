@@ -1,0 +1,171 @@
+:root {
+  color-scheme: light dark;
+  --line: light-dark(#d9dce3, #363a45);
+  --panel: light-dark(#fff, #1d2028);
+  --accent: #3257d6;
+  font:
+    16px/1.5 system-ui,
+    sans-serif;
+  background: light-dark(#f4f5f8, #14161b);
+}
+body {
+  margin: 0;
+}
+h1,
+h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+button,
+input,
+select {
+  font: inherit;
+  padding: 0.35rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: inherit;
+}
+button:not(:disabled) {
+  cursor: pointer;
+}
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+button:disabled {
+  opacity: 0.5;
+}
+.pill {
+  padding: 0.1rem 0.6rem;
+  border-radius: 99px;
+  font-size: 0.85rem;
+  background: #8a5a00;
+  color: #fff;
+}
+.pill.live {
+  background: #1c7a43;
+}
+.failure {
+  color: light-dark(#b3261e, #ff8a80);
+}
+.sign-in,
+.notice {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 1rem;
+  min-height: 100dvh;
+}
+.sign-in form {
+  display: grid;
+  gap: 1rem;
+  width: min(22rem, 90vw);
+  box-sizing: border-box;
+  padding: 1.5rem;
+  border-radius: 14px;
+  background: var(--panel);
+}
+.sign-in form > label {
+  display: grid;
+  gap: 0.25rem;
+}
+.sign-in fieldset {
+  display: flex;
+  gap: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.classroom {
+  display: grid;
+  grid-template: 'header header' auto 'main aside' 1fr / 1fr 19rem;
+  gap: 1rem;
+  min-height: 100dvh;
+  box-sizing: border-box;
+  padding: 1rem;
+}
+.classroom > header {
+  grid-area: header;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+.spacer {
+  flex: 1;
+}
+.stage {
+  position: relative;
+  overflow: hidden;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 1rem;
+  aspect-ratio: 16 / 9;
+  padding: 2rem;
+  box-sizing: border-box;
+  border-radius: 14px;
+  text-align: center;
+  background: var(--panel);
+}
+.stage h2 {
+  font-size: clamp(1.5rem, 4vw, 3rem);
+}
+.stage p {
+  margin: 0;
+  font-size: clamp(1rem, 2vw, 1.5rem);
+}
+.stage footer {
+  position: absolute;
+  inset: auto 1rem 1rem;
+  display: flex;
+  gap: 1rem;
+  justify-content: center;
+}
+.pointer {
+  position: absolute;
+  pointer-events: none;
+  padding: 0 0.5rem;
+  border-radius: 0 10px 10px;
+  font-size: 0.8rem;
+  background: #c2387a;
+  color: #fff;
+  transition:
+    left 0.1s linear,
+    top 0.1s linear;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+aside {
+  grid-area: aside;
+  padding: 1rem;
+  border-radius: 14px;
+  background: var(--panel);
+}
+aside ul,
+aside ol {
+  margin: 0.5rem 0 1rem;
+  padding: 0;
+  list-style: none;
+}
+aside li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+}
+aside li > :first-child {
+  flex: 1;
+}
+@media (max-width: 48rem) {
+  .classroom {
+    grid-template: 'header' auto 'main' auto 'aside' auto / 1fr;
+  }
+}
