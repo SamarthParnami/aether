@@ -22,19 +22,19 @@ type EpochReader interface {
 
 func fencingCases() []suiteCase {
 	return []suiteCase{
-		{"FenceRaisesAndRejectsLower", testFenceRaisesAndRejectsLower},
-		{"FenceIsPerRoom", testFenceIsPerRoom},
-		{"StaleEpochAppendIsFenced", testStaleEpochAppendIsFenced},
-		{"FencedPreferredOverConflict", testFencedPreferredOverConflict},
-		{"NewOwnerFenceBlocksOldOwnersNextSeq", testNewOwnerFenceBlocksOldOwner},
-		{"AppendIsAnImplicitFence", testAppendIsAnImplicitFence},
-		{"RejectedAppendDoesNotRaiseEpoch", testRejectedAppendDoesNotRaiseEpoch},
-		{"SnapshotIsFenced", testSnapshotIsFenced},
-		{"MaxEpoch", testMaxEpoch},
-		{"EpochsRecordedPerEvent", testEpochsRecordedPerEvent},
-		{"ConcurrentFenceAndAppend", testConcurrentFenceAndAppend},
-		{"ConcurrentFencesHighestWins", testConcurrentFences},
-		{"RacingOwnersDistinctEpochs", testRacingOwnersDistinctEpochs},
+		{"FenceRaisesAndRejectsLower", plain(testFenceRaisesAndRejectsLower)},
+		{"FenceIsPerRoom", plain(testFenceIsPerRoom)},
+		{"StaleEpochAppendIsFenced", plain(testStaleEpochAppendIsFenced)},
+		{"FencedPreferredOverConflict", plain(testFencedPreferredOverConflict)},
+		{"NewOwnerFenceBlocksOldOwnersNextSeq", plain(testNewOwnerFenceBlocksOldOwner)},
+		{"AppendIsAnImplicitFence", plain(testAppendIsAnImplicitFence)},
+		{"RejectedAppendDoesNotRaiseEpoch", plain(testRejectedAppendDoesNotRaiseEpoch)},
+		{"SnapshotIsFenced", plain(testSnapshotIsFenced)},
+		{"MaxEpoch", plain(testMaxEpoch)},
+		{"EpochsRecordedPerEvent", plain(testEpochsRecordedPerEvent)},
+		{"ConcurrentFenceAndAppend", plain(testConcurrentFenceAndAppend)},
+		{"ConcurrentFencesHighestWins", plain(testConcurrentFences)},
+		{"RacingOwnersDistinctEpochs", plain(testRacingOwnersDistinctEpochs)},
 	}
 }
 
@@ -58,7 +58,7 @@ func mustFence(t *testing.T, s logstore.LogStore, room string, epoch uint64) {
 func mustAppendAt(t *testing.T, s logstore.LogStore, room string, seq, epoch uint64) *aetherv1.Event {
 	t.Helper()
 	ev := Event(room, seq, fmt.Sprintf("epoch-%d", epoch))
-	if err := s.Append(ctxT(t), room, seq, epoch, ev); err != nil {
+	if err := appendAt(ctxT(t), s, room, seq, epoch, ev); err != nil {
 		t.Fatalf("Append(%q, seq %d, epoch %d): %v", room, seq, epoch, err)
 	}
 	return ev
@@ -124,18 +124,18 @@ func testFenceIsPerRoom(t *testing.T, s logstore.LogStore) {
 	mustFence(t, s, "a", 9)
 	mustAppendAt(t, s, "b", 1, 1) // room b is unaffected by a's fence
 	mustFence(t, s, "ab", 1)
-	wantFenced(t, s.Append(ctxT(t), "a", 1, 8, Event("a", 1, "w")), "Append(a, epoch 8) after Fence(a, 9)")
+	wantFenced(t, appendAt(ctxT(t), s, "a", 1, 8, Event("a", 1, "w")), "Append(a, epoch 8) after Fence(a, 9)")
 	mustEpochs(t, s, "b", 1)
 }
 
 func testStaleEpochAppendIsFenced(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
 	mustFence(t, s, "r", 3)
-	wantFenced(t, s.Append(ctx, "r", 1, 2, Event("r", 1, "stale")), "Append(epoch 2) after Fence(3)")
+	wantFenced(t, appendAt(ctx, s, "r", 1, 2, Event("r", 1, "stale")), "Append(epoch 2) after Fence(3)")
 	assertLog(t, s, "r", nil) // the fenced append wrote nothing
 	a := mustAppendAt(t, s, "r", 1, 3)
 	b := mustAppendAt(t, s, "r", 2, 4)
-	wantFenced(t, s.Append(ctx, "r", 3, 3, Event("r", 3, "stale")), "Append(epoch 3) after an epoch-4 append")
+	wantFenced(t, appendAt(ctx, s, "r", 3, 3, Event("r", 3, "stale")), "Append(epoch 3) after an epoch-4 append")
 	assertLog(t, s, "r", []*aetherv1.Event{a, b})
 }
 
@@ -145,11 +145,11 @@ func testFencedPreferredOverConflict(t *testing.T, s logstore.LogStore) {
 	a := mustAppendAt(t, s, "r", 1, 5)
 	b := mustAppendAt(t, s, "r", 2, 5)
 	for _, seq := range []uint64{0, 1, 2, 4, 100} { // overwrite, gap, and seq 0 — all at a stale epoch
-		wantFenced(t, s.Append(ctx, "r", seq, 4, Event("r", seq, "stale")), fmt.Sprintf("Append(seq %d, epoch 4)", seq))
+		wantFenced(t, appendAt(ctx, s, "r", seq, 4, Event("r", seq, "stale")), fmt.Sprintf("Append(seq %d, epoch 4)", seq))
 	}
 	// At the current epoch the same seqs are plain conflicts.
 	for _, seq := range []uint64{0, 1, 2, 4} {
-		err := s.Append(ctx, "r", seq, 5, Event("r", seq, "w"))
+		err := appendAt(ctx, s, "r", seq, 5, Event("r", seq, "w"))
 		wantConflict(t, err, fmt.Sprintf("Append(seq %d, epoch 5)", seq))
 		if errors.Is(err, logstore.ErrFenced) {
 			t.Fatalf("Append(seq %d, epoch 5) = %v: a current-epoch conflict must not be ErrFenced", seq, err)
@@ -168,8 +168,8 @@ func testNewOwnerFenceBlocksOldOwner(t *testing.T, s logstore.LogStore) {
 	}
 	mustFence(t, s, "r", 2) // new owner takes over with token 2, writes nothing yet
 
-	wantFenced(t, s.Append(ctx, "r", 4, 1, Event("r", 4, "old-owner")), "old owner Append(seq 4 = head+1, epoch 1)")
-	wantFenced(t, s.WriteSnapshot(ctx, "r", 3, 1, []byte("old-owner")), "old owner WriteSnapshot(epoch 1)")
+	wantFenced(t, appendAt(ctx, s, "r", 4, 1, Event("r", 4, "old-owner")), "old owner Append(seq 4 = head+1, epoch 1)")
+	wantFenced(t, writeSnapAt(ctx, s, "r", 3, 1, []byte("old-owner")), "old owner WriteSnapshot(epoch 1)")
 	assertLog(t, s, "r", log)
 
 	log = append(log, mustAppendAt(t, s, "r", 4, 2)) // the new owner proceeds
@@ -182,7 +182,7 @@ func testNewOwnerFenceBlocksOldOwner(t *testing.T, s logstore.LogStore) {
 func testAppendIsAnImplicitFence(t *testing.T, s logstore.LogStore) {
 	a := mustAppendAt(t, s, "r", 1, 1)
 	b := mustAppendAt(t, s, "r", 2, 2)
-	wantFenced(t, s.Append(ctxT(t), "r", 3, 1, Event("r", 3, "old")), "Append(epoch 1) after an epoch-2 append")
+	wantFenced(t, appendAt(ctxT(t), s, "r", 3, 1, Event("r", 3, "old")), "Append(epoch 1) after an epoch-2 append")
 	wantFenced(t, s.Fence(ctxT(t), "r", 1), "Fence(1) after an epoch-2 append")
 	assertLog(t, s, "r", []*aetherv1.Event{a, b})
 }
@@ -192,8 +192,8 @@ func testAppendIsAnImplicitFence(t *testing.T, s logstore.LogStore) {
 func testRejectedAppendDoesNotRaiseEpoch(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
 	a := mustAppendAt(t, s, "r", 1, 1)
-	wantConflict(t, s.Append(ctx, "r", 5, 9, Event("r", 5, "gap")), "Append(gap, epoch 9)")
-	wantConflict(t, s.Append(ctx, "r", 1, 9, Event("r", 1, "overwrite")), "Append(overwrite, epoch 9)")
+	wantConflict(t, appendAt(ctx, s, "r", 5, 9, Event("r", 5, "gap")), "Append(gap, epoch 9)")
+	wantConflict(t, appendAt(ctx, s, "r", 1, 9, Event("r", 1, "overwrite")), "Append(overwrite, epoch 9)")
 	b := mustAppendAt(t, s, "r", 2, 1) // epoch 1 is still current
 	assertLog(t, s, "r", []*aetherv1.Event{a, b})
 	mustEpochs(t, s, "r", 1, 1)
@@ -201,33 +201,53 @@ func testRejectedAppendDoesNotRaiseEpoch(t *testing.T, s logstore.LogStore) {
 
 func testSnapshotIsFenced(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
-	if err := s.WriteSnapshot(ctx, "r", 1, 5, []byte("at-5")); err != nil {
+	if err := writeSnapAt(ctx, s, "r", 1, 5, []byte("at-5")); err != nil {
 		t.Fatalf("WriteSnapshot(epoch 5): %v", err)
 	}
-	wantFenced(t, s.WriteSnapshot(ctx, "r", 2, 4, []byte("stale")), "WriteSnapshot(epoch 4) after epoch 5")
-	mustSnapshot(t, s, "r", 1, []byte("at-5")) // the fenced write changed nothing
+	wantFenced(t, writeSnapAt(ctx, s, "r", 2, 4, []byte("stale")), "WriteSnapshot(epoch 4) after epoch 5")
+	// A stale seq is fenced too: the epoch is checked before anything about the seq.
+	wantFenced(t, writeSnapAt(ctx, s, "r", 0, 4, []byte("stale")), "WriteSnapshot(seq 0, epoch 4) after epoch 5")
+	wantFenced(t, writeSnapAt(ctx, s, "r", 1, 4, []byte("stale")), "WriteSnapshot(same seq, epoch 4) after epoch 5")
+	mustSnapshot(t, s, "r", 1, []byte("at-5")) // the fenced writes changed nothing
+
+	// Two snapshots at the same (current, non-zero) epoch are both accepted; the same seq replaces.
+	if err := writeSnapAt(ctx, s, "r", 2, 5, []byte("at-5-seq-2")); err != nil {
+		t.Fatalf("WriteSnapshot(seq 2, epoch 5): %v", err)
+	}
+	if err := writeSnapAt(ctx, s, "r", 2, 5, []byte("at-5-seq-2-again")); err != nil {
+		t.Fatalf("WriteSnapshot(seq 2, epoch 5) again: %v", err)
+	}
+	mustSnapshot(t, s, "r", 2, []byte("at-5-seq-2-again"))
 
 	mustFence(t, s, "r", 7)
-	wantFenced(t, s.WriteSnapshot(ctx, "r", 3, 6, []byte("stale")), "WriteSnapshot(epoch 6) after Fence(7)")
-	mustSnapshot(t, s, "r", 1, []byte("at-5"))
+	wantFenced(t, writeSnapAt(ctx, s, "r", 3, 6, []byte("stale")), "WriteSnapshot(epoch 6) after Fence(7)")
+	mustSnapshot(t, s, "r", 2, []byte("at-5-seq-2-again"))
 
 	// A successful snapshot is an implicit fence too.
-	if err := s.WriteSnapshot(ctx, "r", 3, 8, []byte("at-8")); err != nil {
+	if err := writeSnapAt(ctx, s, "r", 3, 8, []byte("at-8")); err != nil {
 		t.Fatalf("WriteSnapshot(epoch 8): %v", err)
 	}
 	mustSnapshot(t, s, "r", 3, []byte("at-8"))
-	wantFenced(t, s.Append(ctx, "r", 1, 7, Event("r", 1, "stale")), "Append(epoch 7) after an epoch-8 snapshot")
+	wantFenced(t, appendAt(ctx, s, "r", 1, 7, Event("r", 1, "stale")), "Append(epoch 7) after an epoch-8 snapshot")
 	wantFenced(t, s.Fence(ctx, "r", 7), "Fence(7) after an epoch-8 snapshot")
+
+	// A snapshot below the stored one is accepted but kept out of sight (the higher one still
+	// wins) — and, being a successful write, it still raises the epoch.
+	if err := writeSnapAt(ctx, s, "r", 1, 9, []byte("old-seq-at-9")); err != nil {
+		t.Fatalf("WriteSnapshot(seq 1 < stored 3, epoch 9): %v", err)
+	}
+	mustSnapshot(t, s, "r", 3, []byte("at-8"))
+	wantFenced(t, appendAt(ctx, s, "r", 1, 8, Event("r", 1, "stale")), "Append(epoch 8) after an epoch-9 stale-seq snapshot")
 }
 
 // Epochs are full uint64: a store must not truncate or sign-convert them.
 func testMaxEpoch(t *testing.T, s logstore.LogStore) {
 	const top = uint64(math.MaxUint64)
 	mustFence(t, s, "r", top-1)
-	wantFenced(t, s.Append(ctxT(t), "r", 1, 1<<63-1, Event("r", 1, "w")), "Append(epoch MaxInt64) after Fence(MaxUint64-1)")
+	wantFenced(t, appendAt(ctxT(t), s, "r", 1, 1<<63-1, Event("r", 1, "w")), "Append(epoch MaxInt64) after Fence(MaxUint64-1)")
 	mustAppendAt(t, s, "r", 1, top-1)
 	mustAppendAt(t, s, "r", 2, top)
-	wantFenced(t, s.Append(ctxT(t), "r", 3, top-1, Event("r", 3, "w")), "Append(epoch MaxUint64-1) after epoch MaxUint64")
+	wantFenced(t, appendAt(ctxT(t), s, "r", 3, top-1, Event("r", 3, "w")), "Append(epoch MaxUint64-1) after epoch MaxUint64")
 	mustFence(t, s, "r", top)
 	mustEpochs(t, s, "r", top-1, top)
 }
@@ -265,7 +285,7 @@ func testConcurrentFenceAndAppend(t *testing.T, s logstore.LogStore) {
 		defer close(done)
 		for seq := uint64(1); seq <= maxAppends; seq++ {
 			startedAfterFence := fenced.Load()
-			err := s.Append(ctx, "r", seq, oldEpoch, Event("r", seq, "old"))
+			err := appendAt(ctx, s, "r", seq, oldEpoch, Event("r", seq, "old"))
 			switch {
 			case err == nil:
 				okSeqs = append(okSeqs, seq)
@@ -340,7 +360,7 @@ func testConcurrentFences(t *testing.T, s logstore.LogStore) {
 			t.Fatalf("Fence(%d) failed with %v, want nil or ErrFenced", e, errs[e])
 		}
 	}
-	wantFenced(t, s.Append(ctx, "r", 1, n-1, Event("r", 1, "w")), "Append(epoch n-1) after concurrent fences")
+	wantFenced(t, appendAt(ctx, s, "r", 1, n-1, Event("r", 1, "w")), "Append(epoch n-1) after concurrent fences")
 	wantFenced(t, s.Fence(ctx, "r", n-1), "Fence(n-1) after concurrent fences")
 	mustAppendAt(t, s, "r", 1, n)
 }
@@ -362,7 +382,7 @@ func testRacingOwnersDistinctEpochs(t *testing.T, s logstore.LogStore) {
 			go func() {
 				defer wg.Done()
 				<-start
-				errs[w] = s.Append(ctx, "r", seq, epoch, Event("r", seq, fmt.Sprintf("epoch-%d", epoch)))
+				errs[w] = appendAt(ctx, s, "r", seq, epoch, Event("r", seq, fmt.Sprintf("epoch-%d", epoch)))
 			}()
 		}
 		close(start)

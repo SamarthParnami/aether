@@ -305,7 +305,8 @@ received no traffic, so nobody was there to race. Post-placement a divergent vie
 manufactures a second claimant, so takeovers go from rare to routine — and every takeover bumps the
 fencing token (`memory.go:33`). Today that is free: the token is fetched and discarded, with the
 rationale on record at `runtime.go:237-242`. It stops being free the moment snapshots land, because
-`logstore.WriteSnapshot` (`logstore.go:34-36`) is an **unconditional overwrite**. **Hard prerequisite:
+`logstore.WriteSnapshot` is **not fenced**: it keeps the snapshot with the highest room_seq, but any
+writer, including a zombie owner, can still write one. **Hard prerequisite:
 `Runtime` must retain the granted lease per room and `WriteSnapshot` must take a token, conditional
 on `token >= stored_token`, *before* snapshots ship.** Shipping placement and unfenced snapshots
 together is the one combination that breaks invariant 4.
