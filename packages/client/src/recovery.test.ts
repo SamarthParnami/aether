@@ -415,7 +415,19 @@ describe('Room recovery', () => {
     await connected;
 
     const done = room.commit(kvBody('slide', '9'));
-    // The server never acks — exactly what a deduped resend looks like on the wire.
+    // The server answers Pings but never acks — exactly what a deduped resend looks like on the wire.
+    void (async () => {
+      for (;;) {
+        const frame = await serverAt(servers, 0).recv();
+        if (frame === null) return;
+        const m = fromBinary(ClientMessageSchema, frame);
+        if (m.body.case !== 'ping') continue;
+        const pong = create(ServerMessageSchema, {
+          body: { case: 'pong', value: { id: m.body.value.id } },
+        });
+        sendServer(serverAt(servers, 0), pong);
+      }
+    })();
     await expect(done).rejects.toBeInstanceOf(CommitUnconfirmedError);
     await expect(done).rejects.toThrow(/may or may not be durable/);
 
