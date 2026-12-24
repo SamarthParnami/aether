@@ -147,7 +147,12 @@ describe('Room connection status', () => {
     const connected = room.connect();
     push(servers[0], joined);
     await connected;
-    await expect(room.commit(kv('1'))).rejects.toThrow('never acknowledged');
+    const lost = room.commit(kv('1'));
+    push(servers[0], {
+      case: 'nack',
+      value: { roomId: 'r', clientSeq: 1n, reason: NackReason.NOT_JOINED },
+    });
+    await expect(lost).rejects.toThrow('never acknowledged');
     expect(seen.at(-1)).toEqual(['live', 0]);
     room.close();
   });
