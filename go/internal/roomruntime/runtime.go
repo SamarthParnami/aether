@@ -37,17 +37,29 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
-// defaultLeaseTTL is the lease lifetime used when WithLeaseTTL is not supplied. It must be
-// comfortably larger than the renewal interval (TTL/3, the background loop's period — see Start)
-// and the max inter-node clock skew.
+// defaultLeaseTTL is the lease lifetime used when WithLeaseTTL is not supplied: 6s, renewed every
+// TTL/3 = 2s by the background loop (Start). That is 01-design-backbone.md §6.4's "renew ~2s, expire
+// ~6s", and the node binary's AETHER_LEASE_TTL default, so a runtime built without options agrees
+// with the one the binary builds.
 //
-// 01-design-backbone.md §6.4 specifies "renew ~2s, expire ~6s"; these are 3s/10s. The trade is a
-// slower failover floor bought for DOUBLE THE ABSOLUTE SLACK after a missed renewal — TTL minus two
-// renewal intervals is 4s here against §6.4's 2s — which is what matters, because GC pauses and
-// clock skew consume absolute time, not a fraction of the TTL. (The renew-to-expiry ratio is
-// incidentally slightly lower, 0.30 against 0.33; it is not the quantity doing the work.) Noted
-// because §6.4's numbers are the ones a reader will check this constraint against.
-const defaultLeaseTTL = 10 * time.Second
+// It must stay comfortably above the renewal interval plus the worst inter-node clock skew and pause:
+// a lease survives two missed renewals with 2s of absolute slack left, and skew and GC pauses consume
+// absolute time, not a fraction of the TTL. Raise it before tolerating more skew than about a second.
+//
+// COST AND FAILOVER pull opposite ways. Each read-held room costs one conditional coord write per
+// renewal interval whether or not anyone writes — at 6s, 0.5 writes/s, ≈$0.0011 per class-hour at
+// DynamoDB on-demand's ≈$0.625 per million writes (list price, to verify per region) — and a crashed
+// owner's rooms stay unroutable for up to one TTL. docs/09-cost.md (#70) prices the choice at its
+// 1,000-class load: 6s ≈$230/month, 10s ≈$138, 4s ≈$345. $92/month for 4s less freeze on every crash
+// is the cheap side of that trade, so 6s it is.
+//
+// The renewal is per ROOM, which is what keeps that line small. The per-subscriber Tail tick it
+// replaced claimed once per READER per 3s poll: 500 rooms × 30 watchers is 15,000 Claims every 3s,
+// ≈$8.1k/month around the clock, against ≈$400 for this loop on the same 500 rooms (≈$270 at a 3s
+// interval). And a request on a held room skips the store while more than TTL/2 is left (acquire), so
+// the hot paths — a cursor Broadcast above all — cost no lease writes. A per-NODE lease would make the
+// cost O(nodes) rather than O(rooms); not taken here, since it needs a way to hand ONE room over.
+const defaultLeaseTTL = 6 * time.Second
 
 // defaultTailPollInterval is the coarse backstop at which Tail re-reads the durable log even with
 // no fan-out wake. It is the correctness FLOOR beneath the wake buses (the local in-memory bus now;
@@ -55,7 +67,15 @@ const defaultLeaseTTL = 10 * time.Second
 // reader correct, with bounded staleness, whenever wakes don't arrive: a re-home (the new owner's
 // commits fire ITS bus), a cross-node subscriber, a dropped pub/sub message, or a full Redis
 // outage. The wake is the fast path; the poll only governs the degraded case, so it is deliberately
-// coarse — cheap per stream at watcher scale.
+// coarse.
+//
+// COST: it is still per stream. Every poll and every commit wake is one strongly consistent log Query
+// PER SUBSCRIBER, and docs/09-cost.md (#70) puts that at ≈$1,213/month at its 1,000-class load. One
+// shared reader per (node, room), handing events to every local stream, reads once per wake or tick
+// instead — ≈$39/month, same events, same order. That is the next change to Tail.
+//
+// It is kept below the lease TTL (New caps it at TTL/3): after a re-home this poll is how a reader on
+// the old node learns of the new owner's writes, and it should never be the slowest step of recovery.
 const defaultTailPollInterval = 3 * time.Second
 
 // ErrNotOwner is returned by Commit/Join when this node does not hold the room's ownership
@@ -199,8 +219,15 @@ func WithEphemeralFanout(ef fanout.EphemeralFanout) Option {
 // virtual clock so failover timing is deterministic.
 func WithClock(now func() time.Time) Option { return func(r *Runtime) { r.now = now } }
 
-// WithLeaseTTL sets the lease lifetime acquired on each claim/renew.
-func WithLeaseTTL(ttl time.Duration) Option { return func(r *Runtime) { r.ttl = ttl } }
+// WithLeaseTTL sets the lease lifetime acquired on each claim/renew. A non-positive ttl is IGNORED:
+// every lease would be born expired, and the renewal loop's TTL/3 ticker would panic.
+func WithLeaseTTL(ttl time.Duration) Option {
+	return func(r *Runtime) {
+		if ttl > 0 {
+			r.ttl = ttl
+		}
+	}
+}
 
 // WithMaxRooms caps the number of rooms this node will own at once; beyond it, acquiring a NEW room
 // returns ErrAtCapacity while rooms already owned keep being served. Zero (the default) is
@@ -217,7 +244,8 @@ func WithMaxRooms(n int) Option { return func(r *Runtime) { r.maxRooms = n } }
 // WithTailPollInterval sets how often Tail re-reads the log absent a fan-out wakeup — the bound on
 // read staleness when the room is served by a node that isn't being woken (e.g. after a re-home).
 // Defaults to defaultTailPollInterval. A non-positive d is IGNORED: the poll is the correctness
-// floor and must not be disabled, and time.NewTicker would panic on it.
+// floor and must not be disabled, and time.NewTicker would panic on it. A d at or above the lease
+// TTL is capped at TTL/3 (see defaultTailPollInterval) — the default too, under a short TTL.
 func WithTailPollInterval(d time.Duration) Option {
 	return func(r *Runtime) {
 		if d > 0 {
@@ -247,6 +275,9 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 	}
 	for _, opt := range opts {
 		opt(r)
+	}
+	if r.tailPoll >= r.ttl {
+		r.tailPoll = max(r.ttl/3, 1)
 	}
 	return r
 }
@@ -541,7 +572,8 @@ func (r *Runtime) heldCountLocked(now time.Time) int {
 }
 
 // acquire confirms this node holds the room's ownership lease, claiming it if the room is free
-// or expired and renewing it if already held. On failure another node is the live owner: the
+// or expired and renewing it if already held with TTL/2 or less left (more than that, and the
+// confirmed lease is used as it is — no store call). On failure another node is the live owner: the
 // stale in-memory room is dropped and ErrNotOwner returned. Caller must hold r.mu.
 //
 // The granted lease is recorded in owned: its expiry (a capacity cap has to count live leases, not
@@ -559,7 +591,18 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// session the moment preStop fired), and a capacity cap declines new work rather than evicting
 	// existing work.
 	now := r.now()
-	if !r.holdsLocked(roomID, now) {
+	held := r.holdsLocked(roomID, now)
+	if held && r.owned[roomID].held.Sub(now) > r.ttl/2 {
+		// Fresh enough to serve from what the store already told us, without asking it again. This
+		// is what keeps the hot paths free of lease writes — Broadcast carries every cursor move and
+		// presence ping, and a Claim is one conditional write each. The background loop renews a room
+		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
+		// only writers is extended by the first request past the halfway mark, at most one Claim per
+		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
+		// the log's conditional append is still the backstop if that belief is wrong.
+		return nil
+	}
+	if !held {
 		if r.draining {
 			return ErrDraining
 		}
