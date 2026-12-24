@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
-	"net"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -44,9 +43,10 @@ type entry struct {
 
 // session is one subscription connection's lifetime.
 type session struct {
-	ps      *redis.PubSub
-	sharded bool
-	gen     uint64 // reconcile generations sent on this connection (session goroutine only)
+	ps       *redis.PubSub
+	sharded  bool
+	gen      uint64       // reconcile generations sent on this connection (session goroutine only)
+	lastRead atomic.Int64 // unix nanos of the last reply or message read off the connection
 }
 
 // pingToken is the PING payload that marks the end of reconcile generation gen. Redis answers a
@@ -165,12 +165,16 @@ func (c *Client) runSession() (wasUp bool, err error) {
 	c.mu.Unlock()
 	c.sessions.Add(1)
 
+	s.lastRead.Store(time.Now().UnixNano())
 	var readErr error
 	readDone := make(chan struct{})
 	go func() {
 		readErr = c.readLoop(s)
 		close(readDone)
 	}()
+	watchdog := time.NewTicker(max(c.cfg.pingInterval/4, time.Millisecond))
+	defer watchdog.Stop()
+	var pingAt time.Time // when the outstanding liveness ping was sent; zero if none
 	defer func() {
 		_ = s.ps.Close() // unblocks the reader
 		<-readDone
@@ -191,8 +195,40 @@ func (c *Client) runSession() (wasUp bool, err error) {
 		case <-readDone:
 			return false, readErr
 		case <-c.kick:
+		case now := <-watchdog.C:
+			if err := c.checkLiveness(s, now, &pingAt); err != nil {
+				return false, err
+			}
 		}
 	}
+}
+
+// checkLiveness is the subscription connection's watchdog. A connection silent for pingInterval is
+// pinged; if nothing at all has been read off it commandTimeout after that ping, it is declared
+// dead — so a Redis that vanished without closing the socket (a blackhole, a frozen node, a silent
+// partition) is noticed within about pingInterval + commandTimeout. The reader itself never uses a
+// read deadline: a deadline firing mid-reply would desynchronise the protocol stream, and coupling
+// the pong wait to the ping interval made a loaded process tear down healthy connections.
+func (c *Client) checkLiveness(s *session, now time.Time, pingAt *time.Time) error {
+	last := time.Unix(0, s.lastRead.Load())
+	if !pingAt.IsZero() {
+		if last.After(*pingAt) {
+			*pingAt = time.Time{} // answered (any read proves the connection is alive)
+		} else if now.Sub(*pingAt) > c.cfg.commandTimeout {
+			return errPongTimeout
+		}
+		return nil
+	}
+	if now.Sub(last) < c.cfg.pingInterval {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.commandTimeout)
+	defer cancel()
+	if err := s.ps.Ping(ctx); err != nil {
+		return err
+	}
+	*pingAt = now
+	return nil
 }
 
 // reconcile brings Redis in line with the registry for the channels marked dirty, then pings with
@@ -255,30 +291,15 @@ func (s *session) unsubscribe(ctx context.Context, chs []string) error {
 	return s.ps.Unsubscribe(ctx, chs...)
 }
 
-// readLoop reads the subscription connection until it fails. A silent connection is pinged after
-// pingInterval, and one that stays silent for another interval is declared dead — so a Redis that
-// vanished without closing the socket (a blackhole, a frozen node) is noticed in ~2 intervals.
+// readLoop reads the subscription connection until it fails (or is closed under it by the
+// session goroutine, which is how a dead-but-open connection is torn down — see checkLiveness).
 func (c *Client) readLoop(s *session) error {
-	awaitingPong := false
 	for {
-		msg, err := s.ps.ReceiveTimeout(c.ctx, c.cfg.pingInterval)
+		msg, err := s.ps.Receive(c.ctx)
 		if err != nil {
-			if !isTimeout(err) || c.ctx.Err() != nil {
-				return err
-			}
-			if awaitingPong {
-				return errPongTimeout
-			}
-			pctx, cancel := context.WithTimeout(c.ctx, c.cfg.commandTimeout)
-			err = s.ps.Ping(pctx)
-			cancel()
-			if err != nil {
-				return err
-			}
-			awaitingPong = true
-			continue
+			return err
 		}
-		awaitingPong = false
+		s.lastRead.Store(time.Now().UnixNano())
 		switch m := msg.(type) {
 		case *redis.Message:
 			select {
@@ -348,14 +369,6 @@ func (c *Client) sessionEnded(err error) {
 		}
 		c.waiting[e] = struct{}{}
 	}
-}
-
-func isTimeout(err error) bool {
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && ne.Timeout() && !errors.Is(err, context.DeadlineExceeded)
 }
 
 func isUnknownCommand(err error) bool {

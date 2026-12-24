@@ -115,7 +115,7 @@ func WithOrigin(id uint64) Option { return func(c *config) { c.origin = id } }
 func WithSubscribeWait(d time.Duration) Option { return func(c *config) { c.subscribeWait = d } }
 
 // WithPingInterval sets how long the subscription connection may sit silent before it is pinged;
-// an unanswered ping one interval later declares the connection dead.
+// a ping with no reply within the command timeout declares the connection dead.
 func WithPingInterval(d time.Duration) Option { return func(c *config) { c.pingInterval = d } }
 
 // WithCommandTimeout bounds each publish pipeline and each (un)subscribe batch.
