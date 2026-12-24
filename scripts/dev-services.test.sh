@@ -12,7 +12,7 @@ WORK="$(mktemp -d)"
 export AETHER_DEV_DIR="$WORK/dev"
 mkdir -p "$AETHER_DEV_DIR"
 R="" J=""
-# shellcheck disable=SC2317 # invoked by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # only ever invoked by the EXIT trap, which shellcheck cannot see
 cleanup() {
   kill ${R:+"$R"} ${J:+"$J"} 2>/dev/null || true
   rm -rf "$WORK"
