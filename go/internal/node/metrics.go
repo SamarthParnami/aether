@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	rtmetrics "runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -150,18 +151,18 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		return 0
 	}
 
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	// runtime/metrics, not runtime.ReadMemStats: ReadMemStats stops the world, and a scrape must not
+	// pause every room this node owns.
+	rs := readRuntimeMetrics()
 
 	fmt.Fprintf(&b, "# HELP aether_build_info Build and identity of this node.\n# TYPE aether_build_info gauge\n"+
 		"aether_build_info{version=%q,node_id=%q,go_version=%q} 1\n", buildinfo.Version, m.nodeID, runtime.Version())
 
 	gauge("go_goroutines", "Number of goroutines that currently exist.", float64(runtime.NumGoroutine()))
-	gauge("go_memstats_heap_alloc_bytes", "Bytes of allocated heap objects.", float64(ms.HeapAlloc))
-	gauge("go_memstats_heap_inuse_bytes", "Bytes in in-use heap spans.", float64(ms.HeapInuse))
-	gauge("go_memstats_heap_objects", "Number of allocated heap objects.", float64(ms.HeapObjects))
-	gauge("go_memstats_sys_bytes", "Bytes of memory obtained from the OS.", float64(ms.Sys))
-	counter("go_gc_cycles_total", "Completed GC cycles.", uint64(ms.NumGC))
+	gauge("go_memstats_heap_alloc_bytes", "Bytes of allocated heap objects.", float64(rs[rmHeapObjectsBytes]))
+	gauge("go_memstats_heap_objects", "Number of allocated heap objects.", float64(rs[rmHeapObjects]))
+	gauge("go_memstats_sys_bytes", "Bytes of memory obtained from the OS.", float64(rs[rmTotalBytes]))
+	counter("go_gc_cycles_total", "Completed GC cycles.", rs[rmGCCycles])
 	if n, ok := openFDs(); ok {
 		gauge("process_open_fds", "Number of open file descriptors.", float64(n))
 	}
@@ -342,4 +343,26 @@ func (c countingCoord) observe(roomID, owner string, l coord.Lease, ok bool, err
 		c.m.claimsLost.Add(1)
 		c.m.dropOwned(roomID)
 	}
+}
+
+// The runtime/metrics samples the exposition reads. Reading them does not stop the world.
+const (
+	rmHeapObjectsBytes = "/memory/classes/heap/objects:bytes"
+	rmHeapObjects      = "/gc/heap/objects:objects"
+	rmTotalBytes       = "/memory/classes/total:bytes"
+	rmGCCycles         = "/gc/cycles/total:gc-cycles"
+)
+
+func readRuntimeMetrics() map[string]uint64 {
+	samples := []rtmetrics.Sample{
+		{Name: rmHeapObjectsBytes}, {Name: rmHeapObjects}, {Name: rmTotalBytes}, {Name: rmGCCycles},
+	}
+	rtmetrics.Read(samples)
+	out := make(map[string]uint64, len(samples))
+	for _, s := range samples {
+		if s.Value.Kind() == rtmetrics.KindUint64 {
+			out[s.Name] = s.Value.Uint64()
+		}
+	}
+	return out
 }

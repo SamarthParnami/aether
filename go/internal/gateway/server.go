@@ -562,7 +562,9 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 		return
 	}
 
-	owner, addr, err := c.srv.locator.Owner(ctx, room)
+	// Lookup only: an ephemeral must never place an unowned room (07-design-placement §2 — the lossy
+	// tier never drives durable-tier work).
+	owner, addr, err := c.srv.locator.Owner(withLookupOnly(ctx), room)
 	if err != nil {
 		return // no reachable owner — drop the ephemeral (best-effort)
 	}

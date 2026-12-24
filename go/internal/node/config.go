@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,9 +49,10 @@ type Config struct {
 	NodeID string // lease owner id and membership id
 	Zone   string // availability-zone label (topology only)
 
-	HTTPAddr  string // client WebSocket + /healthz /readyz /metrics
-	RPCAddr   string // owner RoomService over h2c
-	AdminAddr string // /debug/pprof (and chaos hooks in chaos builds); "" disables
+	HTTPAddr    string // client WebSocket + /healthz /readyz (the only listener the client LB targets)
+	RPCAddr     string // owner RoomService over h2c
+	MetricsAddr string // Prometheus /metrics; "" disables. Not on HTTPAddr: it names the node and its load
+	AdminAddr   string // /debug/pprof, /metrics (and chaos hooks in chaos builds); "" disables
 
 	// AdvertiseRPC is the host:port other nodes dial to reach this node's RPC listener; it is
 	// published in every lease this node claims and in its membership row. Empty means "derive it
@@ -72,22 +74,24 @@ type Config struct {
 	// the Nov-2024 cut: $0.625 per million write units, $0.125 per million read units; ap-south-1 is
 	// within ~15%). "Class hours" assumes rooms are live ~8h/day, 30 days.
 	//
-	// LeaseTTL 6s (01-design-backbone §6.4), renewed every TTL/3 = 2s per OWNED room by the runtime's
-	// renewal loop: 0.5 conditional writes/s/room. At 1,000 concurrent rooms that is 500 WCU/s ≈
-	// $270/mo in class hours ($810/mo if rooms were live 24/7). Buys: a dead owner's rooms re-home
-	// within ~6s. A 15s TTL (renew 5s) would be ~$110/mo for ≤15s failover; 6s is kept because a
-	// frozen class is the user-visible failure this system exists to prevent. (A Redis lease, as
-	// §6.5 sketches, would make renewals near-free; that is the cost lever if this line dominates.)
+	// LeaseTTL 6s / renew 2s (01-design-backbone §6.4). COST (docs/09-cost.md §4 #3, §6): ≈ $230/mo
+	// in renewal writes at 1,000 classes once the runtime's per-room renewal loop lands; $138 at
+	// 10s, $92 at 15s. Buys: a hard-crashed owner's rooms freeze 6s instead of 10–15s. TODAY the
+	// runtime also claims once per Subscribe stream per idle 3s Tail tick and once per Commit and
+	// Broadcast — measured 10 claims/s per room with 30 quiet watchers, 876 claims for 811 commits —
+	// ≈ $5.4k/mo at 1,000 classes × 30 watchers (09 §5 risk 1). That is runtime behaviour, fixed by
+	// the renewal loop plus a coalesced Claim, not by this knob.
 	LeaseTTL time.Duration
 	// DrainTimeout 25s: must be < terminationGracePeriodSeconds. No running cost.
 	DrainTimeout time.Duration
-	// HeartbeatInterval 2s, MembershipTTL 3× (6s): 0.5 writes/s per NODE ≈ $0.80/node/mo (24/7). Buys:
-	// a crashed node leaves every fleet view within ~6s, so placement stops sending rooms to it.
+	// HeartbeatInterval 2s, MembershipTTL 3× (6s). COST (09 §3.1, §6): heartbeat + view ≈ $1.1 per
+	// node-month, 24×7. Buys: a crashed node leaves every fleet view within ~6s, so placement stops
+	// sending rooms to it.
 	HeartbeatInterval time.Duration
 	MembershipTTL     time.Duration
-	// ViewRefresh 2s: each gateway re-reads the membership table every 2s, ~0.5 eventually-consistent
-	// reads per refresh for a small fleet ≈ $0.10/node/mo. Buys: a joining or departing node is seen
-	// within 2s; the drain waits 2× this (4s) before refusing rooms.
+	// ViewRefresh 2s: one strongly consistent membership Scan per gateway per refresh (counted in the
+	// $1.1/node-month above). Buys: a joining or departing node is seen within 2s; the drain waits 2×
+	// this (4s) before refusing rooms.
 	ViewRefresh time.Duration
 	// DrainCloseSpread 5s: no running cost; turns a drained node's reconnects into a 5s trickle.
 	DrainCloseSpread time.Duration
@@ -134,6 +138,11 @@ func MapEnv(m map[string]string) Getenv {
 // ErrHelp is returned by Load when -h/-help was requested; the usage has already been written.
 var ErrHelp = flag.ErrHelp
 
+// ErrInvalidConfig wraps every startup failure caused by the configuration rather than the
+// machine — a Validate failure, a secret file that is too short, a bad chaos clock skew, a seam
+// this build has not wired. Main exits 2 for it, as for an environment that does not parse.
+var ErrInvalidConfig = errors.New("invalid configuration")
+
 // Flags holds the command-line flags. The environment is the primary interface (NODE-CONTRACT.md);
 // flags exist for the two things a human types at a terminal.
 type Flags struct {
@@ -168,7 +177,9 @@ func ParseFlags(args []string, out io.Writer) (Flags, error) {
 func Load(f Flags, getenv Getenv) (Config, error) {
 	p := envParser{get: getenv}
 
-	dev := f.Dev || p.boolean("AETHER_DEV", false)
+	// Parse AETHER_DEV even under -dev, so a garbage value is reported rather than masked.
+	envDev := p.boolean("AETHER_DEV", false)
+	dev := f.Dev || envDev
 	c := Config{Dev: dev}
 
 	// Dev mode changes DEFAULTS only; an explicitly set variable still wins. That is what lets a
@@ -190,6 +201,12 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 	c.Zone = p.str("AETHER_ZONE", "")
 	c.HTTPAddr = p.str("AETHER_HTTP_ADDR", devOr("127.0.0.1:8080", ":8080"))
 	c.RPCAddr = p.str("AETHER_RPC_ADDR", devOr("127.0.0.1:9090", ":9090"))
+	// Metrics bind every interface outside dev so Prometheus can scrape the pod IP; the client load
+	// balancer targets AETHER_HTTP_ADDR only, and a NetworkPolicy should admit just the scraper.
+	c.MetricsAddr = p.str("AETHER_METRICS_ADDR", devOr("127.0.0.1:9091", ":9091"))
+	if strings.EqualFold(c.MetricsAddr, "off") {
+		c.MetricsAddr = ""
+	}
 	c.AdminAddr = p.str("AETHER_ADMIN_ADDR", "127.0.0.1:6060")
 	if strings.EqualFold(c.AdminAddr, "off") {
 		c.AdminAddr = ""
@@ -203,8 +220,15 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 		c.AdvertiseRPC = hp
 	} else if podIP, ok := getenv("POD_IP"); ok && podIP != "" {
 		// The k8s downward API gives the pod IP; the port is the RPC listener's.
-		if _, port, err := net.SplitHostPort(c.RPCAddr); err == nil && port != "" && port != "0" {
-			c.AdvertiseRPC = net.JoinHostPort(podIP, port)
+		switch ip := net.ParseIP(podIP); {
+		case ip == nil:
+			p.fail("POD_IP", fmt.Errorf("%q is not an IP address", podIP))
+		case ip.IsUnspecified() || ip.IsLoopback():
+			p.fail("POD_IP", fmt.Errorf("%q is not an address peers can dial", podIP))
+		default:
+			if _, port, err := net.SplitHostPort(c.RPCAddr); err == nil && port != "" && port != "0" {
+				c.AdvertiseRPC = net.JoinHostPort(podIP, port)
+			}
 		}
 	}
 
@@ -220,7 +244,8 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 	c.RedisAddr = p.str("AETHER_REDIS_ADDR", "")
 
 	c.AuthMode = strings.ToLower(p.str("AETHER_AUTH_MODE", devOr(AuthDev, AuthJWT)))
-	c.AllowDevAuth = dev || p.boolean("AETHER_ALLOW_DEV_AUTH", false)
+	allowDevAuth := p.boolean("AETHER_ALLOW_DEV_AUTH", false) // parsed even under -dev
+	c.AllowDevAuth = dev || allowDevAuth
 	c.JWT = JWTConfig{
 		Issuer:          p.str("AETHER_JWT_ISSUER", ""),
 		Audience:        p.str("AETHER_JWT_AUDIENCE", ""),
@@ -248,15 +273,24 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 	c.LogLevel = strings.ToLower(p.str("AETHER_LOG_LEVEL", "info"))
 	c.LogFormat = strings.ToLower(p.str("AETHER_LOG_FORMAT", devOr("text", "json")))
 
-	if err := errors.Join(append(p.errs, c.Validate())...); err != nil {
+	if err := joinSorted(append(p.errs, c.validate()...)); err != nil {
 		return Config{}, err
 	}
 	return c, nil
 }
 
+// joinSorted joins errs in a stable (sorted) order, so the same bad environment always prints the
+// same report.
+func joinSorted(errs []error) error {
+	slices.SortStableFunc(errs, func(a, b error) int { return strings.Compare(a.Error(), b.Error()) })
+	return errors.Join(errs...)
+}
+
 // Validate checks the cross-field rules. Load calls it; tests that build a Config by hand should
 // too.
-func (c *Config) Validate() error {
+func (c *Config) Validate() error { return joinSorted(c.validate()) }
+
+func (c *Config) validate() []error {
 	var errs []error
 	bad := func(key string, format string, args ...any) {
 		errs = append(errs, fmt.Errorf("%s: %s", key, fmt.Sprintf(format, args...)))
@@ -266,13 +300,16 @@ func (c *Config) Validate() error {
 		bad("AETHER_NODE_ID", "empty, and neither POD_NAME nor the hostname is available")
 	}
 	for key, addr := range map[string]string{"AETHER_HTTP_ADDR": c.HTTPAddr, "AETHER_RPC_ADDR": c.RPCAddr} {
-		if _, _, err := net.SplitHostPort(addr); err != nil {
-			bad(key, "%q is not host:port: %v", addr, err)
+		if err := checkBindAddr(addr); err != nil {
+			bad(key, "%v", err)
 		}
 	}
-	if c.AdminAddr != "" {
-		if _, _, err := net.SplitHostPort(c.AdminAddr); err != nil {
-			bad("AETHER_ADMIN_ADDR", "%q is not host:port (or \"off\"): %v", c.AdminAddr, err)
+	for key, addr := range map[string]string{"AETHER_ADMIN_ADDR": c.AdminAddr, "AETHER_METRICS_ADDR": c.MetricsAddr} {
+		if addr == "" {
+			continue // "off"
+		}
+		if err := checkBindAddr(addr); err != nil {
+			bad(key, "%v (or \"off\")", err)
 		}
 	}
 	if c.AdvertiseRPC == "" && !c.Dev && !concreteHost(c.RPCAddr) {
@@ -356,6 +393,10 @@ func (c *Config) Validate() error {
 			bad(key, "must be > 0 (got %v)", d)
 		}
 	}
+	if floor := c.minLeaseTTL(); c.LeaseTTL > 0 && c.LeaseTTL < floor {
+		bad("AETHER_LEASE_TTL", "(%v) is below %v: it is renewed every TTL/3, and a renewal faster than %v "+
+			"can be outrun by one slow store write, dropping the lease of a healthy owner", c.LeaseTTL, floor, floor/3)
+	}
 	if c.DrainCloseSpread < 0 {
 		bad("AETHER_DRAIN_CLOSE_SPREAD", "must be >= 0 (got %v)", c.DrainCloseSpread)
 	}
@@ -380,7 +421,44 @@ func (c *Config) Validate() error {
 	default:
 		bad("AETHER_LOG_FORMAT", "%q is not one of json, text", c.LogFormat)
 	}
-	return errors.Join(errs...)
+	return errs
+}
+
+// Lease renewal runs every TTL/3 (01-design-backbone §6.4: renew ~2s, expire ~6s; the runtime
+// lane's per-room renewal loop), so one missed renewal still leaves a tick of margin. The floor
+// keeps that tick at or above 1s in production — one DynamoDB write under throttling backoff can
+// take that long, and a tick it can outrun drops the lease of a healthy owner. Dev allows a 100ms
+// tick so tests can expire leases quickly.
+//
+// Interim, until the renewal loop lands: a room held only by readers is renewed by the runtime's
+// Tail poll (3s, roomruntime.defaultTailPollInterval). The node leaves that poll alone — every
+// stream reads the log on it, so a 2s poll would add ~50% to the largest read line (docs/09-cost.md
+// §5 risk 2) — which means one slow tick can lapse a quiet room's 6s lease today. A lapse costs a
+// re-claim, not data: the log's conditional Append is the hard guard.
+const (
+	minRenewTick     = time.Second
+	minRenewTickDev  = 100 * time.Millisecond
+	renewTicksPerTTL = 3
+)
+
+func (c *Config) minLeaseTTL() time.Duration {
+	if c.Dev {
+		return renewTicksPerTTL * minRenewTickDev
+	}
+	return renewTicksPerTTL * minRenewTick
+}
+
+// checkBindAddr checks a listen address: host:port with a numeric port in range. The host may be
+// empty (every interface), an IP, or a name.
+func checkBindAddr(addr string) error {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("%q is not host:port: %v", addr, err)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
+		return fmt.Errorf("%q: invalid port %q", addr, port)
+	}
+	return nil
 }
 
 // drainFloor is the shortest drain that can complete the documented sequence with no client

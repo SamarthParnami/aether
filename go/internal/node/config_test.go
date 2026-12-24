@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +38,7 @@ func TestLoadProductionDefaults(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 	want := Config{
-		NodeID: "node-a", HTTPAddr: ":8080", RPCAddr: ":9090", AdminAddr: "127.0.0.1:6060",
+		NodeID: "node-a", HTTPAddr: ":8080", RPCAddr: ":9090", MetricsAddr: ":9091", AdminAddr: "127.0.0.1:6060",
 		AdvertiseRPC: "10.0.0.7:9090", Store: StoreMemory, AWS: AWSConfig{Region: "ap-south-1"},
 		DynamoDB: DynamoDBConfig{
 			LogTable: "aether-log", SnapshotTable: "aether-snapshots",
@@ -76,8 +77,8 @@ func TestLoadDevDefaults(t *testing.T) {
 				t.Fatalf("dev mode must default to memory store + allowed dev auth: %+v", cfg)
 			}
 			// Dev auth trusts a header, so dev listeners must not be reachable off the machine.
-			if cfg.HTTPAddr != "127.0.0.1:8080" || cfg.RPCAddr != "127.0.0.1:9090" {
-				t.Fatalf("dev listeners = %s / %s, want loopback", cfg.HTTPAddr, cfg.RPCAddr)
+			if cfg.HTTPAddr != "127.0.0.1:8080" || cfg.RPCAddr != "127.0.0.1:9090" || cfg.MetricsAddr != "127.0.0.1:9091" {
+				t.Fatalf("dev listeners = %s / %s / %s, want loopback", cfg.HTTPAddr, cfg.RPCAddr, cfg.MetricsAddr)
 			}
 			if cfg.AdvertiseRPC != "" {
 				t.Fatalf("dev must derive the advertised address from the bound listener, got %q", cfg.AdvertiseRPC)
@@ -331,4 +332,95 @@ func writeSecret(t *testing.T, n int) string {
 		t.Fatal(err)
 	}
 	return p
+}
+
+// -dev must not mask a garbage AETHER_DEV or AETHER_ALLOW_DEV_AUTH: the value is parsed either way.
+func TestDevFlagStillParsesDevVariables(t *testing.T) {
+	for _, key := range []string{"AETHER_DEV", "AETHER_ALLOW_DEV_AUTH"} {
+		_, err := Load(Flags{Dev: true}, MapEnv(map[string]string{"AETHER_NODE_ID": "n", key: "yes please"}))
+		if err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("%s=garbage under -dev: err = %v, want it reported", key, err)
+		}
+	}
+}
+
+func TestPodIPMustBeADialableIP(t *testing.T) {
+	for _, ip := range []string{"not-an-ip", "0.0.0.0", "127.0.0.1", "::"} {
+		_, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_ADVERTISE_RPC_URL": "<unset>", "POD_IP": ip})))
+		if err == nil || !strings.Contains(err.Error(), "POD_IP") {
+			t.Errorf("POD_IP=%q: err = %v, want it refused", ip, err)
+		}
+	}
+}
+
+// The same bad environment always prints the same report, whatever the map iteration order.
+func TestLoadErrorsAreSorted(t *testing.T) {
+	env := prodEnv(map[string]string{
+		"AETHER_LEASE_TTL": "-1s", "AETHER_DRAIN_TIMEOUT": "0s", "AETHER_RPC_TIMEOUT": "0s",
+		"AETHER_VIEW_REFRESH": "0s", "AETHER_HTTP_ADDR": "nope", "AETHER_METRICS_ADDR": "x",
+		"AETHER_LOG_LEVEL": "loud", "AETHER_MAX_ROOMS": "many",
+	})
+	_, first := Load(Flags{}, MapEnv(env))
+	if first == nil {
+		t.Fatal("Load accepted a bad environment")
+	}
+	lines := strings.Split(first.Error(), "\n")
+	if !slices.IsSorted(lines) {
+		t.Fatalf("errors not sorted:\n%s", first)
+	}
+	for range 20 {
+		if _, err := Load(Flags{}, MapEnv(env)); err.Error() != first.Error() {
+			t.Fatalf("report changed between runs:\n%s\n---\n%s", first, err)
+		}
+	}
+}
+
+// A lease renewed every TTL/3 must leave that tick room for one slow store write.
+func TestLeaseTTLFloor(t *testing.T) {
+	if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_LEASE_TTL": "2s"}))); err == nil ||
+		!strings.Contains(err.Error(), "AETHER_LEASE_TTL") {
+		t.Fatalf("AETHER_LEASE_TTL=2s in production: err = %v, want refused (floor 3s)", err)
+	}
+	if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_LEASE_TTL": "3s"}))); err != nil {
+		t.Fatalf("AETHER_LEASE_TTL=3s: %v", err)
+	}
+	if _, err := Load(Flags{Dev: true}, MapEnv(map[string]string{"AETHER_NODE_ID": "n", "AETHER_LEASE_TTL": "300ms"})); err != nil {
+		t.Fatalf("AETHER_LEASE_TTL=300ms under -dev: %v", err)
+	}
+	if _, err := Load(Flags{Dev: true}, MapEnv(map[string]string{"AETHER_NODE_ID": "n", "AETHER_LEASE_TTL": "200ms"})); err == nil {
+		t.Fatal("AETHER_LEASE_TTL=200ms under -dev was accepted (floor 300ms)")
+	}
+}
+
+func TestMetricsAddr(t *testing.T) {
+	cfg, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_METRICS_ADDR": "off"})))
+	if err != nil || cfg.MetricsAddr != "" {
+		t.Fatalf("AETHER_METRICS_ADDR=off: %q, %v", cfg.MetricsAddr, err)
+	}
+	for _, bad := range []string{"9091", "host:port", "127.0.0.1:70000"} {
+		if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_METRICS_ADDR": bad}))); err == nil {
+			t.Errorf("AETHER_METRICS_ADDR=%q accepted", bad)
+		}
+	}
+}
+
+// A configuration problem found only at Start (a short secret, a seam this build lacks) exits 2,
+// like one Load finds — not 1, which means the machine failed.
+func TestMainExitsTwoForConfigProblemsFoundAtStart(t *testing.T) {
+	for name, extra := range map[string]map[string]string{
+		"short secret":   {"AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 16)},
+		"missing secret": {"AETHER_CLIENT_ID_SECRET_FILE": filepath.Join(t.TempDir(), "absent")},
+		"unwired store":  {"AETHER_STORE": "dynamodb"},
+		"bad port":       {"AETHER_HTTP_ADDR": "127.0.0.1:99999"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out strings.Builder
+			if code := Main([]string{"-dev"}, MapEnv(testEnv("n", extra)), &out); code != 2 {
+				t.Fatalf("exit %d, want 2; output:\n%s", code, out.String())
+			}
+			if !strings.Contains(out.String(), "invalid configuration") {
+				t.Fatalf("output does not say why:\n%s", out.String())
+			}
+		})
+	}
 }

@@ -72,12 +72,13 @@ type Node struct {
 	hb      *heartbeater
 	httpSrv *http.Server
 	rpcSrv  *http.Server
+	metrics *http.Server
 	admin   *http.Server
 
 	rpcStreamsCancel context.CancelFunc // ends every owner RPC request context (streams included)
 	rpcStopping      atomic.Bool        // set by stopRPC: refuse new RPCs, even on open connections
 
-	httpAddr, rpcAddr, adminAddr net.Addr
+	httpAddr, rpcAddr, metricsAddr, adminAddr net.Addr
 
 	serveErr  chan error // first fatal listener error
 	drainOnce sync.Once
@@ -93,24 +94,27 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		opt(&o)
 	}
 	if err := cfg.Validate(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w:\n%w", ErrInvalidConfig, err)
 	}
 	log := o.log.With("node_id", cfg.NodeID)
 
 	now, err := chaosClock(o.clock, o.getenv, log)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
 	auth, secret, err := buildAuth(cfg)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
 	var b Backends
 	if o.backends != nil {
 		b = *o.backends
 	} else if b, err = openBackends(ctx, cfg); err != nil {
+		if errors.Is(err, errNotWired) {
+			err = fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+		}
 		return nil, err
 	}
 
@@ -120,9 +124,9 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	// Bind every listener before wiring anything that publishes an address: the advertised RPC
 	// address goes into every lease this node claims, so it has to be known — and, with port 0,
 	// resolved — first.
-	var lnHTTP, lnRPC, lnAdmin net.Listener
+	var lnHTTP, lnRPC, lnMetrics, lnAdmin net.Listener
 	closeAll := func() {
-		for _, ln := range []net.Listener{lnHTTP, lnRPC, lnAdmin} {
+		for _, ln := range []net.Listener{lnHTTP, lnRPC, lnMetrics, lnAdmin} {
 			if ln != nil {
 				_ = ln.Close()
 			}
@@ -145,6 +149,13 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	if lnRPC, err = listen("AETHER_RPC_ADDR", cfg.RPCAddr); err != nil {
 		closeAll()
 		return nil, err
+	}
+	if cfg.MetricsAddr != "" {
+		if lnMetrics, err = listen("AETHER_METRICS_ADDR", cfg.MetricsAddr); err != nil {
+			closeAll()
+			return nil, err
+		}
+		n.metricsAddr = lnMetrics.Addr()
 	}
 	if cfg.AdminAddr != "" {
 		if lnAdmin, err = listen("AETHER_ADMIN_ADDR", cfg.AdminAddr); err != nil {
@@ -202,12 +213,20 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 
 	n.httpSrv = n.newHTTPServer()
 	n.rpcSrv = n.newRPCServer()
+	if lnMetrics != nil {
+		mux := http.NewServeMux()
+		mux.Handle(PathMetrics, n.m)
+		n.metrics = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	}
 	if lnAdmin != nil {
 		n.admin = n.newAdminServer()
 	}
 
 	n.serve("http", n.httpSrv, lnHTTP)
 	n.serve("rpc", n.rpcSrv, lnRPC)
+	if n.metrics != nil {
+		n.serve("metrics", n.metrics, lnMetrics)
+	}
 	if n.admin != nil {
 		n.serve("admin", n.admin, lnAdmin)
 	}
@@ -218,10 +237,18 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	log.Info("aether-node serving",
 		"version", buildinfo.Version, "dev", cfg.Dev, "zone", cfg.Zone, "store", cfg.Store, "auth", cfg.AuthMode,
 		"http", n.httpAddr.String(), "rpc", n.rpcAddr.String(), "advertise_rpc", advertise,
-		"admin", addrString(n.adminAddr), "lease_ttl", cfg.LeaseTTL, "drain_timeout", cfg.DrainTimeout,
-		"chaos_build", chaosBuild)
+		"metrics", addrString(n.metricsAddr), "admin", addrString(n.adminAddr),
+		"lease_ttl", cfg.LeaseTTL, "drain_timeout", cfg.DrainTimeout, "chaos_build", chaosBuild)
 	if cfg.Store == StoreMemory && !cfg.Dev {
 		log.Warn("AETHER_STORE=memory: state is lost on exit and not shared with other nodes; single-node use only")
+	}
+	if cfg.AuthMode == AuthDev {
+		log.Warn("AETHER_AUTH_MODE=dev: every client names its own identity (?principal= or " +
+			DevPrincipalHeader + "); never expose this node to untrusted clients")
+	}
+	if secret == nil {
+		log.Warn("AETHER_CLIENT_ID_SECRET_FILE unset: client ids are derived with the public dev key, " +
+			"so anyone can forge another session's client_id; set a cluster secret outside development")
 	}
 	if cfg.DrainTimeout < cfg.drainFloor() {
 		log.Warn("AETHER_DRAIN_TIMEOUT is shorter than 2×AETHER_VIEW_REFRESH + AETHER_DRAIN_CLOSE_SPREAD; the drain will be cut short",
@@ -245,7 +272,9 @@ func (n *Node) newHTTPServer() *http.Server {
 		}
 		_, _ = w.Write([]byte("ready\n"))
 	})
-	mux.Handle(PathMetrics, n.m)
+	// /metrics is deliberately NOT here: this is the listener the client load balancer exposes, and
+	// the exposition names the node and its load. It has its own listener (AETHER_METRICS_ADDR) and
+	// is also on the admin one.
 	return &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 }
 
@@ -284,6 +313,7 @@ func (n *Node) newAdminServer() *http.Server {
 	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	mux.Handle(PathMetrics, n.m)
 	registerChaosHandlers(mux, n.log)
 	return &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 }
@@ -302,6 +332,9 @@ func (n *Node) HTTPAddr() net.Addr { return n.httpAddr }
 
 // RPCAddr is the bound owner RPC listener.
 func (n *Node) RPCAddr() net.Addr { return n.rpcAddr }
+
+// MetricsAddr is the bound metrics listener, or nil when disabled.
+func (n *Node) MetricsAddr() net.Addr { return n.metricsAddr }
 
 // AdminAddr is the bound admin listener, or nil when disabled.
 func (n *Node) AdminAddr() net.Addr { return n.adminAddr }
@@ -323,7 +356,7 @@ func (n *Node) Close() {
 		n.hb.stop()
 		n.rpcStopping.Store(true)
 		n.rpcStreamsCancel()
-		for _, srv := range []*http.Server{n.httpSrv, n.rpcSrv, n.admin} {
+		for _, srv := range []*http.Server{n.httpSrv, n.rpcSrv, n.metrics, n.admin} {
 			if srv != nil {
 				_ = srv.Close()
 			}

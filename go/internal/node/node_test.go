@@ -468,3 +468,55 @@ func TestStoppingRPCRefusesNewCallsOnOpenConnections(t *testing.T) {
 		t.Fatalf("GetSnapshot while stopping: %v (code %v), want UNAVAILABLE", err, connect.CodeOf(err))
 	}
 }
+
+// /metrics names the node and its load, so it is not on the client listener the load balancer
+// exposes: it has a listener of its own, and the loopback admin listener serves it too.
+func TestMetricsAreNotOnTheClientListener(t *testing.T) {
+	n := startNode(t, testConfig(t, "node-1", nil))
+	if code := httpStatus(t, "http://"+n.HTTPAddr().String()+PathMetrics); code != http.StatusNotFound {
+		t.Fatalf("client listener %s = %d, want 404", PathMetrics, code)
+	}
+	for name, addr := range map[string]string{"metrics": n.MetricsAddr().String(), "admin": n.AdminAddr().String()} {
+		if code := httpStatus(t, "http://"+addr+PathMetrics); code != http.StatusOK {
+			t.Errorf("%s listener %s = %d, want 200", name, PathMetrics, code)
+		}
+	}
+	off := startNode(t, testConfig(t, "node-2", map[string]string{"AETHER_METRICS_ADDR": "off"}))
+	if off.MetricsAddr() != nil {
+		t.Fatalf("AETHER_METRICS_ADDR=off still bound %v", off.MetricsAddr())
+	}
+}
+
+// An ephemeral never places a room (07-design-placement §3.3): a Broadcast to a room whose lease
+// has lapsed is dropped, and the room stays unowned until a Join, the relay or a Commit places it.
+func TestBroadcastNeverPlacesARoom(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	// A 300ms lease (the dev floor) lapses long before the runtime's 3s Tail tick renews it.
+	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_LEASE_TTL": "300ms"}), WithBackends(b))
+	c := dialNode(ctx, t, n, "alice")
+	c.join(ctx, "room-1", "n", 0)
+	c.mustRecv(ctx)
+	eventually(t, 2*time.Second, "the lease to lapse", func() bool {
+		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
+		return err == nil && !held
+	})
+	won := n.m.claimsWon.Load()
+	for range 5 {
+		c.send(ctx, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
+			RoomId: "room-1",
+			Body:   &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k"}}},
+		}}})
+	}
+	time.Sleep(300 * time.Millisecond) // the ops worker serves frames in order; give it time to try
+	if _, held, _ := b.Coord.Current(ctx, "room-1", time.Now()); held || n.m.claimsWon.Load() != won {
+		t.Fatalf("a Broadcast placed the room: held=%v, claims won %d → %d", held, won, n.m.claimsWon.Load())
+	}
+	// A Commit does place it.
+	c.commit(ctx, "room-1", 1, "k", "v")
+	eventually(t, 2*time.Second, "the commit to place the room", func() bool {
+		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
+		return err == nil && held
+	})
+}

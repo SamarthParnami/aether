@@ -207,7 +207,7 @@ func (n *Node) refuseWhileStopping(next http.Handler) http.Handler {
 func (n *Node) finish() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	for _, srv := range []*http.Server{n.httpSrv, n.admin} {
+	for _, srv := range []*http.Server{n.httpSrv, n.metrics, n.admin} {
 		if srv == nil {
 			continue
 		}

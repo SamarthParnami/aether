@@ -70,3 +70,12 @@ func TestChaosClockSkewRejectsGarbage(t *testing.T) {
 		t.Fatal("a non-duration skew must fail startup in a chaos build")
 	}
 }
+
+// ...and through Main it is a configuration error (exit 2), not a machine failure.
+func TestChaosClockSkewGarbageExitsTwo(t *testing.T) {
+	var out strings.Builder
+	env := testEnv("n", map[string]string{chaosClockSkewEnv: "a while"})
+	if code := Main([]string{"-dev"}, MapEnv(env), &out); code != 2 {
+		t.Fatalf("exit %d, want 2; output:\n%s", code, out.String())
+	}
+}

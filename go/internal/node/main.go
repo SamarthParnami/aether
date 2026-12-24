@@ -44,6 +44,13 @@ func Main(args []string, getenv Getenv, stderr io.Writer) int {
 	defer signal.Stop(sigs)
 
 	n, err := Start(context.Background(), cfg, WithLogger(log), WithGetenv(getenv))
+	if errors.Is(err, ErrInvalidConfig) {
+		// The environment parsed but cannot run (a secret file too short, a bad chaos skew, a seam
+		// this build does not have): the same exit as a parse error, so a deployment tells it apart
+		// from a runtime failure.
+		_, _ = fmt.Fprintf(stderr, "aether-node: %v\n", err)
+		return 2
+	}
 	if err != nil {
 		log.Error("startup failed", "err", err)
 		return 1

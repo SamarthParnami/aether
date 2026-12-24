@@ -29,6 +29,7 @@ func testEnv(nodeID string, extra map[string]string) map[string]string {
 		"AETHER_HTTP_ADDR":          "127.0.0.1:0",
 		"AETHER_RPC_ADDR":           "127.0.0.1:0",
 		"AETHER_ADMIN_ADDR":         "127.0.0.1:0",
+		"AETHER_METRICS_ADDR":       "127.0.0.1:0",
 		"AETHER_HEARTBEAT_INTERVAL": "50ms",
 		"AETHER_MEMBERSHIP_TTL":     "1s",
 		"AETHER_VIEW_REFRESH":       "50ms",
@@ -215,7 +216,7 @@ func (c *wsClient) commit(ctx context.Context, room string, clientSeq uint64, ke
 // scrape returns /metrics as name{labels} → value.
 func scrape(t *testing.T, n *Node) map[string]float64 {
 	t.Helper()
-	resp, err := http.Get("http://" + n.HTTPAddr().String() + PathMetrics)
+	resp, err := http.Get("http://" + n.MetricsAddr().String() + PathMetrics)
 	if err != nil {
 		t.Fatalf("GET /metrics: %v", err)
 	}

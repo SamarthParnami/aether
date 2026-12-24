@@ -6,18 +6,23 @@ import (
 	"time"
 
 	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
 // localPlacement is the directory the gateway resolves owners through until membership-based
-// placement (gateway.WithPlacement) lands: when a room has NO live lease, the co-located runtime
-// claims it, so the room is placed on whichever node first serves a client for it.
+// placement (07-design-placement's OwnerOrPlace) lands: when a room has NO live lease, the
+// co-located runtime claims it, so the room is placed on whichever node first serves a client for
+// it.
 //
-// That is the "place locally" degradation membership.Registry names for a caller with no usable
-// view, and it is exactly right for a single node. With several nodes it is still correct — the
-// lease decides between racing claimants and the loser's directory re-read names the winner — but
-// rooms land where their first client happened to connect rather than where rendezvous hashing
-// would put them, so failover after a drain re-homes a room onto a survivor's gateway the same way.
+// That is exactly right for a single node. With several nodes it is still correct — the lease
+// decides between racing claimants and the loser's directory re-read names the winner — but rooms
+// land where their first client happened to connect rather than where rendezvous hashing would put
+// them, so failover after a drain re-homes a room onto a survivor's gateway the same way. It is a
+// stand-in, not a degradation mode: with real placement an empty fleet view freezes (07 §11).
+//
+// Only Join, the relay and Commit may place (07 §3.3); a Broadcast lookup (gateway.LookupOnly)
+// gets the directory's answer as is, so an ephemeral can never claim a room.
 //
 // It never places on a failed read. A Current error means the directory did not answer, and
 // placing then would turn a coord brownout into a claim storm against the store that is failing
@@ -31,7 +36,7 @@ type localPlacement struct {
 // Current implements coord.Coordinator for the gateway's OwnerLocator.
 func (p localPlacement) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
 	l, ok, err := p.Coordinator.Current(ctx, roomID, now)
-	if err != nil || ok {
+	if err != nil || ok || gateway.LookupOnly(ctx) {
 		return l, ok, err
 	}
 	if err := p.claim(ctx, roomID); err != nil && errors.Is(err, roomruntime.ErrCoordUnavailable) {
