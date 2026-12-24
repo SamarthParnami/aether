@@ -108,7 +108,9 @@ service RoomService {
   `Joined.snapshot` field was reserved for (vs a **shallow resume** that's pure cursor catch-up).
   Defining it now so G6/G9 and the snapshot PR share one log-floor contract instead of inventing it
   independently.
-- `GetSnapshot(room_id)` → `(room_seq, RoomState)` for the initial state on a fresh join.
+- `GetSnapshot(room_id, client_id)` → `(room_seq, RoomState, last_client_seq)` for the initial state
+  on a fresh join. `last_client_seq` is the owner's dedup mark for the gateway-derived `client_id`,
+  read under the same lock as the state (0 = none/unknown).
 
 Why a stream per (gateway, room) rather than Redis pub/sub? Phase-1 `fanout` is in-memory and
 per-process, so the owner streaming to remote subscribers is the natural cross-process path. Redis
@@ -124,13 +126,15 @@ events because the durable log + recovery fills any gap.
 2. **Join.** `Join{room_id, from_seq, session_nonce}` → the gateway authenticates the connection to a
    principal and **derives `client_id` deterministically from principal + nonce** (§5), so any
    gateway computes the same id with zero shared state.
-   - *fresh* (`from_seq=0`): `GetSnapshot` → send `Joined{client_id, current_seq=S, snapshot}`, then
-     `Subscribe(room, S)` and relay `Event`s `S+1…`.
+   - *fresh* (`from_seq=0`): `GetSnapshot` → send `Joined{client_id, current_seq=S, snapshot,
+     last_client_seq}`, then `Subscribe(room, S)` and relay `Event`s `S+1…`. The snapshot may already
+     hold commits whose ack Event was lost (owner died after the append); the relay never re-sends
+     events ≤ S, so `last_client_seq` is how the client learns those commits are durable.
    - *shallow resume* (`from_seq>0`, still above the log floor): send `Joined{client_id,
      current_seq}` (snapshot omitted), `Subscribe(room, from_seq)` → owner replays `from_seq+1…head`
      then goes live. No snapshot, no reload — pure cursor catch-up.
    - *deep resume* (`from_seq` below the log floor): `Subscribe` answers `FROM_SEQ_TOO_OLD` → gateway
-     does `GetSnapshot` → `Joined{client_id, current_seq=S, snapshot}` → `Subscribe(S)`.
+     does `GetSnapshot` → `Joined{client_id, current_seq=S, snapshot, last_client_seq}` → `Subscribe(S)`.
 3. **Commit.** `Commit{room_id, client_seq, body}` → enforce the client has joined the room (else
    `Nack{NOT_JOINED}`) → `RoomService.Commit`. On `Nack`, forward it. On not-owner, re-resolve and
    retry (§6). Success is silent here — the `Event` returns via the subscription.

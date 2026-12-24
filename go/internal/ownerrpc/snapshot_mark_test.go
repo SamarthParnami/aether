@@ -57,81 +57,89 @@ func TestGetSnapshotReportsTheClientsDedupMark(t *testing.T) {
 	}
 }
 
-// The mark and the snapshot describe the SAME instant. Two clients commit concurrently while
-// snapshots are taken; for every snapshot, the mark must equal the client's highest client_seq
-// among the logged events at or below the snapshot's room_seq. A mark read even slightly after the
-// state (outside the snapshot's critical section) would run ahead of room_seq, and the client would
-// then drop a commit that the snapshot does not hold and the relay will never send it.
+// The mark and the snapshot describe the SAME instant. Two clients commit in tight loops on the
+// owner while snapshots are taken over the RPC; for every snapshot, the mark must equal the client's
+// highest client_seq among the logged events at or below the snapshot's room_seq. A mark read
+// outside the snapshot's critical section (a second lock, a second call) runs ahead of room_seq,
+// and the client would then drop a commit that the snapshot does not hold and the relay will never
+// send. Commits go straight to the runtime so they land microseconds apart: any such window between
+// state and mark is hit within a few snapshots.
 func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 	ctx := context.Background()
 	log := logstore.NewMemory()
-	client := newClient(t, roomruntime.New(log, fanout.NewMemory()))
-	const perClient = 100
+	rt := roomruntime.New(log, fanout.NewMemory())
+	client := newClient(t, rt)
+	const (
+		snapshots    = 50
+		maxPerClient = 50000 // bounds the log if the snapshots are slow
+	)
 	ids := []string{"A", "B"}
 
-	var done atomic.Bool
-	firstSnap := make(chan struct{})
-	var checked, midFlight int
-	var snapWG sync.WaitGroup
-	snapWG.Add(1)
-	go func() {
-		defer snapWG.Done()
-		for i := 0; ; i++ {
-			finished := done.Load() // read BEFORE the snapshot, so one final pass sees every commit
-			id := ids[i%len(ids)]
-			snap := snapshotFor(ctx, t, client, id)
-			if snap == nil {
-				return
-			}
-			if i == 0 {
-				close(firstSnap)
-			}
-			events, err := log.Read(ctx, "room", 0)
-			if err != nil {
-				t.Errorf("log read: %v", err)
-				return
-			}
-			var maxSeq uint64
-			for _, ev := range events {
-				if ev.GetRoomSeq() <= snap.GetRoomSeq() && ev.GetOriginClientId() == id && ev.GetOriginClientSeq() > maxSeq {
-					maxSeq = ev.GetOriginClientSeq()
-				}
-			}
-			if snap.GetLastClientSeq() != maxSeq {
-				t.Errorf("snapshot@%d for %s: last_client_seq = %d, but its max client_seq at or below room_seq is %d",
-					snap.GetRoomSeq(), id, snap.GetLastClientSeq(), maxSeq)
-				return
-			}
-			checked++
-			if rs := snap.GetRoomSeq(); rs > 0 && rs < perClient*uint64(len(ids)) {
-				midFlight++
-			}
-			if finished {
-				return
-			}
-		}
-	}()
-
-	<-firstSnap
-	var commitWG sync.WaitGroup
+	// Committers run until every snapshot is taken, so each snapshot races live commits.
+	var stop atomic.Bool
+	var wg sync.WaitGroup
 	for _, id := range ids {
-		commitWG.Add(1)
+		wg.Add(1)
 		go func() {
-			defer commitWG.Done()
-			for seq := uint64(1); seq <= perClient; seq++ {
-				if _, err := client.Commit(ctx, commitReq("room", id, seq, id, strconv.FormatUint(seq, 10))); err != nil {
-					t.Errorf("commit %s/%d: %v", id, seq, err)
+			defer wg.Done()
+			for seq := uint64(1); seq <= maxPerClient && !stop.Load(); seq++ {
+				if _, applied, err := rt.Commit(ctx, "room", id, seq, kvBody(id, "v")); err != nil || !applied {
+					t.Errorf("commit %s/%d: applied=%v err=%v", id, seq, applied, err)
 					return
 				}
 			}
 		}()
 	}
-	commitWG.Wait()
-	done.Store(true)
-	snapWG.Wait()
 
-	if midFlight == 0 {
-		t.Fatalf("no snapshot landed mid-commit (%d checked) — the test did not exercise concurrency", checked)
+	type observed struct {
+		id            string
+		roomSeq, mark uint64
 	}
-	t.Logf("checked %d snapshots, %d taken mid-commit", checked, midFlight)
+	var obs []observed
+	for i := 0; i < snapshots; i++ {
+		id := ids[i%len(ids)]
+		snap := snapshotFor(ctx, t, client, id)
+		if snap == nil {
+			break
+		}
+		obs = append(obs, observed{id, snap.GetRoomSeq(), snap.GetLastClientSeq()})
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	// Check every snapshot against the log in one read (the in-memory log clones on Read, so
+	// reading it per snapshot would dominate the test). maxAt[id][rs] is id's highest client_seq
+	// among events with room_seq <= rs.
+	events, err := log.Read(ctx, "room", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maxAt := map[string][]uint64{}
+	for _, id := range ids {
+		maxAt[id] = make([]uint64, len(events)+1)
+	}
+	for i, ev := range events {
+		if ev.GetRoomSeq() != uint64(i+1) {
+			t.Fatalf("log[%d] has room_seq %d", i, ev.GetRoomSeq())
+		}
+		for _, id := range ids {
+			maxAt[id][i+1] = maxAt[id][i]
+		}
+		maxAt[ev.GetOriginClientId()][i+1] = ev.GetOriginClientSeq()
+	}
+	seen := map[uint64]bool{}
+	for _, o := range obs {
+		if want := maxAt[o.id][o.roomSeq]; o.mark != want {
+			t.Errorf("snapshot@%d for %s: last_client_seq = %d, but its max client_seq at or below room_seq is %d",
+				o.roomSeq, o.id, o.mark, want)
+		}
+		seen[o.roomSeq] = true
+	}
+
+	// Guard against a vacuous pass: the snapshots must have landed at many different points of a
+	// moving log, not all before or after the commits.
+	if len(seen) < snapshots/2 {
+		t.Fatalf("only %d distinct room_seqs over %d snapshots — the commits did not race the snapshots", len(seen), len(obs))
+	}
+	t.Logf("%d snapshots at %d distinct room_seqs over %d commits", len(obs), len(seen), len(events))
 }

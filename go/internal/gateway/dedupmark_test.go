@@ -98,8 +98,7 @@ func TestRejoinSnapshotReportsTheLostAckCommit(t *testing.T) {
 	openGate := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(openGate) // runs before the owners' cleanups (LIFO), so A's held handler can exit
 
-	// A never fans the commit out, and its Tail never polls, so the Event cannot reach the client
-	// from A by any path.
+	// A never fans the commit out (the held bus) and its Tail never polls, so A produces no live ack.
 	a, stopA := startOwnerOn(t, co, log, "A", heldFanout{Fanout: fanout.NewMemory(), release: release},
 		roomruntime.WithTailPollInterval(time.Hour))
 	b, _ := startOwnerWithLog(t, co, log, "B")
@@ -135,12 +134,15 @@ func TestRejoinSnapshotReportsTheLostAckCommit(t *testing.T) {
 		}
 	}
 
-	// The client's connection dies before the Event reaches it; so does the owner.
+	// The client's connection dies with the ack outstanding (it reads nothing more from ws1), and so
+	// does the owner. Shutdown, not Release: the gateway's relay streams for ws1 may still be on their
+	// way to A, and a Tail that reaches A after a Release would re-claim the room from under B;
+	// Shutdown makes A refuse every later claim.
 	_ = ws1.CloseNow()
-	if err := a.Release(bg, "room"); err != nil {
+	stopA()
+	if err := a.Shutdown(bg); err != nil {
 		t.Fatal(err)
 	}
-	stopA()
 	if _, err := b.Join(bg, "room"); err != nil { // the survivor re-homes the room from the log
 		t.Fatal(err)
 	}
