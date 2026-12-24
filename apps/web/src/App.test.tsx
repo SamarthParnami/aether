@@ -151,7 +151,7 @@ it('a refusal says so if it cost someone a change', async () => {
   server.refuseSignIn = true;
   await settle(20_000);
   expect(sam.page.getByRole('heading').textContent).toContain('can’t join');
-  expect(sam.page.getByText(/Your last change was not saved/)).toBeTruthy();
+  expect(sam.page.getByText(/Your last change may not have been saved/)).toBeTruthy();
   expect(server.log('demo')).toHaveLength(0);
 });
 

@@ -48,7 +48,7 @@ export function Classroom({ session, onLeave }: Props): ReactNode {
             : error?.message.includes('PERMISSION_DENIED')
               ? 'Your account has no access to it.'
               : 'The server would not open it.'}
-          {unsaved > 0 ? ' Your last change was not saved.' : null}
+          {unsaved > 0 ? ' Your last change may not have been saved.' : null}
         </p>
         <button onClick={onLeave}>Choose another class</button>
       </main>
