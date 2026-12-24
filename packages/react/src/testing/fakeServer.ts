@@ -111,7 +111,6 @@ export class FakeSocket implements Transport {
     this.push({
       case: 'event',
       value: {
-        roomId,
         roomSeq: BigInt(roomSeq),
         originClientId: e.origin,
         originClientSeq: e.originSeq,
