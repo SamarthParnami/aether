@@ -277,19 +277,24 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 	}
 
 	room := join.GetRoomId()
-	owner, _, err := c.srv.locator.Owner(ctx, room)
-	if err != nil {
-		c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
-		return
-	}
 
 	// fromSeq is the cursor the relay streams events after. Fresh join sets it from the snapshot;
 	// resume takes the client's supplied cursor and skips the snapshot entirely.
 	fromSeq := join.GetFromSeq()
 	if fromSeq == 0 {
-		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: room}))
-		if err != nil {
-			c.send(errorFrame("UNAVAILABLE", "could not fetch room snapshot"))
+		// The snapshot fetch is what claims an unowned room: it goes to the placed node, whose
+		// acquire takes the lease (withOwner re-resolves onto the winner if another gateway's
+		// placement got there first).
+		var resp *connect.Response[aetherv1.GetSnapshotResponse]
+		if err := c.withOwner(ctx, room, func(owner aetherv1connect.RoomServiceClient) (err error) {
+			resp, err = owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: room}))
+			return err
+		}); err != nil {
+			msg := "could not fetch room snapshot"
+			if isResolveError(err) {
+				msg = "room has no reachable owner"
+			}
+			c.send(errorFrame("UNAVAILABLE", msg))
 			return
 		}
 		fromSeq = resp.Msg.GetRoomSeq()
@@ -300,7 +305,13 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 			Snapshot:   &aetherv1.Snapshot{RoomSeq: fromSeq, State: resp.Msg.GetState()},
 		}}})
 	} else {
-		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor.
+		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor
+		// (its Subscribe is what claims an unowned room). Resolving here only refuses a Join that has
+		// nowhere to go, so the client retries instead of sitting on a relay that cannot start.
+		if _, _, err := c.srv.locator.OwnerOrPlace(ctx, room); err != nil {
+			c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
+			return
+		}
 		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: &aetherv1.Joined{
 			RoomId:     room,
 			ClientId:   clientID,
@@ -347,9 +358,11 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 		if ctx.Err() != nil {
 			return
 		}
-		owner, addr, err := c.srv.locator.Owner(ctx, roomID)
+		owner, addr, err := c.srv.locator.OwnerOrPlace(ctx, roomID)
 		if err != nil {
-			// No reachable owner right now (lease lapsed / mid re-home) — freeze and retry.
+			// Nowhere to go right now — the directory is unreadable, or the room is unowned with no
+			// node to place it on (an unowned room WITH a usable fleet view resolves to the placed
+			// node, whose Subscribe claims it). Freeze and retry.
 			c.freeze(ctx, roomID, &frozen)
 			if !c.waitRetry(ctx, backoff) {
 				return
@@ -508,20 +521,16 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	// UNAVAILABLE reason — not an uncorrelated Error — so the SDK can tell a re-home blip apart from a
 	// permanent rejection and buffer + resubmit this commit when the room's relay signals LIVE again.
 	// The write-side mirror of the relay's read-side FROZEN/LIVE recovery.
-	owner, addr, err := c.srv.locator.Owner(ctx, room)
-	if err != nil {
-		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_UNAVAILABLE))
-		return
-	}
-
-	resp, err := owner.Commit(ctx, connect.NewRequest(&aetherv1.CommitRequest{
-		RoomId:    room,
-		ClientId:  c.clientID,
-		ClientSeq: commit.GetClientSeq(),
-		Body:      commit.GetBody(),
-	}))
-	if err != nil {
-		c.srv.locator.Invalidate(addr) // stale/dead owner — re-resolve on the next attempt
+	var resp *connect.Response[aetherv1.CommitResponse]
+	if err := c.withOwner(ctx, room, func(owner aetherv1connect.RoomServiceClient) (err error) {
+		resp, err = owner.Commit(ctx, connect.NewRequest(&aetherv1.CommitRequest{
+			RoomId:    room,
+			ClientId:  c.clientID,
+			ClientSeq: commit.GetClientSeq(),
+			Body:      commit.GetBody(),
+		}))
+		return err
+	}); err != nil {
 		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_UNAVAILABLE))
 		return
 	}
@@ -543,17 +552,16 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 		return
 	}
 
-	owner, addr, err := c.srv.locator.Owner(ctx, room)
-	if err != nil {
-		return // no reachable owner — drop the ephemeral (best-effort)
-	}
-	if _, err := owner.Broadcast(ctx, connect.NewRequest(&aetherv1.BroadcastRequest{
-		RoomId:         room,
-		OriginClientId: c.clientID,
-		Body:           b.GetBody(),
-	})); err != nil {
-		c.srv.locator.Invalidate(addr) // stale owner — drop the ephemeral, re-resolve next time
-	}
+	// Any failure drops the ephemeral (best-effort); withOwner has already dropped a dead pooled
+	// client so the next broadcast re-dials.
+	_ = c.withOwner(ctx, room, func(owner aetherv1connect.RoomServiceClient) error {
+		_, err := owner.Broadcast(ctx, connect.NewRequest(&aetherv1.BroadcastRequest{
+			RoomId:         room,
+			OriginClientId: c.clientID,
+			Body:           b.GetBody(),
+		}))
+		return err
+	})
 }
 
 // writeLoop is the sole writer: it drains the outbound queue to the socket.
