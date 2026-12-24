@@ -127,8 +127,10 @@ describe('Room.getClassroom', () => {
     await stream(room, server, [slide(1), slide(2)]);
     const before = room.getClassroom();
     sendServer(server, eventMsg(1n, slide(8))); // replay
-    sendServer(server, eventMsg(9n, slide(9))); // gap
-    await stream(room, server, [create(EventBodySchema)]); // changes nothing; proves both were read
+    await stream(room, server, [create(EventBodySchema)]); // changes nothing; proves it was read
+    expect(room.getClassroom()).toBe(before);
+    sendServer(server, eventMsg(9n, slide(9))); // gap: re-joins instead of folding
+    await vi.waitFor(() => expect(room.isLive()).toBe(false));
     expect(room.getClassroom()).toBe(before);
     room.close();
   });
