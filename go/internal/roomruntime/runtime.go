@@ -494,8 +494,11 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 // possibly retried — as a coordinator outage. Anything else, including an adapter's own per-call
 // timeout firing under a still-live caller context, is the store not answering.
 func coordErr(ctx context.Context, op, roomID string, err error) error {
-	if ctx.Err() != nil {
-		return fmt.Errorf("coord %s %q: %w", op, roomID, err)
+	if cerr := ctx.Err(); cerr != nil {
+		// Wrap the caller's own ctx error too: an adapter that returns a plain store error after the
+		// caller gave up (an SDK throttle racing the cancel) must still read as CANCELED /
+		// DEADLINE_EXCEEDED on the wire, not fall through to INTERNAL.
+		return fmt.Errorf("coord %s %q: %w: %w", op, roomID, cerr, err)
 	}
 	return fmt.Errorf("%w: %s %q: %w", ErrCoordUnavailable, op, roomID, err)
 }
