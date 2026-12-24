@@ -2,10 +2,12 @@
 # dev-services.sh — start/stop the real services the integration tests need: DynamoDB Local
 # (in-memory) and Redis. Mirrors CI's service containers (.github/workflows/ci.yml).
 #
-#   scripts/dev-services.sh start     # idempotent: a running service is left alone
-#   scripts/dev-services.sh stop      # stops only what this script started
-#   scripts/dev-services.sh status    # exit 0 iff both are up
-#   scripts/dev-services.sh env       # print the AETHER_TEST_* exports: eval "$(scripts/dev-services.sh env)"
+#   scripts/dev-services.sh start  [dynamodb|redis]...  # idempotent: a running service is left alone
+#   scripts/dev-services.sh stop   [dynamodb|redis]...  # stops only what this script started
+#   scripts/dev-services.sh status [dynamodb|redis]...  # exit 0 iff all named are up
+#   scripts/dev-services.sh env    [dynamodb|redis]...  # AETHER_TEST_* exports: eval "$(… env)"
+# No service named = both. Each daemon runs in its own process group, so a Ctrl-C in the terminal
+# that started it (e.g. during test-all --keep-services) does not take it down.
 #
 # How each service runs (AETHER_DEV_RUNTIME):
 #   auto (default) — docker if it is available, else local binaries, else print how to install
@@ -205,10 +207,12 @@ ddb_local() {
   }
   # In-memory and NOT -sharedDb, like CI's amazon/dynamodb-local container: tables are scoped by
   # access key + region, so tests must sign consistently (go/internal/testinfra explains).
+  set -m # job control: the daemon gets its own process group (no setsid on macOS)
   (cd "$DEV_DIR" && DDB_LOCAL_TELEMETRY=0 exec nohup "$java" \
     "-Djava.library.path=$(dirname "$jar")/DynamoDBLocal_lib" -jar "$jar" \
     -inMemory -disableTelemetry -port "$port" >dynamodb.log 2>&1 </dev/null) &
   record_pid dynamodb $!
+  set +m
 }
 
 ddb_docker() {
@@ -220,9 +224,11 @@ redis_local() {
   local port="$1" bin
   bin="$(find_redis)" || return 1
   # No persistence: the fan-out bus is disposable by design (CLAUDE.md invariant 1).
+  set -m # own process group, as for DynamoDB Local
   nohup "$bin" --port "$port" --bind 127.0.0.1 --save '' --appendonly no \
     >"$DEV_DIR/redis.log" 2>&1 </dev/null &
   record_pid redis $!
+  set +m
 }
 
 redis_docker() {
@@ -340,22 +346,38 @@ lock() {
   return 1
 }
 
+want_port() { case "$1" in dynamodb) echo "${AETHER_DEV_DYNAMODB_PORT:-8000}" ;; redis) echo "${AETHER_DEV_REDIS_PORT:-6379}" ;; esac; }
+env_line() {
+  case "$1" in
+  dynamodb) echo "export AETHER_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:$(state_port dynamodb)" ;;
+  redis) echo "export AETHER_TEST_REDIS_ADDR=127.0.0.1:$(state_port redis)" ;;
+  esac
+}
+usage() {
+  echo "usage: $0 start|stop|status|env [dynamodb|redis]..." >&2
+  exit 2
+}
+
 cmd="${1:-}"
+[[ $# -gt 0 ]] && shift
+SERVICES=("$@")
+[[ ${#SERVICES[@]} -eq 0 ]] && SERVICES=(dynamodb redis)
+for s in "${SERVICES[@]}"; do
+  case "$s" in dynamodb | redis) ;; *) usage ;; esac
+done
 mkdir -p "$DEV_DIR"
 rc=0
 case "$cmd" in
 start)
   lock
-  start_one dynamodb "${AETHER_DEV_DYNAMODB_PORT:-8000}" || rc=1
-  start_one redis "${AETHER_DEV_REDIS_PORT:-6379}" || rc=1
+  for s in "${SERVICES[@]}"; do start_one "$s" "$(want_port "$s")" || rc=1; done
   ;;
 stop)
   lock
-  stop_one dynamodb
-  stop_one redis
+  for s in "${SERVICES[@]}"; do stop_one "$s"; done
   ;;
 status)
-  for s in dynamodb redis; do
+  for s in "${SERVICES[@]}"; do
     if up "$s"; then echo "$s: running on :$(state_port "$s")"; else
       echo "$s: not running"
       rc=1
@@ -363,18 +385,13 @@ status)
   done
   ;;
 env)
-  if up dynamodb; then echo "export AETHER_TEST_DYNAMODB_ENDPOINT=http://127.0.0.1:$(state_port dynamodb)"; else
-    log "dynamodb is not running (scripts/dev-services.sh start)"
-    rc=1
-  fi
-  if up redis; then echo "export AETHER_TEST_REDIS_ADDR=127.0.0.1:$(state_port redis)"; else
-    log "redis is not running (scripts/dev-services.sh start)"
-    rc=1
-  fi
+  for s in "${SERVICES[@]}"; do
+    if up "$s"; then env_line "$s"; else
+      log "$s is not running (scripts/dev-services.sh start)"
+      rc=1
+    fi
+  done
   ;;
-*)
-  echo "usage: $0 start|stop|status|env" >&2
-  rc=2
-  ;;
+*) usage ;;
 esac
 exit "$rc"
