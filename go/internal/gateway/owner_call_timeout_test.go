@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -245,13 +246,16 @@ func TestOwnerCallTimeout_FrozenOwnerCommitNacksAndWorkerMovesOn(t *testing.T) {
 		sendCommit(t, client, "room-a", 1, "late")
 		sendCommit(t, client, "room-b", 1, "next") // queued on the ops worker behind the parked commit
 
-		nack := readWithin(t, client, 2*DefaultOwnerCallTimeout).GetNack()
+		// A literal, not DefaultOwnerCallTimeout: compared against the constant, a mutant that sets it
+		// to an hour would still pass.
+		const wantBound = 5 * time.Second
+		nack := readWithin(t, client, 2*wantBound).GetNack()
 		if nack == nil || nack.GetRoomId() != "room-a" || nack.GetClientSeq() != 1 ||
 			nack.GetReason() != aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
 			t.Fatalf("first frame nack = %v, want Nack{room-a, client_seq 1, UNAVAILABLE}", nack)
 		}
-		if took := time.Since(start); took != DefaultOwnerCallTimeout {
-			t.Fatalf("Nack after %v, want exactly the %v owner-call timeout", took, DefaultOwnerCallTimeout)
+		if took := time.Since(start); took != wantBound {
+			t.Fatalf("Nack after %v, want exactly the %v default owner-call timeout", took, wantBound)
 		}
 		if got := ownerA.parked.Load(); got != 1 {
 			t.Fatalf("%d commits reached the frozen owner, want 1 (the Nack must come from the timeout, not a routing miss)", got)
@@ -435,26 +439,28 @@ func TestOwnerCallTimeout_StreamsOutliveTheBound(t *testing.T) {
 // owner is still waiting an hour later. This is the documented opt-out, and the shape the bug had.
 func TestOwnerCallTimeout_ZeroDisablesTheBound(t *testing.T) {
 	for _, d := range []time.Duration{0, -time.Second} {
-		synctest.Test(t, func(t *testing.T) {
-			co := coord.NewMemory()
-			n := newDSTNet()
-			if _, ok, err := co.Claim(context.Background(), "room", "x", "owner-x", time.Now(), 2*time.Hour); err != nil || !ok {
-				t.Fatalf("claim: ok=%v err=%v", ok, err)
-			}
-			stop := serveBlackHole(n, "owner-x")
-			srv := NewServer(DevAuthenticator{Header: "X"},
-				NewOwnerLocator(co, WithLocatorHTTPClient(n.httpClient()), WithOwnerCallTimeout(d)))
-			client, hangUp := dialGateway(srv, "user-1")
-			defer func() { hangUp(); stop() }()
+		t.Run(fmt.Sprintf("timeout=%v", d), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				co := coord.NewMemory()
+				n := newDSTNet()
+				if _, ok, err := co.Claim(context.Background(), "room", "x", "owner-x", time.Now(), 2*time.Hour); err != nil || !ok {
+					t.Fatalf("claim: ok=%v err=%v", ok, err)
+				}
+				stop := serveBlackHole(n, "owner-x")
+				srv := NewServer(DevAuthenticator{Header: "X"},
+					NewOwnerLocator(co, WithLocatorHTTPClient(n.httpClient()), WithOwnerCallTimeout(d)))
+				client, hangUp := dialGateway(srv, "user-1")
+				defer func() { hangUp(); stop() }()
 
-			writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{
-				Join: &aetherv1.Join{RoomId: "room", SessionNonce: "n"},
-			}})
-			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-			defer cancel()
-			if data, err := client.ReadFrame(ctx); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("WithOwnerCallTimeout(%v): got frame %x err=%v, want the join still hung after an hour", d, data, err)
-			}
+				writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{
+					Join: &aetherv1.Join{RoomId: "room", SessionNonce: "n"},
+				}})
+				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+				defer cancel()
+				if data, err := client.ReadFrame(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("WithOwnerCallTimeout(%v): got frame %x err=%v, want the join still hung after an hour", d, data, err)
+				}
+			})
 		})
 	}
 }
