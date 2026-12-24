@@ -71,6 +71,9 @@ var cases = []struct {
 	{"ReleaseIsIdempotent", releaseIsIdempotent},
 	{"ZombieWakesAfterTakeoverAndCannotDisturbTheNewOwner", zombieCannotDisturb},
 	{"ClockAheadTakeoverFencesTheOldHolder", clockAheadTakeover},
+	{"ClockBehindClaimantWaitsOutTheLeaseByItsOwnClock", clockBehindClaimantWaits},
+	{"HolderClockSteppingBackLearnsItLostAtItsNextCall", holderClockStepsBack},
+	{"FrozenHolderWakingAfterItsLeaseLapsedReclaimsUnderANewToken", frozenHolderReclaims},
 	{"RenewExtendsTheHoldersLeaseAndKeepsAddr", renewExtends},
 	{"RenewByANonHolderFails", renewByNonHolderFails},
 	{"RenewAtOrAfterExpiryFails", renewAfterExpiryFails},
@@ -323,6 +326,81 @@ func clockAheadTakeover(t *testing.T, c coord.Coordinator) {
 	}
 	mustRelease(t, c, room, ownA)
 	mustBeCurrent(t, c, room, bClock, b)
+}
+
+// clockBehindClaimantWaits is skew the other way: the claimant's clock runs BEHIND the holder's.
+// A's lease has lapsed by A's clock, but B evaluates it against B's own now, so B keeps being
+// refused until its own clock passes the stored expiry. Failover is delayed by the skew — never
+// hastened into an overlap.
+func clockBehindClaimantWaits(t *testing.T, c coord.Coordinator) {
+	const behind = 3 * time.Second
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+
+	// A third node whose clock is far AHEAD talks to the same store about another room first. The
+	// store must not carry that caller's now over to B's request: there is no store clock, only
+	// each caller's.
+	mustClaim(t, c, "room-elsewhere", "node-c", "10.0.0.3:9090", at(10*ttl), ttl)
+
+	// True time ttl+1s: A's lease lapsed a second ago, by A's clock. B's clock reads 3s less.
+	if l, ok := mustClaim(t, c, room, ownB, addrB, at(ttl+time.Second-behind), ttl); ok {
+		t.Fatalf("B, whose clock reads before A's expiry, took the room over: %+v", l)
+	}
+	// B's view of the directory agrees with B's refusal: by B's clock A still holds.
+	mustBeCurrent(t, c, room, at(ttl+time.Second-behind), a)
+
+	// Once B's own clock passes the expiry, the takeover goes through and fences A.
+	bNow := at(ttl) // B's clock reaches A's expiry instant (true time ttl+3s)
+	b, ok := mustClaim(t, c, room, ownB, addrB, bNow, ttl)
+	mustHold(t, "takeover once the claimant's own clock passes the expiry", b, ok, ownB, addrB, bNow)
+	if b.Token <= a.Token {
+		t.Fatalf("takeover token %d does not fence A's %d", b.Token, a.Token)
+	}
+}
+
+// holderClockStepsBack: the holder's clock steps backwards (an NTP correction) and it renews with
+// the earlier now. The store takes the caller's now as given — the renewal is granted, and the
+// expiry it records is that earlier now plus ttl (requirement 3), which SHORTENS the lease. A node
+// with a correct clock may then take the room over while the holder still believes in it by its
+// own reckoning; that is the skew the package doc accepts, and what must hold is that the takeover
+// is fenced and the holder learns it lost at its very next call.
+func holderClockStepsBack(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+
+	stepped := at(-time.Hour)
+	r, ok := mustRenew(t, c, room, ownA, stepped)
+	mustHold(t, "renew with a clock that stepped back an hour", r, ok, ownA, addrA, stepped)
+	if r.Token != a.Token {
+		t.Fatalf("renew changed the token %d -> %d", a.Token, r.Token)
+	}
+
+	// B's clock is right: by it, the stored expiry (stepped+ttl) is long gone.
+	b, ok := mustClaim(t, c, room, ownB, addrB, at(time.Second), ttl)
+	mustHold(t, "takeover of the shortened lease", b, ok, ownB, addrB, at(time.Second))
+	if b.Token <= a.Token {
+		t.Fatalf("takeover token %d does not fence A's %d", b.Token, a.Token)
+	}
+	if l, ok := mustRenew(t, c, room, ownA, stepped.Add(time.Second)); ok {
+		t.Fatalf("A renewed after B took over: %+v", l)
+	}
+	mustBeCurrent(t, c, room, at(time.Second), b)
+}
+
+// frozenHolderReclaims is the freeze with NO successor: A pauses past its ttl, nobody else wants
+// the room, and A wakes. Its renew must fail (the lease lapsed — anything could have happened in
+// the gap), and getting the room back must be a takeover under a strictly higher token, so a write
+// A had in flight from before the freeze carries a token the new incarnation of its own ownership
+// fences out.
+func frozenHolderReclaims(t *testing.T, c coord.Coordinator) {
+	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
+	wake := at(3 * ttl)
+	if l, ok := mustRenew(t, c, room, ownA, wake); ok {
+		t.Fatalf("frozen holder renewed a lease that lapsed %s ago: %+v", 2*ttl, l)
+	}
+	again, ok := mustClaim(t, c, room, ownA, addrA, wake, ttl)
+	mustHold(t, "re-claim after waking", again, ok, ownA, addrA, wake)
+	if again.Token <= a.Token {
+		t.Fatalf("re-claim after a freeze kept token %d (was %d); pre-freeze writes would not be fenced", again.Token, a.Token)
+	}
 }
 
 func renewExtends(t *testing.T, c coord.Coordinator) {
@@ -599,28 +677,46 @@ func (m *model) room(id string) *modelRoom {
 func (r *modelRoom) held(now time.Time) bool { return r.owner != "" && now.Before(r.expiry) }
 
 // propertyAgainstModel drives a random interleaving of all four operations by three owners over
-// two rooms with time moving forward in random millisecond steps, and checks every answer against
-// the model. One coordinator serves every check; each check gets room ids no other check uses.
+// two rooms and checks every answer against the model. One coordinator serves every check; each
+// check gets room ids no other check uses.
+//
+// Every owner reads its OWN clock: true time moves forward in random millisecond steps, and each
+// owner's now is true time plus a per-owner skew of up to ±6s — larger than the longest ttl drawn,
+// so a caller can be far enough ahead to take over a lease its holder still believes in, or far
+// enough behind to keep waiting on one that has lapsed. Skews are redrawn mid-check (op 4) to model
+// a clock that steps, including backwards. The contract is stated purely in terms of the now each
+// caller passes, so the model needs no notion of a "true" clock at all — which is exactly the
+// property under test: the store never substitutes its own time for the caller's.
 func propertyAgainstModel(t *testing.T, c coord.Coordinator) {
 	var checkSeq atomic.Int64
 	owners := []string{"node-a", "node-b", "node-c"}
+	drawSkew := func(rt *rapid.T, owner string) time.Duration {
+		return time.Duration(rapid.IntRange(-6000, 6000).Draw(rt, "skew_ms_"+owner)) * time.Millisecond
+	}
 
 	rapid.Check(t, func(rt *rapid.T) {
 		ctx := context.Background()
 		prefix := fmt.Sprintf("prop-%d-", checkSeq.Add(1))
 		rooms := []string{prefix + "x", prefix + "y"}
 		m := &model{rooms: map[string]*modelRoom{}}
-		now := base
+		skew := map[string]time.Duration{}
+		for _, o := range owners {
+			skew[o] = drawSkew(rt, o)
+		}
+		trueNow := base
 
 		steps := rapid.IntRange(1, 40).Draw(rt, "steps")
 		for range steps {
-			now = now.Add(time.Duration(rapid.IntRange(0, 4000).Draw(rt, "dt_ms")) * time.Millisecond)
+			trueNow = trueNow.Add(time.Duration(rapid.IntRange(0, 4000).Draw(rt, "dt_ms")) * time.Millisecond)
 			roomID := rapid.SampledFrom(rooms).Draw(rt, "room")
 			owner := rapid.SampledFrom(owners).Draw(rt, "owner")
+			now := trueNow.Add(skew[owner]) // the caller's clock, not the store's and not true time
 			d := time.Duration(rapid.IntRange(1, 5000).Draw(rt, "ttl_ms")) * time.Millisecond
 			mr := m.room(roomID)
 
-			switch op := rapid.IntRange(0, 3).Draw(rt, "op"); op {
+			switch op := rapid.IntRange(0, 4).Draw(rt, "op"); op {
+			case 4: // the caller's clock steps (NTP correction, VM migration) — forwards or backwards
+				skew[owner] = drawSkew(rt, owner)
 			case 0: // Claim
 				addr := fmt.Sprintf("%s@%d", owner, now.Sub(base).Milliseconds())
 				l, ok, err := c.Claim(ctx, roomID, owner, addr, now, d)
