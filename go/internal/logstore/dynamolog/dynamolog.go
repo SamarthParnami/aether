@@ -19,8 +19,24 @@
 // sequence guard (no gap, no overwrite) and the fencing guard are atomic with the write itself.
 // Fence is a conditional Update of META; WriteSnapshot is a transaction of the same META epoch
 // Update plus the snapshot Put. A cancelled transaction is classified from its CancellationReasons
-// codes and, for the META item, the old item DynamoDB returns (ReturnValuesOnConditionCheckFailure
-// ALL_OLD) — never from error strings.
+// codes and the old items DynamoDB returns with them (ReturnValuesOnConditionCheckFailure ALL_OLD),
+// never from error strings and never from a re-read of META: the old META item is the state the
+// condition was actually evaluated against, so ErrFenced vs ErrConflict cannot be confused by a
+// write that lands in between. No old META item means there was no META: epoch and head 0.
+// TransactionConflict (another transaction on the same item at the same moment) is retried and,
+// when retries run out, is an unknown outcome — never ErrFenced or ErrConflict.
+//
+// # A write whose answer was lost
+//
+// The SDK retries a request whose answer it did not get, with the same ClientRequestToken, and
+// DynamoDB answers a repeated token with the first attempt's success. If that ever fails (an
+// emulator, or a retry from above the SDK), the repeat is a new transaction whose seq condition
+// fails on the event the first attempt wrote. So before calling a seq failure a rejection, Append
+// looks at the event stored at that seq (the Put's ALL_OLD item, or one consistent GetItem): if
+// it is byte for byte this event, at this epoch, the write is already in the log and Append
+// reports success. That is the contract's rule for an exact repeat, and it holds even if the room
+// has been fenced since, because the event was written while this writer still held the epoch.
+// Events are marshalled deterministically so the same event always has the same bytes.
 //
 // # Cost, and why META rather than a check on the previous event
 //
@@ -45,6 +61,7 @@
 package dynamolog
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -77,6 +94,9 @@ const (
 
 	codeConditionalCheckFailed = "ConditionalCheckFailed"
 )
+
+// marshal is deterministic so an exact repeat of an event has exactly the bytes already stored.
+var marshal = proto.MarshalOptions{Deterministic: true}
 
 // API is the subset of the DynamoDB client the store uses. *dynamodb.Client implements it; tests
 // wrap it to inject faults.
@@ -261,7 +281,11 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ev, err := proto.Marshal(event)
+	if event.GetRoomSeq() != expectedSeq {
+		return fmt.Errorf("dynamolog: append %q seq %d: event room_seq %d: %w",
+			roomID, expectedSeq, event.GetRoomSeq(), logstore.ErrInvalidEvent)
+	}
+	ev, err := marshal.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("dynamolog: append %q seq %d: marshal event: %w", roomID, expectedSeq, err)
 	}
@@ -270,9 +294,13 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 	op := fmt.Sprintf("append %q seq %d epoch %d", roomID, expectedSeq, epoch)
 
 	if expectedSeq == metaSeq {
-		// room_seq 0 is the META item and never holds an event: always rejected. Which rejection
-		// depends on the epoch, exactly as for any other bad seq.
-		return s.rejected(ctx, op, roomID, epoch, nil, logstore.ErrConflict)
+		// room_seq 0 is the META item and never holds an event: always rejected, with nothing
+		// attempted. Which rejection depends on the stored epoch, as for any other bad seq.
+		meta, err := s.getItem(ctx, metaKey(roomID))
+		if err != nil {
+			return ctxErr(ctx, op, err)
+		}
+		return s.rejected(ctx, op, rejection{roomID: roomID, epoch: epoch, meta: meta, seqErr: logstore.ErrConflict})
 	}
 	build := func() *dynamodb.TransactWriteItemsInput {
 		return &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
@@ -285,12 +313,13 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 					attrEvent: &types.AttributeValueMemberB{Value: ev},
 					attrEpoch: num(epoch),
 				},
-				ConditionExpression:      aws.String("attribute_not_exists(#r)"),
-				ExpressionAttributeNames: map[string]string{"#r": attrRoom},
+				ConditionExpression:                 aws.String("attribute_not_exists(#r)"),
+				ExpressionAttributeNames:            map[string]string{"#r": attrRoom},
+				ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 			}},
 		}}
 	}
-	return s.transact(ctx, op, roomID, epoch, build, logstore.ErrConflict)
+	return s.transact(ctx, op, rejection{roomID: roomID, seq: expectedSeq, epoch: epoch, ev: ev, seqErr: logstore.ErrConflict}, build)
 }
 
 // WriteSnapshot implements logstore.LogStore. Snapshot items are limited by DynamoDB's 400 KB item
@@ -321,14 +350,16 @@ func (s *Store) WriteSnapshot(ctx context.Context, roomID string, seq, epoch uin
 		}}
 	}
 	// META's epoch condition is the only one in this transaction, so a check failure is a fence.
-	return s.transact(ctx, op, roomID, epoch, build, logstore.ErrFenced)
+	// (A repeat of a landed snapshot needs no detection: it rewrites the same item, and passes the
+	// epoch condition again unless the room was fenced since — when ErrFenced is the true answer
+	// for the writer, and the snapshot it left is still a correct fold of a log prefix.)
+	return s.transact(ctx, op, rejection{roomID: roomID, seq: seq, epoch: epoch, seqErr: logstore.ErrFenced}, build)
 }
 
 // transact runs the transaction build() returns, retrying transient cancellations. A condition
-// failure is classified by rejected(); seqErr is what a non-fence condition failure means.
+// failure is classified by rejected().
 func (s *Store) transact(
-	ctx context.Context, op, roomID string, epoch uint64,
-	build func() *dynamodb.TransactWriteItemsInput, seqErr error,
+	ctx context.Context, op string, rj rejection, build func() *dynamodb.TransactWriteItemsInput,
 ) error {
 	for attempt := 1; ; attempt++ {
 		_, err := s.db.TransactWriteItems(ctx, build()) // fresh input → fresh idempotency token
@@ -341,7 +372,11 @@ func (s *Store) transact(
 		}
 		reasons := tce.CancellationReasons
 		if reasonCode(reasons, 0) == codeConditionalCheckFailed {
-			return s.rejected(ctx, op, roomID, epoch, reasons[0].Item, seqErr)
+			rj.meta = reasons[0].Item
+			if len(reasons) > 1 {
+				rj.stored = reasons[1].Item
+			}
+			return s.rejected(ctx, op, rj)
 		}
 		if reasonCode(reasons, 1) == codeConditionalCheckFailed {
 			// META accepted the write but the event item already exists: the log and its head
@@ -396,31 +431,76 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// rejected turns a failed META condition into ErrFenced or seqErr. meta is the old META item
-// DynamoDB returned with the cancellation; if it did not return one, META is re-read (consistently)
-// to decide. ErrFenced wins whenever the stored epoch is above the writer's.
-func (s *Store) rejected(
-	ctx context.Context, op, roomID string, epoch uint64, meta map[string]types.AttributeValue, seqErr error,
-) error {
-	if meta == nil {
-		out, err := s.db.GetItem(ctx, &dynamodb.GetItemInput{
-			TableName:      &s.tables.Log,
-			Key:            metaKey(roomID),
-			ConsistentRead: aws.Bool(true),
-		})
-		if err != nil {
-			return ctxErr(ctx, op+": classify rejection", err)
-		}
-		meta = out.Item
-	}
-	stored, _, err := uintAttr(meta, attrEpoch)
+// rejection is what is known about a write whose META condition failed.
+type rejection struct {
+	roomID string
+	seq    uint64
+	epoch  uint64
+	ev     []byte                          // the event's bytes (Append only)
+	meta   map[string]types.AttributeValue // the old META item; nil: there was none
+	stored map[string]types.AttributeValue // the old item at seq, if DynamoDB returned it
+	seqErr error                           // what a failure of the non-epoch condition means
+}
+
+// rejected turns a failed META condition into success (an exact repeat of an event already
+// written), ErrFenced, or rj.seqErr. ErrFenced wins whenever the stored epoch is above the
+// writer's.
+func (s *Store) rejected(ctx context.Context, op string, rj rejection) error {
+	stored, _, err := uintAttr(rj.meta, attrEpoch)
 	if err != nil {
 		return fmt.Errorf("dynamolog: %s: %w", op, err)
 	}
-	if stored > epoch {
+	head, _, err := uintAttr(rj.meta, attrHead)
+	if err != nil {
+		return fmt.Errorf("dynamolog: %s: %w", op, err)
+	}
+	if rj.ev != nil && rj.seq >= 1 && head >= rj.seq {
+		mine, err := s.alreadyWritten(ctx, rj)
+		if err != nil {
+			return ctxErr(ctx, op+": look for an earlier attempt's write", err)
+		}
+		if mine {
+			return nil
+		}
+	}
+	if stored > rj.epoch {
 		return fmt.Errorf("dynamolog: %s: stored epoch %d: %w", op, stored, logstore.ErrFenced)
 	}
-	return fmt.Errorf("dynamolog: %s: %w", op, seqErr)
+	return fmt.Errorf("dynamolog: %s: head %d: %w", op, head, rj.seqErr)
+}
+
+// alreadyWritten reports whether the event stored at rj.seq is exactly rj.ev at rj.epoch. Event
+// items are never overwritten, so once one exists the answer cannot change: reading it after the
+// fact is race-free, unlike a re-read of META.
+func (s *Store) alreadyWritten(ctx context.Context, rj rejection) (bool, error) {
+	item := rj.stored
+	if item == nil {
+		var err error
+		if item, err = s.getItem(ctx, key(rj.roomID, attrSeq, rj.seq)); err != nil {
+			return false, err
+		}
+	}
+	got, err := bytesAttr(item, attrEvent)
+	if err != nil {
+		return false, err
+	}
+	epoch, ok, err := uintAttr(item, attrEpoch)
+	if err != nil {
+		return false, err
+	}
+	return ok && epoch == rj.epoch && bytes.Equal(got, rj.ev), nil
+}
+
+func (s *Store) getItem(ctx context.Context, k map[string]types.AttributeValue) (map[string]types.AttributeValue, error) {
+	out, err := s.db.GetItem(ctx, &dynamodb.GetItemInput{
+		TableName:      &s.tables.Log,
+		Key:            k,
+		ConsistentRead: aws.Bool(true),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.Item, nil
 }
 
 // Head implements logstore.LogStore.
