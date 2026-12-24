@@ -45,6 +45,9 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq uint64, 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if event.GetRoomSeq() != expectedSeq {
+		return ErrInvalidEvent
+	}
 	r := m.room(roomID)
 	head := uint64(len(r.events))
 	if expectedSeq != head+1 {

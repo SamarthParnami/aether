@@ -19,6 +19,11 @@ import (
 // discovers it has lost ownership.
 var ErrConflict = errors.New("logstore: sequence conflict")
 
+// ErrInvalidEvent is returned by Append when the event's room_seq is not expectedSeq: a caller
+// bug, refused so the log can never hand a client a cursor that disagrees with its position. It
+// is not a lost-ownership error.
+var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expectedSeq")
+
 // LogStore is a durable, append-only, per-room ordered event log plus snapshot storage.
 //
 // Every method honours ctx: a cancelled or expired context yields an error wrapping ctx.Err(),
@@ -27,7 +32,8 @@ var ErrConflict = errors.New("logstore: sequence conflict")
 // in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Append writes event as room_seq == expectedSeq. It succeeds only if expectedSeq is
-	// exactly one past the current head (no gaps, no overwrite); otherwise ErrConflict.
+	// exactly one past the current head (no gaps, no overwrite); otherwise ErrConflict. The
+	// event's own room_seq must equal expectedSeq, or ErrInvalidEvent.
 	Append(ctx context.Context, roomID string, expectedSeq uint64, event *aetherv1.Event) error
 
 	// Read returns events with room_seq > fromSeq, in ascending order.
@@ -38,7 +44,9 @@ type LogStore interface {
 
 	// WriteSnapshot stores an opaque snapshot blob taken at room_seq seq. The blob is
 	// produced by the owner (a serialized roomcore snapshot); logstore treats it as bytes.
-	// A later write at the same seq replaces the earlier one.
+	// A later write at the same seq replaces the earlier one. A snapshot describes a log prefix:
+	// callers must not write one at a seq above the log's head (stores do not check this), and a
+	// snapshot never moves the head.
 	WriteSnapshot(ctx context.Context, roomID string, seq uint64, data []byte) error
 
 	// ReadSnapshot returns the snapshot with the highest room_seq written so far, and that
