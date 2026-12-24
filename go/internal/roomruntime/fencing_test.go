@@ -9,6 +9,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
@@ -243,5 +244,39 @@ func TestASlowClockedBelieverIsFenced(t *testing.T) {
 	}
 	if a.HoldsLease("room") {
 		t.Fatal("A still believes it owns the room after the log refused it")
+	}
+}
+
+// A term the log refused stays refused even when handing its lease back fails: the lease is still
+// this node's at the coordinator, so the next request re-claims it under the SAME token — and that
+// must not count as "already fenced". It has to meet the log's refusal again, and serve nothing.
+func TestARefusedTermIsNeverServedEvenIfItsReleaseFails(t *testing.T) {
+	ctx := context.Background()
+	mem := logstore.NewMemory()
+	if err := mem.Fence(ctx, "room", 7); err != nil {
+		t.Fatal(err)
+	}
+	faulty := coordtest.New(coord.NewMemory())
+	c := &cluster{log: &countingLog{LogStore: mem}, co: faulty, clk: &fakeClock{t: time.Unix(1000, 0)}}
+	a := c.node("A")
+
+	faulty.FailRelease(errStore)
+	if _, _, err := a.Commit(ctx, "room", "x", 1, kvBody("k", "v")); !errors.Is(err, logstore.ErrFenced) {
+		t.Fatalf("commit on a log fenced above A's token = %v, want ErrFenced", err)
+	}
+	if got := c.owner(t, "room"); got != "A" {
+		t.Fatalf("directory owner = %q, want A still (its release failed)", got)
+	}
+	for i := range 3 {
+		if _, err := a.Join(ctx, "room"); !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("join %d under the refused term = %v, want ErrNotOwner — it was served", i, err)
+		}
+	}
+	faulty.FailRelease(nil)
+	if err := a.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown = %v, want the pending release retried", err)
+	}
+	if got := c.owner(t, "room"); got != "" {
+		t.Fatalf("directory owner after Shutdown = %q, want none", got)
 	}
 }
