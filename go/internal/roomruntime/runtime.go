@@ -709,8 +709,9 @@ func (r *Runtime) deposedLocked(ctx context.Context, roomID string, cause error)
 	}
 	rec.fenced, rec.releasing = 0, true // never serve or renew this term again
 	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
-		// Reported, not wrapped: the caller's action is ErrNotOwner's, whatever the store said.
-		return fmt.Errorf("%w: %w (release: %v)", ErrNotOwner, cause, err)
+		// Reported, not wrapped: the caller's action is ErrNotOwner's, whatever the store said, so
+		// the release error must not also match ErrCoordUnavailable.
+		return fmt.Errorf("%w: %w (release: %s)", ErrNotOwner, cause, err.Error())
 	}
 	delete(r.owned, roomID)
 	return fmt.Errorf("%w: %w", ErrNotOwner, cause)
