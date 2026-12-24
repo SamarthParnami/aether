@@ -462,6 +462,10 @@ func TestJWTLifetimeBounds(t *testing.T) {
 			c["exp"] = testNow.Add(25 * time.Hour).Unix()
 		}),
 		"exp in year 3000": with(func(c jwt.MapClaims) { c["exp"] = int64(32503680000) }),
+		// exp−now is 23h (inside the bound) but exp−iat is 25h: only the lifetime check catches it.
+		"issued 2h ago for 25h": with(func(c jwt.MapClaims) {
+			c["iat"], c["nbf"], c["exp"] = testNow.Add(-2*time.Hour).Unix(), testNow.Add(-2*time.Hour).Unix(), testNow.Add(23*time.Hour).Unix()
+		}),
 	} {
 		if _, err := a.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, k.edPriv, claims)); !errors.Is(err, gateway.ErrUnauthenticated) {
 			t.Fatalf("%s: accepted (%v)", name, err)

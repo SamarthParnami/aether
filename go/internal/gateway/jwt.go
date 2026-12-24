@@ -226,7 +226,6 @@ type JWTConfig struct {
 //   - exp + Leeway → Principal.ExpiresAt
 type JWTAuthenticator struct {
 	keys        KeySource
-	algs        []string
 	leeway      time.Duration
 	maxLifetime time.Duration
 	now         func() time.Time
@@ -268,7 +267,6 @@ func NewJWTAuthenticator(cfg JWTConfig) (*JWTAuthenticator, error) {
 	}
 	return &JWTAuthenticator{
 		keys:        cfg.Keys,
-		algs:        algs,
 		leeway:      leeway,
 		maxLifetime: maxLifetime,
 		now:         now,
@@ -338,9 +336,9 @@ func (a *JWTAuthenticator) keyFunc(ctx context.Context) jwt.Keyfunc {
 		}
 		// The key's type fixes the algorithm; the header may only agree with it. checkKey also runs
 		// here (not just at construction) because a dynamic source hands out keys per token.
-		if !slices.Contains(a.algs, key.Alg) {
-			return nil, fmt.Errorf("key algorithm %q is outside the source's allow-list", key.Alg)
-		}
+		// (The parser's allow-list already holds the token alg to the source's; with the pin below,
+		// key.Alg is in it too. The pin is also implied by the library's own key-type check once
+		// checkKey has tied key.Alg to the key's Go type — it stays as the explicit statement.)
 		if err := checkKey(key); err != nil {
 			return nil, err
 		}
