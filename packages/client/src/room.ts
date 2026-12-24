@@ -20,7 +20,7 @@
  *    of FROZEN/LIVE. That "don't gate resends on LIVE" rule is load-bearing: the gateway relay only
  *    signals LIVE after it sees an event past the cursor, and that event may be our own commit — so
  *    waiting for LIVE before resending would deadlock (the property the Go DST commit-chaos gate
- *    proves). The timer breaks it. Only an explicit `close()` stops recovery and rejects what's live.
+ *    proves). The timer breaks it. Only `close()`, or a Join or sign-in refused for good, stops recovery.
  *  - **Failed Join:** the gateway can reject a Join with an `Error` frame while leaving the socket
  *    OPEN (its no-owner path), so no drop is observed. A transient code re-dials through the backoff;
  *    `INVALID` and `PERMISSION_DENIED` are terminal and fail `connect()`.
@@ -59,7 +59,7 @@ import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufb
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
-import type { Dialer, Transport } from './transport.js';
+import { type Dialer, isSignInRefused, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
 type ClientBody = NonNullable<MessageInitShape<typeof ClientMessageSchema>['body']>;
@@ -123,7 +123,7 @@ export type StateListener = () => void;
  *    until there is an owner again. Keep accepting writes: a quiet room can stay `frozen` after the
  *    failover is over, until the next event, and that event may be the user's own write.
  *  - `reconnecting` — was joined, lost the connection, and is getting it back on its own.
- *  - `closed` — terminal: `close()`, or a Join the server refused for good ({@link Room.closeError}).
+ *  - `closed` — terminal: `close()`, or a Join or sign-in refused for good ({@link Room.closeError}).
  */
 export type ConnectionStatus =
   | 'idle'
@@ -341,7 +341,7 @@ export class Room {
     return this.outstanding.size;
   }
 
-  /** Why the server refused this Room for good; undefined unless that is what closed it. */
+  /** Why the server or the sign-in refused this Room for good; undefined unless that is what closed it. */
   closeError(): Error | undefined {
     return this.closeErrorValue;
   }
@@ -456,7 +456,13 @@ export class Room {
     this.shutDown(new Error('room closed'));
   }
 
-  /** The one way to `closed`: here, and when a Join is refused for good. */
+  /** The server or the sign-in said no for good. */
+  private refuse(err: Error): void {
+    this.closeErrorValue = err;
+    this.shutDown(err);
+  }
+
+  /** The one way to `closed`. */
   private shutDown(err: Error): void {
     if (this.closedByUser) return;
     this.closedByUser = true;
@@ -503,8 +509,9 @@ export class Room {
         },
       });
       if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
-    } catch {
+    } catch (err) {
       if (t && !isCurrent()) return;
+      if (isSignInRefused(err)) return this.refuse(err);
       this.dropTransport(); // a failed dial must not leave a dead transport behind
       this.scheduleReconnect();
     }
@@ -689,8 +696,7 @@ export class Room {
 
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       // Terminal: this session can never join.
-      this.closeErrorValue = new Error(`join rejected: ${code}: ${message}`);
-      this.shutDown(this.closeErrorValue);
+      this.refuse(new Error(`join rejected: ${code}: ${message}`));
       return;
     }
 
