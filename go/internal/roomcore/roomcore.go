@@ -8,6 +8,8 @@
 package roomcore
 
 import (
+	"google.golang.org/protobuf/proto"
+
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 )
 
@@ -70,11 +72,31 @@ func Replay(snapshot *aetherv1.RoomState, events []*aetherv1.Event) *aetherv1.Ro
 	return state
 }
 
-// fold applies one event body to state (mutating state). Last-write-wins for the
-// generic Phase-1 KeyValueSet event. The value is copied so state never aliases the
-// event.
+// fold applies one event body to state (mutating state). An unknown kind, an unset oneof or a
+// missing submessage changes nothing. Everything stored is copied, so state never aliases the event.
+//
+// It does not check permission: an unauthorised commit must be rejected before it is appended.
+// The TypeScript mirror is packages/protocol/src/{reducer,classroom}.ts; the golden vectors keep
+// the two in step.
 func fold(state *aetherv1.RoomState, body *aetherv1.EventBody) {
-	kv := body.GetKvSet()
+	switch k := body.GetKind().(type) {
+	case *aetherv1.EventBody_KvSet:
+		foldKV(state, k.KvSet)
+	case *aetherv1.EventBody_SlideSet:
+		if k.SlideSet != nil {
+			state.Slide = copySlide(k.SlideSet)
+		}
+	case *aetherv1.EventBody_MuteSet:
+		foldMute(state, k.MuteSet)
+	case *aetherv1.EventBody_HandRaise:
+		foldHand(state, k.HandRaise)
+	case *aetherv1.EventBody_AdminOverride:
+		foldOverride(state, k.AdminOverride)
+	}
+}
+
+// foldKV is last-write-wins per key.
+func foldKV(state *aetherv1.RoomState, kv *aetherv1.KeyValueSet) {
 	if kv == nil {
 		return
 	}
@@ -84,12 +106,15 @@ func fold(state *aetherv1.RoomState, body *aetherv1.EventBody) {
 	state.Entries[kv.GetKey()] = cp
 }
 
+// cloneState deep-copies every field, keeps Entries non-nil, and puts overrides in canonical form.
 func cloneState(s *aetherv1.RoomState) *aetherv1.RoomState {
-	out := &aetherv1.RoomState{Entries: make(map[string][]byte, len(s.GetEntries()))}
-	for k, v := range s.GetEntries() {
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		out.Entries[k] = cp
+	out := &aetherv1.RoomState{}
+	if s != nil {
+		proto.Merge(out, s)
 	}
+	if out.Entries == nil {
+		out.Entries = map[string][]byte{}
+	}
+	dropEmptyOverrides(out)
 	return out
 }

@@ -1,0 +1,1291 @@
+{
+  "description": "Golden vectors for the classroom events (slide_set, mute_set, hand_raise, admin_override). The Go fold and the TS reducer must both reach `expected` by folding `events` in order on top of `snapshot` (genesis when absent). snapshot and expected are RoomState, events are EventBody, all as protobuf JSON.",
+  "cases": [
+    {
+      "name": "no events",
+      "events": [],
+      "expected": {}
+    },
+    {
+      "name": "slide_set sets the slide",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 3
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 3
+        }
+      }
+    },
+    {
+      "name": "slide_set to slide zero is stored, not absent",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 0
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 0
+        }
+      }
+    },
+    {
+      "name": "slide_set: last write wins, deck included",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 3
+          }
+        },
+        {
+          "slideSet": {
+            "deckId": "deck-2",
+            "slideIndex": 7
+          }
+        },
+        {
+          "slideSet": {
+            "deckId": "deck-2",
+            "slideIndex": 1
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-2",
+          "slideIndex": 1
+        }
+      }
+    },
+    {
+      "name": "slide_set: a new deck at the same index is a change",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 3
+          }
+        },
+        {
+          "slideSet": {
+            "deckId": "deck-2",
+            "slideIndex": 3
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-2",
+          "slideIndex": 3
+        }
+      }
+    },
+    {
+      "name": "mute_set: last write wins per participant",
+      "events": [
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": true
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p2",
+            "muted": true
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": false
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": true
+          }
+        }
+      ],
+      "expected": {
+        "mutes": {
+          "p1": true,
+          "p2": true
+        }
+      }
+    },
+    {
+      "name": "mute_set: an unmute is stored as an explicit false",
+      "events": [
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": true
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": false
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p2",
+            "muted": false
+          }
+        }
+      ],
+      "expected": {
+        "mutes": {
+          "p1": false,
+          "p2": false
+        }
+      }
+    },
+    {
+      "name": "hand_raise: hands keep the order they went up",
+      "events": [
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p3",
+            "raised": true
+          }
+        }
+      ],
+      "expected": {
+        "raisedHands": ["p2", "p1", "p3"]
+      }
+    },
+    {
+      "name": "hand_raise: raising a raised hand keeps its place",
+      "events": [
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        }
+      ],
+      "expected": {
+        "raisedHands": ["p1", "p2"]
+      }
+    },
+    {
+      "name": "hand_raise: lowering keeps the order of the others",
+      "events": [
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p3",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p4",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": false
+          }
+        }
+      ],
+      "expected": {
+        "raisedHands": ["p1", "p3", "p4"]
+      }
+    },
+    {
+      "name": "hand_raise: lower then raise goes to the back",
+      "events": [
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": false
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        }
+      ],
+      "expected": {
+        "raisedHands": ["p2", "p1"]
+      }
+    },
+    {
+      "name": "hand_raise: lowering a hand that is not up changes nothing",
+      "events": [
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": false
+          }
+        }
+      ],
+      "expected": {
+        "raisedHands": ["p1"]
+      }
+    },
+    {
+      "name": "override slide: pins the overlay and leaves the base",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 2
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 2
+        },
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          }
+        }
+      }
+    },
+    {
+      "name": "override slide: a pin with no base slide",
+      "events": [
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        }
+      ],
+      "expected": {
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          }
+        }
+      }
+    },
+    {
+      "name": "override slide: a second pin replaces the first, reason included",
+      "events": [
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "fix",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 4
+            }
+          }
+        }
+      ],
+      "expected": {
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 4
+            },
+            "reason": "fix"
+          }
+        }
+      }
+    },
+    {
+      "name": "override slide: a new deck at the same index replaces the pin",
+      "events": [
+        {
+          "adminOverride": {
+            "reason": "r",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 3
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "r",
+            "slide": {
+              "deckId": "deck-2",
+              "slideIndex": 3
+            }
+          }
+        }
+      ],
+      "expected": {
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-2",
+              "slideIndex": 3
+            },
+            "reason": "r"
+          }
+        }
+      }
+    },
+    {
+      "name": "override slide: the base keeps folding while pinned",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 2
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 5
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 5
+        },
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          }
+        }
+      }
+    },
+    {
+      "name": "override slide: base change then release leaves the latest base",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 2
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 5
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": true
+            }
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 5
+        }
+      }
+    },
+    {
+      "name": "override mute: pins the overlay and leaves the base",
+      "events": [
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": false
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        }
+      ],
+      "expected": {
+        "mutes": {
+          "p1": false
+        },
+        "overrides": {
+          "mutes": {
+            "p1": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "override mute: a pinned unmute is a pin",
+      "events": [
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": true
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "speak",
+            "mute": {
+              "participantId": "p1",
+              "muted": false
+            }
+          }
+        }
+      ],
+      "expected": {
+        "mutes": {
+          "p1": true
+        },
+        "overrides": {
+          "mutes": {
+            "p1": {
+              "muted": false,
+              "reason": "speak"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "override mute: base change then release leaves the latest base",
+      "events": [
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": false
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": true
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": false
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p2",
+            "muted": true
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": "p1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "mutes": {
+          "p1": false,
+          "p2": true
+        }
+      }
+    },
+    {
+      "name": "two pins: releasing the slide keeps the mute pin",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 1
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": true
+            }
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 1
+        },
+        "overrides": {
+          "mutes": {
+            "p1": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "two pins: releasing the mute keeps the slide pin",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 1
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": "p1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 1
+        },
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          }
+        }
+      }
+    },
+    {
+      "name": "two pins: released separately, overrides are absent",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 1
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": "p1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 1
+        }
+      }
+    },
+    {
+      "name": "two mute pins: a release removes only its own",
+      "events": [
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p2",
+              "muted": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": "p1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "overrides": {
+          "mutes": {
+            "p2": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "release of something not pinned changes nothing",
+      "events": [
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": true
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": "p1"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "mutes": {
+          "p1": true
+        }
+      }
+    },
+    {
+      "name": "release of a different target leaves the pin",
+      "events": [
+        {
+          "adminOverride": {
+            "reason": "noise",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": true
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": "p2"
+            }
+          }
+        }
+      ],
+      "expected": {
+        "overrides": {
+          "mutes": {
+            "p1": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "release.slide = false releases nothing",
+      "events": [
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": false
+            }
+          }
+        }
+      ],
+      "expected": {
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          }
+        }
+      }
+    },
+    {
+      "name": "empty participant_id changes nothing",
+      "events": [
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": ""
+            }
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "",
+            "muted": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "",
+            "raised": true
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "x",
+            "mute": {
+              "participantId": "",
+              "muted": true
+            }
+          }
+        }
+      ],
+      "expected": {}
+    },
+    {
+      "name": "unset oneofs change nothing",
+      "events": [
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 2
+          }
+        },
+        {},
+        {
+          "adminOverride": {
+            "reason": "x"
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {}
+          }
+        },
+        {
+          "adminOverride": {}
+        }
+      ],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 2
+        }
+      }
+    },
+    {
+      "name": "unset release target leaves the pins",
+      "events": [
+        {
+          "adminOverride": {
+            "reason": "exam",
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {}
+          }
+        }
+      ],
+      "expected": {
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          }
+        }
+      }
+    },
+    {
+      "name": "kv_set folds beside the classroom fields",
+      "events": [
+        {
+          "kvSet": {
+            "key": "k",
+            "value": "MQ=="
+          }
+        },
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 2
+          }
+        },
+        {
+          "kvSet": {
+            "key": "k",
+            "value": "Mg=="
+          }
+        }
+      ],
+      "expected": {
+        "entries": {
+          "k": "Mg=="
+        },
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 2
+        }
+      }
+    },
+    {
+      "name": "snapshot with no tail is unchanged",
+      "snapshot": {
+        "entries": {
+          "k": "MQ=="
+        },
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 4
+        },
+        "mutes": {
+          "p1": true,
+          "p2": false
+        },
+        "raisedHands": ["p3", "p1"],
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          },
+          "mutes": {
+            "p2": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      },
+      "events": [],
+      "expected": {
+        "entries": {
+          "k": "MQ=="
+        },
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 4
+        },
+        "mutes": {
+          "p1": true,
+          "p2": false
+        },
+        "raisedHands": ["p3", "p1"],
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          },
+          "mutes": {
+            "p2": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mid-stream snapshot: the tail folds on top of every field",
+      "snapshot": {
+        "entries": {
+          "k": "MQ=="
+        },
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 4
+        },
+        "mutes": {
+          "p1": true,
+          "p2": false
+        },
+        "raisedHands": ["p3", "p1"],
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          },
+          "mutes": {
+            "p2": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      },
+      "events": [
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p3",
+            "raised": false
+          }
+        },
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": false
+          }
+        },
+        {
+          "slideSet": {
+            "deckId": "deck-1",
+            "slideIndex": 6
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": true
+            }
+          }
+        },
+        {
+          "kvSet": {
+            "key": "j",
+            "value": "Mg=="
+          }
+        }
+      ],
+      "expected": {
+        "entries": {
+          "k": "MQ==",
+          "j": "Mg=="
+        },
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 6
+        },
+        "mutes": {
+          "p1": false,
+          "p2": false
+        },
+        "raisedHands": ["p1", "p2"],
+        "overrides": {
+          "mutes": {
+            "p2": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "mid-stream snapshot: releasing every pin leaves overrides absent",
+      "snapshot": {
+        "entries": {
+          "k": "MQ=="
+        },
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 4
+        },
+        "mutes": {
+          "p1": true,
+          "p2": false
+        },
+        "raisedHands": ["p3", "p1"],
+        "overrides": {
+          "slide": {
+            "slide": {
+              "deckId": "deck-1",
+              "slideIndex": 9
+            },
+            "reason": "exam"
+          },
+          "mutes": {
+            "p2": {
+              "muted": true,
+              "reason": "noise"
+            }
+          }
+        }
+      },
+      "events": [
+        {
+          "adminOverride": {
+            "release": {
+              "muteParticipantId": "p2"
+            }
+          }
+        },
+        {
+          "adminOverride": {
+            "release": {
+              "slide": true
+            }
+          }
+        }
+      ],
+      "expected": {
+        "entries": {
+          "k": "MQ=="
+        },
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 4
+        },
+        "mutes": {
+          "p1": true,
+          "p2": false
+        },
+        "raisedHands": ["p3", "p1"]
+      }
+    },
+    {
+      "name": "snapshot with present-but-empty overrides becomes canonical",
+      "snapshot": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 1
+        },
+        "overrides": {}
+      },
+      "events": [],
+      "expected": {
+        "slide": {
+          "deckId": "deck-1",
+          "slideIndex": 1
+        }
+      }
+    },
+    {
+      "name": "snapshot with a slide pin that holds no slide becomes canonical",
+      "snapshot": {
+        "overrides": {
+          "slide": {
+            "reason": "x"
+          }
+        }
+      },
+      "events": [],
+      "expected": {}
+    }
+  ]
+}
