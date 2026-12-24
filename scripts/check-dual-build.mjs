@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const PACKAGES = ['@aether/protocol', '@aether/client', '@aether/react'];
+const PACKAGES = ['@aether/protocol', '@aether/client', '@aether/react', '@aether/media'];
 
 for (const pkg of PACKAGES) {
   const cjs = require(pkg);

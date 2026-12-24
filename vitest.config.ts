@@ -16,6 +16,7 @@ export default defineConfig({
       '@aether/protocol': src('protocol'),
       '@aether/client': src('client'),
       '@aether/react': src('react'),
+      '@aether/media': src('media'),
     },
   },
   test: {

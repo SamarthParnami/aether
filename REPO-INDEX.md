@@ -30,6 +30,7 @@ service binaries are not written yet.
 | DST failover chaos test | ✅ (owner-layer) | [go/internal/roomruntime/dst_failover_test.go](go/internal/roomruntime/dst_failover_test.go) |
 | TS `protocol` — generated types + reducer parity | ✅ | [packages/protocol/](packages/protocol/) |
 | TS `client`, `react` | ✅ SDK (join, resume, commit, recovery) and React hooks | `packages/client`, `packages/react` |
+| TS `media` — provider-neutral media, LiveKit + Dyte adapters, failover controller | 🟡 tested on fakes only | [packages/media/](packages/media/) |
 | TS `apps/web` | ❌ not started | — |
 | Service binaries (`cmd/aether-node`) | ❌ not started | [go/cmd/](go/cmd/) is empty |
 | Infra (Terraform / Devtron) | ❌ placeholder | [infra/](infra/) is a `.gitkeep` |
