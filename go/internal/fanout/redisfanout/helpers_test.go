@@ -19,13 +19,10 @@ import (
 
 // waitFor is generous: it bounds a hang, it is not what makes a test pass. Tests poll for the
 // condition they need and finish as soon as it holds.
-const waitFor = 10 * time.Second
+const waitFor = 20 * time.Second
 
-// testOptions make failure detection and recovery fast enough for tests, and give Subscribe a
-// confirmation wait long enough that a loaded CI runner cannot turn it into a flake. Redis calls
-// get 2 s rather than the production 250–500 ms: at a load average above 100 (seen locally) a
-// healthy pipeline can take longer than 500 ms, and a timed-out publish is a dropped message —
-// correct behaviour, but not what a delivery test is testing.
+// testOptions make recovery fast enough for tests, give Subscribe a confirmation wait long enough
+// that a loaded runner cannot turn it into a flake, and give every Redis call testRedisTimeout.
 func testOptions(extra ...Option) []Option {
 	return append([]Option{
 		WithSubscribeWait(waitFor),
@@ -38,7 +35,23 @@ func testOptions(extra ...Option) []Option {
 	}, extra...)
 }
 
-const testRedisTimeout = 2 * time.Second
+// testRedisTimeout is far above anything a healthy Redis call takes, so that in a test only an
+// injected fault ever makes one fail. Production uses 250 ms; tests used 2 s until a -race run at
+// a load average of 150 on 8 cores (other suites sharing the machine) timed out a healthy publish
+// or liveness ping about once in 100 test runs. A timed-out call is correct behaviour (the message
+// is dropped and counted, readers re-read the log), but it is not what a delivery test is testing.
+// Tests about noticing a silent Redis opt into short timeouts with fastDetect.
+const testRedisTimeout = time.Minute
+
+// fastDetect gives a Client short Redis timeouts, for tests whose subject is noticing a Redis that
+// has gone silent: a frozen connection closes nothing, so only a timeout can notice it.
+func fastDetect() []Option {
+	return []Option{WithCommandTimeout(fastDetectTimeout), WithRedisOptions(func(o *redis.Options) {
+		o.DialTimeout, o.ReadTimeout, o.WriteTimeout = fastDetectTimeout, fastDetectTimeout, fastDetectTimeout
+	})}
+}
+
+const fastDetectTimeout = 2 * time.Second
 
 func newTestClient(t *testing.T, addr string, opts ...Option) *Client {
 	t.Helper()
