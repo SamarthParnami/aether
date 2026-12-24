@@ -37,16 +37,16 @@ jobs:
     # never turn the integration suite into a silent no-op. Locally, unset vars mean "skip".
     services:
       dynamodb:
-        image: amazon/dynamodb-local:latest
+        image: amazon/dynamodb-local:3.3.2
         ports: ["8000:8000"]
       redis:
-        image: redis:7
+        image: redis:7.4.2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 5s
+          --health-interval 1s
           --health-timeout 3s
-          --health-retries 20
+          --health-retries 60
     env:
       AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
       AETHER_TEST_REDIS_ADDR: localhost:6379
@@ -70,14 +70,17 @@ jobs:
       - name: Wait for DynamoDB Local
         run: |
           for i in $(seq 1 60); do
-            curl -s -o /dev/null http://localhost:8000 && exit 0
+            curl -s --max-time 2 -o /dev/null http://localhost:8000 && exit 0
             sleep 1
           done
           echo "DynamoDB Local did not come up" >&2
           exit 1
       - name: Test (race)
         working-directory: go
-        run: go test -race ./...
+        # -count=1: never serve a cached result. setup-go restores GOCACHE, and Go's test cache
+        # keys on the env a test reads but not on whether the service it dials is alive, so an
+        # unchanged integration package would report a cached `ok` against a dead container.
+        run: go test -race -count=1 ./...
       - name: Lint
         working-directory: go
         run: |
