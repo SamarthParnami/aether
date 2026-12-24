@@ -21,7 +21,6 @@
 set -uo pipefail
 
 root=$(git rev-parse --show-toplevel)
-mutants="$root/scripts/mutation/mutants"
 filter=${1:-}
 seeds=${AETHER_DST_SEEDS:-2}
 limit=${MUTANT_TIMEOUT:-1200}
@@ -34,6 +33,13 @@ cleanup() {
 trap cleanup EXIT
 
 git -C "$root" worktree add --quiet --detach "$work/wt" HEAD
+mutants="$work/wt/scripts/mutation/mutants" # HEAD's mutants, never the (possibly switched) live tree
+shopt -s nullglob
+patches=("$mutants"/*.patch)
+if [[ ${#patches[@]} -eq 0 ]]; then
+  echo "no mutants in $mutants" >&2
+  exit 2
+fi
 (cd "$work/wt" && buf generate ${BUF_TEMPLATE:+--template "$BUF_TEMPLATE"}) || {
   echo "buf generate failed in the mutation worktree" >&2
   exit 2
@@ -49,7 +55,8 @@ fi
 status=0
 echo "| mutant | guarantee broken | result | caught by |"
 echo "|---|---|---|---|"
-for patch in "$mutants"/*.patch; do
+ran=0
+for patch in "${patches[@]}"; do
   name=$(basename "$patch" .patch)
   [[ -n $filter && $name != *"$filter"* ]] && continue
   guarantee=$(sed -n 's/^# guarantee: //p' "$patch")
@@ -57,6 +64,7 @@ for patch in "$mutants"/*.patch; do
   pkgs=$(sed -n 's/^# pkgs: //p' "$patch")
   pkgs=${pkgs:-./internal/gateway/}
 
+  ran=$((ran + 1))
   git -C "$work/wt" checkout --quiet -- .
   if ! git -C "$work/wt" apply "$patch" 2>"$work/$name.apply"; then
     echo "| $name | $guarantee | **STALE** (no longer applies) | |"
@@ -88,4 +96,8 @@ for patch in "$mutants"/*.patch; do
     echo "| $name | $guarantee | killed (${took}s) | ${caught} — ${why} |"
   fi
 done
+if [[ $ran -eq 0 ]]; then
+  echo "no mutant matched '$filter'" >&2
+  exit 2
+fi
 exit $status
