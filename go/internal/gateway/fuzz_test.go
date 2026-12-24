@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/binary"
+	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -75,6 +76,9 @@ func fuzzSeedFrames() [][]byte {
 		joinFuzzFrames(noNonce, emptyCommit, join, emptyCommit),
 		joinFuzzFrames(join, commit[:len(commit)-2], []byte{0xff, 0xff}, nil, commit),
 		joinFuzzFrames(join, leave, leave, join, commit),
+		// Regression (found by the fuzzer): an input that itself sends the harness's closing Ping id
+		// made the drain goroutine close its channel twice, crashing the fuzz worker.
+		joinFuzzFrames(m(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: "fuzz-end"}}})),
 		{0x00},
 		{},
 	}
@@ -125,7 +129,8 @@ func runConnFrames(t *testing.T, frames [][]byte) uint64 {
 		}()
 
 		pong := make(chan struct{})
-		go func() { // drain everything the server sends; note the final Pong
+		var pongOnce sync.Once // the input may itself Ping "fuzz-end" (the fuzzer learns the literal)
+		go func() {            // drain everything the server sends; note the final Pong
 			for {
 				data, err := client.ReadFrame(ctx)
 				if err != nil {
@@ -133,7 +138,7 @@ func runConnFrames(t *testing.T, frames [][]byte) uint64 {
 				}
 				var m aetherv1.ServerMessage
 				if proto.Unmarshal(data, &m) == nil && m.GetPong().GetId() == "fuzz-end" {
-					close(pong)
+					pongOnce.Do(func() { close(pong) })
 				}
 			}
 		}()
