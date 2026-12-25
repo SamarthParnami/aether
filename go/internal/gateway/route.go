@@ -54,12 +54,15 @@ func (c *conn) withOwner(
 	ctx context.Context, roomID string, policy resolvePolicy, call func(aetherv1connect.RoomServiceClient) error,
 ) error {
 	var err error
-	rctx := ctx // the resolve's ctx: after a refusal or a gap it carries a read mark (see current)
+	// The resolve's ctx. After a refusal it carries a read mark (see current, STALENESS): time passed
+	// during the call, so a read in flight now may predate the refusal. A failed resolve needs none:
+	// its answer came from a read that has already ended, and every read the next attempt can join
+	// started after that one.
+	rctx := ctx
 	for attempt := 1; attempt <= maxResolveAttempts; attempt++ {
 		owner, addr, rerr := c.srv.locator.OwnerOrPlace(rctx, roomID)
 		if rerr != nil {
 			gap := errors.Is(rerr, ErrNoOwner) || errors.Is(rerr, ErrNoPlacement)
-			rctx = withReadsAfter(ctx, c.srv.locator.readMark()) // the next answer must postdate this gap
 			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.rideOut(ctx) {
 				return rerr
 			}

@@ -13,7 +13,8 @@ import (
 
 // placesOnMissDir is a directory that places on a miss unless the read is lookup-only, the way
 // aether-node's localPlacement does: a non-lookup-only read of an unowned room claims it for "node-p".
-// Its reads park until released, and it records whether each read was lookup-only.
+// Each read takes its answer from the store as it was when the read STARTED (a GetItem that has
+// reached the server), then parks until released, and it records whether each read was lookup-only.
 type placesOnMissDir struct {
 	coord.Coordinator
 	gate chan struct{}
@@ -27,12 +28,13 @@ func (d *placesOnMissDir) Current(ctx context.Context, roomID string, now time.T
 	d.mu.Lock()
 	d.lookupOnly = append(d.lookupOnly, LookupOnly(ctx))
 	d.mu.Unlock()
+	// Read first, then park: released together, two parked reads must not see each other's claim.
+	l, ok, err := d.Coordinator.Current(ctx, roomID, now)
 	select {
 	case <-d.gate:
 	case <-ctx.Done():
 		return coord.Lease{}, false, ctx.Err()
 	}
-	l, ok, err := d.Coordinator.Current(ctx, roomID, now)
 	if err != nil || ok || LookupOnly(ctx) {
 		return l, ok, err
 	}

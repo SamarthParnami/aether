@@ -506,7 +506,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 	// resets it, so a quick owner-death→recovery still retries fast — only a SUSTAINED no-owner, or
 	// a node that keeps refusing the room, backs off.
 	backoff := relayRetryBase
-	rctx := ctx // the first resolve may share a read in flight; later ones carry a read mark
+	rctx := ctx // after a stream ends, resolves carry a read mark (see current, STALENESS)
 	for {
 		if ctx.Err() != nil {
 			return
@@ -517,7 +517,6 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 			// node to place it on (an unowned room WITH a usable fleet view resolves to the placed
 			// node, whose Subscribe claims it). Freeze and retry.
 			c.freeze(ctx, roomID, &frozen)
-			rctx = withReadsAfter(ctx, c.srv.locator.readMark()) // the next answer must postdate this one
 			if !c.waitRetry(ctx, backoff) {
 				return
 			}
