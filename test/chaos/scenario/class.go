@@ -51,6 +51,14 @@ type Config struct {
 	CommitRetry time.Duration
 	// SlowRead makes the named students slow readers (sleep after every frame).
 	SlowRead map[int]time.Duration
+	// JWT signs every client in with a real HS256 token, verified by the node's production
+	// sign-in path, instead of dev sign-in (?principal=). It needs a node that serves
+	// AETHER_AUTH_MODE=jwt; the scenario skips unless AETHER_JWT_HS256_SECRET_FILE is set (see
+	// Needs). Each client mints a fresh token for its room on every dial, as an app refreshes one.
+	JWT bool
+	// TokenTTL is the lifetime of the token student i gets on each dial (default 10 minutes). A
+	// short one expires mid-class: the node closes the connection with 4401 at exp + its leeway.
+	TokenTTL map[int]time.Duration
 }
 
 // Class is one running scenario.
@@ -66,6 +74,8 @@ type Class struct {
 	Proxy    *faultproxy.WSProxy
 	Students []*goclient.Client
 	Witness  *goclient.Client
+	// Auth mints the class's sign-in tokens (nil without Config.JWT).
+	Auth *Issuer
 
 	mu       sync.Mutex
 	commits  map[*goclient.Client][]uint64 // client_seqs each student committed
@@ -91,7 +101,14 @@ func New(t testing.TB, cfg Config) *Class {
 	c := &Class{t: t, cfg: cfg, ctx: ctx, stop: stop, commits: map[*goclient.Client][]uint64{}, nodeLogs: map[string][]byte{}}
 	t.Cleanup(c.close)
 
-	node, err := nodeproc.Start(t, nodeproc.Config{Binary: nodeproc.Binary(t), Name: "n1", Env: cfg.NodeEnv})
+	env := map[string]string{}
+	if cfg.JWT {
+		require(t, Needs{JWT: true})
+		c.Auth = newIssuer(t)
+		maps.Copy(env, c.Auth.Env(writeSecret(t, 32)))
+	}
+	maps.Copy(env, cfg.NodeEnv)
+	node, err := nodeproc.Start(t, nodeproc.Config{Binary: nodeproc.Binary(t), Name: "n1", Env: env})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +120,11 @@ func New(t testing.TB, cfg Config) *Class {
 	c.Proxy = p
 
 	// The witness joins first, straight to the node, so it sees every event from room_seq 1.
-	c.Witness = c.client("witness", "ws://"+node.HTTP+"/v1/ws", 0)
+	c.Witness = c.client("witness", "ws://"+node.HTTP+"/v1/ws", 0, 0)
 	c.Witness.Start(ctx)
 	c.waitJoined(c.Witness)
 	for i := range cfg.Students {
-		s := c.client(fmt.Sprintf("s%d", i), p.URL()+"/v1/ws", cfg.SlowRead[i]) // the proxy keeps the path
+		s := c.client(fmt.Sprintf("s%d", i), p.URL()+"/v1/ws", cfg.SlowRead[i], cfg.TokenTTL[i]) // the proxy keeps the path
 		c.Students = append(c.Students, s)
 		s.Start(ctx)
 	}
@@ -117,10 +134,10 @@ func New(t testing.TB, cfg Config) *Class {
 	return c
 }
 
-func (c *Class) client(name, url string, slow time.Duration) *goclient.Client {
+func (c *Class) client(name, url string, slow, tokenTTL time.Duration) *goclient.Client {
 	h := http.Header{}
 	h.Set(faultproxy.StreamHeader, name)
-	return goclient.New(goclient.Config{
+	cfg := goclient.Config{
 		URLs:        []string{url + "?principal=" + name},
 		Header:      h,
 		Room:        c.cfg.Room,
@@ -128,7 +145,20 @@ func (c *Class) client(name, url string, slow time.Duration) *goclient.Client {
 		Rand:        rand.New(rand.NewPCG(c.cfg.Seed, hash(name))),
 		CommitRetry: c.cfg.CommitRetry,
 		SlowRead:    slow,
-	})
+	}
+	if c.Auth != nil {
+		if tokenTTL == 0 {
+			tokenTTL = 10 * time.Minute
+		}
+		cfg.URLs = []string{url}
+		cfg.Header = nil
+		cfg.HeaderFunc = func() http.Header { // a fresh token on every dial
+			h := bearer(c.Auth.Student(name, tokenTTL, c.cfg.Room))
+			h.Set(faultproxy.StreamHeader, name)
+			return h
+		}
+	}
+	return goclient.New(cfg)
 }
 
 func hash(s string) uint64 {

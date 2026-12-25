@@ -255,6 +255,29 @@ func (n *Node) SetClockSkew(d time.Duration) error {
 
 var httpClient = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{Proxy: nil}}
 
+// ID is the node's full process id as the lease table and membership know it ("<name>-<8 hex>",
+// new at every start), read from the admin listener's GET /node.
+func (n *Node) ID() (string, error) {
+	if n.Admin == "" {
+		return "", errors.New("nodeproc: admin listener disabled")
+	}
+	resp, err := httpClient.Get("http://" + n.Admin + "/node")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var info struct {
+		NodeID string `json:"node_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&info); err != nil {
+		return "", fmt.Errorf("nodeproc: GET /node: %w", err)
+	}
+	if info.NodeID == "" {
+		return "", errors.New("nodeproc: GET /node has no node_id")
+	}
+	return info.NodeID, nil
+}
+
 // Ready reports whether /readyz answers 200.
 func (n *Node) Ready() bool {
 	resp, err := httpClient.Get("http://" + n.HTTP + "/readyz")
