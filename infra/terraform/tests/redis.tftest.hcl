@@ -318,6 +318,16 @@ run "the_cache_token_has_one_source" {
     can(regex("secret_string_wo\\s*=\\s*ephemeral\\.random_password\\.auth\\[0\\]\\.result\\s", file("modules/redis/main.tf"))))
     error_message = "The generated token may feed only the secret (secret_string_wo); a second sink can diverge from it."
   }
+
+  # The cache gets the token at apply time only (read back from the secret), so the provider's own
+  # 16-128 check never sees it at plan: check the generator's settings in the source instead.
+  assert {
+    condition = (length(aws_secretsmanager_secret_version.auth) == 1 &&
+      tonumber(regex("ephemeral\\s+\"random_password\"\\s+\"auth\"\\s*\\{[^}]*\\blength\\s*=\\s*([0-9]+)", file("modules/redis/main.tf"))[0]) >= 16 &&
+      tonumber(regex("ephemeral\\s+\"random_password\"\\s+\"auth\"\\s*\\{[^}]*\\blength\\s*=\\s*([0-9]+)", file("modules/redis/main.tf"))[0]) <= 128 &&
+    can(regex("ephemeral\\s+\"random_password\"\\s+\"auth\"\\s*\\{[^}]*\\bspecial\\s*=\\s*false", file("modules/redis/main.tf"))))
+    error_message = "The AUTH token must be 16-128 characters (ElastiCache's limit) and alphanumeric (special = false: nothing to escape in a rediss:// URL, and ElastiCache allows only a few symbols)."
+  }
 }
 
 run "rejects_a_fractional_token_version" {
