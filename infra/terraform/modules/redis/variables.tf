@@ -37,6 +37,11 @@ variable "allowed_security_group_ids" {
     condition     = length(var.allowed_security_group_ids) >= 1
     error_message = "Give at least one security group, or no pod can reach the cache."
   }
+
+  validation {
+    condition     = alltrue([for id in var.allowed_security_group_ids : can(regex("^sg-[0-9a-f]{8,17}$", id))])
+    error_message = "allowed_security_group_ids takes security group ids (sg-…): the only rules on the cache reference them, never a CIDR."
+  }
 }
 
 variable "deployment" {
@@ -55,17 +60,17 @@ variable "deployment" {
   }
 }
 
-# Cost (Mumbai, Valkey, per node-hour): m7g.large $0.1312 (pair ≈ $192/mo) · t4g.medium $0.0648 ·
-# t4g.small $0.0328 (pair ≈ $48/mo). Pub/sub stores nothing, so it needs CPU and network, not RAM.
-# The cache is only turned on once gateway-side subscriptions make fan-out load sustained through
-# class hours, and that is when a burstable t4g runs out of CPU credits and wakes slow down
-# (docs/09-cost.md §4 #2). t4g.small is fine for dev/staging.
 variable "serverless_client_verified" {
   description = "Acknowledge that the node's Redis client works against a Serverless (cluster-mode) endpoint. The redisfanout client (#73/#83) has no cluster-mode slot routing, so deployment = \"serverless\" is refused until this is set after a verification."
   type        = bool
   default     = false
 }
 
+# Cost (Mumbai, Valkey, per node-hour): m7g.large $0.1312 (pair ≈ $192/mo) · t4g.medium $0.0648 ·
+# t4g.small $0.0328 (pair ≈ $48/mo). Pub/sub stores nothing, so it needs CPU and network, not RAM.
+# The cache is only turned on once gateway-side subscriptions make fan-out load sustained through
+# class hours, and that is when a burstable t4g runs out of CPU credits and wakes slow down
+# (docs/09-cost.md §4 #2). t4g.small is fine for dev/staging.
 variable "node_type" {
   description = "Cache node type (deployment = node). Default cache.m7g.large ≈ $96/mo per node; cache.t4g.small ≈ $24 (dev/staging: CPU credits run out under sustained load)."
   type        = string
@@ -128,9 +133,14 @@ variable "serverless_max_ecpu_per_second" {
 }
 
 variable "serverless_user_group_id" {
-  description = "Optional ElastiCache RBAC user group for Serverless. Without one, access is the security group + TLS only."
+  description = "ElastiCache RBAC user group for Serverless (required for deployment = serverless): Serverless has no AUTH token, so without a user group the security group would be the only gate."
   type        = string
   default     = null
+
+  validation {
+    condition     = var.deployment != "serverless" || var.serverless_user_group_id != null
+    error_message = "deployment = \"serverless\" needs serverless_user_group_id: it has no AUTH token, and the security group alone is not enough."
+  }
 }
 
 variable "port" {

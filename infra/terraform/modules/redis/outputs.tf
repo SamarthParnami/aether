@@ -41,8 +41,8 @@ output "node_type" {
 }
 
 output "auth_token_version" {
-  description = "AUTH token version the replication group was given (bump redis_auth_token_version to rotate); null for Serverless."
-  value       = local.node ? aws_elasticache_replication_group.this[0].auth_token_wo_version : null
+  description = "AUTH token version written to the secret, which the cache follows (bump redis_auth_token_version to rotate); null for Serverless."
+  value       = local.node ? aws_secretsmanager_secret_version.auth[0].secret_string_wo_version : null
 }
 
 output "cache_nodes" {

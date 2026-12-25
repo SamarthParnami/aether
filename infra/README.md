@@ -84,7 +84,9 @@ nothing until gateway-side subscriptions land (docs/09-cost.md §4 #2). Two shap
   (5,000) so the bill is bounded. ≈ $5 / $9 / $29 a month at 200 / 1,000 / 5,000 classes. **Not
   usable with the current client:** its endpoint is cluster-mode, so the plan refuses it unless
   `redis_serverless_client_verified = true`, to be set only once the client is cluster-aware or
-  verified against it. TLS is always on; it has no AUTH token (an RBAC user group is optional).
+  verified against it. TLS is always on. It has no AUTH token, so the module requires an RBAC
+  user group (`redis_serverless_user_group_id`): without one, the security group would be the
+  only gate.
 
 For both:
 
@@ -92,12 +94,19 @@ For both:
   full instance fails writes loudly — which trips the node's degrade-to-direct-push path — instead
   of silently evicting.
 - **TLS required** (`transit_encryption_mode = required`) and at-rest encryption. For the node
-  shape, an **AUTH token in Secrets Manager**: Terraform generates it as an *ephemeral* value
-  (`random_password`, 64 alphanumerics, nothing to escape in a URL) and writes it through
-  write-only attributes to the secret `aether-fanout/valkey-auth-token` and to the replication
-  group, so it is **never in plan or state**. Rotate by bumping `redis_auth_token_version`: both
-  get the new token in one apply, and `auth_token_update_strategy = ROTATE` keeps the old token
-  valid until the pods have the new one (switch to `SET` in a later apply to retire it). The node
+  shape, an **AUTH token in Secrets Manager**, **never in plan or state**, with the secret as its
+  **only source**. Terraform generates it as an *ephemeral* value (`random_password`, 64
+  alphanumerics, nothing to escape in a URL) and writes it write-only to the secret
+  `aether-fanout/valkey-auth-token`. The replication group is then given what that secret version
+  holds, read back ephemerally, and is re-sent it whenever the secret gets a new version. So the
+  pods and the cache cannot end up with different tokens after a partial first apply, a replaced
+  replication group or a recreated secret version. Rotate by bumping `redis_auth_token_version`:
+  the secret gets a new token and the cache gets the same one in that apply. Because
+  `auth_token_update_strategy = ROTATE`, the previous token **stays valid until the next
+  rotation**: ElastiCache keeps the two most recent, so pods still on the old value keep working
+  while they roll. To retire a leaked token, rotate twice, letting the pods roll in between. Never
+  edit the secret by hand: the pods would read a value the cache was never given. The secret has no
+  recovery window, so turning the cache off and on again does not hit a reserved name. The node
   role may `GetSecretValue`/`DescribeSecret` on that one secret, for the pod itself or a Secrets
   Store CSI / External Secrets sync acting as the pod; the node then dials
   `rediss://:<token>@<AETHER_REDIS_ADDR>` (`redisfanout.NewURL`).
@@ -113,8 +122,8 @@ not used: the client speaks to one primary. `cache.m7g.large` is the default and
 is for dev and staging only. At about 5,000 classes with gateway-side subscriptions, the limit is
 the primary's **network bandwidth, not its CPU**: [docs/09-cost.md](../docs/09-cost.md) works out
 ≈ 116 MB/s of pushes from one m7g.large primary (≈ 25,833 publishes/s × 19.5 gateways × ≈ 230 B),
-close to its ≈ 0.94 Gbps baseline. Check it with the capacity test (docs/10-capacity.md, from the
-capacity lane) before relying on one primary at that scale.
+close to its ≈ 0.94 Gbps baseline. Check it with the capacity lane's test before relying on one
+primary at that scale (its write-up is not on `main` yet).
 
 ### IAM — the pod role ([modules/node-iam](terraform/modules/node-iam/))
 
@@ -190,12 +199,14 @@ It runs, offline, with AWS credentials stripped from the environment:
 1. `terraform fmt -check -recursive`
 2. `terraform init -backend=false` + `terraform validate` in the root (against the committed lock
    file, read-only) and in each module on its own
-3. `terraform test` — 42 runs in `terraform/tests/` against a **mock provider** (plan only; no
+3. `terraform test` — 47 runs in `terraform/tests/` against a **mock provider** (plan only; no
    credentials, no AWS calls). Module runs assert the table names, keys, billing, PITR and its
    window, deletion protection and TTL; Valkey with cluster mode off, Multi-AZ failover, TLS, AUTH,
-   `noeviction`, no backups, security-group-only ingress, the write-only AUTH token in Secrets
-   Manager and its rotation, and the Serverless shape with its usage caps (and its refusal with the
-   current client); the IRSA and Pod Identity trusts, the
+   `noeviction`, no backups, security-group-only ingress (and, from the module source, no other
+   network rule), the write-only AUTH token in Secrets Manager with the secret as the cache's only
+   source (checked in the module source, since no plan shows a write-only value) and the cache
+   re-sent it for every new secret version, and the Serverless shape with its usage caps, its RBAC
+   user group and its refusal with the current client; the IRSA and Pod Identity trusts, the
    exact per-table grants and the KMS scoping. Root runs override the table ARNs at plan time. They
    assert that the root wires every table, the KMS key, the namespace, the service account and the
    auth mode into the role, and that the cache is off by default and feeds `AETHER_REDIS_ADDR` when
@@ -204,9 +215,9 @@ It runs, offline, with AWS credentials stripped from the environment:
    token version 1) and check that the node type, replica count and token version reach the cache.
    Bad inputs are rejected: wildcard or missing table ARNs, IRSA without an OIDC provider, Pod
    Identity without a cluster, an out-of-range PITR window, missing or malformed
-   `allowed_account_ids`, fewer than 3 subnets, no VPC, zero replicas, a Redis 7 engine, an unknown
-   shape, a fractional token version, Serverless with the current client, the cache on without a
-   VPC.
+   `allowed_account_ids`, fewer than 3 subnets, no VPC, a CIDR given as a security group, zero
+   replicas, a Redis 7 engine, an unknown shape, a fractional token version, Serverless with the
+   current client or without a user group, the cache on without a VPC.
 
 CI runs the same script in the `infra` job (informational, not a required check).
 

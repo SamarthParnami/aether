@@ -215,6 +215,7 @@ run "serverless_redis_has_no_token" {
     redis_enabled                    = true
     redis_deployment                 = "serverless"
     redis_serverless_client_verified = true
+    redis_serverless_user_group_id   = "aether-fanout-users"
     vpc_id                           = "vpc-0123456789abcdef0"
     private_subnet_ids               = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
     node_security_group_ids          = ["sg-0123456789abcdef0"]

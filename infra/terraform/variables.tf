@@ -126,6 +126,12 @@ variable "redis_deployment" {
   default     = "node"
 }
 
+variable "redis_serverless_user_group_id" {
+  description = "ElastiCache RBAC user group for redis_deployment = \"serverless\" (required there; Serverless has no AUTH token)."
+  type        = string
+  default     = null
+}
+
 variable "redis_serverless_client_verified" {
   description = "Set true only once the node's Redis client is verified against a Serverless (cluster-mode) endpoint; until then redis_deployment = \"serverless\" is refused (the #73/#83 client has no cluster-mode slot routing)."
   type        = bool
