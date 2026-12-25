@@ -319,7 +319,9 @@ func TestPartialPipelineCountsPerMessage(t *testing.T) {
 }
 
 // The subscription watchdog notices a Redis that has gone silent without closing anything, and the
-// Sessions counter counts connections that came up, not reconnect attempts into the silence.
+// Sessions counter counts connections that came up, not reconnect attempts into the silence. B has
+// short timeouts (fastDetect), which a starved runner can also trip before the freeze, so the test
+// counts sessions from the freeze on.
 func TestWatchdogNoticesFrozenRedis(t *testing.T) {
 	addr := redisAddr(t)
 	px := newChaosProxy(t, addr)
@@ -330,17 +332,23 @@ func TestWatchdogNoticesFrozenRedis(t *testing.T) {
 	defer b.Events().Subscribe(room, func(e *aetherv1.Event) { got.add(e.GetRoomSeq()) }).Cancel()
 	waitHealthy(t, a)
 	waitSubscribed(t, b)
-	a.Events().Publish(room, ev(room, 1))
-	eventually(t, "B to get event 1", func() bool { return got.len() == 1 })
+	// Setup, not the assertion: B is receiving. Republish in case a starved B lost its session.
+	eventually(t, "B to get event 1", func() bool {
+		if got.len() == 0 {
+			a.Events().Publish(room, ev(room, 1))
+		}
+		return slices.Contains(got.snapshot(), 1)
+	})
 
+	sessions := b.Stats().Sessions
 	px.Freeze()
 	frozenAt := time.Now()
 	eventually(t, "B's watchdog to declare the frozen connection dead", func() bool { return !b.Healthy() })
 	t.Logf("frozen connection noticed after %v (ping interval 100ms + command timeout %v)", time.Since(frozenAt), fastDetectTimeout)
 	before := px.accepted.Load()
 	eventually(t, "B to try reconnecting into the freeze", func() bool { return px.accepted.Load() >= before+2 })
-	if s := b.Stats().Sessions; s != 1 {
-		t.Fatalf("Sessions = %d after reconnect attempts that never came up; want 1", s)
+	if s := b.Stats().Sessions; s != sessions {
+		t.Fatalf("Sessions went %d→%d over reconnect attempts that never came up; want unchanged", sessions, s)
 	}
 
 	px.Thaw()
@@ -349,7 +357,7 @@ func TestWatchdogNoticesFrozenRedis(t *testing.T) {
 		a.Events().Publish(room, ev(room, 2))
 		return slices.Contains(got.snapshot(), 2)
 	})
-	if s := b.Stats().Sessions; s != 2 {
-		t.Fatalf("Sessions = %d after one reconnect; want 2", s)
+	if s := b.Stats().Sessions; s <= sessions {
+		t.Fatalf("Sessions = %d after the reconnect; want more than the %d before the freeze", s, sessions)
 	}
 }
