@@ -307,9 +307,9 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 //   - from_seq  > 0 (resume): the client already holds state up to its cursor, so SKIP the snapshot
 //     and relay only the gap (events > from_seq) then live — the cheap reconnect path. The owner's
 //     Subscribe replays the gap from the log, so it's correct even across a gateway change or
-//     re-home. (A from_seq below the log floor will deep-resume via snapshot once compaction exists;
-//     no floor today, so every cursor is replayable — see ownerrpc Subscribe's OUT_OF_RANGE TODO.
-//     That snapshot reply must carry Joined.last_client_seq exactly as the fresh path does.)
+//     re-home. A from_seq below the log floor (the owner compacted the events after it) comes back
+//     from Subscribe as OUT_OF_RANGE, and the relay deep-resumes: a second Joined, this one carrying
+//     the snapshot and Joined.last_client_seq exactly as the fresh path does (deepresume.go).
 //
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
 // as the client is gone; a Join served while the queue drains starts none.
@@ -433,7 +433,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 		}
 
 		var confirmed bool
-		cursor, confirmed = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+		cursor, confirmed = c.streamOrDeepResume(ctx, roomID, owner, cursor, &frozen) // deepresume.go
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
 		}
@@ -453,7 +453,8 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 // streamRoom subscribes to one owner's event stream and the paired ephemeral stream, forwarding both
 // to the client until the event stream ends or ctx is cancelled. It returns the highest room_seq
 // delivered, so the supervisor can re-subscribe without a gap, and whether the owner CONFIRMED the
-// subscription, so the supervisor resets its backoff only after a node actually served the room.
+// subscription, so the supervisor resets its backoff only after a node actually served the room,
+// and the error the stream ended with (an OUT_OF_RANGE one sends the client to a deep resume).
 //
 // LIVE waits for that confirmation — the owner's ready marker (requested with want_ready) or, from
 // an owner too old to send one, the first Event — and never for Subscribe merely returning. A Connect
@@ -467,7 +468,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 // commit. Starting it first lets ephemerals flow immediately on join.
 func (c *conn) streamRoom(
 	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64, frozen *bool,
-) (uint64, bool) {
+) (uint64, bool, error) {
 	// Pair the ephemeral relay to this attempt: re-subscribed with the event stream, torn down with it.
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	defer attemptCancel()
@@ -478,7 +479,7 @@ func (c *conn) streamRoom(
 		RoomId: roomID, FromSeq: cursor, WantReady: true,
 	}))
 	if err != nil {
-		return cursor, false
+		return cursor, false, err
 	}
 	defer func() { _ = stream.Close() }()
 
@@ -499,7 +500,7 @@ func (c *conn) streamRoom(
 		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: ev}})
 		cursor = ev.GetRoomSeq()
 	}
-	return cursor, confirmed
+	return cursor, confirmed, stream.Err()
 }
 
 // ephemeralRelay streams a room's live ephemerals from its owner to the client WS until the relay

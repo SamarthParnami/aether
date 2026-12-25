@@ -2,12 +2,14 @@ package ownerrpc_test
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
@@ -67,7 +69,7 @@ func TestGetSnapshotReportsTheClientsDedupMark(t *testing.T) {
 // between state and mark is hit within a few snapshots.
 func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 	ctx := context.Background()
-	log := logstore.NewMemory()
+	log := &appendTape{LogStore: logstore.NewMemory()}
 	rt := roomruntime.New(log, fanout.NewMemory())
 	client := newClient(t, rt)
 	const (
@@ -108,13 +110,10 @@ func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 
-	// Check every snapshot against the log in one read (the in-memory log clones on Read, so
-	// reading it per snapshot would dominate the test). maxAt[id][rs] is id's highest client_seq
-	// among events with room_seq <= rs.
-	events, err := log.Read(ctx, "room", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Check every snapshot against the whole history in one pass. It comes from the tape, not a
+	// log Read: the owner compacts the log below its snapshots as the commits pile up.
+	// maxAt[id][rs] is id's highest client_seq among events with room_seq <= rs.
+	events := log.recorded()
 	maxAt := map[string][]uint64{}
 	for _, id := range ids {
 		maxAt[id] = make([]uint64, len(events)+1)
@@ -143,4 +142,29 @@ func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 		t.Fatalf("only %d distinct room_seqs over %d snapshots — the commits did not race the snapshots", len(seen), len(obs))
 	}
 	t.Logf("%d snapshots at %d distinct room_seqs over %d commits", len(obs), len(seen), len(events))
+}
+
+// appendTape is a LogStore that records every event it accepts, in order, so a test can check
+// against the whole history after the owner has compacted the log. The runtime appends under its
+// one lock, so the tape's order is the log's.
+type appendTape struct {
+	logstore.LogStore
+	mu     sync.Mutex
+	events []*aetherv1.Event
+}
+
+func (a *appendTape) Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, ev *aetherv1.Event) error {
+	if err := a.LogStore.Append(ctx, roomID, expectedSeq, epoch, ev); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.events = append(a.events, proto.CloneOf(ev))
+	return nil
+}
+
+func (a *appendTape) recorded() []*aetherv1.Event {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.events)
 }
