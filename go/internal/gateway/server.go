@@ -265,7 +265,7 @@ func (c *conn) run(parent context.Context) {
 	}
 
 	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled
-	cancel() // stop the writer, the pinger and every relay: nothing more can reach the client
+	cancel()        // stop the writer, the pinger and every relay: nothing more can reach the client
 	c.drainUntil = time.Now().Add(drainTimeout)
 	close(readDone) // no frame will be queued again; the worker serves those that are, then exits
 	c.finishOps(opsDone, cancelOps)
