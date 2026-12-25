@@ -137,7 +137,7 @@ func TestSynctestConnReachesQuiescenceAndTearsDown(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			newConn(srv, Principal{ID: "user-1"}, server).run(ctx)
+			newConn(srv, Principal{ID: "user-1", Rooms: []string{AllRooms}}, server).run(ctx)
 		}()
 
 		// An app-level Ping exercises the read loop → inline Pong → write loop, with the ops worker and
