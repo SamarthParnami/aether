@@ -54,14 +54,16 @@ jobs:
         name: Packages to run
         env:
           EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.sha }}
           INPUT: ${{ github.event.inputs.packages }}
         run: |
           # Directories of Go packages with tests, as repo-relative paths (go/…, test/chaos/…).
           with_tests() { find "$@" -name '*_test.go' -not -path '*/gen/*' -exec dirname {} \; 2>/dev/null | sort -u; }
           if [ "$EVENT" = pull_request ]; then
-            # Packages whose .go files (or testdata) the PR changes, that still exist.
-            git diff --name-only --diff-filter=d "$BASE...HEAD" -- go test/chaos \
+            # Packages whose .go files (or testdata) the PR changes, that still exist. HEAD is
+            # GitHub's merge of the PR into the current base, so HEAD^1..HEAD is exactly what the
+            # PR changes. (pull_request.base.sha can be older than the base the merge was made
+            # on, and then a diff from it also picks up everything main gained since.)
+            git diff --name-only --diff-filter=d HEAD^1 HEAD -- go test/chaos \
               | grep -v '^go/gen/' | grep -E '\.go$|/testdata/' \
               | sed -E 's#/testdata/.*##; s#/[^/]*\.go$##' | sort -u > changed.txt || true
             with_tests go test/chaos | grep -Fxf changed.txt > pkgs.txt || true
