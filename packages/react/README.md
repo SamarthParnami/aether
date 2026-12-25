@@ -54,12 +54,31 @@ function Lesson() {
 | | Messages |
 |---|---|
 | A quiet connection | One Ping per 30s, none while events flow |
-| Presence | One announcement per person per 30s, delivered to everyone: about 30 deliveries a second for a class of 30 |
+| Presence | One announcement per person per interval, delivered to everyone (next section) |
 | Someone joins or reloads | Everyone answers once within 3s, in place of their next announcement |
 | A pointer | At most 10 a second while it moves and one per 8s while it rests on the slide, delivered to everyone |
 | `useBroadcast(ms)` | At most one per `ms` while it is called, each delivered to everyone. Always set `ms` for anything driven by the pointer |
 
 Render `useCursors()` in a component of its own: it re-renders on every pointer move.
+
+### Presence: how often
+
+`<PresenceProvider me={…} intervalSeconds={60}>`, 20 to 120. Left out, it is what the server says in
+`Joined`, or 30.
+
+| Interval | Class of 30 | 1,000 such classes, a month | Someone vanishes without a goodbye |
+|---|---|---|---|
+| **30 s** (default) | 1 message a second, 30 deliveries | about $366 | listed for 100 s |
+| 60 s | half of that | about $183 | listed for 190 s |
+
+- The money is the ephemeral line of [the cost model](../../docs/09-cost.md): about $366 a month for
+  one ephemeral message per class-second. It is a model, not a bill.
+- Someone who leaves properly, or closes the tab in Chromium or Safari, is gone at once with either.
+  Only a crash, a dead network or a closed tab in Firefox takes the time above: three missed
+  announcements and 10 s.
+- Each announcement carries its interval, so clients with different ones can share a room.
+- Less than 20 s is refused: a browser runs a hidden tab's timers once a minute, so its user would
+  seem to leave and come back.
 
 ## Debugging
 

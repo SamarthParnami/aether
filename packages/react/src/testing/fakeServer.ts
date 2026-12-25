@@ -38,6 +38,8 @@ export class FakeServer {
   commits = true;
   /** While false, dials fail. */
   up = true;
+  /** What `Joined` tells clients about presence; 0 is an older server that says nothing. */
+  presenceIntervalSeconds = 0;
   /** While true, every sign-in is refused for good. */
   refuseSignIn = false;
 
@@ -137,7 +139,8 @@ export class FakeSocket implements Transport {
         this.roomId = roomId;
         this.clientId = `c-${sessionNonce}`;
         const currentSeq = BigInt(log.length);
-        const base = { roomId, clientId: this.clientId, currentSeq };
+        const { presenceIntervalSeconds } = this.server;
+        const base = { roomId, clientId: this.clientId, currentSeq, presenceIntervalSeconds };
         if (fromSeq > 0n) {
           this.push({ case: 'joined', value: base });
           for (let seq = Number(fromSeq) + 1; seq <= log.length; seq++) this.sendEvent(seq);

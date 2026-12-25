@@ -94,6 +94,8 @@ message Joined {
   // Only the client's own mark is ever reported: the gateway looks it up by the client_id it
   // derived, never by an id the client supplied.
   uint64 last_client_seq = 5;
+  // The server's default for Presence.interval_seconds; 0 = not stated, taken as 30.
+  uint32 presence_interval_seconds = 6;
 }
 
 message Event {

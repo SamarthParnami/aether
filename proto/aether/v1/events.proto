@@ -94,6 +94,9 @@ message Presence {
   string display_name = 2;
   Role role = 3; // for display only; never an authorisation input
   bool leaving = 4;
+  // Seconds between this client's announcements; 0 = not stated, taken as 30. Whoever stays silent
+  // for three of them plus 10 seconds has left.
+  uint32 interval_seconds = 5;
 }
 
 // Role is what a participant is in the room.

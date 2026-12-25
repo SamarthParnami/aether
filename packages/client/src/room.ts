@@ -243,6 +243,7 @@ export class Room {
   private clientIdValue: string | undefined;
   private clientSeq = 0n; // last assigned per-client commit sequence
   private liveValue = false;
+  private presenceIntervalValue = 0;
 
   private closedByUser = false;
   private joinPending = false; // a Join is on the wire and no Joined has come back yet
@@ -324,6 +325,11 @@ export class Room {
   /** The gateway-assigned client_id (stable across reconnects of this session), once joined. */
   clientId(): string | undefined {
     return this.clientIdValue;
+  }
+
+  /** Seconds between presence announcements that the server asks for; 0 if it has not said. */
+  presenceIntervalSeconds(): number {
+    return this.presenceIntervalValue;
   }
 
   /** The highest room_seq applied — the resume cursor. */
@@ -718,6 +724,7 @@ export class Room {
   private onJoined(j: Joined): void {
     if (this.clientIdValue === undefined) this.countOnFrom(j.lastClientSeq); // before anything is sent
     this.clientIdValue = j.clientId;
+    this.presenceIntervalValue = j.presenceIntervalSeconds;
     this.joinPending = false;
     this.joined = true;
     this.clearTimer('handshakeTimer');
