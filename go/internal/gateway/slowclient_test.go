@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,20 +18,6 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
-
-// devPrincipal is the principal DevAuthenticator yields for id, so these tests get whatever access
-// a dev principal has (every room, once per-room authorization lands) instead of hand-building a
-// Principal that a room check would refuse.
-func devPrincipal(t *testing.T, id string) Principal {
-	t.Helper()
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	r.Header.Set("X-Aether-Principal", id)
-	p, err := DevAuthenticator{Header: "X-Aether-Principal"}.Authenticate(context.Background(), r)
-	if err != nil {
-		t.Fatalf("dev principal %q: %v", id, err)
-	}
-	return p
-}
 
 // readCountingLog counts the events the owner reads back out of the log: each one is a paid item
 // read once the log is DynamoDB.
