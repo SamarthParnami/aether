@@ -7,6 +7,7 @@ import (
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/presence"
 )
 
 // The presence beat settings (D-PRES): 30s default, 20s–120s accepted, configurable, and a setting
@@ -60,6 +61,12 @@ func TestNodePresenceIntervalReachesTheGateway(t *testing.T) {
 	joined := c.mustRecv(ctx).GetJoined()
 	if got := joined.GetPresenceIntervalSeconds(); got != 60 {
 		t.Fatalf("Joined.presence_interval_seconds = %d, want 60 (frame %v)", got, joined)
+	}
+	// The owner gets the same setting: otherwise a beat stating 0 (the advertised 60 s) would be
+	// declared gone after 100 s, not 190 s.
+	want := presence.Intervals{Default: 60 * time.Second, Min: 25 * time.Second, Max: 90 * time.Second}
+	if got := n.rt.PresenceIntervals(); got != want {
+		t.Fatalf("owner presence intervals = %+v, want %+v", got, want)
 	}
 	beat := func(sec uint32) {
 		c.send(ctx, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{

@@ -247,3 +247,20 @@ func TestTrackerConnectionLatestParticipantWins(t *testing.T) {
 		t.Fatalf("Expire(110 s) = %v, want c (bob)", got)
 	}
 }
+
+// A second connection with an EARLIER deadline moves Next earlier: alice at 60 s (190 s), then bob
+// at 30 s (100 s). bob is gone at 100 s, alice stays until 190 s.
+func TestTrackerEarlierDeadlineMovesNext(t *testing.T) {
+	tr := NewTracker(DefaultIntervals())
+	observe(tr, beatP("alice", 60), at(0))
+	observe(tr, beatP("bob", 30), at(0))
+	if next, ok := tr.Next(); !ok || !next.Equal(at(100)) {
+		t.Fatalf("Next = %v %v, want 100 s", next, ok)
+	}
+	if got := tr.Expire(at(100)); !slices.Equal(pids(t, got), []string{"bob"}) {
+		t.Fatalf("Expire(100 s) = %v, want [bob]", got)
+	}
+	if next, ok := tr.Next(); !ok || !next.Equal(at(190)) {
+		t.Fatalf("Next after bob = %v %v, want 190 s", next, ok)
+	}
+}

@@ -27,6 +27,10 @@ func WithPresenceTimer(af AfterFunc) Option {
 	return func(r *Runtime) { r.presence.after = af }
 }
 
+// PresenceIntervals is the beat setting the owner's tracker assumes (WithPresenceIntervals, or the
+// default). The node checks with it that the owner and the gateway were given the same setting.
+func (r *Runtime) PresenceIntervals() presence.Intervals { return r.presence.iv }
+
 // presenceState is the owner's presence table for every room it tracks, plus one timer per room
 // armed at that room's earliest deadline. Guarded by r.mu.
 //
