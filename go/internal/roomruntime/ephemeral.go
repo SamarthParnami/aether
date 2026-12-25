@@ -29,6 +29,9 @@ func (r *Runtime) Broadcast(
 
 	r.mu.Lock()
 	err := r.acquire(ctx, roomID)
+	if p := body.GetPresence(); err == nil && p != nil {
+		r.observePresenceLocked(roomID, p, r.now()) // the owner works out who has left (presence.go)
+	}
 	r.mu.Unlock()
 	if err != nil {
 		return err

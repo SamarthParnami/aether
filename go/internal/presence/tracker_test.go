@@ -1,0 +1,157 @@
+package presence
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+)
+
+var t0 = time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
+
+func at(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
+
+func beatP(pid string, interval uint32) *aetherv1.Presence {
+	return &aetherv1.Presence{ParticipantId: pid, IntervalSeconds: interval}
+}
+
+func TestExpiryFormula(t *testing.T) {
+	for interval, want := range map[time.Duration]time.Duration{
+		30 * time.Second: 100 * time.Second,
+		60 * time.Second: 190 * time.Second,
+		20 * time.Second: 70 * time.Second,
+	} {
+		if got := Expiry(interval); got != want {
+			t.Errorf("Expiry(%v) = %v, want %v", interval, got, want)
+		}
+	}
+}
+
+func TestIntervalResolvesAndClamps(t *testing.T) {
+	iv := DefaultIntervals()
+	for sec, want := range map[uint32]time.Duration{
+		0: 30 * time.Second, 20: 20 * time.Second, 60: 60 * time.Second, 120: 120 * time.Second,
+		1: 20 * time.Second, 19: 20 * time.Second, 121: 120 * time.Second, ^uint32(0): 120 * time.Second,
+	} {
+		if got := iv.Interval(sec); got != want {
+			t.Errorf("Interval(%d) = %v, want %v", sec, got, want)
+		}
+	}
+}
+
+// The edge: a participant last seen at 0 with the default interval is present at 99 s, gone at 100 s.
+func TestTrackerExpiresAtExactlyTheDeadline(t *testing.T) {
+	for _, stated := range []uint32{0, 30} {
+		tr := NewTracker(DefaultIntervals())
+		tr.Observe(beatP("alice", stated), at(0))
+		if got := tr.Expire(at(99)); got != nil {
+			t.Fatalf("stated %d: gone at 99 s: %v", stated, got)
+		}
+		if got := tr.Expire(at(100)); !slices.Equal(got, []string{"alice"}) {
+			t.Fatalf("stated %d: Expire(100 s) = %v, want [alice]", stated, got)
+		}
+		if tr.Len() != 0 {
+			t.Fatalf("stated %d: entry kept after expiry", stated)
+		}
+		if got := tr.Expire(at(1000)); got != nil {
+			t.Fatalf("stated %d: expired twice: %v", stated, got)
+		}
+	}
+}
+
+func TestTrackerSixtySecondBeater(t *testing.T) {
+	tr := NewTracker(DefaultIntervals())
+	tr.Observe(beatP("alice", 60), at(0))
+	for _, s := range []int{99, 100, 189} {
+		if got := tr.Expire(at(s)); got != nil {
+			t.Fatalf("60 s beater gone at %d s", s)
+		}
+	}
+	if got := tr.Expire(at(190)); !slices.Equal(got, []string{"alice"}) {
+		t.Fatalf("Expire(190 s) = %v, want [alice]", got)
+	}
+}
+
+func TestTrackerLatestIntervalWins(t *testing.T) {
+	tr := NewTracker(DefaultIntervals())
+	tr.Observe(beatP("alice", 60), at(0))
+	tr.Observe(beatP("alice", 30), at(10)) // 10 + 100, not 0 + 190
+	if got := tr.Expire(at(109)); got != nil {
+		t.Fatalf("gone at 109 s: %v", got)
+	}
+	if got := tr.Expire(at(110)); !slices.Equal(got, []string{"alice"}) {
+		t.Fatalf("Expire(110 s) = %v, want [alice]", got)
+	}
+
+	tr.Observe(beatP("bob", 30), at(200))
+	tr.Observe(beatP("bob", 60), at(210)) // 210 + 190 = 400, not 300
+	if got := tr.Expire(at(399)); got != nil {
+		t.Fatalf("bob gone at 399 s: %v", got)
+	}
+	if got := tr.Expire(at(400)); !slices.Equal(got, []string{"bob"}) {
+		t.Fatalf("Expire(400 s) = %v, want [bob]", got)
+	}
+}
+
+func TestTrackerLeavingDrops(t *testing.T) {
+	tr := NewTracker(DefaultIntervals())
+	tr.Observe(beatP("alice", 30), at(0))
+	tr.Observe(&aetherv1.Presence{ParticipantId: "alice", Leaving: true}, at(5))
+	if tr.Len() != 0 {
+		t.Fatal("leaving did not drop the entry")
+	}
+	if got := tr.Expire(at(1000)); got != nil {
+		t.Fatalf("explicit leave followed by a server leave: %v", got)
+	}
+	tr.Observe(&aetherv1.Presence{Leaving: true}, at(6)) // names nobody: ignored
+	tr.Observe(beatP("", 30), at(6))
+	if tr.Len() != 0 {
+		t.Fatal("a presence naming no participant was tracked")
+	}
+}
+
+// A steady 30 s beater is never expired, however long the class runs; Next stays at most one
+// expiry window ahead.
+func TestTrackerSteadyBeaterStays(t *testing.T) {
+	tr := NewTracker(DefaultIntervals())
+	for s := 0; s <= 6*3600; s += 30 {
+		tr.Observe(beatP("alice", 30), at(s))
+		if got := tr.Expire(at(s)); got != nil {
+			t.Fatalf("steady beater gone at %d s", s)
+		}
+		next, ok := tr.Next()
+		if !ok || next.After(at(s+100)) {
+			t.Fatalf("Next = %v %v at %d s, want <= %v", next, ok, s, at(s+100))
+		}
+	}
+}
+
+func TestTrackerExpireIsSortedAndPartial(t *testing.T) {
+	tr := NewTracker(DefaultIntervals())
+	for _, pid := range []string{"dave", "carol", "bob", "alice"} {
+		tr.Observe(beatP(pid, 30), at(0))
+	}
+	tr.Observe(beatP("erin", 60), at(0))
+	if got := tr.Expire(at(100)); !slices.Equal(got, []string{"alice", "bob", "carol", "dave"}) {
+		t.Fatalf("Expire = %v, want sorted a..d", got)
+	}
+	if next, ok := tr.Next(); !ok || !next.Equal(at(190)) {
+		t.Fatalf("Next after partial expiry = %v %v, want 190 s", next, ok)
+	}
+}
+
+func TestTrackerBoundsMemory(t *testing.T) {
+	tr := NewTracker(DefaultIntervals())
+	for i := range MaxTracked + 10 {
+		tr.Observe(beatP(fmt.Sprintf("p%05d", i), 30), at(0))
+	}
+	if tr.Len() != MaxTracked {
+		t.Fatalf("Len = %d, want the bound %d", tr.Len(), MaxTracked)
+	}
+	tr.Observe(beatP("p00000", 30), at(50)) // a tracked participant still refreshes when full
+	if got := tr.Expire(at(100)); len(got) != MaxTracked-1 || slices.Contains(got, "p00000") {
+		t.Fatalf("Expire(100 s) gave %d ids (refreshed one included: %v), want %d", len(got), slices.Contains(got, "p00000"), MaxTracked-1)
+	}
+}

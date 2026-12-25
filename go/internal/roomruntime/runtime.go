@@ -130,6 +130,8 @@ type Runtime struct {
 	draining bool
 	// maxRooms caps how many rooms this node will take on; 0 means unlimited.
 	maxRooms int
+	// presence is the owner's presence table and its timers (presence.go).
+	presence presenceState
 }
 
 // Option configures a Runtime. Unset options fall back to single-node defaults: a private
@@ -207,6 +209,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 	for _, opt := range opts {
 		opt(r)
 	}
+	r.initPresence()
 	return r
 }
 
@@ -420,6 +423,7 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	defer r.mu.Unlock()
 
 	r.closed = true
+	r.stopPresenceLocked()
 	// Drop lapsed entries first: Release on a lease we no longer hold is a no-op, but against a
 	// durable coordinator it is still a round-trip, and the shutdown path is where the timeout is
 	// tightest.
@@ -512,6 +516,9 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// existing work.
 	now := r.now()
 	if !r.holdsLocked(roomID, now) {
+		// A new ownership term starts with an empty presence table: one kept from an earlier term
+		// missed every beat sent to the owner in between and would declare those people gone.
+		r.dropPresenceLocked(roomID)
 		if r.draining {
 			return ErrDraining
 		}
