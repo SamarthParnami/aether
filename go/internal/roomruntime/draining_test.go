@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -301,34 +302,39 @@ func TestDrainingRefusesARoomWhoseLeaseLapsed(t *testing.T) {
 // traceable in a day), a node that accepts everything and dies of memory pressure with no
 // connection to the knob meant to prevent it.
 func TestMaxRoomsCountsRoomsHeldByReadersAlone(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Fake time (testing/synctest): the lease TTL and renewal ticks are compared against a clock
+	// that only moves when every goroutine is blocked, so a loaded CI box cannot starve a renewal
+	// past the TTL and flip the outcome. This test was wall-clock timed and flaked under load.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	co := coord.NewMemory()
-	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-		roomruntime.WithNodeID("A"),
-		roomruntime.WithAddr("a.example:7001"),
-		roomruntime.WithCoordinator(co),
-		roomruntime.WithLeaseTTL(200*time.Millisecond),
-		roomruntime.WithTailPollInterval(20*time.Millisecond), // renewal interval, well under the TTL
-		roomruntime.WithMaxRooms(2),
-	)
+		co := coord.NewMemory()
+		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
+			roomruntime.WithNodeID("A"),
+			roomruntime.WithAddr("a.example:7001"),
+			roomruntime.WithCoordinator(co),
+			roomruntime.WithLeaseTTL(200*time.Millisecond),
+			roomruntime.WithTailPollInterval(20*time.Millisecond), // renewal interval, well under the TTL
+			roomruntime.WithMaxRooms(2),
+		)
 
-	// Two rooms held by readers only — no commits after the seed, so nothing but Tail renews them.
-	for _, room := range []string{"room-1", "room-2"} {
-		if _, applied, err := rt.Commit(ctx, room, "x", 1, kvBody("k", "v")); err != nil || !applied {
-			t.Fatalf("%s seed commit: applied=%v err=%v", room, applied, err)
+		// Two rooms held by readers only — no commits after the seed, so nothing but Tail renews them.
+		for _, room := range []string{"room-1", "room-2"} {
+			if _, applied, err := rt.Commit(ctx, room, "x", 1, kvBody("k", "v")); err != nil || !applied {
+				t.Fatalf("%s seed commit: applied=%v err=%v", room, applied, err)
+			}
+			go func() { _ = rt.Tail(ctx, room, 0, func(*aetherv1.Event) error { return nil }) }()
 		}
-		go func() { _ = rt.Tail(ctx, room, 0, func(*aetherv1.Event) error { return nil }) }()
-	}
 
-	// Outlive the lease several times over. Only the readers keep these rooms alive.
-	time.Sleep(600 * time.Millisecond)
+		// Outlive the lease several times over. Only the readers keep these rooms alive.
+		time.Sleep(600 * time.Millisecond)
 
-	if _, _, err := rt.Commit(ctx, "room-3", "x", 1, kvBody("k", "v")); !errors.Is(err, roomruntime.ErrAtCapacity) {
-		t.Fatalf("third room while two are held by readers = %v, want ErrAtCapacity — the cap "+
-			"cannot see rooms this node is streaming, so it does not bound what the node holds", err)
-	}
+		if _, _, err := rt.Commit(ctx, "room-3", "x", 1, kvBody("k", "v")); !errors.Is(err, roomruntime.ErrAtCapacity) {
+			t.Fatalf("third room while two are held by readers = %v, want ErrAtCapacity — the cap "+
+				"cannot see rooms this node is streaming, so it does not bound what the node holds", err)
+		}
+	})
 }
 
 // startReader begins a Tail and returns only once the stream is ESTABLISHED — i.e. after its first
@@ -365,68 +371,78 @@ func startReader(ctx context.Context, t *testing.T, rt *roomruntime.Runtime, roo
 // to render an unanswered claim as ErrNotOwner — and reads come from the shared log, so they stay
 // correct while ownership is unknown.
 func TestCoordBrownoutDoesNotDisconnectEstablishedReaders(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Fake time (testing/synctest): the lease TTL and renewal ticks are compared against a clock
+	// that only moves when every goroutine is blocked, so a loaded CI box cannot starve a renewal
+	// past the TTL and flip the outcome. This test was wall-clock timed and flaked under load.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	co := coordtest.New(coord.NewMemory())
-	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-		roomruntime.WithNodeID("A"),
-		roomruntime.WithCoordinator(co),
-		roomruntime.WithLeaseTTL(200*time.Millisecond),
-		roomruntime.WithTailPollInterval(20*time.Millisecond),
-	)
-	if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
-		t.Fatalf("seed commit: applied=%v err=%v", applied, err)
-	}
-
-	readers := make([]<-chan error, 8)
-	for i := range readers {
-		readers[i] = startReader(ctx, t, rt, "room")
-	}
-
-	co.FailClaim(errors.New("dynamodb: throttled")) // a blip spanning several poll ticks
-	time.Sleep(120 * time.Millisecond)
-	co.FailClaim(nil)
-	time.Sleep(60 * time.Millisecond)
-
-	for i, done := range readers {
-		select {
-		case err := <-done:
-			t.Fatalf("reader %d was disconnected by a transient coord brownout: %v", i, err)
-		default: // still streaming, which is the point
+		co := coordtest.New(coord.NewMemory())
+		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
+			roomruntime.WithNodeID("A"),
+			roomruntime.WithCoordinator(co),
+			roomruntime.WithLeaseTTL(200*time.Millisecond),
+			roomruntime.WithTailPollInterval(20*time.Millisecond),
+		)
+		if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
+			t.Fatalf("seed commit: applied=%v err=%v", applied, err)
 		}
-	}
+
+		readers := make([]<-chan error, 8)
+		for i := range readers {
+			readers[i] = startReader(ctx, t, rt, "room")
+		}
+
+		co.FailClaim(errors.New("dynamodb: throttled")) // a blip spanning several poll ticks
+		time.Sleep(120 * time.Millisecond)
+		co.FailClaim(nil)
+		time.Sleep(60 * time.Millisecond)
+
+		for i, done := range readers {
+			select {
+			case err := <-done:
+				t.Fatalf("reader %d was disconnected by a transient coord brownout: %v", i, err)
+			default: // still streaming, which is the point
+			}
+		}
+	})
 }
 
 // preStop must not cut readers that are mid-stream. This is the promise gating admission-only was
 // made to keep — a drain migrates sessions, it does not drop them — and routing Tail's renewal
 // through those same gates would break it one poll interval after SetDraining.
 func TestDrainDoesNotCutEstablishedReaders(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Fake time (testing/synctest): the lease TTL and renewal ticks are compared against a clock
+	// that only moves when every goroutine is blocked, so a loaded CI box cannot starve a renewal
+	// past the TTL and flip the outcome. This test was wall-clock timed and flaked under load.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-		roomruntime.WithNodeID("A"),
-		roomruntime.WithLeaseTTL(200*time.Millisecond),
-		roomruntime.WithTailPollInterval(20*time.Millisecond),
-	)
-	if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
-		t.Fatalf("seed commit: applied=%v err=%v", applied, err)
-	}
-	done := startReader(ctx, t, rt, "room")
+		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
+			roomruntime.WithNodeID("A"),
+			roomruntime.WithLeaseTTL(200*time.Millisecond),
+			roomruntime.WithTailPollInterval(20*time.Millisecond),
+		)
+		if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
+			t.Fatalf("seed commit: applied=%v err=%v", applied, err)
+		}
+		done := startReader(ctx, t, rt, "room")
 
-	// The documented preStop sequence, which drops the room from owned.
-	rt.SetDraining(true)
-	if err := rt.Release(ctx, "room"); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-	time.Sleep(80 * time.Millisecond) // several poll ticks
+		// The documented preStop sequence, which drops the room from owned.
+		rt.SetDraining(true)
+		if err := rt.Release(ctx, "room"); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		time.Sleep(80 * time.Millisecond) // several poll ticks
 
-	select {
-	case err := <-done:
-		t.Fatalf("preStop cut a live reader session: %v", err)
-	default:
-	}
+		select {
+		case err := <-done:
+			t.Fatalf("preStop cut a live reader session: %v", err)
+		default:
+		}
+	})
 }
 
 // A negative cap is unlimited, not "refuse everything" — the gate is n > 0. Pinned because a
