@@ -29,7 +29,13 @@ import (
 //     lifetimes, then wakes with its in-memory state intact — a GC pause, SIGSTOP, a VM migration;
 //   - partitions: a node's link to the coordinator fails every call for up to two lease lifetimes;
 //   - lost answers: a coord call lands at the store and its answer is lost (the timeout-after-write
-//     a durable adapter produces).
+//     a durable adapter produces);
+//   - late writes: a Claim or Renew is answered with an error at once, and its write then lands at
+//     the store up to one lease lifetime later, with the now it was sent with — a request stuck in
+//     a queue, or an SDK retry of one. A late write may land after newer calls of the same node.
+//     It is the store's rule that a Renew or re-claim never shortens the lease (requirement 3 on
+//     coord.Coordinator, #100) that keeps such a write from moving the stored expiry back below what
+//     the node now believes; the node cannot know about a write it was told failed.
 //
 // Checked after EVERY simulator step:
 //   - at most one node believes it owns any room (W14 under a shared clock);
@@ -52,6 +58,7 @@ const (
 	rnFreezes  = 8
 	rnSplits   = 8
 	rnLoseP    = 0.03
+	rnLateP    = 0.02
 )
 
 func dstSeeds(t *testing.T, def int) int {
@@ -81,7 +88,7 @@ func TestDST_LeaseRenewal(t *testing.T) {
 	if total.renewed == 0 || total.unknown == 0 || total.expired == 0 {
 		t.Errorf("a renewal outcome never fired: %+v", total)
 	}
-	if total.freezes == 0 || total.splits == 0 || total.lostAnswers == 0 {
+	if total.freezes == 0 || total.splits == 0 || total.lostAnswers == 0 || total.lateWrites == 0 {
 		t.Errorf("a disturbance never fired: %+v", total)
 	}
 	if total.takeoverOfFrozen == 0 {
@@ -109,6 +116,7 @@ func TestDST_LeaseRenewalIsDeterministic(t *testing.T) {
 type rnTeeth struct {
 	renewed, lost, unknown, expired int
 	freezes, splits, lostAnswers    int
+	lateWrites                      int
 	takeoverOfFrozen                int
 	livenessChecks                  int
 	readsOpened, commits            int
@@ -122,6 +130,7 @@ func (a *rnTeeth) add(b rnTeeth) {
 	a.freezes += b.freezes
 	a.splits += b.splits
 	a.lostAnswers += b.lostAnswers
+	a.lateWrites += b.lateWrites
 	a.takeoverOfFrozen += b.takeoverOfFrozen
 	a.livenessChecks += b.livenessChecks
 	a.readsOpened += b.readsOpened
@@ -131,18 +140,32 @@ func (a *rnTeeth) add(b rnTeeth) {
 var (
 	errSplit = errors.New("dst: partitioned from the coordinator")
 	errLost  = errors.New("dst: answer lost after the write landed")
+	errLate  = errors.New("dst: no answer yet; the write is still on its way")
 )
 
 // dstLink is one node's connection to the shared coordinator. Partitioned, every call fails without
 // reaching the store; otherwise each call reaches the store and, with probability loseP, its answer
-// is then lost. Single-threaded use only (the runtimes run with WithLeaseParallelism(1)), so the
-// rng is consumed in a fixed order.
+// is then lost — or, with probability lateP, a Claim or Renew fails at once and its write lands
+// later (later schedules it on the simulator). Single-threaded use only (the runtimes run with
+// WithLeaseParallelism(1)), so the rng is consumed in a fixed order.
 type dstLink struct {
 	inner  coord.Coordinator
 	rng    *rand.Rand
 	down   bool
 	loseP  float64
 	onLose func()
+	lateP  float64
+	onLate func()
+	later  func(d time.Duration, write func())
+}
+
+// late reports whether this call's write is to land later, and how much later.
+func (l *dstLink) late() (time.Duration, bool) {
+	if l.lateP > 0 && l.rng.Float64() < l.lateP {
+		l.onLate()
+		return time.Millisecond + time.Duration(l.rng.Int63n(int64(rnTTL))), true
+	}
+	return 0, false
 }
 
 func (l *dstLink) lose() bool {
@@ -159,6 +182,10 @@ func (l *dstLink) Claim(
 	if l.down {
 		return coord.Lease{}, false, errSplit
 	}
+	if d, ok := l.late(); ok {
+		l.later(d, func() { _, _, _ = l.inner.Claim(context.Background(), roomID, owner, addr, now, ttl) })
+		return coord.Lease{}, false, errLate
+	}
 	lease, ok, err := l.inner.Claim(ctx, roomID, owner, addr, now, ttl)
 	if err == nil && l.lose() {
 		return coord.Lease{}, false, errLost
@@ -171,6 +198,10 @@ func (l *dstLink) Renew(
 ) (coord.Lease, bool, error) {
 	if l.down {
 		return coord.Lease{}, false, errSplit
+	}
+	if d, ok := l.late(); ok {
+		l.later(d, func() { _, _, _ = l.inner.Renew(context.Background(), roomID, owner, now, ttl) })
+		return coord.Lease{}, false, errLate
 	}
 	lease, ok, err := l.inner.Renew(ctx, roomID, owner, now, ttl)
 	if err == nil && l.lose() {
@@ -229,8 +260,9 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 	byID := map[string]*rnNode{}
 	for i := range nodes {
 		n := &rnNode{id: fmt.Sprintf("node-%d", i)}
-		n.link = &dstLink{inner: truth, rng: rng, loseP: rnLoseP}
+		n.link = &dstLink{inner: truth, rng: rng, loseP: rnLoseP, lateP: rnLateP}
 		n.link.onLose = func() { teeth.lostAnswers++; n.disturbed = s.Now(); note("lost %s", n.id) }
+		n.link.onLate = func() { teeth.lateWrites++; n.disturbed = s.Now(); note("late %s", n.id) }
 		n.rt = roomruntime.New(log, fanout.NewMemory(),
 			roomruntime.WithNodeID(n.id),
 			roomruntime.WithAddr(n.id+":7001"),
@@ -302,6 +334,9 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 			fn()
 			check(what)
 		})
+	}
+	for _, n := range nodes {
+		n.link.later = func(d time.Duration, write func()) { at(d, "late write lands "+n.id, write) }
 	}
 
 	// route picks the node a gateway would send a request to: the store's owner if it is up, else any
@@ -438,7 +473,7 @@ func runRenewalScenario(t *testing.T, seed int64) (rnTeeth, uint64) {
 	// Wind down cleanly: heal everything, close every reader, shut every node down. Every lease must
 	// then be released — nothing left for a survivor to wait out.
 	for _, n := range nodes {
-		n.frozen, n.link.down, n.link.loseP = false, false, 0
+		n.frozen, n.link.down, n.link.loseP, n.link.lateP = false, false, 0, 0
 	}
 	for r := range open {
 		r.node.rt.CloseStream(r.room)

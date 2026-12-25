@@ -35,3 +35,9 @@ func (r *Runtime) OpenStream(ctx context.Context, roomID string) error {
 }
 
 func (r *Runtime) CloseStream(roomID string) { r.closeStream(roomID) }
+
+// WithManualRenewal declares that the caller drives RenewOwned itself, on its own schedule, instead
+// of calling Start: a seeded simulator does. It only silences the report of a missing renewal loop
+// (see Start); renewal itself is whatever the caller makes it. Test-only on purpose: a production
+// caller that could set it could also silence the one signal that it forgot Start.
+func WithManualRenewal() Option { return func(r *Runtime) { r.manualRenewal = true } }

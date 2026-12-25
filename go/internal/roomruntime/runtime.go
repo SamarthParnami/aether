@@ -181,11 +181,17 @@ type Runtime struct {
 	logger           *slog.Logger
 
 	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
-	// manualRenewal says the caller drives RenewOwned itself (WithManualRenewal), and
+	// manualRenewal says the caller drives RenewOwned itself (the test-only WithManualRenewal), and
 	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
 	loopRunning     atomic.Bool
 	manualRenewal   bool
 	renewalReported bool
+	renewTotals     RenewCounters // every pass's RenewStats, summed (guarded by mu)
+
+	// passMu makes renewal passes take turns (RenewOwned). Two passes in flight at once could land
+	// their Renews in one order and apply the answers in the other, which defeats the cap on belief.
+	// Taken before mu, never while holding it.
+	passMu sync.Mutex
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
