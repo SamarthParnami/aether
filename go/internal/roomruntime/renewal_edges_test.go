@@ -243,6 +243,41 @@ func TestConcurrentRenewalsAndClaimsKeepTheBeliefWithinTheStore(t *testing.T) {
 	}
 }
 
+// Renewal passes take turns, whoever runs them (the loop, a simulator, both). With two in flight,
+// the later pass's Renew could land first, the earlier one's after it — moving a last-write-wins
+// store back — and the later pass's answer, applied last, would raise the belief past the store.
+// A pass is held inside its Renew; a second pass must not reach the store until the first is done.
+func TestRenewalPassesTakeTurns(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	g := newStalledRenew(coord.NewMemory(), false)
+	g.entered = make(chan struct{}, 2) // room for a second pass to report itself
+	c := newCluster(g)
+	a := c.node("A", roomruntime.WithLeaseParallelism(1))
+	mustCommit(t, a, "room", "x", 1)
+	startReader(ctx, t, a, "room")
+
+	first := make(chan struct{})
+	go func() { a.RenewOwned(ctx); close(first) }()
+	<-g.entered // the first pass is inside its Renew
+
+	c.clk.advance(time.Second)
+	second := make(chan struct{})
+	go func() { a.RenewOwned(ctx); close(second) }()
+	select {
+	case <-g.entered:
+		t.Fatal("a second renewal pass reached the store while the first was still in flight")
+	case <-time.After(200 * time.Millisecond): // a correct build never sends here, however long we wait
+	}
+	close(g.release) // let both through
+	<-first
+	<-g.entered // the second pass runs once the first is done
+	<-second
+	if got := a.RenewCounters().Passes; got != 2 {
+		t.Fatalf("passes = %d, want 2", got)
+	}
+}
+
 // End to end on the real loop: Start's own ticker (fake time inside a synctest bubble, so no wall
 // clock is waited on) keeps a room with only a reader owned for many lease lifetimes, renewing it
 // once per TTL/3; the room lapses once its reader leaves; Shutdown stops the loop and leaves no

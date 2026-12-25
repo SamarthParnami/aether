@@ -93,7 +93,7 @@ type RenewCounters struct {
 func (c *RenewCounters) add(s RenewStats) {
 	c.Passes++
 	c.Renewed += uint64(s.Renewed)
-	c.Lost += uint64(s.Lost)      
+	c.Lost += uint64(s.Lost)
 	c.Unknown += uint64(s.Unknown)
 	c.Expired += uint64(s.Expired)
 }
@@ -299,10 +299,8 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 			delete(r.rooms, j.roomID)
 		default:
 			stats.Renewed++
-			// Believe the grant, but never past what this Renew asked for: an Expiry beyond until
-			// would be some other call's, and the store may yet be moved back below it.
-			if exp := minTime(a.lease.Expiry, until); exp.After(rec.held) {
-				rec.held = exp
+			if a.lease.Expiry.After(rec.held) {
+				rec.held = a.lease.Expiry // the caller's own now+ttl (requirement 3 on coord.Coordinator)
 			}
 			rec.extendMaybe(a.lease.Expiry)
 		}
@@ -374,13 +372,6 @@ func (r *Runtime) forEachBounded(n int, fn func(i int)) {
 	}
 	close(next)
 	wg.Wait()
-}
-
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
 }
 
 func sortedKeys[V any](m map[string]V) []string {
