@@ -181,7 +181,8 @@ interface Outstanding extends Waiter {
  * A commit a live server ignored {@link RoomOptions.commitMaxAttempts} times without ever acking it.
  *
  * Usually the owner has already deduped the commit, so it never fans the event out, and no
- * `Joined.last_client_seq` says that the commit is in (a server that does not send it). The SDK then cannot tell "already durable" from "never applied".
+ * `Joined.last_client_seq` says that the commit is in (a server that does not send it). The SDK
+ * then cannot tell "already durable" from "never applied".
  * The write is in an UNKNOWN state — the app must reconcile against room state, not retry blindly.
  */
 export class CommitUnconfirmedError extends Error {
