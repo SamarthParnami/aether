@@ -54,10 +54,12 @@ func (c *conn) withOwner(
 	ctx context.Context, roomID string, policy resolvePolicy, call func(aetherv1connect.RoomServiceClient) error,
 ) error {
 	var err error
+	rctx := ctx // the resolve's ctx: after a refusal or a gap it carries a read mark (see current)
 	for attempt := 1; attempt <= maxResolveAttempts; attempt++ {
-		owner, addr, rerr := c.srv.locator.OwnerOrPlace(ctx, roomID)
+		owner, addr, rerr := c.srv.locator.OwnerOrPlace(rctx, roomID)
 		if rerr != nil {
 			gap := errors.Is(rerr, ErrNoOwner) || errors.Is(rerr, ErrNoPlacement)
+			rctx = withReadsAfter(ctx, c.srv.locator.readMark()) // the next answer must postdate this gap
 			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.rideOut(ctx) {
 				return rerr
 			}
@@ -67,7 +69,10 @@ func (c *conn) withOwner(
 			return nil
 		}
 		if connect.IsWireError(err) && connect.CodeOf(err) == connect.CodeFailedPrecondition {
-			continue // "not me": the directory names whoever is — re-resolve onto it
+			// "Not me": the directory names whoever is — re-resolve onto it, from a read that started
+			// after this refusal (a shared read from before it would name the refuser again).
+			rctx = withReadsAfter(ctx, c.srv.locator.readMark())
+			continue
 		}
 		if !connect.IsWireError(err) && ctx.Err() == nil {
 			c.srv.locator.Invalidate(addr)

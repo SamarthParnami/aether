@@ -506,16 +506,18 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 	// resets it, so a quick owner-death→recovery still retries fast — only a SUSTAINED no-owner, or
 	// a node that keeps refusing the room, backs off.
 	backoff := relayRetryBase
+	rctx := ctx // the first resolve may share a read in flight; later ones carry a read mark
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		owner, addr, err := c.srv.locator.OwnerOrPlace(ctx, roomID)
+		owner, addr, err := c.srv.locator.OwnerOrPlace(rctx, roomID)
 		if err != nil {
 			// Nowhere to go right now — the directory is unreadable, or the room is unowned with no
 			// node to place it on (an unowned room WITH a usable fleet view resolves to the placed
 			// node, whose Subscribe claims it). Freeze and retry.
 			c.freeze(ctx, roomID, &frozen)
+			rctx = withReadsAfter(ctx, c.srv.locator.readMark()) // the next answer must postdate this one
 			if !c.waitRetry(ctx, backoff) {
 				return
 			}
@@ -528,8 +530,10 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
 		}
-		// The stream ended for an owner-side reason: drop the stale owner so the next resolve re-dials.
+		// The stream ended for an owner-side reason: drop the stale owner so the next resolve re-dials,
+		// and take its answer only from a directory read that started after the stream ended.
 		c.srv.locator.Invalidate(addr)
+		rctx = withReadsAfter(ctx, c.srv.locator.readMark())
 		c.freeze(ctx, roomID, &frozen)
 		if confirmed {
 			backoff = relayRetryBase // the owner did serve us — a fresh death retries fast (re-homes are quick)
