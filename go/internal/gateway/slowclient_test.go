@@ -219,7 +219,7 @@ func TestSlowClientResumeCatchesUp(t *testing.T) {
 				if !caughtUp {
 					t.Fatalf("never caught up: cursor %d of %d after 2m (%d cuts)", cursor, produced.Load(), cuts)
 				}
-				if cuts > 1 {
+				if cuts != 0 {
 					t.Errorf("cut %d times while catching up; a slow client must be paced, not disconnected", cuts)
 				}
 				if float64(reads) > 1.1*float64(delivered) {
@@ -339,64 +339,90 @@ func TestStuckClientIsStillCut(t *testing.T) {
 }
 
 // The controlReserve: while a relay is parked waiting for queue space (the client has stopped
-// reading for now), control frames — here a Pong — still enqueue without tripping the overflow
-// cut, and once the client reads again it gets every event in order plus its Pong.
+// reading for now), control frames (here Pongs) still enqueue without tripping the overflow cut, and
+// once the client reads again it gets every event in order plus its Pongs. The reserve is exactly
+// controlReserve frames: the writer holds the Joined it is trying to hand over, streamOutLimit
+// events fill their slots, and the controlReserve Pongs fill the rest of the queue. One Pong more
+// overflows it, and that client (which is not reading at all) is cut, as before this change.
 func TestControlFramesPassAWaitingRelay(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		bg, stopAll := context.WithCancel(context.Background())
-		defer stopAll()
-		co := coord.NewMemory()
-		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-			roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co))
-		httpClient, stop := serveInMemOwner(rt)
-		defer stop()
-		const backlog = 500
-		for i := 1; i <= backlog; i++ {
-			if _, _, err := rt.Commit(bg, "room", "presenter", uint64(i), eventBody("k", fmt.Sprint(i))); err != nil {
-				t.Fatal(err)
-			}
-		}
-		srv := NewServer(DevAuthenticator{Header: "X-Aether-Principal"},
-			NewOwnerLocator(co, WithLocatorHTTPClient(httpClient)))
-		client, server := newFramePipe()
-		done := make(chan struct{})
-		paused := devPrincipal(t, "paused")
-		go func() { defer close(done); newConn(srv, paused, server).run(bg) }()
-		writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
-			RoomId: "room", SessionNonce: "n", FromSeq: 1,
-		}}})
-
-		synctest.Wait() // the relay has filled the queue and is parked waiting for a slot
-		const pings = 4 // fewer than controlReserve, more than zero headroom would allow
-		for i := range pings {
-			writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: fmt.Sprint(i)}}})
-		}
-		synctest.Wait()
-
-		cursor, pongs := uint64(1), 0
-		rctx, rcancel := context.WithTimeout(bg, time.Minute)
-		defer rcancel()
-		for cursor < backlog || pongs < pings {
-			m := readPipe(rctx, t, client) // fails the test if the conn was cut or delivery wedged
-			switch {
-			case m.GetEvent() != nil:
-				if m.GetEvent().GetRoomSeq() != cursor+1 {
-					t.Fatalf("event @%d after %d", m.GetEvent().GetRoomSeq(), cursor)
+	for _, tc := range []struct {
+		pings int
+		cut   bool
+	}{
+		{pings: 4},
+		{pings: controlReserve},
+		{pings: controlReserve + 1, cut: true},
+	} {
+		t.Run(fmt.Sprintf("pings=%d", tc.pings), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				bg, stopAll := context.WithCancel(context.Background())
+				defer stopAll()
+				co := coord.NewMemory()
+				rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
+					roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co))
+				httpClient, stop := serveInMemOwner(rt)
+				defer stop()
+				const backlog = 500
+				for i := 1; i <= backlog; i++ {
+					if _, _, err := rt.Commit(bg, "room", "presenter", uint64(i), eventBody("k", fmt.Sprint(i))); err != nil {
+						t.Fatal(err)
+					}
 				}
-				cursor++
-			case m.GetPong() != nil:
-				pongs++
-			}
-		}
-		select {
-		case <-done:
-			t.Fatal("the connection ended; control frames must fit beside a waiting relay")
-		default:
-		}
-		stopAll()
-		_ = client.Close()
-		<-done
-	})
+				srv := NewServer(DevAuthenticator{Header: "X-Aether-Principal"},
+					NewOwnerLocator(co, WithLocatorHTTPClient(httpClient)))
+				client, server := newFramePipe()
+				done := make(chan struct{})
+				paused := devPrincipal(t, "paused")
+				go func() { defer close(done); newConn(srv, paused, server).run(bg) }()
+				writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
+					RoomId: "room", SessionNonce: "n", FromSeq: 1,
+				}}})
+
+				synctest.Wait() // the relay has filled the queue and is parked waiting for a slot
+				for i := range tc.pings {
+					writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: fmt.Sprint(i)}}})
+				}
+				synctest.Wait()
+				select {
+				case <-done:
+					if !tc.cut {
+						t.Fatalf("%d control frames beside a waiting relay cut the connection; the reserve is %d",
+							tc.pings, controlReserve)
+					}
+					return
+				default:
+					if tc.cut {
+						t.Fatalf("%d control frames beside a waiting relay did not overflow a %d-frame reserve: "+
+							"the stream is not held to streamOutLimit, or the reserve is bigger than it says", tc.pings, controlReserve)
+					}
+				}
+
+				cursor, pongs := uint64(1), 0
+				rctx, rcancel := context.WithTimeout(bg, time.Minute)
+				defer rcancel()
+				for cursor < backlog || pongs < tc.pings {
+					m := readPipe(rctx, t, client) // fails the test if the conn was cut or delivery wedged
+					switch {
+					case m.GetEvent() != nil:
+						if m.GetEvent().GetRoomSeq() != cursor+1 {
+							t.Fatalf("event @%d after %d", m.GetEvent().GetRoomSeq(), cursor)
+						}
+						cursor++
+					case m.GetPong() != nil:
+						pongs++
+					}
+				}
+				select {
+				case <-done:
+					t.Fatal("the connection ended; control frames must fit beside a waiting relay")
+				default:
+				}
+				stopAll()
+				_ = client.Close()
+				<-done
+			})
+		})
+	}
 }
 
 // markerFloodOwner is a real owner whose every Subscribe stream leads with n event-less responses:
