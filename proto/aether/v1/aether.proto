@@ -83,14 +83,10 @@ message Joined {
   // Set only when snapshot is present. 0 means none or unknown (no commits yet, or an older
   // server), and the client behaves as before. It exists because the relay streams only events
   // after snapshot.room_seq: a commit the snapshot already holds never gets its Event (the ack),
-  // and a resend of it is a silent dedup no-op. A client uses it in two steps:
-  //   1. On a Room's FIRST snapshot Joined, raise its client_seq counter to at least
-  //      last_client_seq and renumber any queued, not-yet-sent commits above it (nothing has been
-  //      sent, so renumbering is safe). A reused session_nonce yields the same client_id, whose
-  //      mark can be ahead of a counter that restarted at 0; without this step those commits
-  //      would be deduped away, or settled without ever being applied.
-  //   2. Settle as durable only commits this Room has actually SENT with client_seq <=
-  //      last_client_seq. Never settle an unsent commit against the mark.
+  // and a resend of it is a silent dedup no-op. A client
+  // settles as durable only commits it has actually SENT with client_seq <= last_client_seq, never
+  // an unsent one. The mark does not say which of two Rooms a commit came from, so a session_nonce
+  // must never be reused by another Room: the owner would take one's commits for the other's.
   // Only the client's own mark is ever reported: the gateway looks it up by the client_id it
   // derived, never by an id the client supplied.
   uint64 last_client_seq = 5;
