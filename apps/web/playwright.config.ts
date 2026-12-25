@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
 // The last one needs no browser at all.
-const CHROMIUM_ONLY = ['**/hidden.spec.ts', '**/leak.spec.ts', '**/nonce.spec.ts'];
+const CHROMIUM_ONLY = ['**/hidden.spec.ts', '**/leak.spec.ts', '**/two-rooms.spec.ts'];
 
 export default defineConfig({
   testDir: 'e2e',
