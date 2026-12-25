@@ -314,7 +314,7 @@ NTP-synced nodes at <100ms is two orders of margin.
 **What placement genuinely worsens: exposure, not the hole.** Pre-placement an unowned-looking room
 received no traffic, so nobody was there to race. Post-placement a divergent view actively
 manufactures a second claimant, so takeovers go from rare to routine — and every takeover bumps the
-fencing token (`memory.go:33`). The log store enforces it: `Append` and `WriteSnapshot` carry an
+fencing token (`coord/memory.go:51`). The log store enforces it: `Append` and `WriteSnapshot` carry an
 epoch and refuse a write below the stored one with `logstore.ErrFenced`, and `Fence` raises it.
 `Runtime` keeps the granted lease per room, `Fence`s the log with its token before serving a new
 term, and passes the token as the epoch on every write, so a zombie owner can write neither an
@@ -519,7 +519,7 @@ neither: the room id arrives in the `Join` frame, and the target is *computed*.
 | Lease (already planned) | `room#<roomID>` | `lease` | `owner (S)`, `addr (S)`, `expiry_ms (N)`, `token (N)`, `gc_ttl (N)` *[§11.11: no `gc_ttl` on leases.]* |
 | Membership (new) | `node` | `<nodeID>` | `addr (S)`, `expiry_ms (N)`, `draining (BOOL)`, `gc_ttl (N)` |
 
-**`Claim` cannot be one `UpdateItem`.** `memory.go:33` bumps the token on the takeover branch and
+**`Claim` cannot be one `UpdateItem`.** `coord/memory.go:51` bumps the token on the takeover branch and
 `:38` preserves it on a re-claim; a condition expression cannot make `ADD #token :one` conditional on
 *which disjunct matched*, and that semantic is asserted by `coord/memory_test.go:29` and `:47`. Two
 conditional updates, **re-claim first** because claim-on-serve makes re-claims the common case:
@@ -1132,8 +1132,8 @@ Not numbered:
 
 - The per-room renewal loop on `coord.Renew` (§11.3). It travels with P2 and must land before P10.
 - [#61](https://github.com/SamarthParnami/aether/pull/61), epoch fencing on every log write. It designates the lease token as the log's fencing
-  epoch, which is why §11.11 forbids deleting lease rows. Until the runtime is wired to it, the
-  runtime still writes at epoch 0.
+  epoch, which is why §11.11 forbids deleting lease rows. The runtime fences the log with its
+  lease token before it serves a term, and writes at that token.
 
 #53 was stacked on #51 because both rewrite `acquire`, even though §8 gives P4 no dependency. [#53]
 
@@ -1150,8 +1150,8 @@ what was decided; the other tags mean what they mean above.
   attribute. This section does not choose between the two layouts. [decision; the layout note is
   inferred] #62 already does this: `aether-leases` has deletion protection on, no PITR and no TTL,
   and a Terraform test asserts that snapshots and leases never have a TTL. [#62]
-- **Why.** #61 designates the lease token as the log's fencing epoch; the runtime still writes at
-  epoch 0 until it is wired to it. `logstore` refuses a write whose
+- **Why.** #61 designates the lease token as the log's fencing epoch, and the runtime writes at
+  it. `logstore` refuses a write whose
   epoch is below the one it has stored, with `ErrFenced`. The token must therefore rise forever. A
   reaped row restarts it: with §9's `ADD #token :one` a recreated row starts again at 1, every later
   owner's epoch sits below the log's stored epoch, and the room is bricked behind `ErrFenced`.
