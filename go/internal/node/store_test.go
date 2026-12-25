@@ -443,9 +443,14 @@ func TestProcessDynamoDBMissingTablesExitOne(t *testing.T) {
 		"AETHER_DYNAMODB_LEASE_TABLE": "no-such-leases", "AETHER_DYNAMODB_LOG_TABLE": "no-such-log",
 		"AETHER_DYNAMODB_SNAPSHOT_TABLE": "no-such-snapshots",
 	})
+	start := time.Now()
 	code, out := runToExit(t, testEnv("missing", env), "-dev")
 	if code != 1 {
 		t.Fatalf("exit %d, want 1; output:\n%s", code, out)
+	}
+	// A missing table is final at once: the probe retries only what might still answer.
+	if d := time.Since(start); d >= probeTimeout-time.Second {
+		t.Fatalf("took %v to report missing tables; a missing table must not be retried until the %v bound", d, probeTimeout)
 	}
 	for _, want := range []string{"no-such-leases", "no-such-log", "no-such-snapshots", "store not reachable"} {
 		if !strings.Contains(out, want) {
