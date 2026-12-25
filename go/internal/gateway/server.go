@@ -24,6 +24,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
+	"github.com/SamarthParnami/aether/go/internal/presence"
 )
 
 const (
@@ -47,6 +48,14 @@ const (
 	pingTimeout          = 10 * time.Second
 )
 
+// The outbound queue's split (see sendEvent): relayed Events and Ephemerals together hold at most
+// streamOutLimit slots, so controlReserve slots always stay free for Joined, Nack, RoomStatus, Pong
+// and Error frames. Ephemerals drop at ephemeralOutLimit, below streamOutLimit, so they drop first.
+const (
+	controlReserve = 8
+	streamOutLimit = outQueue - controlReserve
+)
+
 // defaultClientIDSecret is a DEV-ONLY HMAC key for client_id derivation, used only when no secret
 // is injected. Production must set a real cluster-wide secret via WithClientIDSecret — every
 // gateway must share it so a reconnect to any gateway derives the same id. Its use is warned about
@@ -67,6 +76,9 @@ type Server struct {
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
 	obs     Observer   // optional metrics hooks
+	// presence is the beat interval policy: the default advertised in Joined, and the range a
+	// Presence broadcast may state (see presence.Intervals).
+	presence presence.Intervals
 }
 
 // Observer receives gateway events for metrics. Every field is optional. Hooks run on the
@@ -122,6 +134,14 @@ func WithRand(r jitterRand) ServerOption { return func(s *Server) { s.rng = r } 
 // WithObserver installs metrics hooks (see Observer).
 func WithObserver(o Observer) ServerOption { return func(s *Server) { s.obs = o } }
 
+// WithPresenceIntervals sets the Presence beat intervals: the default every Joined advertises
+// (presence_interval_seconds) and the inclusive range a Presence broadcast may state. Default:
+// presence.DefaultIntervals() (30 s, accepting 20–120 s). NewServer panics on intervals that fail
+// presence.Intervals.Validate, so a binary should validate its settings first and fail with an error.
+func WithPresenceIntervals(iv presence.Intervals) ServerOption {
+	return func(s *Server) { s.presence = iv }
+}
+
 // NewServer returns a gateway WebSocket server: it authenticates handshakes with auth and routes
 // room traffic to owners via locator.
 func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) *Server {
@@ -137,6 +157,12 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 	}
 	if s.clock == nil {
 		s.clock = realClock{}
+	}
+	if s.presence == (presence.Intervals{}) {
+		s.presence = presence.DefaultIntervals()
+	}
+	if err := s.presence.Validate(); err != nil {
+		panic("gateway: " + err.Error())
 	}
 	if s.secret == nil {
 		// Fail loud, not silent: a prod gateway that forgot WithClientIDSecret would otherwise
@@ -185,6 +211,7 @@ func newConn(s *Server, principal Principal, ft frameConn) *conn {
 		principal: principal,
 		ft:        ft,
 		out:       make(chan *aetherv1.ServerMessage, outQueue),
+		slots:     make(chan struct{}, streamOutLimit),
 		ops:       make(chan *aetherv1.ClientMessage, opsQueue),
 		rooms:     map[string]context.CancelFunc{},
 	}
@@ -207,6 +234,7 @@ type conn struct {
 	clientID  string // derived at Join (HMAC of principal+nonce); the dedup identity for commits
 	ft        frameConn
 	out       chan *aetherv1.ServerMessage
+	slots     chan struct{}                // one token per relayed Event/Ephemeral in out (see sendEvent)
 	ops       chan *aetherv1.ClientMessage // decoded room frames awaiting the worker (Ping excluded)
 	cancel    context.CancelFunc
 
@@ -446,14 +474,16 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			Snapshot:   &aetherv1.Snapshot{RoomSeq: fromSeq, State: resp.Msg.GetState()},
 			// The relay streams only events after the snapshot, so a commit the snapshot already
 			// holds is never acked by an Event; this mark is how the client learns it is durable.
-			LastClientSeq: resp.Msg.GetLastClientSeq(),
+			LastClientSeq:           resp.Msg.GetLastClientSeq(),
+			PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
 		}}})
 	} else {
 		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor.
 		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: &aetherv1.Joined{
-			RoomId:     room,
-			ClientId:   clientID,
-			CurrentSeq: fromSeq,
+			RoomId:                  room,
+			ClientId:                clientID,
+			CurrentSeq:              fromSeq,
+			PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
 		}}})
 	}
 
@@ -577,7 +607,9 @@ func (c *conn) streamRoom(
 		if ev == nil {
 			continue // the ready marker: a confirmation, not an event — forward nothing, keep the cursor
 		}
-		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: ev}})
+		if !c.sendEvent(ctx, &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: ev}}) {
+			break // not queued: the relay is ending or the connection was cut; the cursor stays before it
+		}
 		cursor = ev.GetRoomSeq()
 	}
 	return cursor, confirmed
@@ -766,6 +798,16 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 // ephemeral relay (set up at Join), like any other subscriber.
 func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	room := b.GetRoomId()
+	// A Presence beat stating an interval outside the configured range is refused INVALID (client_seq
+	// 0: a broadcast has none). The check is here, not in the Authorizer, because an Authorizer can
+	// only allow or deny, and a deny is answered PERMISSION_DENIED: a client must be able to tell
+	// "you may not" from "this frame is malformed". It runs before the Authorizer, so a malformed frame
+	// costs no authorization work (which may do I/O). 0 means not stated and is always accepted, and
+	// a leave is never refused for its interval: losing it would keep the person listed until expiry.
+	if p := b.GetBody().GetPresence(); p != nil && !p.GetLeaving() && !c.srv.presence.Accepts(p.GetIntervalSeconds()) {
+		c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_INVALID))
+		return
+	}
 	if code := c.authorize(ctx, room, ActionBroadcast, b.GetBody()); code != "" {
 		if code == codePermissionDenied { // client_seq 0: a broadcast has none
 			c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED))
@@ -803,6 +845,9 @@ func (c *conn) writeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case m := <-c.out:
+			if m.GetEvent() != nil || m.GetEphemeral() != nil {
+				c.releaseSlot()
+			}
 			data, err := proto.Marshal(m)
 			if err != nil {
 				continue // a ServerMessage we built ourselves shouldn't fail to marshal
@@ -851,16 +896,93 @@ func (c *conn) send(m *aetherv1.ServerMessage) {
 	}
 }
 
+// sendEvent enqueues a relayed durable Event, WAITING for one of the streamOutLimit stream slots
+// instead of disconnecting on a full queue. It is the relay's only enqueue path, and it is what
+// paces a resumed client's catch-up to the client's own socket. It reports whether the event was
+// queued; false means the relay is ending (ctx done) or the connection was just cut, and the caller
+// must not advance its cursor past this event.
+//
+// Disconnecting here (send's policy) made a slow client's catch-up a loop: a resume makes the relay
+// stream the backlog at memory speed, the queue fills long before the socket drains it, the client
+// is cut, and it resumes from the same cursor, so the owner re-reads the whole remaining backlog
+// from the log. Each round got only as far as the socket buffer, which for a slow link is short of
+// the backlog; with no buffer it never progressed at all (TestSlowClientResumeCatchesUp).
+//
+// Waiting parks only this subscriber. While the relay waits it stops reading the owner stream, so
+// the backpressure goes back over that stream's own connection (HTTP/1.1 today: TCP flow control on
+// a connection the stream has to itself) and parks only THIS subscriber's Tail send. Tail sends
+// outside the runtime lock and its fan-out wake is a coalescing one-slot channel, so neither
+// commits nor other subscribers stall.
+//
+// LEASE COUPLING: where Tail renews the room's lease from the goroutine that sends (tail.go before
+// #101), a parked send also parks the renewal, and a room with no writers loses its lease one TTL
+// into a slow catch-up: late joiners get UNAVAILABLE and the paced client's own commits are Nacked.
+// #101 moves renewal into a per-room loop that no subscriber can stall; this pacing needs it
+// (TestLeaseHeldDuringPacedCatchUp).
+//
+// FORWARD CAVEATS. (1) Once a SHARED Tail reader serves every subscriber of a room on a node (cost
+// model: one log read per room instead of per subscriber), a slow subscriber must never stall that
+// shared reader. It has to be detached from the shared feed and fall back to its own catch-up read
+// from the log, or this backpressure would freeze the whole room's delivery on that node. (2) Over
+// h2c, streams share one owner connection: each paced stream buffers up to its 4 MiB stream window,
+// and about 256 paced streams fill the 1 GiB connection window and stall every stream on that
+// connection. Moving the owner transport to h2c needs a bound on paced streams per connection.
+//
+// A client that stops draining altogether is still cut: the writer gives up after writeTimeout on a
+// single frame and the ping loop after pingTimeout, and either tears the connection down, which
+// cancels ctx and releases this wait. The controlReserve slots above streamOutLimit keep room for a
+// connection's control frames (Joined, Nack, RoomStatus, Pong, Error) beside waiting relays. The
+// reserve is per connection, not per room: a client that resumes more rooms at once than the
+// reserve holds can be cut by its own Joined frames while the relays wait. The SDK opens one
+// transport per Room, so it never does.
+func (c *conn) sendEvent(ctx context.Context, m *aetherv1.ServerMessage) bool {
+	if ctx.Err() != nil {
+		return false // checked first: with a slot also free, the select below would pick at random
+	}
+	select {
+	case c.slots <- struct{}{}:
+	case <-ctx.Done():
+		return false // the relay is ending (Leave, disconnect); it re-subscribes from its cursor if it lives on
+	}
+	select {
+	case c.out <- m:
+		return true
+	default:
+		// Only control frames past the reserve can fill the queue under a held slot: a client that
+		// is not reading at all. Same verdict as send.
+		c.releaseSlot()
+		c.cancel()
+		return false
+	}
+}
+
+// releaseSlot returns a stream slot when the writer takes a relayed frame off the queue. It never
+// blocks, so a frame that skipped acquiring one cannot wedge the writer.
+func (c *conn) releaseSlot() {
+	select {
+	case <-c.slots:
+	default:
+	}
+}
+
 // sendEphemeral enqueues an ephemeral frame but DROPS it under outbound-queue pressure instead of
 // disconnecting (unlike send). Per design §9 ephemerals are dropped first under load, so a cursor
 // flood can neither starve committed events on the shared queue nor trip the slow-client disconnect.
+// An ephemeral takes a stream slot like an Event (never waiting for one), so the two together can
+// never eat into the controlReserve; it drops at ephemeralOutLimit, before Events start to wait.
 func (c *conn) sendEphemeral(m *aetherv1.ServerMessage) {
 	if len(c.out) >= ephemeralOutLimit {
 		return // reserve the top of the queue for events; drop the ephemeral (lossy by design)
 	}
 	select {
+	case c.slots <- struct{}{}:
+	default:
+		return // every stream slot is taken — drop
+	}
+	select {
 	case c.out <- m:
 	default: // racing fill — drop, never disconnect on an ephemeral
+		c.releaseSlot()
 	}
 }
 
