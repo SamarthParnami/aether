@@ -288,7 +288,6 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 	// the wire, in Redis's order.
 	admin := adminClient(t, addrA)
 	raw := rawSubscribe(t, admin, ca, ephemeralChannel(room))
-	before := ca.Stats()
 	var sent []int
 	eventually(t, "B to receive a new ephemeral after recovery", func() bool {
 		v := 1000 + len(sent)
@@ -297,40 +296,62 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 		return gotEphFrom(ephAtB, 1000, 20*time.Millisecond)
 	})
 
-	// (d) No duplicate local delivery: once A's own echoes of those broadcasts have come back from
-	// Redis (and been dropped), A's local ephemeral stream holds each exactly once, in order.
-	// Synchronise on A's subscription connection: once Redis has taken the last broadcast (the
-	// raw subscriber has it), a marker from another origin follows it, and A receives the marker
-	// only after the echoes of every broadcast before it (one connection, one dispatcher, in order).
-	last := fmt.Sprint(sent[len(sent)-1])
-	for {
-		m := rawReceive(t, raw)
-		if _, body, err := decodeFrame([]byte(m.Payload)); err == nil {
-			var e aetherv1.Ephemeral
-			if proto.Unmarshal(body, &e) == nil && e.GetOriginClientId() == "a" && ephValue(&e) == last {
-				break
-			}
-		}
-	}
+	// (d) No duplicate local delivery: once A's own echoes have come back from Redis (and been
+	// dropped), A's local ephemeral stream holds each broadcast exactly once, in order.
+	//
+	// Synchronise on A's subscription connection with markers: ephemerals from another origin,
+	// published raw, that A's handlers ignore. A can still be re-subscribing here even though it
+	// looked healthy (a starved reader notices the killed connection late, and until then the old
+	// session counts as up), and an echo or marker Redis sends while A is unsubscribed is lost —
+	// correctly. So first publish markers until A receives one (A is subscribed); then broadcast
+	// once more, wait until Redis has taken it (the raw subscriber has it), and publish one more
+	// marker: A receives that marker only after the echo of the broadcast before it (one
+	// connection, one dispatcher, in order), so by then the echo has been counted and dropped.
 	marker, err := proto.Marshal(&aetherv1.Ephemeral{RoomId: room, OriginClientId: "marker"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	frame := encodeFrame(ca.cfg.origin+1, marker)
-	if mustSharded(t, ca) {
-		err = admin.SPublish(ctx, ephemeralChannel(room), frame).Err()
-	} else {
-		err = admin.Publish(ctx, ephemeralChannel(room), frame).Err()
+	sharded := mustSharded(t, ca)
+	publishMarker := func() {
+		t.Helper()
+		var err error
+		if sharded {
+			err = admin.SPublish(ctx, ephemeralChannel(room), frame).Err()
+		} else {
+			err = admin.Publish(ctx, ephemeralChannel(room), frame).Err()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err != nil {
-		t.Fatal(err)
+	received := ca.Stats().Received
+	polls := 0
+	eventually(t, "A to receive a marker (its subscription is live)", func() bool {
+		if polls++; polls%25 == 1 {
+			publishMarker()
+		}
+		return ca.Stats().Received > received
+	})
+	last := 1000 + len(sent)
+	before := ca.Stats()
+	broadcast(ctx, t, a, room, last)
+	sent = append(sent, last)
+	for {
+		m := rawReceive(t, raw)
+		if _, body, err := decodeFrame([]byte(m.Payload)); err == nil {
+			var e aetherv1.Ephemeral
+			if proto.Unmarshal(body, &e) == nil && e.GetOriginClientId() == "a" && ephValue(&e) == fmt.Sprint(last) {
+				break
+			}
+		}
 	}
-	eventually(t, "A to receive the marker behind its own echoes", func() bool {
+	publishMarker()
+	eventually(t, "A to receive the marker behind the echo of its last broadcast", func() bool {
 		return ca.Stats().Received > before.Received
 	})
-	if st := ca.Stats(); st.Echoes-before.Echoes < uint64(len(sent)) {
-		t.Fatalf("A counted %d echoes of its %d broadcasts (stats before %+v, now %+v); every one comes back and is dropped",
-			st.Echoes-before.Echoes, len(sent), before, st)
+	if st := ca.Stats(); st.Echoes == before.Echoes {
+		t.Fatalf("the echo of A's last broadcast never came back (stats before %+v, now %+v)", before, st)
 	}
 	for _, want := range sent {
 		if got := ephValue(recvEph(t, ephAtA, "A's local ephemeral")); got != fmt.Sprint(want) {
