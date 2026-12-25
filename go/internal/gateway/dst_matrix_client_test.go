@@ -232,7 +232,10 @@ func (c *mxClient) mintLoop(ctx context.Context, start, end time.Time) {
 		}
 		return
 	}
-	for sleepCtx(ctx, c.rng.Between(c.mintMin, c.mintMax)) && c.mintOne(false) {
+	for {
+		if !sleepCtx(ctx, c.rng.Between(c.mintMin, c.mintMax)) || !c.mintOne(false) {
+			return
+		}
 	}
 }
 

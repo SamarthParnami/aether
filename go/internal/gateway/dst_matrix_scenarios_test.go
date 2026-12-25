@@ -975,7 +975,7 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 	var mu sync.Mutex
 	total := map[string]int{}
 	var failed []uint64
-	var lastMin, lastMax time.Duration = -1, -1
+	var shortest, longest time.Duration = -1, -1
 	t.Run("seeds", func(t *testing.T) {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
@@ -990,10 +990,10 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 					}
 				}
 				if d := res.lastBeforeHeal; d >= 0 {
-					if lastMin < 0 || d < lastMin {
-						lastMin = d
+					if shortest < 0 || d < shortest {
+						shortest = d
 					}
-					lastMax = max(lastMax, d)
+					longest = max(longest, d)
 				}
 				if len(res.violations) > 0 {
 					failed = append(failed, seed)
@@ -1031,7 +1031,7 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 	}
 	// Always shown, zero or not: how busy the log was when the faults stopped, and the I4 evidence.
 	t.Logf("%s (%s) over %d seeds: last commit before heal %v..%v; log.appendsAfterHeal=%d log.zombieWrites=%d log.unfencedWrites=%d;%s",
-		sc.name, sc.rows, len(seeds), lastMin, lastMax, total["log.appendsAfterHeal"], total["log.zombieWrites"],
+		sc.name, sc.rows, len(seeds), shortest, longest, total["log.appendsAfterHeal"], total["log.zombieWrites"],
 		total["log.unfencedWrites"], b.String())
 }
 
