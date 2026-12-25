@@ -19,6 +19,7 @@ package logstore
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 )
@@ -33,10 +34,39 @@ var ErrConflict = errors.New("logstore: sequence conflict")
 // never retried by the store; the caller must stop acting as owner.
 var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 
-// ErrInvalidEvent is returned by Append when the event's room_seq is not expectedSeq: a caller
-// bug, refused so the log can never hand a client a cursor that disagrees with its position. It
-// is not a lost-ownership error.
-var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expectedSeq")
+// ErrInvalidEvent is returned by Append for an event that cannot be stored as given: its
+// room_seq is not expectedSeq (a caller bug, refused so the log can never hand a client a cursor
+// that disagrees with its position), or it is too large (ErrTooLarge, which wraps this). It is
+// definite — nothing was written, and the same input is always refused, so it must not be retried
+// — and it is not a lost-ownership error.
+var ErrInvalidEvent = errors.New("logstore: invalid event")
+
+// MaxEventBytes is the largest event, by the size of its protobuf encoding (proto.Size), that a
+// LogStore accepts. Every store enforces it, the in-memory one included, so a test against memory
+// refuses exactly what production would. It is DynamoDB's 400 KB item limit less room for the
+// item's key and other attributes, with a room id as long as DynamoDB's 2048-byte key limit.
+// Product limits on what a client may commit must sit well below it.
+const MaxEventBytes = 384 << 10
+
+// ErrTooLarge is returned by Append for an event over MaxEventBytes and, for now, by
+// WriteSnapshot for a blob over MaxEventBytes. It wraps ErrInvalidEvent: definite, never retried,
+// and checked in the same place (after a dead context, before ErrFenced).
+//
+// TODO(chunking): snapshots are to be any size, split by the store into parts with a manifest
+// written last; the snapshot cap is an interim measure until then.
+var ErrTooLarge = fmt.Errorf("%w: too large to store", ErrInvalidEvent)
+
+// ErrUnavailable wraps a failure of the store itself: it did not answer within the store's own
+// call timeout, throttled the call, failed with a server error, or could not be reached. For a
+// write the outcome is unknown (it may have landed); the log, re-read, is the answer. It is not a
+// lost-ownership error, and an RPC layer should report it as UNAVAILABLE (transient, retryable).
+//
+// It is distinct from the caller giving up. When the CALLER's context is done, a store returns
+// that context's error and never ErrUnavailable; when the store's own call timeout fires under a
+// live caller context, the error wraps ErrUnavailable and does NOT satisfy
+// errors.Is(err, context.DeadlineExceeded) — "the store did not answer" must not read as "the
+// caller's deadline passed" (a gateway would rank this node slow instead of freezing the room).
+var ErrUnavailable = errors.New("logstore: store unavailable")
 
 // LogStore is a durable, append-only, per-room ordered event log plus snapshot storage.
 //
@@ -46,13 +76,14 @@ var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expect
 // epochs recorded along a room's log never decrease. A rejected write changes nothing — not the
 // log, not the snapshot, not the fencing epoch.
 //
-// Precedence when several checks fail: a dead context first, then ErrInvalidEvent, then
-// ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
+// Precedence when several checks fail: a dead context first, then ErrInvalidEvent (ErrTooLarge
+// included), then ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
 //
 // Every method honours ctx: a cancelled or expired context yields an error wrapping ctx.Err(),
-// never ErrConflict or ErrFenced. ErrConflict, ErrFenced and ErrInvalidEvent are definite: nothing
-// was written. Any other error from a write means the outcome is unknown (the write may or may not
-// have landed); the log, re-read, is the answer.
+// never ErrConflict, ErrFenced or ErrUnavailable. ErrConflict, ErrFenced and ErrInvalidEvent are
+// definite: nothing was written. Any other error from a write means the outcome is unknown (the
+// write may or may not have landed); the log, re-read, is the answer. A store failure among those
+// wraps ErrUnavailable.
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
@@ -63,7 +94,14 @@ type LogStore interface {
 	// Append writes event as room_seq == expectedSeq on behalf of a writer at epoch. It fails
 	// with ErrFenced if epoch is below the room's fencing epoch, otherwise with ErrConflict
 	// unless expectedSeq is exactly one past the current head (no gaps, no overwrite). The
-	// event's own room_seq must equal expectedSeq, or ErrInvalidEvent.
+	// event's own room_seq must equal expectedSeq, or ErrInvalidEvent; an event over
+	// MaxEventBytes is ErrTooLarge.
+	//
+	// A seq that is already taken is refused even if the event is identical to the stored one, at
+	// the same epoch (ErrConflict, or ErrFenced). The store cannot tell a writer's own retry from a
+	// stale owner re-deriving the same event, and the runtime relies on the refusal: it rebuilds
+	// the room from the log, where dedup answers a retried commit as a duplicate. A lost answer
+	// within one call is the store's to resolve (DynamoDB's idempotency token does it).
 	Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error
 
 	// Read returns events with room_seq > fromSeq, in ascending order.
@@ -79,6 +117,8 @@ type LogStore interface {
 	// snapshot's seq is accepted but never shadows it — and, like any successful write, still
 	// raises the fencing epoch. A snapshot describes a log prefix: callers must not write one at
 	// a seq above the log's head (stores do not check this), and a snapshot never moves the head.
+	// For now a blob over MaxEventBytes is refused with ErrTooLarge, before the fence is checked
+	// (see ErrTooLarge's TODO(chunking)).
 	WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error
 
 	// ReadSnapshot returns the snapshot with the highest room_seq written so far, and that

@@ -58,7 +58,7 @@ function eventMsg(roomSeq: bigint, key: string, value: string, roomId = 'r'): Se
 /** Dial a Room and complete the Join handshake at cursor 2 with state {slide: "7"}. */
 async function joinedRoom(opts?: Partial<RoomOptions>): Promise<{ room: Room; server: ServerEnd }> {
   const { transport, server } = memoryTransportPair();
-  const room = new Room({ dial: () => transport, roomId: 'r', sessionNonce: 'n', ...opts });
+  const room = new Room({ dial: () => transport, roomId: 'r', ...opts });
   const connected = room.connect();
   await recvClient(server); // consume the Join
   sendServer(server, joinedMsg());
@@ -69,7 +69,7 @@ async function joinedRoom(opts?: Partial<RoomOptions>): Promise<{ room: Room; se
 describe('Room', () => {
   it('joins fresh (from_seq 0, session nonce) and materializes the snapshot', async () => {
     const { transport, server } = memoryTransportPair();
-    const room = new Room({ dial: () => transport, roomId: 'r', sessionNonce: 'n' });
+    const room = new Room({ dial: () => transport, roomId: 'r' });
     const connected = room.connect();
 
     const join = await recvClient(server);
@@ -77,7 +77,7 @@ describe('Room', () => {
     if (join.body.case === 'join') {
       expect(join.body.value.roomId).toBe('r');
       expect(join.body.value.fromSeq).toBe(0n);
-      expect(join.body.value.sessionNonce).toBe('n');
+      expect(join.body.value.sessionNonce).not.toBe('');
     }
 
     sendServer(server, joinedMsg());
@@ -86,15 +86,6 @@ describe('Room', () => {
     expect(room.clientId()).toBe('c1');
     expect(room.currentSeq()).toBe(2n);
     expect(dec(room.getState().get('slide'))).toBe('7');
-  });
-
-  it('generates a session nonce when none is supplied', async () => {
-    const { transport, server } = memoryTransportPair();
-    const room = new Room({ dial: () => transport, roomId: 'r' });
-    void room.connect();
-    const join = await recvClient(server);
-    if (join.body.case !== 'join') throw new Error('expected join');
-    expect(join.body.value.sessionNonce).not.toBe('');
   });
 
   it('folds a live Event into state and notifies subscribers once', async () => {

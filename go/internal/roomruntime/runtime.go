@@ -51,7 +51,16 @@ import (
 //
 // It must stay comfortably above the renewal interval plus the worst inter-node clock skew and pause:
 // a lease survives two missed renewals with 2s of absolute slack left, and skew and GC pauses consume
-// absolute time, not a fraction of the TTL. Raise it before tolerating more skew than about a second.
+// absolute time, not a fraction of the TTL.
+//
+// CLOCK-SKEW SLO: every node's wall clock within 250ms of its time source, so any two nodes within
+// 500ms of each other. Two bounds set it (07-design-placement.md §11.3, point 11): the soft guard
+// holds only while skew < TTL/2 (3s; past that a deposed owner can serve from acquire's fast path
+// until the log refuses it), and a single missed renewal costs no failover only while skew plus the
+// coord call bound < TTL/3 (2s). Alert on the node's NTP offset (node_exporter
+// node_timex_offset_seconds, or chrony's): warn above 100ms, page above 250ms or when unsynchronised,
+// and drain the node rather than keep it serving. The bounds scale with the TTL; raise it before
+// tolerating more skew.
 //
 // COST AND FAILOVER pull opposite ways. Each read-held room costs one conditional coord write per
 // renewal interval whether or not anyone writes — at 6s, 0.5 writes/s, ≈$0.0011 per class-hour at
@@ -187,11 +196,17 @@ type Runtime struct {
 	logger           *slog.Logger
 
 	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
-	// manualRenewal says the caller drives RenewOwned itself (WithManualRenewal), and
+	// manualRenewal says the caller drives RenewOwned itself (the test-only WithManualRenewal), and
 	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
 	loopRunning     atomic.Bool
 	manualRenewal   bool
 	renewalReported bool
+	renewTotals     RenewCounters // every pass's RenewStats, summed (guarded by mu)
+
+	// passMu makes renewal passes take turns (RenewOwned). Two passes in flight at once could land
+	// their Renews in one order and apply the answers in the other, which defeats the cap on belief.
+	// Taken before mu, never while holding it.
+	passMu sync.Mutex
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
@@ -662,9 +677,11 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
 		// only writers is extended by the first request past the halfway mark, at most one Claim per
 		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
-		// the log's fence is the backstop if that belief is wrong. The fence step itself still runs:
-		// it is a no-op once this term has fenced, and the only thing that serves a term whose fence
-		// did not land is nothing.
+		// the log's fence is the backstop if that belief is wrong. This is what puts the clock-skew
+		// SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead than that could take
+		// the room while this one is still inside this branch, and the log's fence is then what
+		// refuses this node's writes. The fence step itself still runs: it is a no-op once this term
+		// has fenced, and the only thing that serves a term whose fence did not land is nothing.
 		return r.fenceLocked(ctx, roomID)
 	}
 	if !held {

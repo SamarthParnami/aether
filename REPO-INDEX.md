@@ -32,7 +32,8 @@ service binaries are not written yet.
 | TS `client`, `react` | ✅ SDK (join, resume, commit, recovery) and React hooks | `packages/client`, `packages/react` |
 | TS `media` — provider-neutral media, LiveKit + Dyte adapters, failover controller | 🟡 tested on fakes only | [packages/media/](packages/media/) |
 | TS `apps/web` | ✅ demo classroom (teacher, student, admin) | [apps/web/](apps/web/) |
-| Service binaries (`cmd/aether-node`) | ❌ not started | [go/cmd/](go/cmd/) is empty |
+| Service binaries (`cmd/aether-node`) | ❌ not started | |
+| Test server for the demo and browser tests | ✅ not for production | [go/cmd/aether-e2e](go/cmd/aether-e2e/README.md) |
 | Infra (Terraform / Devtron) | ❌ placeholder | [infra/](infra/) is a `.gitkeep` |
 
 **Git state (at time of writing):** `origin/main` is at PR **#32** (owner-side ephemeral, G8b).
@@ -66,7 +67,7 @@ aether/
 │
 ├── go/                           # Go workspace (go.work → ./go), one module
 │   ├── gen/                      #   generated protobuf (gitignored; `buf generate` builds it)
-│   ├── cmd/                      #   service binaries — EMPTY (.gitkeep); no runnable node yet
+│   ├── cmd/                      #   aether-e2e: test server; no runnable node yet
 │   └── internal/
 │       ├── protocol/             #   conformance over generated wire types + version const
 │       ├── buildinfo/            #   name/version, stamped at release via -ldflags
@@ -322,7 +323,7 @@ briefs → [01](01-design-backbone.md) → [05](05-design-gateway.md) → this i
 
 ## 8. What is NOT built yet (so you don't assume it)
 
-- **No runnable service binary** — `go/cmd/` is empty; there is no `aether-node` wiring gateway+owner
+- **No runnable service binary** — there is no `aether-node` wiring gateway+owner
   together yet. The system is exercised only through tests.
 - **No real infra adapters** — `logstore`/`coord` are in-memory (no DynamoDB); `fanout` is in-memory
   (no Redis). The interfaces exist; the AWS-backed impls do not.

@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
@@ -60,7 +61,11 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
 		return err
 	}
 	if event.GetRoomSeq() != expectedSeq {
-		return ErrInvalidEvent // a caller bug, not lost ownership
+		return fmt.Errorf("logstore: event room_seq %d at expectedSeq %d: %w",
+			event.GetRoomSeq(), expectedSeq, ErrInvalidEvent) // a caller bug, not lost ownership
+	}
+	if n := proto.Size(event); n > MaxEventBytes {
+		return fmt.Errorf("logstore: event is %d bytes, over MaxEventBytes (%d): %w", n, MaxEventBytes, ErrTooLarge)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -129,6 +134,9 @@ func (m *Memory) Head(ctx context.Context, roomID string) (uint64, error) {
 func (m *Memory) WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if len(data) > MaxEventBytes { // interim cap: see ErrTooLarge's TODO(chunking)
+		return fmt.Errorf("logstore: snapshot is %d bytes, over MaxEventBytes (%d): %w", len(data), MaxEventBytes, ErrTooLarge)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
