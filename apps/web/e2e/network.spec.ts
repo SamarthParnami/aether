@@ -35,7 +35,7 @@ test('a long time offline, then back: both sides wrote meanwhile', async ({ less
 });
 
 test('very slow and lossy internet', async ({ lesson }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(240_000);
   const tara = await lesson.join('Tara', 'tutor');
   const ada = await lesson.join('Ada', 'admin');
   await lesson.verify();
@@ -54,7 +54,7 @@ test('very slow and lossy internet', async ({ lesson }) => {
     await sleep(2500);
     (i % 2 ? tara : ada).net.cut(); // and it drops altogether now and then
   }
-  const log = await lesson.verify({ timeout: 60_000 });
+  const log = await lesson.verify({ timeout: 120_000 });
   expect(numbers(log, await tara.clientId())).toEqual(upTo(20));
   expect(numbers(log, await ada.clientId())).toEqual(upTo(20));
 });

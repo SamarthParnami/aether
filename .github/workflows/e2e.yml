@@ -12,6 +12,8 @@ on:
       - 'proto/**'
       - 'go/**'
       - 'scripts/demo.mjs'
+      - 'buf.gen.yaml'
+      - 'package.json'
       - 'yarn.lock'
       - '.github/workflows/e2e.yml'
   # Once a week every test runs five times. There are no retries, so a flaky test shows up here.
