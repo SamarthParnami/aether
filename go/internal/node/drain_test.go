@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -166,9 +167,14 @@ func drainWithin(ctx context.Context, p drainPlan, log *slog.Logger, d time.Dura
 // AETHER_DRAIN_TIMEOUT.
 func TestDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
 	rec, plan := newRecordingPlan()
-	wedged := make(chan struct{})
+	wedged, called := make(chan struct{}), make(chan struct{})
 	defer close(wedged)
-	plan.releaseLeases = func(context.Context) error { rec.record(stepReleaseLeases); <-wedged; return nil }
+	plan.releaseLeases = func(context.Context) error {
+		rec.record(stepReleaseLeases)
+		close(called)
+		<-wedged
+		return nil
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -179,7 +185,14 @@ func TestDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
 	if !errors.Is(err, ErrDrainTimeout) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want ErrDrainTimeout with the abandoned release", err)
 	}
-	rec.mu.Lock() // the abandoned release recorded itself on a goroutine nothing joined
+	// The release runs on a goroutine nothing joins; on a loaded box it may not even have started
+	// when the drain gave up on it. It must have been called, once.
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the lease release was never called")
+	}
+	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	if !slices.Equal(rec.calls, drainOrder) {
 		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
@@ -194,18 +207,24 @@ func TestDrainAbandonsAWedgedSetDraining(t *testing.T) {
 	wedged := make(chan struct{})
 	defer close(wedged)
 	plan.setDraining = func() { rec.record(stepSetDraining); <-wedged }
+	// As in the real plan, the tail of the budget is kept for stop-rpc and the release, so the
+	// wedge costs the early steps only: the release still runs, with a live context.
+	plan.leaseReserve = time.Second
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	ok, err := drainWithin(ctx, plan, testLogger(t), 5*time.Second)
 	if !ok {
-		t.Fatal("drain still running 5s after its 200ms budget, behind a wedged SetDraining")
+		t.Fatal("drain still running 5s after its 2s budget, behind a wedged SetDraining")
 	}
-	if !errors.Is(err, ErrDrainTimeout) {
-		t.Fatalf("err = %v, want ErrDrainTimeout", err)
+	if err == nil || !strings.Contains(err.Error(), stepSetDraining) || errors.Is(err, ErrDrainTimeout) {
+		t.Fatalf("err = %v, want the abandoned set-draining reported, and no drain timeout", err)
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
+	if !rec.ctxOK[stepReleaseLeases] {
+		t.Fatal("release-leases ran with a dead context: the wedge ate the lease reserve")
+	}
 	if !slices.Equal(rec.calls, drainOrder) {
 		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
 	}
