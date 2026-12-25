@@ -32,8 +32,13 @@ import (
 // (A fromSeq below the log floor — once compaction exists — will return a "too old" signal so the
 // caller can fall back to a snapshot. No floor exists yet, so every fromSeq is replayable today.)
 func (r *Runtime) Tail(
-	ctx context.Context, roomID string, fromSeq uint64, send func(*aetherv1.Event) error,
+	ctx context.Context, roomID string, fromSeq uint64, send func(*aetherv1.Event) error, opts ...TailOption,
 ) error {
+	var cfg tailConfig
+	for _, o := range opts {
+		o(&cfg)
+	}
+
 	r.mu.Lock()
 	err := r.acquire(ctx, roomID)
 	r.mu.Unlock()
@@ -84,10 +89,22 @@ func (r *Runtime) Tail(
 	defer ticker.Stop()
 
 	next := fromSeq + 1 // the next room_seq we owe the caller
+	ready := cfg.ready  // fired once, then nil
 	for {
 		events, err := r.log.Read(ctx, roomID, next-1) // events with room_seq > next-1
 		if err != nil {
 			return err
+		}
+		// Held, subscribed, and read from fromSeq: from here this stream can serve every event, so
+		// this — not the subscribe above — is the moment it is real. After the first SUCCESSFUL
+		// read, because an owner that holds the lease but cannot read its log (a throttled store)
+		// would otherwise confirm and then end the stream on every attempt. Before this read's
+		// events are sent, and an empty read counts, so a quiet room still confirms at once.
+		if ready != nil {
+			if err := ready(); err != nil {
+				return err
+			}
+			ready = nil
 		}
 		for _, ev := range events {
 			if err := send(ev); err != nil {
@@ -144,9 +161,10 @@ func (r *Runtime) Tail(
 			// permanently refused — silently returns this node to under-counting its own capacity,
 			// which is the defect this renewal was added to fix, with no signal. The package has no
 			// logger or metrics yet, so there is nowhere to put it; when observability lands this
-			// wants a counter. Same shape as membership's note that a durable View should
-			// distinguish "no rows" from "rows, all expired": both are conditions whose only
-			// symptom is a graph that stopped moving.
+			// wants a counter. Membership had the same shape of problem — a View that could not
+			// tell "no rows" from "rows, all expired" — and now returns ErrFleetExpired for the
+			// second; this wants the equivalent signal, since its only symptom is otherwise a
+			// graph that stopped moving.
 			//
 			// RENEW, never TAKE. acquire claims, and a claim takes any room that is free or whose
 			// lease lapsed — so an unguarded tick would let this node's own reader undo a Release
@@ -160,4 +178,24 @@ func (r *Runtime) Tail(
 			r.mu.Unlock()
 		}
 	}
+}
+
+// TailOption configures one Tail call.
+type TailOption func(*tailConfig)
+
+type tailConfig struct {
+	ready func() error
+}
+
+// WithTailReady has Tail call ready exactly once, when the room is held, subscribed, and read from
+// fromSeq: after it has acquired the room, subscribed to its wake-ups and completed its first
+// successful log read, and before it sends any event — the point from which every commit reaches
+// the stream. A refused Tail (not the owner, or acquire failed) never calls it, and neither does one
+// whose first log read fails. An error from ready ends Tail with that error.
+//
+// It exists because the caller cannot otherwise tell "serving" from "about to refuse": the gateway
+// RPC (Subscribe) is a server stream, whose refusal only surfaces on the first Receive, and a quiet
+// room may send nothing for minutes.
+func WithTailReady(ready func() error) TailOption {
+	return func(c *tailConfig) { c.ready = ready }
 }
