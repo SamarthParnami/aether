@@ -9,8 +9,25 @@
 // the log's fencing epoch (logstore.ErrFenced), a second hard guard: roomruntime fences the
 // log with it before serving a new term and writes at it. So a Token must never go back
 // down: an implementation must not reset or expire a room's lease record (a DynamoDB TTL on
-// the lease item would), or the next owner gets a token the log is already past and the
-// room is refused for good.
+// the lease item would, and so would restoring the table from a backup).
+//
+// What a token regression does (roomruntime, TestATokenRegressionClimbsBackToTheLogsEpoch): the
+// next owner gets a token t the log is already past (epoch E > t), so its Fence is refused and it
+// serves nothing. It hands the lease back, and the next request's Claim of the now-free row takes
+// t+1. The token climbs by one per refused request until it EQUALS E; Fence is idempotent at an
+// equal epoch, so that term serves, at epoch E. The room recovers without an operator, after
+// E−t refused requests (a Claim, a Fence and a Release each), but it then shares epoch E with
+// the last term that fenced the log at E. Against that term's writer only the log's room_seq
+// condition still holds, which is the hard guard that predates fencing. That writer stops
+// within one renewal interval, when its Renew meets the rewound row.
+//
+// That is accepted on purpose. A strict fence for a new term (equal refused, only a higher
+// epoch accepted) would close the window. But the log could then not tell a retry of a term's
+// own Fence, whose answer was lost, from a second term at the same epoch, unless it recorded
+// which term fenced it. That is a change to logstore's contract, to the DynamoDB log's item and
+// to the conformance suite, and without it every lost Fence answer would cost a whole term.
+// A regression needs this contract broken in the first place. The fix for it is to keep the
+// token rising, not to make the log stricter.
 //
 // Owner ids must be unique per PROCESS START, not per pod. A holder's re-claim keeps the
 // token, so a process that restarts under its predecessor's id inside the TTL re-claims the
@@ -44,7 +61,7 @@ type Lease struct {
 	Owner  string    // node id currently holding the room
 	Addr   string    // owner's dialable RPC address, published atomically with the claim
 	Expiry time.Time // instant at which the lease lapses
-	Token  uint64    // fencing token; increments on every ownership takeover
+	Token  uint64    // fencing token; increments on every ownership takeover, and is never 0 (the log's unfenced epoch)
 }
 
 // Coordinator manages room ownership and answers the directory lookup.
@@ -91,6 +108,15 @@ type Lease struct {
 // holds a room, so an expiry minted from the store's clock would skew that comparison by the full
 // inter-node offset. Computing it server-side is the more natural thing to write in a DynamoDB
 // adapter, and Memory's now.Add(ttl) makes the coupling invisible until then.
+//
+// A RENEW OR RE-CLAIM NEVER SHORTENS THE STORED LEASE. The holder's own calls can land out of
+// order: a request that stalled on the network, an SDK retry of it, a clock that stepped back.
+// When such a call carries a now+ttl short of the expiry already stored, it is granted (the caller
+// does hold the room, and its returned Expiry is still its own now+ttl, so it never believes it
+// holds longer than it asked for), but the store keeps the further expiry and the addr that went
+// with it. Were it to write the earlier expiry, a stale call would end the holder's term early and
+// let another node take a room whose owner is alive and serving. A background renewal loop relies
+// on this: it renews well before expiry and may have two renewals in flight.
 //
 // CURRENT is different, and the distinction matters: it returns the STORED lease, whose Expiry was
 // minted by whichever node claimed the room, from that node's clock. It is not comparable against

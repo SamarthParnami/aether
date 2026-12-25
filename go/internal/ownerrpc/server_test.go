@@ -2,6 +2,7 @@ package ownerrpc_test
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -106,6 +107,30 @@ func TestCommitFencedIsFailedPrecondition(t *testing.T) {
 	_, err := client.Commit(ctx, commitReq("room", "x", 1, "k", "v"))
 	if got := connect.CodeOf(err); got != connect.CodeFailedPrecondition {
 		t.Fatalf("commit code = %v (err=%v), want FailedPrecondition", got, err)
+	}
+}
+
+// unansweredFenceLog is a log whose Fence fails with a plain error, as an adapter's would when the
+// store is unreachable: the outcome is unknown.
+type unansweredFenceLog struct{ logstore.LogStore }
+
+func (unansweredFenceLog) Fence(context.Context, string, uint64) error {
+	return errors.New("log store unreachable")
+}
+
+// A Fence with an unknown outcome is the log not answering, not a bug: UNAVAILABLE (retry), never
+// INTERNAL, which clients do not retry. The term's lease is held, but nothing is served until a
+// fence lands.
+func TestCommitWithAnUnansweredFenceIsUnavailable(t *testing.T) {
+	ctx := context.Background()
+	client := newClient(t, roomruntime.New(unansweredFenceLog{logstore.NewMemory()}, fanout.NewMemory()))
+	_, err := client.Commit(ctx, commitReq("room", "x", 1, "k", "v"))
+	if got := connect.CodeOf(err); got != connect.CodeUnavailable {
+		t.Fatalf("commit code = %v (err=%v), want Unavailable", got, err)
+	}
+	_, err = client.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: "room", ClientId: "x"}))
+	if got := connect.CodeOf(err); got != connect.CodeUnavailable {
+		t.Fatalf("snapshot code = %v (err=%v), want Unavailable", got, err)
 	}
 }
 

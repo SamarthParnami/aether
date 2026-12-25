@@ -51,7 +51,16 @@ import (
 //
 // It must stay comfortably above the renewal interval plus the worst inter-node clock skew and pause:
 // a lease survives two missed renewals with 2s of absolute slack left, and skew and GC pauses consume
-// absolute time, not a fraction of the TTL. Raise it before tolerating more skew than about a second.
+// absolute time, not a fraction of the TTL.
+//
+// CLOCK-SKEW SLO: every node's wall clock within 250ms of its time source, so any two nodes within
+// 500ms of each other. Two bounds set it (07-design-placement.md §11.3, point 11): the soft guard
+// holds only while skew < TTL/2 (3s; past that a deposed owner can serve from acquire's fast path
+// until the log refuses it), and a single missed renewal costs no failover only while skew plus the
+// coord call bound < TTL/3 (2s). Alert on the node's NTP offset (node_exporter
+// node_timex_offset_seconds, or chrony's): warn above 100ms, page above 250ms or when unsynchronised,
+// and drain the node rather than keep it serving. The bounds scale with the TTL; raise it before
+// tolerating more skew.
 //
 // COST AND FAILOVER pull opposite ways. Each read-held room costs one conditional coord write per
 // renewal interval whether or not anyone writes — at 6s, 0.5 writes/s, ≈$0.0011 per class-hour at
@@ -96,6 +105,12 @@ var ErrNotOwner = errors.New("roomruntime: not the room owner")
 // available at the coord interface, and without a sentinel it is lost again one layer up, leaving
 // every store brownout reported to clients as an internal error.
 var ErrCoordUnavailable = errors.New("roomruntime: coordinator unavailable")
+
+// ErrZeroToken is returned when the coordinator grants a lease at token 0. The token is the log's
+// fencing epoch, and 0 is the epoch of a log nobody has fenced: a term at 0 would fence nothing.
+// Tokens start at 1 (coord.Lease), so this is a broken coordinator adapter — a bug, reported as
+// such (INTERNAL), and nothing is served under that grant.
+var ErrZeroToken = errors.New("roomruntime: coordinator granted token 0")
 
 // ErrDraining and ErrAtCapacity are REFUSALS, not ownership verdicts: this node could serve the
 // room and is choosing not to. They are distinct from ErrNotOwner because the caller must do
@@ -187,11 +202,17 @@ type Runtime struct {
 	logger           *slog.Logger
 
 	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
-	// manualRenewal says the caller drives RenewOwned itself (WithManualRenewal), and
+	// manualRenewal says the caller drives RenewOwned itself (the test-only WithManualRenewal), and
 	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
 	loopRunning     atomic.Bool
 	manualRenewal   bool
 	renewalReported bool
+	renewTotals     RenewCounters // every pass's RenewStats, summed (guarded by mu)
+
+	// passMu makes renewal passes take turns (RenewOwned). Two passes in flight at once could land
+	// their Renews in one order and apply the answers in the other, which defeats the cap on belief.
+	// Taken before mu, never while holding it.
+	passMu sync.Mutex
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
@@ -656,9 +677,11 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
 		// only writers is extended by the first request past the halfway mark, at most one Claim per
 		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
-		// the log's fence is the backstop if that belief is wrong. The fence step itself still runs:
-		// it is a no-op once this term has fenced, and the only thing that serves a term whose fence
-		// did not land is nothing.
+		// the log's fence is the backstop if that belief is wrong. This is what puts the clock-skew
+		// SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead than that could take
+		// the room while this one is still inside this branch, and the log's fence is then what
+		// refuses this node's writes. The fence step itself still runs: it is a no-op once this term
+		// has fenced, and the only thing that serves a term whose fence did not land is nothing.
 		return r.fenceLocked(ctx, roomID)
 	}
 	if !held {
@@ -710,6 +733,13 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 // record. Caller must hold r.mu.
 func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 	rec := r.owned[roomID]
+	if rec.token == 0 {
+		// 0 is the log's epoch before any fence, and "never fenced" here: a term at token 0 would
+		// count as fenced without a Fence, and write at an epoch every older writer still passes.
+		// The coordinator contract starts tokens at 1 (coord/dynamo refuses to hand out a 0), so
+		// this is a broken adapter. Serve nothing, and say so.
+		return fmt.Errorf("%w: room %q granted at token 0, which cannot fence the log", ErrZeroToken, roomID)
+	}
 	if rec.fenced == rec.token {
 		return nil
 	}
@@ -722,10 +752,26 @@ func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 		}
 		// Unknown outcome. The lease is ours, but nothing is served until a fence lands; the next
 		// request retries it (Fence is idempotent at an equal epoch).
-		return fmt.Errorf("fence %q at epoch %d: %w", roomID, rec.token, err)
+		return fenceErr(ctx, roomID, rec.token, err)
 	}
 	rec.fenced = rec.token
 	return nil
+}
+
+// fenceErr wraps a Fence whose outcome is unknown. It reads as the log being unavailable
+// (logstore.ErrUnavailable, so UNAVAILABLE on the wire: retry), whatever the adapter returned, unless
+// the caller's own context is done, which reads as that. A plain store error would otherwise fall
+// through to INTERNAL, which says "bug" about what is a store that did not answer, and which
+// clients do not retry.
+func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, ctx.Err(), err)
+	case errors.Is(err, logstore.ErrUnavailable):
+		return fmt.Errorf("fence %q at epoch %d: %w", roomID, epoch, err)
+	default:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, logstore.ErrUnavailable, err)
+	}
 }
 
 // deposedLocked ends this node's term on a room the log has fenced it out of: a newer owner has

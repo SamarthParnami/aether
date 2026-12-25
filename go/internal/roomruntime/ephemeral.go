@@ -24,6 +24,25 @@ const ephemeralTailBuffer = 64
 // This is the hottest path on a node (every cursor move and presence ping), which is why acquire
 // answers from memory while the held lease has more than TTL/2 left: a Claim per broadcast was one
 // conditional store write per cursor message, the largest line in the running cost (docs/09-cost.md).
+//
+// The LOG FENCE runs here too. A new term is served only once its fence has landed (acquire,
+// fenceLocked), and Broadcast and TailEphemeral are no exception. Invariant 6 keeps ephemeral DATA
+// off the log: nothing ephemeral is ever appended to it or read from it. The fence is ownership
+// bookkeeping, not data. It is one conditional log write per ownership TERM (a takeover), never per
+// message, so cursor and presence traffic costs no log writes. Skipping it for ephemeral-only access
+// was weighed and not taken (#118):
+//   - Gain: one narrow case. A term that starts while the log store is down could relay cursors
+//     before it could commit. Such a room cannot commit, join or tail either, so the class is
+//     degraded anyway.
+//   - Loss: the fence is also what tells a node holding a token below the log's epoch to stop and
+//     hand the lease back (deposedLocked). Without it, a node on a refused term would keep relaying
+//     the room's ephemerals, and the directory would keep naming it, until a durable request
+//     happened to reach it.
+//   - "Nothing is served before the fence" stays one rule on one path, so one test checks it for
+//     every entry point (TestNothingIsServedUntilTheTermsFenceLands covers Broadcast).
+//
+// The price: while the log store is down, a room that changes hands carries no ephemerals until
+// the log answers.
 func (r *Runtime) Broadcast(
 	ctx context.Context, roomID, originClientID string, body *aetherv1.EphemeralBody,
 ) error {
