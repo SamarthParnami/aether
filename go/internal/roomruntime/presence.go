@@ -31,10 +31,11 @@ func WithPresenceTimer(af AfterFunc) Option {
 // armed at that room's earliest deadline. Guarded by r.mu.
 //
 // Why the owner: it is the one place that sees every Presence of a room, from every gateway, so it
-// can tell "nobody heard from X for 3 × interval + 10 s" without any shared store. It is memory only:
-// a new owner relearns each participant from its next beat (presence.Tracker). Cost: no store reads
-// or writes; one timer per room with participants, firing about once per participant's expiry
-// window; one ephemeral publish per participant who goes silent.
+// can tell "nobody heard from connection X for 3 × interval + 10 s" without any shared store. It is
+// kept per connection (the beat's origin client id), as clients keep it. It is memory only: a new
+// owner relearns each connection from its next beat (presence.Tracker). Cost: no store reads or
+// writes; one timer per room with connections, firing about once per connection's expiry window;
+// one ephemeral publish per connection that goes silent.
 type presenceState struct {
 	iv    presence.Intervals
 	after AfterFunc
@@ -62,10 +63,10 @@ func (r *Runtime) initPresence() {
 	r.presence.rooms = map[string]*roomPresence{}
 }
 
-// observePresenceLocked records a Presence this owner just published for roomID and makes sure a
-// timer is armed no later than the room's earliest deadline. Caller holds r.mu and has confirmed
-// ownership (acquire).
-func (r *Runtime) observePresenceLocked(roomID string, p *aetherv1.Presence, now time.Time) {
+// observePresenceLocked records a Presence that connection clientID sent and this owner just
+// published for roomID, and makes sure a timer is armed no later than the room's earliest deadline.
+// Caller holds r.mu and has confirmed ownership (acquire).
+func (r *Runtime) observePresenceLocked(roomID, clientID string, p *aetherv1.Presence, now time.Time) {
 	rp := r.presence.rooms[roomID]
 	if rp == nil {
 		if p.GetLeaving() {
@@ -74,7 +75,7 @@ func (r *Runtime) observePresenceLocked(roomID string, p *aetherv1.Presence, now
 		rp = &roomPresence{tracker: presence.NewTracker(r.presence.iv)}
 		r.presence.rooms[roomID] = rp
 	}
-	rp.tracker.Observe(p, now)
+	rp.tracker.Observe(clientID, p, now)
 	r.armPresenceLocked(roomID, rp, now)
 }
 
@@ -118,8 +119,8 @@ func (r *Runtime) stopPresenceLocked() {
 
 // firePresence is the room's timer. If this node no longer holds a live lease on the room (released,
 // lost, lapsed, shut down), the table is dropped WITHOUT declaring anyone gone: ownership has moved,
-// and the new owner keeps its own table. Otherwise everyone past their deadline is broadcast as
-// leaving, on the ephemeral tier like any other Presence, and the timer re-armed.
+// and the new owner keeps its own table. Otherwise every connection past its deadline is broadcast
+// as leaving, on the ephemeral tier like any other Presence, and the timer re-armed.
 func (r *Runtime) firePresence(roomID string, gen uint64) {
 	r.mu.Lock()
 	rp := r.presence.rooms[roomID]
@@ -139,12 +140,15 @@ func (r *Runtime) firePresence(roomID string, gen uint64) {
 	r.mu.Unlock()
 
 	// Outside the lock, like Broadcast: the bus runs subscriber handlers synchronously.
-	for _, pid := range gone {
+	for _, g := range gone {
 		r.efanout.Publish(roomID, &aetherv1.Ephemeral{
 			RoomId: roomID,
-			// No client sent it: an empty origin marks it as the owner's own.
+			// The silent connection's own client id: clients keep peers per origin
+			// (packages/react presence.tsx), so this drops exactly that connection, and a person's
+			// other tab that still beats stays listed.
+			OriginClientId: g.ClientID,
 			Body: &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{
-				Presence: &aetherv1.Presence{ParticipantId: pid, Leaving: true},
+				Presence: &aetherv1.Presence{ParticipantId: g.ParticipantID, Leaving: true},
 			}},
 		})
 	}

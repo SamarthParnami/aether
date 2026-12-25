@@ -111,9 +111,10 @@ func (c *fakeTime) armed() int {
 
 // leave is one server-declared leave as the bus saw it.
 type leave struct {
-	pid  string
-	at   time.Duration // since the start
-	from string        // which node published it
+	client string        // its Ephemeral.origin_client_id: the silent connection's
+	pid    string        // its Presence.participant_id
+	at     time.Duration // since the start
+	from   string        // which node published it
 }
 
 // presenceRoom is one fake clock, one coordinator, one log and one SHARED ephemeral bus (a stale
@@ -127,6 +128,10 @@ type presenceRoom struct {
 	bus    *fanout.MemoryEphemeral
 	mu     sync.Mutex
 	leaves []leave
+	// sending is set while a test client's Broadcast runs: what is published then is the client's
+	// own Presence, anything else is the owner's. Timers fire only inside Advance, on the test
+	// goroutine, so the two never overlap.
+	sending bool
 }
 
 func newPresenceRoom(t *testing.T) *presenceRoom {
@@ -146,19 +151,24 @@ func (p *presenceRoom) owner(name string, ttl time.Duration) *roomruntime.Runtim
 		roomruntime.WithLeaseTTL(ttl), roomruntime.WithEphemeralFanout(&taggingBus{name: name, room: p}))
 }
 
-// taggingBus records every server-declared leave (an empty origin) with the node that published it.
+// taggingBus records every server-declared leave (a leave no test client sent) with the node that
+// published it.
 type taggingBus struct {
 	name string
 	room *presenceRoom
 }
 
 func (b *taggingBus) Publish(roomID string, e *aetherv1.Ephemeral) {
-	if pr := e.GetBody().GetPresence(); pr.GetLeaving() && e.GetOriginClientId() == "" {
+	b.room.mu.Lock()
+	sending := b.room.sending
+	b.room.mu.Unlock()
+	if pr := e.GetBody().GetPresence(); pr.GetLeaving() && !sending {
 		if e.GetRoomId() != roomID || pr.GetDisplayName() != "" || pr.GetIntervalSeconds() != 0 || pr.GetRole() != 0 {
 			b.room.t.Errorf("server leave %v in room %q is not Presence{participant_id, leaving}", e, roomID)
 		}
 		b.room.mu.Lock()
-		b.room.leaves = append(b.room.leaves, leave{pr.GetParticipantId(), b.room.clock.Now().Sub(b.room.start), b.name})
+		b.room.leaves = append(b.room.leaves,
+			leave{e.GetOriginClientId(), pr.GetParticipantId(), b.room.clock.Now().Sub(b.room.start), b.name})
 		b.room.mu.Unlock()
 	}
 	b.room.bus.Publish(roomID, e)
@@ -184,12 +194,28 @@ func (p *presenceRoom) beat(rt *roomruntime.Runtime, pid string, interval uint32
 	p.send(rt, &aetherv1.Presence{ParticipantId: pid, DisplayName: pid, IntervalSeconds: interval})
 }
 
+// send broadcasts pr from its participant's own connection, client-<pid>.
 func (p *presenceRoom) send(rt *roomruntime.Runtime, pr *aetherv1.Presence) {
 	p.t.Helper()
-	if err := rt.Broadcast(context.Background(), "room", "client-"+pr.GetParticipantId(), presenceBody(pr)); err != nil {
-		p.t.Fatalf("broadcast %v: %v", pr, err)
+	p.sendFrom(rt, client(pr.GetParticipantId()), pr)
+}
+
+// sendFrom broadcasts pr from connection clientID (one person may have several, one per tab).
+func (p *presenceRoom) sendFrom(rt *roomruntime.Runtime, clientID string, pr *aetherv1.Presence) {
+	p.t.Helper()
+	p.mu.Lock()
+	p.sending = true
+	p.mu.Unlock()
+	err := rt.Broadcast(context.Background(), "room", clientID, presenceBody(pr))
+	p.mu.Lock()
+	p.sending = false
+	p.mu.Unlock()
+	if err != nil {
+		p.t.Fatalf("broadcast %v from %s: %v", pr, clientID, err)
 	}
 }
+
+func client(pid string) string { return "client-" + pid }
 
 // until advances the clock to sec seconds after the start.
 func (p *presenceRoom) until(sec int) {
@@ -203,8 +229,12 @@ func (p *presenceRoom) wantLeaves(want ...leave) {
 	}
 }
 
-func left(pid string, sec int, from string) leave {
-	return leave{pid, time.Duration(sec) * time.Second, from}
+// left is the owner's leave for pid's own connection, at sec, published by node from.
+func left(pid string, sec int, from string) leave { return leftConn(client(pid), pid, sec, from) }
+
+// leftConn is the owner's leave for connection clientID, which named pid.
+func leftConn(clientID, pid string, sec int, from string) leave {
+	return leave{clientID, pid, time.Duration(sec) * time.Second, from}
 }
 
 const longTTL = 24 * time.Hour
@@ -295,6 +325,81 @@ func TestPresenceExplicitLeaveNoDuplicate(t *testing.T) {
 	p.beat(rt, "alice", 30)
 	p.until(10_100)
 	p.wantLeaves(left("bob", 100, "a"), left("alice", 10_100, "a"))
+}
+
+// TestPresenceTwoTabsOneSilent: one person in two tabs is two connections. The tab that falls
+// silent is declared gone under its own client id, once; the tab that keeps beating is not, until
+// it too falls silent.
+func TestPresenceTwoTabsOneSilent(t *testing.T) {
+	p := newPresenceRoom(t)
+	rt := p.owner("a", longTTL)
+	p.sendFrom(rt, "tab-1", &aetherv1.Presence{ParticipantId: "alice", IntervalSeconds: 30})
+	for s := 0; s <= 300; s += 30 {
+		p.until(s)
+		p.sendFrom(rt, "tab-2", &aetherv1.Presence{ParticipantId: "alice", IntervalSeconds: 30})
+	}
+	p.wantLeaves(leftConn("tab-1", "alice", 100, "a"))
+	p.until(399)
+	p.wantLeaves(leftConn("tab-1", "alice", 100, "a"))
+	p.until(400)
+	p.wantLeaves(leftConn("tab-1", "alice", 100, "a"), leftConn("tab-2", "alice", 400, "a"))
+}
+
+// TestPresenceClientsDropTheSilentConnection holds the owner's leave to the contract the shipped
+// client keeps (packages/react presence.tsx): peers are kept per Ephemeral.origin_client_id, a
+// beat adds its origin, a leave deletes its origin. The model below is that client's receive. A
+// person with a dead tab and a live one stays listed; one who goes silent everywhere is dropped.
+func TestPresenceClientsDropTheSilentConnection(t *testing.T) {
+	p := newPresenceRoom(t)
+	rt := p.owner("a", longTTL)
+	var mu sync.Mutex
+	peers := map[string]string{} // origin client id -> participant id, as presence.tsx keeps it
+	// On the room's bus itself (what every gateway relays to its clients), which runs handlers in
+	// the publisher's goroutine: the map is current as soon as a send or a timer returns.
+	sub := p.bus.Subscribe("room", func(e *aetherv1.Ephemeral) {
+		pr := e.GetBody().GetPresence()
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case pr == nil:
+		case pr.GetLeaving():
+			delete(peers, e.GetOriginClientId())
+		default:
+			peers[e.GetOriginClientId()] = pr.GetParticipantId()
+		}
+	})
+	defer sub.Cancel()
+	listed := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []string
+		for c, pid := range peers {
+			out = append(out, c+"="+pid)
+		}
+		slices.Sort(out)
+		return out
+	}
+	wantListed := func(sec int, want ...string) {
+		t.Helper()
+		p.until(sec)
+		if got := listed(); !slices.Equal(got, want) {
+			t.Fatalf("at %d s the client lists %v, want %v", sec, got, want)
+		}
+	}
+
+	p.sendFrom(rt, "alice-tab-1", &aetherv1.Presence{ParticipantId: "alice", IntervalSeconds: 30})
+	p.sendFrom(rt, "alice-tab-2", &aetherv1.Presence{ParticipantId: "alice", IntervalSeconds: 30})
+	p.sendFrom(rt, "bob", &aetherv1.Presence{ParticipantId: "bob", IntervalSeconds: 60})
+	wantListed(0, "alice-tab-1=alice", "alice-tab-2=alice", "bob=bob")
+	for s := 30; s <= 180; s += 30 {
+		p.until(s)
+		p.sendFrom(rt, "alice-tab-2", &aetherv1.Presence{ParticipantId: "alice", IntervalSeconds: 30})
+	}
+	// alice's first tab went silent at 0 (gone at 100); bob at 0 with 60 s (gone at 190).
+	wantListed(189, "alice-tab-2=alice", "bob=bob")
+	wantListed(190, "alice-tab-2=alice")
+	wantListed(279, "alice-tab-2=alice")
+	wantListed(280) // everyone gone
 }
 
 // TestPresenceFailoverNoFalseLeave: owner A is cut off (no release) after alice, bob and carol
@@ -475,7 +580,7 @@ func TestPresenceRealTimerPath(t *testing.T) {
 		synctest.Wait()
 		select {
 		case e := <-got:
-			if pr := e.GetBody().GetPresence(); !pr.GetLeaving() || pr.GetParticipantId() != "alice" || e.GetOriginClientId() != "" {
+			if pr := e.GetBody().GetPresence(); !pr.GetLeaving() || pr.GetParticipantId() != "alice" || e.GetOriginClientId() != "c" {
 				t.Fatalf("at 100 s got %v, want the owner's leave for alice", e)
 			}
 		default:
