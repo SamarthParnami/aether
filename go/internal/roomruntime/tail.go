@@ -161,9 +161,10 @@ func (r *Runtime) Tail(
 			// permanently refused — silently returns this node to under-counting its own capacity,
 			// which is the defect this renewal was added to fix, with no signal. The package has no
 			// logger or metrics yet, so there is nowhere to put it; when observability lands this
-			// wants a counter. Same shape as membership's note that a durable View should
-			// distinguish "no rows" from "rows, all expired": both are conditions whose only
-			// symptom is a graph that stopped moving.
+			// wants a counter. Membership had the same shape of problem — a View that could not
+			// tell "no rows" from "rows, all expired" — and now returns ErrFleetExpired for the
+			// second; this wants the equivalent signal, since its only symptom is otherwise a
+			// graph that stopped moving.
 			//
 			// RENEW, never TAKE. acquire claims, and a claim takes any room that is free or whose
 			// lease lapsed — so an unguarded tick would let this node's own reader undo a Release
