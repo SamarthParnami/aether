@@ -104,7 +104,9 @@ function delayOf(link: Link, bytes: number): number {
   return min + Math.random() * (max - min) + (bytes / link.bytesPerSecond) * 1000 + stall;
 }
 
-let nextPort = Number(process.env.AETHER_E2E_PORT ?? 0);
+// Playwright's workers count up side by side, so each has a hundred ports of its own.
+const firstPort = Number(process.env.AETHER_E2E_PORT ?? 0);
+let nextPort = firstPort && firstPort + 100 * Number(process.env.TEST_PARALLEL_INDEX ?? 0);
 
 /** Listen on a free loopback port: any, or the next one from AETHER_E2E_PORT on. */
 export async function listen(server: Server): Promise<number> {

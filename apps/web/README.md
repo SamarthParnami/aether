@@ -51,7 +51,7 @@ A test that passes on a second try is a finding, so there are no retries.
 | `AETHER_E2E_CROWD` | how many people join at once (25) |
 | `AETHER_E2E_ROUNDS` | how many reconnects the memory test makes (60) |
 | `AETHER_E2E_SEED`, `AETHER_E2E_CHAOS_S` | replay a seed of the random case; how long it goes on (30) |
-| `AETHER_E2E_PORT` | the first port to use, then the next free ones (any free port) |
+| `AETHER_E2E_PORT` | the first port to use, then the next free ones; 100 for each worker (any free port) |
 | `AETHER_SERVER_BIN` | another server binary; it must accept `-addr` and `-data` |
 
 ## A class for hours

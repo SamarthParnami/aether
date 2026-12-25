@@ -13,5 +13,10 @@ export async function usage(c: Client): Promise<Usage> {
   for (let i = 0; i < 3; i++) await cdp.send('HeapProfiler.collectGarbage');
   const { metrics } = await cdp.send('Performance.getMetrics');
   await cdp.detach();
-  return Object.fromEntries(metrics.map((m) => [m.name, m.value])) as unknown as Usage;
+  const of = (name: keyof Usage): number => metrics.find((m) => m.name === name)?.value ?? 0;
+  return {
+    JSHeapUsedSize: of('JSHeapUsedSize'),
+    JSEventListeners: of('JSEventListeners'),
+    Nodes: of('Nodes'),
+  };
 }
