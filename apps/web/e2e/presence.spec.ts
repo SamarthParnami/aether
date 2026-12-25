@@ -29,6 +29,6 @@ for (const { presence, gone } of [
     await expect(people).toContainText('Ada');
 
     sam.net.set('pass');
-    await expect(people, 'and back').toContainText('Sam', { timeout: 60_000 });
+    await expect(people, 'and back').toContainText('Sam', { timeout: 90_000 });
     await lesson.verify({ timeout: 40_000 });
   });

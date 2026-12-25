@@ -32,7 +32,7 @@ test('a hidden tab follows the class, through a server crash too', async ({ less
 
     await tara.write(1, 50, HIDDEN_MS / 50);
     for (const until = Date.now() + HIDDEN_MS; Date.now() < until; await sleep(1000))
-      await expect(people, 'Sam is never taken for gone').toContainText('Sam', { timeout: 100 });
+      expect(await people.textContent(), 'Sam is never taken for gone').toContain('Sam');
     await expect.poll(seq, 'he is up to date, still hidden').toBe('51');
 
     // Nothing but his own slowed-down timers can bring him back now.

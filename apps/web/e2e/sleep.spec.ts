@@ -86,7 +86,10 @@ function pagesOf(root: number, older: ReadonlySet<number>): Map<number, number> 
     ([pid, { parent, command }]) =>
       !older.has(pid) &&
       PAGE_PROCESS.test(command) &&
-      (ours(pid) || (parent === 1 && command.includes('ms-playwright'))),
+      (ours(pid) ||
+        (process.platform === 'darwin' &&
+          parent === 1 &&
+          /ms-playwright.*WebContent/.test(command))),
   );
   return new Map(pages.map(([pid, { used }]) => [pid, used]));
 }
