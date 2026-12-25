@@ -108,6 +108,8 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
   supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`.
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
+- **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
+  broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
 
 ## Load-bearing invariants (do not break these)
 
@@ -115,7 +117,7 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
    can be rebuilt by replaying the log (`roomcore.RestoreAndReplay`).
 2. **Ack-after-persist.** A durable event becomes "real" only when `logstore.Append` succeeds; only
    then is it fanned out. Never ack a commit before the append. Fan-out *is* the ack (matched by
-   `origin_client_seq`).
+   `origin_client_seq`) — or, for commits a snapshot Join already holds, `Joined.last_client_seq`.
 3. **Exactly-once via dedup.** `(client_id, client_seq)` high-water in `roomcore` makes replays no-ops.
    `client_id` must be stable across reconnects — hence HMAC derivation from principal + session nonce,
    never a per-connection server assignment.
@@ -164,7 +166,10 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 
 - **New event type** → add an additive oneof member in [events.proto](proto/aether/v1/events.proto),
   regenerate, extend `roomcore.fold` (`classroom.go`) **and** the TS `classroom.ts`, add a case to
-  `testdata/golden/classroom.json` — both reducers must stay in lockstep.
+  `testdata/golden/classroom.json` — both reducers must stay in lockstep. Also give it a rule in
+  `policy/classroom` (until you do, it is denied and `TestEveryBodyKindHasAnExplicitDecision` fails).
+  The policy denies any body with fields it does not know, so a new type or field must reach every
+  gateway **before** clients send it (servers first, then clients).
 - **New wire message / RPC** → [aether.proto](proto/aether/v1/aether.proto) /
   [owner.proto](proto/aether/v1/owner.proto) (additive only), regenerate, wire the handler in
   `gateway` / `ownerrpc`.
