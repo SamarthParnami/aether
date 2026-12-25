@@ -68,6 +68,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -708,6 +709,10 @@ func (s *Store) keepAliveOnce(ctx context.Context, roomID string) (again bool, e
 	}
 }
 
+func conditionFailed(r types.CancellationReason) bool {
+	return aws.ToString(r.Code) == codeConditionalCheckFailed
+}
+
 // tx runs one transaction, retrying transient cancellations with backoff. It returns the
 // cancellation reasons when an item's condition failed (and nil when the transaction landed).
 func (s *Store) tx(ctx context.Context, op string, items []types.TransactWriteItem) ([]types.CancellationReason, error) {
@@ -729,12 +734,12 @@ func (s *Store) tx(ctx context.Context, op string, items []types.TransactWriteIt
 			// fencing or the head, whatever the other items say: retry. In particular a failed
 			// item next to it must not be read as a conflict, which would answer a deposed writer
 			// ErrConflict where its due is ErrFenced.
+		case (meta == "" || meta == "None") && len(reasons) > 1 && slices.ContainsFunc(reasons[1:], conditionFailed):
+			// META passed its condition and another item's failed: the caller says what that
+			// means. Only when META passed: had META failed validation, say, nothing would be
+			// known about the head, and the answer is a plain error (below).
+			return reasons, nil
 		case !transient(reasons):
-			for _, r := range reasons[1:] {
-				if aws.ToString(r.Code) == codeConditionalCheckFailed {
-					return reasons, nil
-				}
-			}
 			return nil, fmt.Errorf("dynamolog: %s: %w", op, err) // e.g. a validation reason: not retryable
 		}
 		if attempt >= s.maxAttempts {
