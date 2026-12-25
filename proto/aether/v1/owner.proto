@@ -82,11 +82,20 @@ message DuplicateAck {}
 
 message GetSnapshotRequest {
   string room_id = 1;
+  // client_id is the joining connection's gateway-derived (HMAC) id, never a value taken from the
+  // client's frames. When set, the response carries that client's dedup mark (last_client_seq).
+  // Field 2 is taken: the may_place flag planned in 07-design-placement.md must use 3 or later.
+  string client_id = 2;
 }
 
 message GetSnapshotResponse {
   uint64 room_seq = 1; // state is materialized up to here
   RoomState state = 2;
+  // last_client_seq is the owner's dedup high-water mark for request.client_id as of room_seq,
+  // read under the same lock as state, so both describe the same instant: it counts exactly the
+  // commits folded into this snapshot. 0 means none or unknown (no commits, client_id unset, or an
+  // older owner). The gateway relays it as Joined.last_client_seq.
+  uint64 last_client_seq = 3;
 }
 
 message SubscribeRequest {
