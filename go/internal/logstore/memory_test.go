@@ -74,7 +74,14 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if _, _, ok, _ := m.ReadSnapshot(ctx, "r"); ok {
 		t.Fatal("expected no snapshot initially")
 	}
-	_ = m.WriteSnapshot(ctx, "r", 7, 0, []byte("blob"))
+	for seq := uint64(1); seq <= 7; seq++ {
+		if err := m.Append(ctx, "r", seq, 0, kvEvent(seq, "k", "v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.WriteSnapshot(ctx, "r", 7, 0, []byte("blob")); err != nil {
+		t.Fatal(err)
+	}
 	data, seq, ok, _ := m.ReadSnapshot(ctx, "r")
 	if !ok || seq != 7 || string(data) != "blob" {
 		t.Fatalf("snapshot = %q/%d/%v", data, seq, ok)

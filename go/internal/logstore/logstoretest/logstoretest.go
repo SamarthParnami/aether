@@ -19,6 +19,11 @@
 //     logstore.ErrFenced (preferred over ErrConflict), a successful write raises the epoch, a
 //     rejected write changes nothing, and epochs recorded along a log never decrease. In
 //     particular, once a new owner's Fence returns the old owner cannot write even head+1.
+//   - Compaction (compaction.go): snapshots kept one per room_seq and walked newest-first, blobs of
+//     any size never seen torn, PruneSnapshots keeping exactly the newest N, a floor that never
+//     rises above the newest snapshot and turns reads below it into logstore.ErrTooOld, a head that
+//     compaction never moves, a room recoverable after any interrupted snapshot → prune → compact,
+//     and the same fencing as Append.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
 //     that wraps the context's error, is never a lost-ownership error nor ErrUnavailable (the
@@ -34,6 +39,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -106,6 +112,7 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 	}
 	cases = append(cases, fencingCases()...)
 	cases = append(cases, sizeCases()...)
+	cases = append(cases, compactionCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -470,20 +477,23 @@ func mustSnapshot(t *testing.T, s logstore.LogStore, room string, wantSeq uint64
 	}
 }
 
-// assertSnapshotsLeftLogAlone: a snapshot never moves the log. Callers only snapshot a prefix they
-// hold (seq <= head), but the suite writes snapshots past an empty log on purpose, and Head must
-// still be 0 and Append(1) must still be the next write.
-func assertSnapshotsLeftLogAlone(t *testing.T, s logstore.LogStore, room string) {
+// assertSnapshotsLeftLogAlone: a snapshot never moves the log. After snapshots of a prefix of log
+// (seq <= head; above the head is refused), the log must still be exactly log, and Append of the
+// next seq must still be the next write.
+func assertSnapshotsLeftLogAlone(t *testing.T, s logstore.LogStore, room string, log []*aetherv1.Event) {
 	t.Helper()
-	if h := mustHead(t, s, room); h != 0 {
-		t.Fatalf("Head(%q) = %d after only snapshots, want 0: snapshots must not move the head", room, h)
+	n := uint64(len(log))
+	if h := mustHead(t, s, room); h != n {
+		t.Fatalf("Head(%q) = %d after snapshots of a %d-event log, want %d: snapshots must not move the head", room, h, n, n)
 	}
-	ev := Event(room, 1, "w")
-	mustAppend(t, s, room, 1, ev)
-	assertLog(t, s, room, []*aetherv1.Event{ev})
+	assertLog(t, s, room, log)
+	ev := Event(room, n+1, "w")
+	mustAppend(t, s, room, n+1, ev)
+	assertLog(t, s, room, append(slices.Clone(log), ev))
 }
 
 func testSnapshotRoundTrip(t *testing.T, s logstore.LogStore) {
+	log := fill(t, s, "r", 8)
 	blob := []byte{0, 1, 2, 3, 0xff}
 	mustWriteSnap(t, s, "r", 7, blob)
 	mustSnapshot(t, s, "r", 7, blob)
@@ -491,12 +501,13 @@ func testSnapshotRoundTrip(t *testing.T, s logstore.LogStore) {
 	big := bytes.Repeat([]byte{0xab}, 200<<10) // 200 KiB
 	mustWriteSnap(t, s, "r", 8, big)
 	mustSnapshot(t, s, "r", 8, big)
-	assertSnapshotsLeftLogAlone(t, s, "r")
+	assertSnapshotsLeftLogAlone(t, s, "r", log)
 }
 
 // The snapshot with the highest room_seq wins; a later write at the same room_seq replaces it, and a
 // late-arriving older snapshot never shadows a newer one.
 func testSnapshotHighestSeqWins(t *testing.T, s logstore.LogStore) {
+	log := fill(t, s, "r", 9)
 	for _, w := range []struct {
 		seq  uint64
 		data string
@@ -509,13 +520,14 @@ func testSnapshotHighestSeqWins(t *testing.T, s logstore.LogStore) {
 	// same-seq snapshot is refused; see SnapshotIsFenced).
 	mustWriteSnap(t, s, "r", 9, []byte("nine-again"))
 	mustSnapshot(t, s, "r", 9, []byte("nine-again"))
-	assertSnapshotsLeftLogAlone(t, s, "r")
+	assertSnapshotsLeftLogAlone(t, s, "r", log)
 }
 
 // A snapshot of an empty room state marshals to zero bytes; that is still a snapshot.
 func testSnapshotEmptyBlob(t *testing.T, s logstore.LogStore) {
 	mustWriteSnap(t, s, "r", 0, []byte{})
 	mustSnapshot(t, s, "r", 0, nil)
+	fill(t, s, "nil", 3)
 	mustWriteSnap(t, s, "nil", 3, nil)
 	mustSnapshot(t, s, "nil", 3, nil)
 }
@@ -523,6 +535,7 @@ func testSnapshotEmptyBlob(t *testing.T, s logstore.LogStore) {
 func testSnapshotIsolated(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
 	blob := []byte("original")
+	fill(t, s, "r", 1)
 	mustWriteSnap(t, s, "r", 1, blob)
 	copy(blob, "MUTATED!")
 	data, _, _, err := s.ReadSnapshot(ctx, "r")
