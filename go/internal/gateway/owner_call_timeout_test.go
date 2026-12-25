@@ -149,7 +149,7 @@ func dialGateway(srv *Server, principal string) (*framePipe, func()) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		newConn(srv, Principal{ID: principal}, server).run(ctx)
+		newConn(srv, Principal{ID: principal, Rooms: []string{AllRooms}}, server).run(ctx)
 	}()
 	return client, func() { cancel(); <-done }
 }
