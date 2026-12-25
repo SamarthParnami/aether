@@ -168,3 +168,27 @@ func TestATokenZeroGrantIsNeverServed(t *testing.T) {
 		t.Fatalf("head = %d, fences = %d; want nothing written", head, log.fences.Load())
 	}
 }
+
+// ctxFenceLog's Fence outlives its caller: it waits for the caller's context to end, then fails with
+// a plain error, as an SDK call racing a cancel can.
+type ctxFenceLog struct{ logstore.LogStore }
+
+func (ctxFenceLog) Fence(ctx context.Context, _ string, _ uint64) error {
+	<-ctx.Done()
+	return errors.New("request canceled")
+}
+
+// A fence the CALLER gave up on reads as the caller's own deadline, not as the log being
+// unavailable: "the store did not answer" must not be blamed on a caller that left (the gateway
+// would freeze the room instead of ranking the call slow).
+func TestAFenceTheCallerGaveUpOnReadsAsTheCallersDeadline(t *testing.T) {
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	a := roomruntime.New(ctxFenceLog{logstore.NewMemory()}, fanout.NewMemory(),
+		roomruntime.WithClock(clk.now), roomruntime.WithLeaseTTL(testTTL))
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := a.Commit(ctx, "room", "x", 1, kvBody("k", "v"))
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("commit whose fence outlived the caller = %v, want DeadlineExceeded and not ErrUnavailable", err)
+	}
+}
