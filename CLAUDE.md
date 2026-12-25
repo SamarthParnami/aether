@@ -99,17 +99,20 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`roomcore`** — pure, I/O-free reducer: fold, assign `room_seq`, dedup `(client_id, client_seq)`,
   snapshot/restore, cursor gap-detection. Most-tested; **keep it pure** (no time/rand/net/log).
 - **`logstore`** — durable per-room log iface + in-memory impl. `Append` is conditional on
-  `expectedSeq` → `ErrConflict` is the split-brain guard. (DynamoDB impl pending.)
+  `expectedSeq` → `ErrConflict` is the split-brain guard; every write also carries a fencing epoch
+  → `ErrFenced` once a newer owner has fenced the room (`Fence`). (DynamoDB impl pending.)
 - **`coord`** — ownership lease (`Claim`/`Renew`/`Release`) + room→owner directory (`Current`), with a
   fencing token and dialable `Addr`. Time passed in explicitly. Fail-safe. (DynamoDB impl pending.)
 - **`fanout`** — live-only delivery bus, separate durable + ephemeral tiers, in-memory impl. (Redis pending.)
 - **`roomruntime`** — the owner: the write journey (ownership → dedup → seq → **ack-after-persist** →
   fan-out-is-the-ack), `Tail` (in-order gap-free event stream), ephemeral `Broadcast`/`TailEphemeral`.
-- **`ownerrpc`** — Connect `RoomService` server over a `Runtime`; maps `ErrNotOwner`/`ErrConflict` →
+- **`ownerrpc`** — Connect `RoomService` server over a `Runtime`; maps `ErrNotOwner`/`ErrConflict`/`ErrFenced` →
   `FAILED_PRECONDITION`.
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
   supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`.
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
+- **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
+  broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
 
 ## Load-bearing invariants (do not break these)
 
@@ -166,7 +169,10 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 
 - **New event type** → add an additive oneof member in [events.proto](proto/aether/v1/events.proto),
   regenerate, extend `roomcore.fold` (`classroom.go`) **and** the TS `classroom.ts`, add a case to
-  `testdata/golden/classroom.json` — both reducers must stay in lockstep.
+  `testdata/golden/classroom.json` — both reducers must stay in lockstep. Also give it a rule in
+  `policy/classroom` (until you do, it is denied and `TestEveryBodyKindHasAnExplicitDecision` fails).
+  The policy denies any body with fields it does not know, so a new type or field must reach every
+  gateway **before** clients send it (servers first, then clients).
 - **New wire message / RPC** → [aether.proto](proto/aether/v1/aether.proto) /
   [owner.proto](proto/aether/v1/owner.proto) (additive only), regenerate, wire the handler in
   `gateway` / `ownerrpc`.
