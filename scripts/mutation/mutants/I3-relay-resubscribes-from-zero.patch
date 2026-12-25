@@ -9,7 +9,7 @@ index 527e3bd..6605bfd 100644
  
  		var confirmed bool
 -		cursor, confirmed = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
-+		cursor, confirmed = c.streamRoom(ctx, roomID, owner, 0, &frozen) // MUTANT
++		cursor, confirmed = c.streamRoom(ctx, roomID, owner, cursor*0, &frozen) // MUTANT: always from 0 (cursor*0 keeps cursor read)
  		if ctx.Err() != nil {
  			return // clean shutdown — client left
  		}

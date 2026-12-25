@@ -85,13 +85,20 @@ for patch in "${patches[@]}"; do
   elif [[ $rc -eq 0 ]]; then
     echo "| $name | $guarantee | **SURVIVED** (${took}s) | nothing — the tests do not guard this |"
     status=1
+  elif ! grep -qE 'violation\(s\)|false LIVE|did not converge|panic:|DATA RACE' "$log" &&
+    ! grep -E '^\s*--- FAIL' "$log" | grep -qvE 'TestDST_Matrix' &&
+    grep -qE 'tooth ".*" did not hold' "$log"; then
+    # Only a fault-coverage check (a scenario's "tooth") failed: no guarantee was seen broken, the
+    # sweep was just too short for some fault to fire. That is not a kill.
+    echo "| $name | $guarantee | **SURVIVED** (${took}s; only a fault-coverage tooth failed, raise AETHER_DST_SEEDS) | nothing |"
+    status=1
   elif [[ $rc -eq 124 ]]; then
     echo "| $name | $guarantee | killed (timeout after ${took}s) | the run hung |"
   else
     # The deepest failing tests (leaf subtests), at most three, plus the first violation line.
     caught=$(grep -E '^\s*--- FAIL' "$log" | sed -E 's/^ *--- FAIL: //; s/ \(.*//' |
       awk -F/ 'NF>=3 {print $1"/"$2} NF<3 {print}' | sort -u | head -3 | paste -sd, -)
-    why=$(grep -m1 -E 'violation|false LIVE|did not converge|reload|duplicate|not in the log|missing' "$log" |
+    why=$(grep -m1 -E 'violation\(s\)|false LIVE|did not converge|panic:|DATA RACE' "$log" |
       sed -E 's/^[[:space:]]+//; s/\|/\\|/g' | cut -c1-140)
     echo "| $name | $guarantee | killed (${took}s) | ${caught} — ${why} |"
   fi
