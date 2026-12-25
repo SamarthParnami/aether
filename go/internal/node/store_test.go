@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	coorddynamo "github.com/SamarthParnami/aether/go/internal/coord/dynamo"
@@ -124,6 +126,30 @@ func (s *ddbStore) lease(ctx context.Context, t *testing.T, room string) (owner 
 		t.Fatalf("lease %s: %v", room, err)
 	}
 	return l.Owner, l.Token, ok
+}
+
+// leaseRow reads the room's lease row as stored, expired or not: the last claimant and its token.
+func (s *ddbStore) leaseRow(ctx context.Context, t *testing.T, room string) (owner string, token uint64) {
+	t.Helper()
+	out, err := s.client().GetItem(ctx, &dynamodb.GetItemInput{
+		TableName:      aws.String(s.leases),
+		Key:            map[string]types.AttributeValue{"room_id": &types.AttributeValueMemberS{Value: room}},
+		ConsistentRead: aws.Bool(true),
+	})
+	if err != nil {
+		t.Fatalf("lease row %s: %v", room, err)
+	}
+	if v, ok := out.Item["owner"].(*types.AttributeValueMemberS); ok {
+		owner = v.Value
+	}
+	if v, ok := out.Item["token"].(*types.AttributeValueMemberN); ok {
+		n, err := strconv.ParseUint(v.Value, 10, 64)
+		if err != nil {
+			t.Fatalf("lease row %s token %q: %v", room, v.Value, err)
+		}
+		token = n
+	}
+	return owner, token
 }
 
 // spawnDDB is spawn plus, when the test fails, the node's warnings and errors in the test log.
@@ -360,10 +386,13 @@ func TestProcessDynamoDBOwnerKilled(t *testing.T) {
 	if ev.GetRoomSeq() != 4 {
 		t.Fatalf("first commit after the kill got room_seq %d, want 4", ev.GetRoomSeq())
 	}
-	newOwner, newToken, ok := s.lease(ctx, t, "room")
-	if !ok || newOwner == deadID || newToken <= deadToken {
-		t.Fatalf("after the kill: lease %q token %d (held %v); want a live process other than %s with a token above %d",
-			newOwner, newToken, ok, deadID, deadToken)
+	// The row, not Current: until the renewal loop is wired (#101) a claim lapses one TTL after the
+	// commit that made it, so "held" here would race the machine's speed. Who claimed it and with
+	// which token stays on the row after it lapses.
+	newOwner, newToken := s.leaseRow(ctx, t, "room")
+	if live := []string{nodeID(t, restarted), nodeID(t, gw)}; (newOwner != live[0] && newOwner != live[1]) || newToken <= deadToken {
+		t.Fatalf("after the kill: lease row names %q with token %d; want one of the live processes %v (not the dead %s) with a token above %d",
+			newOwner, newToken, live, deadID, deadToken)
 	}
 
 	evs := s.events(ctx, t, "room")
@@ -410,6 +439,7 @@ func TestProcessDynamoDBUnreachableExitsOne(t *testing.T) {
 	start := time.Now()
 	code, out := runToExit(t, testEnv("unreachable", map[string]string{
 		"AETHER_STORE": "dynamodb", "AETHER_DYNAMODB_ENDPOINT": closed, "AWS_REGION": testRegion,
+		"AETHER_ALLOW_DEV_AUTH": "1",
 	}), "-dev")
 	if code != 1 || !strings.Contains(out, "store not reachable") {
 		t.Fatalf("exit %d, want 1 naming the store; output:\n%s", code, out)
@@ -423,7 +453,7 @@ func TestProcessDynamoDBUnreachableExitsOne(t *testing.T) {
 // store) it exits 2 before building a client.
 func TestCreateTablesRefusesWithoutLocalEndpoint(t *testing.T) {
 	for name, env := range map[string]map[string]string{
-		"no endpoint":  {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion},
+		"no endpoint":  {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1"},
 		"memory store": {"AETHER_STORE": "memory", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:1"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -443,7 +473,10 @@ func TestLogRetention(t *testing.T) {
 	if cfg, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_LOG_RETENTION": "720h"}))); err != nil || cfg.LogRetention != 720*time.Hour {
 		t.Fatalf("720h: %v, %v", cfg.LogRetention, err)
 	}
-	for _, bad := range []string{"1h", "23h59m", "0s", "-24h", "two weeks"} {
+	if cfg, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_LOG_RETENTION": "0s"}))); err != nil || cfg.LogRetention != 0 {
+		t.Fatalf("0s (keep forever): %v, %v", cfg.LogRetention, err)
+	}
+	for _, bad := range []string{"1h", "23h59m", "1ns", "-24h", "-1ns", "two weeks"} {
 		if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_LOG_RETENTION": bad}))); err == nil ||
 			!strings.Contains(err.Error(), "AETHER_LOG_RETENTION") {
 			t.Errorf("AETHER_LOG_RETENTION=%q: err = %v, want refused", bad, err)

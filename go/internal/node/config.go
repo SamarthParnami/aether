@@ -117,7 +117,8 @@ type Config struct {
 	// COST (docs/09-cost.md §3 "Storage, PITR, TTL", Mumbai): the log grows ≈ 51 GB/month at 1,000
 	// classes, so 15 days hold ≈ 26 GB: ≈ $6/mo storage + PITR, against ≈ $19/mo at 30 days; TTL
 	// deletes are free. Buys: two weeks to replay or audit a class; a room older than this resumes
-	// from its snapshot.
+	// from its snapshot. 0 keeps every event forever (no expiry written): storage then grows without
+	// bound, +$26/mo for every month kept at 1,000 classes (docs/09-cost.md §6).
 	LogRetention time.Duration
 	// DrainCloseSpread 5s: no running cost; turns a drained node's reconnects into a 5s trickle.
 	DrainCloseSpread time.Duration
@@ -445,7 +446,6 @@ func (c *Config) validate() []error {
 		"AETHER_MEMBERSHIP_TTL":     c.MembershipTTL,
 		"AETHER_VIEW_REFRESH":       c.ViewRefresh,
 		"AETHER_RPC_TIMEOUT":        c.RPCTimeout,
-		"AETHER_LOG_RETENTION":      c.LogRetention,
 	}
 	for key, d := range positive {
 		if d <= 0 {
@@ -455,6 +455,9 @@ func (c *Config) validate() []error {
 	if floor := c.minLeaseTTL(); c.LeaseTTL > 0 && c.LeaseTTL < floor {
 		bad("AETHER_LEASE_TTL", "(%v) is below %v: it is renewed every TTL/3, and a renewal faster than %v "+
 			"can be outrun by one slow store write, dropping the lease of a healthy owner", c.LeaseTTL, floor, floor/3)
+	}
+	if c.LogRetention < 0 {
+		bad("AETHER_LOG_RETENTION", "must be >= 0 (got %v); 0 keeps the log forever", c.LogRetention)
 	}
 	if c.LogRetention > 0 && c.LogRetention < minLogRetention {
 		bad("AETHER_LOG_RETENTION", "(%v) is below %v: a room's log must outlive a whole class day, or a client "+
