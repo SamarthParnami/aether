@@ -56,8 +56,9 @@ means the machine failed (a port in use, a store that does not answer).
 | `AETHER_REDIS_TLS` | off | `1` connects with `rediss://`. An error without `AETHER_REDIS_ADDR`. |
 | `AETHER_REDIS_PASSWORD_FILE` | — | File holding the Redis AUTH token (mounted from the Secrets Manager secret). Read at start, never logged. An error without `AETHER_REDIS_ADDR`, and when missing or empty. |
 | `AETHER_AUTH_MODE` | `jwt` (dev: `dev`) | `dev` refuses to start unless `AETHER_ALLOW_DEV_AUTH=1` or `-dev`. Dev auth takes the principal from the `X-Aether-Principal` header **or the `?principal=` query parameter**, because browsers cannot set headers on a WebSocket. |
-| `AETHER_JWT_ISSUER`, `AETHER_JWT_AUDIENCE` | — | Required in jwt mode. |
-| `AETHER_JWT_HS256_SECRET_FILE` / `_PUBLIC_KEY_FILE` / `_JWKS_URL` | — | Exactly one must be set. |
+| `AETHER_JWT_ISSUER`, `AETHER_JWT_AUDIENCE` | — | Required in jwt mode: every token's `iss` must equal the issuer and its `aud` contain the audience. |
+| `AETHER_JWT_HS256_SECRET_FILE` / `_PUBLIC_KEY_FILE` / `_JWKS_URL` | — | Exactly one must be set. The HS256 file holds the shared secret as text (≥ 32 bytes; a trailing newline is trimmed; a public key or certificate is refused). The public key file is a PEM `PUBLIC KEY`: Ed25519 verifies EdDSA only, RSA ≥ 2048 bits RS256 only. Keys are read once at start (rotate with a rolling deploy). `_JWKS_URL` is not built yet: exit 2. Tokens come as `Authorization: Bearer` or, for browsers, `?access_token=`; leeway 10s, longest lifetime 24h; a session is closed with 4401 when its token expires. The verifier and that timer run on the node's clock (so `AETHER_CHAOS_CLOCK_SKEW` moves them too). |
+| `AETHER_ALLOWED_ORIGINS` | `""` | Comma-separated browser origins, besides the node's own, that may open the WebSocket: `class.example.com`, `localhost:*`, `https://class.example.com` (path.Match on the Origin's host, or on scheme://host when the pattern has `://`). Empty: same-origin only. A request without an `Origin` (non-browser clients) is not origin-checked. A malformed pattern, one with a path, or one matching every origin (`*`, `*://*`) outside `-dev` exits 2. |
 | `AETHER_CLIENT_ID_SECRET_FILE` | — | Cluster HMAC key, at least 32 bytes; a trailing newline is trimmed. Required unless auth is `dev`. |
 | `AETHER_LEASE_TTL` | `6s` | Room lease lifetime, renewed every TTL/3. At least `3s` (`300ms` in dev), so the renew tick stays above one slow store write. |
 | `AETHER_DRAIN_TIMEOUT` | `25s` | Must be less than `terminationGracePeriodSeconds`. |
@@ -73,7 +74,7 @@ means the machine failed (a port in use, a store that does not answer).
 | `AETHER_LOG_LEVEL` / `AETHER_LOG_FORMAT` | `info` / `json` (dev `text`) | |
 
 Seams that are not wired yet: `AETHER_STORE=dynamodb`, `AETHER_REDIS_ADDR` and
-`AETHER_AUTH_MODE=jwt` are parsed and validated, but startup fails with "not available in this
+`AETHER_JWT_JWKS_URL` are parsed and validated, but startup fails with "not available in this
 build yet". The node never quietly falls back to memory. Each one becomes a single constructor call
 in `internal/node/{backends,auth}.go` once its adapter lands.
 
