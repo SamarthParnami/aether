@@ -47,8 +47,8 @@ type options struct {
 	clock    func() time.Time
 	getenv   Getenv
 
-	onDrainClose func()        // test seam: called as the drain closes each client socket
-	reapEvery    time.Duration // test seam: the in-memory registry's sweep interval (0 = default)
+	onDrainClose func(paced bool) // test seam: called as the drain closes each client socket
+	reapEvery    time.Duration    // test seam: the in-memory registry's sweep interval (0 = default)
 }
 
 // WithBackends injects the store and buses instead of opening the configured ones. Several nodes

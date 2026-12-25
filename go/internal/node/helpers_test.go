@@ -53,8 +53,11 @@ func testConfig(t *testing.T, nodeID string, extra map[string]string) Config {
 }
 
 // withDrainCloseObserver calls f each time the drain closes a client socket, on the drain's own
-// goroutine: the server-side close times, free of the client read goroutines' scheduling.
-func withDrainCloseObserver(f func()) Option { return func(o *options) { o.onDrainClose = f } }
+// goroutine, with paced = whether that close waited its full gap (false once the drain's budget ran
+// out and it closed the rest at once).
+func withDrainCloseObserver(f func(paced bool)) Option {
+	return func(o *options) { o.onDrainClose = f }
+}
 
 // startNode starts a node and closes it (abruptly) at cleanup, after any Drain the test ran.
 func startNode(t *testing.T, cfg Config, opts ...Option) *Node {

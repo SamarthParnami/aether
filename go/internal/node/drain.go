@@ -56,9 +56,13 @@ type drainPlan struct {
 //     new rooms. If that epoch was superseded by this node's own late Register, drain the epoch the
 //     refusal names; never Register (see deregisterOwn). Steps 2 and 3 are each capped at storeBound and abandoned rather than waited out,
 //     so a wedged registry costs at most that, never the view wait or the close spread;
-//  4. wait 2× the view refresh — every gateway's view has caught up, so nothing places rooms here;
-//  5. SetDraining — whatever slipped through 4 is refused (RESOURCE_EXHAUSTED → next candidate),
-//     while rooms already owned keep being served;
+//  4. wait 2× the view refresh — every gateway's view has caught up, so nothing places rooms here.
+//     TODO(#92): with membership placement a gateway may route on a view up to viewStaleRefreshes
+//     (3) refreshes old, so this wait must be at least 3 × AETHER_VIEW_REFRESH + the view read's
+//     timeout (#92 review S5);
+//  5. SetDraining — a new room that still reaches this node is refused (ErrDraining, which the
+//     owner RPC maps to RESOURCE_EXHAUSTED) and is not placed here; rooms already owned keep being
+//     served. What the gateway does with the refusal is the gateway's business (#92);
 //  6. refuse new WebSockets and close the existing ones gradually, so clients resume elsewhere as a
 //     trickle rather than a herd;
 //  7. stop the RPC server, which ends the owner streams other gateways hold to this node;

@@ -26,7 +26,7 @@ type wsTracker struct {
 	conns    map[uint64]context.CancelFunc
 	wg       sync.WaitGroup
 
-	onDrainClose func() // nil outside tests
+	onDrainClose func(paced bool) // nil outside tests; paced = closed after its full gap
 }
 
 func newWSTracker(next http.Handler, m *metrics) *wsTracker {
@@ -94,19 +94,26 @@ func (t *wsTracker) drain(ctx context.Context, spread time.Duration) error {
 	if n := len(cancels); n > 1 {
 		gap = spread / time.Duration(n-1)
 	}
+	// Once ctx ends the rest are closed at once ("hurried"): the budget is gone, and a socket left
+	// open past the drain is cut by the process exit anyway, with no close frame.
+	hurried := false
 	for i, cancel := range cancels {
-		if i > 0 && gap > 0 {
+		if i > 0 && gap > 0 && !hurried {
 			timer := time.NewTimer(gap)
 			select {
 			case <-ctx.Done():
+				hurried = true
 			case <-timer.C:
 			}
 			timer.Stop()
 		}
 		cancel()
 		t.m.wsDrainClosed.Add(1)
+		if hurried {
+			t.m.wsDrainHurried.Add(1)
+		}
 		if t.onDrainClose != nil {
-			t.onDrainClose()
+			t.onDrainClose(!hurried)
 		}
 	}
 

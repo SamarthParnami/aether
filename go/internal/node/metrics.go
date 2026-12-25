@@ -44,6 +44,7 @@ type metrics struct {
 	wsAccepted         atomic.Uint64
 	wsRejectedDraining atomic.Uint64
 	wsDrainClosed      atomic.Uint64
+	wsDrainHurried     atomic.Uint64
 	wsSlowDisconnects  atomic.Uint64
 
 	relayFrozen atomic.Uint64
@@ -180,6 +181,9 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 	counter("aether_ws_rejected_draining_total", "Client WebSocket handshakes refused because the node is draining.",
 		m.wsRejectedDraining.Load())
 	counter("aether_ws_drain_closed_total", "Client connections closed by the drain.", m.wsDrainClosed.Load())
+	counter("aether_ws_drain_hurried_total",
+		"Client connections the drain closed without their full gap because its budget ran out (a reconnect burst).",
+		m.wsDrainHurried.Load())
 	counter("aether_ws_slow_disconnects_total", "Client connections dropped because their outbound queue was full.",
 		m.wsSlowDisconnects.Load())
 	counter("aether_relay_frozen_total", "RoomStatus FROZEN frames sent to clients (relay lost its owner feed).",
@@ -189,7 +193,7 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 	gauge("aether_rooms_owned", "Rooms whose ownership lease this node holds.", float64(m.roomsOwned()))
 	counter("aether_commits_total", "Durable events appended to the log by this node (acknowledged commits).",
 		m.commits.Load())
-	counter("aether_log_append_conflicts_total", "Appends refused by the log's conditional write (lost ownership).",
+	counter("aether_log_append_conflicts_total", "Appends refused by the log's conditional write or its fencing epoch (lost ownership).",
 		m.appendConflicts.Load())
 	counter("aether_log_append_errors_total", "Appends that failed for any reason other than a conflict.",
 		m.appendErrors.Load())
@@ -283,14 +287,14 @@ type countingLog struct {
 	m *metrics
 }
 
-func (l countingLog) Append(ctx context.Context, roomID string, expectedSeq uint64, ev *aetherv1.Event) error {
+func (l countingLog) Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, ev *aetherv1.Event) error {
 	start := time.Now()
-	err := l.LogStore.Append(ctx, roomID, expectedSeq, ev)
+	err := l.LogStore.Append(ctx, roomID, expectedSeq, epoch, ev)
 	l.m.appendNanos.Add(uint64(time.Since(start).Nanoseconds())) //nolint:gosec // a duration is never negative
 	switch {
 	case err == nil:
 		l.m.commits.Add(1)
-	case errors.Is(err, logstore.ErrConflict):
+	case errors.Is(err, logstore.ErrConflict), errors.Is(err, logstore.ErrFenced):
 		l.m.appendConflicts.Add(1)
 	default:
 		l.m.appendErrors.Add(1)

@@ -160,7 +160,9 @@ func TestDrainAbandonsAWedgedMembershipCall(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	err := runDrain(ctx, plan, testLogger(t))
-	if took := time.Since(start); took > 2*time.Second {
+	// Liveness only, with a wide margin (the calls are bounded at 100ms each): unbounded, they
+	// never return and neither does the drain. The ctx and order checks below are the proof.
+	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("drain took %v behind two wedged membership calls", took)
 	}
 	if !slices.Equal(rec.calls, drainOrder) {
