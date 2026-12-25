@@ -30,10 +30,16 @@ every write was confirmed, every page shows exactly the state the log gives, and
 |---|---|
 | `network.spec.ts` | a long time offline, a slow and lossy link, the teacher drops out and returns |
 | `server.spec.ts` | the server killed during writes, tokens that expire, a crowd joining, no permission |
+| `sleep.spec.ts` | a sleeping laptop (not WebKit), a frozen background tab |
+| `presence.spec.ts` | how long someone who vanished stays listed, announcing every 30 and every 60 s (5 minutes; only with `AETHER_E2E_PRESENCE=1`) |
+| `hidden.spec.ts` | a hidden tab with slowed-down timers, and a server crash meanwhile (Chromium only) |
 | `tabs.spec.ts` | a reload, a reload with an unsaved write, one person in two tabs |
 | `new-class.spec.ts` | the connection or the server is lost before anyone has seen an event |
+| `chaos.spec.ts` | all of it at random, for a class of five; a failure prints its seed |
 | `keyboard.spec.ts` | paging with the keyboard |
 | `roles.spec.ts` | an admin's holds through a crash and a reload, lowering a hand, the pointer |
+| `leak.spec.ts` | memory and listeners over many reconnects (Chromium only) |
+| `two-rooms.spec.ts` | two Rooms of one class in one app, and one reopened in mid-write (the SDK alone, no browser) |
 
 A test that passes on a second try is a finding, so there are no retries.
 
@@ -42,7 +48,10 @@ A test that passes on a second try is a finding, so there are no retries.
 | `AETHER_E2E_NET=1` | print every sign-in, socket and drop with its time |
 | `AETHER_SERVER_LOG=1` | show the server's log |
 | `AETHER_E2E_OFFLINE_S` | how long "a long time offline" is (40) |
+| `AETHER_E2E_HIDDEN_S` | how long a tab stays hidden (30); from 330 on, Chrome runs its timers once a minute |
 | `AETHER_E2E_CROWD` | how many people join at once (25) |
+| `AETHER_E2E_ROUNDS` | how many reconnects the memory test makes (60) |
+| `AETHER_E2E_SEED`, `AETHER_E2E_CHAOS_S` | replay a seed of the random case; how long it goes on (30) |
 | `AETHER_SERVER_BIN` | another server binary; it must accept `-addr` and `-data` |
 
 ## Debugging a class
