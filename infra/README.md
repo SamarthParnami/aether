@@ -190,7 +190,7 @@ It runs, offline, with AWS credentials stripped from the environment:
 1. `terraform fmt -check -recursive`
 2. `terraform init -backend=false` + `terraform validate` in the root (against the committed lock
    file, read-only) and in each module on its own
-3. `terraform test` — 37 runs in `terraform/tests/` against a **mock provider** (plan only; no
+3. `terraform test` — 42 runs in `terraform/tests/` against a **mock provider** (plan only; no
    credentials, no AWS calls). Module runs assert the table names, keys, billing, PITR and its
    window, deletion protection and TTL; Valkey with cluster mode off, Multi-AZ failover, TLS, AUTH,
    `noeviction`, no backups, security-group-only ingress, the write-only AUTH token in Secrets
@@ -200,11 +200,13 @@ It runs, offline, with AWS credentials stripped from the environment:
    assert that the root wires every table, the KMS key, the namespace, the service account and the
    auth mode into the role, and that the cache is off by default and feeds `AETHER_REDIS_ADDR` when
    on (primary endpoint, or the Serverless endpoint), and that the pods may read exactly the AUTH
-   secret. They pin the costed defaults (when on, a `cache.m7g.large` primary + 1 replica). Bad inputs
-   are rejected: wildcard or missing table ARNs, IRSA without an OIDC provider, Pod Identity without
-   a cluster, an out-of-range PITR window, missing or malformed `allowed_account_ids`, fewer than 3
-   subnets, no VPC, zero replicas, a Redis 7 engine, an unknown shape, a fractional token version,
-   Serverless with the current client, the cache on without a VPC.
+   secret. They pin the costed root defaults (when on, a `cache.m7g.large` primary + 1 replica, AUTH
+   token version 1) and check that the node type, replica count and token version reach the cache.
+   Bad inputs are rejected: wildcard or missing table ARNs, IRSA without an OIDC provider, Pod
+   Identity without a cluster, an out-of-range PITR window, missing or malformed
+   `allowed_account_ids`, fewer than 3 subnets, no VPC, zero replicas, a Redis 7 engine, an unknown
+   shape, a fractional token version, Serverless with the current client, the cache on without a
+   VPC.
 
 CI runs the same script in the `infra` job (informational, not a required check).
 

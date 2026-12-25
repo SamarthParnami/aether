@@ -44,3 +44,8 @@ output "auth_token_version" {
   description = "AUTH token version the replication group was given (bump redis_auth_token_version to rotate); null for Serverless."
   value       = local.node ? aws_elasticache_replication_group.this[0].auth_token_wo_version : null
 }
+
+output "cache_nodes" {
+  description = "Nodes in the replication group: 1 primary + replicas (deployment = node); null for Serverless."
+  value       = local.node ? aws_elasticache_replication_group.this[0].num_cache_clusters : null
+}
