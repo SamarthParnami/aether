@@ -67,13 +67,12 @@ func (f *Faulty) FailAll(err error) {
 // fault returns the error this call should fail with: a cancelled ctx first, then the armed
 // per-method fault.
 //
-// Honouring ctx is not politeness — it is the only thing that makes ctx misuse VISIBLE. coord.Memory
-// takes `_ context.Context` and every test in the repo runs against it, so without this check no
-// Coordinator in the tree can fail because of ctx state, and a caller that passes an
+// Honouring ctx is not politeness — it is what makes ctx misuse VISIBLE. A caller that passes an
 // already-cancelled context (the signal context, or a t.Context() that Cleanup has just cancelled)
-// gets a silent success here and a stranded lease against the real DynamoDB adapter. A durable
-// store WILL reject a dead context, so the fake has to as well or the fault-injection seam is blind
-// to the one class of bug it exists to catch.
+// must fail here exactly as it would against the real DynamoDB adapter, rather than get a silent
+// success and a stranded lease. coord.Memory checks ctx too, so the wrapped coordinator would
+// usually catch it anyway; checking here as well keeps the precedence above true whatever Faulty
+// wraps (a hand-written test double need not check ctx at all).
 func (f *Faulty) fault(ctx context.Context, pick func(*Faulty) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
