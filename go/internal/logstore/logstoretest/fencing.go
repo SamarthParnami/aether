@@ -375,7 +375,7 @@ func testConcurrentFenceAndAppend(t *testing.T, s logstore.LogStore) {
 	}
 	mustAppendAt(t, s, "r", head+1, newEpoch)
 	got := assertEpochsNonDecreasing(t, s, "r")
-	if len(got) != int(head)+1 {
+	if uint64(len(got)) != head+1 {
 		t.Fatalf("log has %d events, want %d", len(got), head+1)
 	}
 	for i, e := range got {
