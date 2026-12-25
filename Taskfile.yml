@@ -20,6 +20,26 @@ tasks:
       - task: proto:gen
       - task: go:test
 
+  test:all:
+    desc: "Every CI check locally against real DynamoDB Local + Redis (flags: -- --quick --keep-services -v)"
+    cmds:
+      - ./scripts/test-all.sh {{.CLI_ARGS}}
+
+  services:start:
+    desc: Start DynamoDB Local (:8000) + Redis (:6379) for integration tests
+    cmds:
+      - ./scripts/dev-services.sh start
+
+  services:stop:
+    desc: Stop the services started by services:start
+    cmds:
+      - ./scripts/dev-services.sh stop
+
+  services:status:
+    desc: Show whether the dev services are running
+    cmds:
+      - ./scripts/dev-services.sh status
+
   lint:
     desc: Lint everything (Go now; eslint wired in PR-03)
     cmds:
@@ -62,6 +82,37 @@ tasks:
     dir: go
     cmds:
       - golangci-lint fmt --diff
+
+  # --- aether-node (go/cmd/aether-node) ---
+  node:
+    desc: Build the aether-node binary into bin/aether-node (generates protobuf first)
+    cmds:
+      - task: proto:gen
+      - mkdir -p bin
+      - cd go && go build -trimpath -o ../bin/aether-node ./cmd/aether-node
+
+  node:dev:
+    desc: "Run one dev node: in-memory store, dev auth (?principal=<id>), ws://127.0.0.1:8080/v1/ws"
+    deps: [node]
+    cmds:
+      - ./bin/aether-node -dev
+
+  node:chaos:
+    desc: Build the chaos-instrumented binary (AETHER_CHAOS_CLOCK_SKEW, /chaos/*) into bin/aether-node-chaos — tests only
+    cmds:
+      - task: proto:gen
+      - mkdir -p bin
+      - cd go && go build -tags chaos -trimpath -o ../bin/aether-node-chaos ./cmd/aether-node
+
+  node:image:
+    desc: Build the aether-node container image (needs docker with BuildKit)
+    cmds:
+      - docker build -f go/cmd/aether-node/Dockerfile -t aether-node:dev .
+
+  node:image:multiarch:
+    desc: Build the aether-node image for linux/amd64 and linux/arm64 into the build cache (no push; needs docker buildx)
+    cmds:
+      - docker buildx build --platform linux/amd64,linux/arm64 -f go/cmd/aether-node/Dockerfile --output type=cacheonly .
 
   # --- Protobuf (buf) ---
   proto:gen:
