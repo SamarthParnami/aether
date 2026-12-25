@@ -70,7 +70,17 @@ const (
 // authorize asks the server's Authorizer about an action in a room and returns "" when it is
 // allowed, codePermissionDenied when it is denied, or codeUnavailable when the Authorizer could not
 // decide (any error other than ErrForbidden — transient, so the client may retry).
+//
+// The call runs under the same deadline as an owner call (the locator's owner-call timeout,
+// DefaultOwnerCallTimeout unless configured): it runs on the connection's single ops worker, and a
+// roster lookup that hangs would otherwise park every later frame (the W16 failure #76 fixed for
+// owner calls). A timeout is transient: UNAVAILABLE. An Authorizer that does I/O must honour ctx.
 func (c *conn) authorize(ctx context.Context, roomID string, action Action, body proto.Message) string {
+	if d := c.srv.locator.callTimeout; d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
 	err := c.srv.authz.Authorize(ctx, c.principal, roomID, action, body)
 	switch {
 	case err == nil:
@@ -150,6 +160,9 @@ func (c *conn) pastExpiryGrace(t time.Time) bool {
 // make the SDK drop a write that was merely late.
 func (c *conn) expire() {
 	c.expireOnce.Do(func() {
+		// The order is load-bearing: close first, then cancel. coder/websocket closes the connection
+		// (context.AfterFunc) as soon as a Read's context is cancelled, so cancelling first races the
+		// 4401 close frame and the client may see an abnormal close instead of "token expired".
 		if sc, ok := c.ft.(statusCloser); ok {
 			_ = sc.closeWithStatus(CloseTokenExpired, CloseTokenExpiredReason)
 		}
