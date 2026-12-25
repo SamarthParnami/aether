@@ -118,7 +118,10 @@ jobs:
           set -o pipefail
           base=$(( ${{ matrix.shard }} * SEEDS ))
           echo "seeds $((base + 1))..$((base + SEEDS)) of every scenario"
-          AETHER_DST_SEED_BASE=$base AETHER_DST_SEEDS=$SEEDS \
+          # A seed that does not converge writes its bubble's goroutine stacks to a file in TMPDIR
+          # (dst_matrix_stacks_test.go); keep them where the artifact step below picks them up.
+          mkdir -p "$RUNNER_TEMP/dst-stacks"
+          TMPDIR="$RUNNER_TEMP/dst-stacks" AETHER_DST_SEED_BASE=$base AETHER_DST_SEEDS=$SEEDS \
             go test -race -count=1 -timeout 55m -run "$RUN" ./internal/gateway/ 2>&1 | tee ../dst-sweep.log
       # The Sweep step already failed the job (pipefail): a violation, a DATA RACE, a panic or any
       # other --- FAIL all make go test exit non-zero. This only collects what to replay and puts it in
@@ -153,6 +156,7 @@ jobs:
           path: |
             dst-sweep.log
             failing-seeds.txt
+            ${{ runner.temp }}/dst-stacks/aether-dst-stacks-*.txt
           retention-days: 30
 
   # The existing DST sweeps (owner failover in the sim, gateway chaos and commit chaos) run their own
