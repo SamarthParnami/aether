@@ -90,11 +90,12 @@ func (s *Server) Commit(
 	}
 }
 
-// GetSnapshot returns the room's current materialized state (for a fresh / deep-resume join).
+// GetSnapshot returns the room's current materialized state (for a fresh / deep-resume join), plus
+// the requesting client's dedup mark taken from the same snapshot (see Runtime.Join / ForClient).
 func (s *Server) GetSnapshot(
 	ctx context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
-	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId())
+	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId(), roomruntime.ForClient(req.Msg.GetClientId()))
 	if ce := routingError(err); ce != nil {
 		return nil, ce
 	}
@@ -103,16 +104,18 @@ func (s *Server) GetSnapshot(
 	}
 	snap := joined.GetSnapshot()
 	return connect.NewResponse(&aetherv1.GetSnapshotResponse{
-		RoomSeq: snap.GetRoomSeq(),
-		State:   snap.GetState(),
+		RoomSeq:       snap.GetRoomSeq(),
+		State:         snap.GetState(),
+		LastClientSeq: joined.GetLastClientSeq(),
 	}), nil
 }
 
 // Subscribe streams a room's events (catch-up then live) by piping Runtime.Tail to the stream.
 //
 // With want_ready it first sends one SubscribeResponse{ready: true}, from inside Tail once the room
-// is held, subscribed, and read from from_seq — never on a refusal or a failed first read. That first send also flushes the response headers,
-// so the caller's Subscribe returns, and learns the subscription is real, even for a quiet room.
+// is held, subscribed, and read from from_seq — never on a refusal or a failed first read. That
+// first send also flushes the response headers, so the caller's Subscribe returns, and learns the
+// subscription is real, even for a quiet room.
 // Without want_ready (an older gateway) no marker is ever sent: such a gateway would forward its
 // nil Event to the client and take room_seq 0 as its cursor.
 func (s *Server) Subscribe(

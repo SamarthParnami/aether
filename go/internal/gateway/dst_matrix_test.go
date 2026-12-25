@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"sort"
 	"sync"
@@ -380,7 +381,7 @@ func (cl *mxCluster) dial(_ context.Context, c *mxClient) (*mxLink, func(), erro
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		newConn(srv, Principal{ID: c.principal}, tap).run(connCtx)
+		newConn(srv, mxPrincipal(c.principal), tap).run(connCtx)
 	}()
 	return link, func() {
 		cancel()
@@ -859,4 +860,18 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 	res.counters["log.maxHead"] = int(maxHead)
 	sort.Strings(res.violations)
 	return res
+}
+
+// mxPrincipal is the principal a dev handshake for id gets, built by DevAuthenticator as
+// devPrincipal does, but callable off the test goroutine. It carries whatever room access a dev
+// principal has (every room, once principals are scoped to rooms), so no Join is refused for want
+// of it.
+func mxPrincipal(id string) Principal {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Aether-Principal", id)
+	p, err := DevAuthenticator{Header: "X-Aether-Principal"}.Authenticate(context.Background(), r)
+	if err != nil {
+		panic(fmt.Sprintf("dev principal %q: %v", id, err)) // only an empty id fails, and no client has one
+	}
+	return p
 }

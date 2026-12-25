@@ -31,7 +31,7 @@ service binaries are not written yet.
 | TS `protocol` — generated types + reducer parity | ✅ | [packages/protocol/](packages/protocol/) |
 | TS `client`, `react` | ✅ SDK (join, resume, commit, recovery) and React hooks | `packages/client`, `packages/react` |
 | TS `media` — provider-neutral media, LiveKit + Dyte adapters, failover controller | 🟡 tested on fakes only | [packages/media/](packages/media/) |
-| TS `apps/web` | ❌ not started | — |
+| TS `apps/web` | ✅ demo classroom (teacher, student, admin) | [apps/web/](apps/web/) |
 | Service binaries (`cmd/aether-node`) | ❌ not started | [go/cmd/](go/cmd/) is empty |
 | Infra (Terraform / Devtron) | ❌ placeholder | [infra/](infra/) is a `.gitkeep` |
 
@@ -57,6 +57,7 @@ aether/
 ├── 03-brief-leadership.md        # plain-language PM/leadership brief
 ├── 04-phase1-implementation-plan.md  # the PR-by-PR build plan + tooling/testing choices
 ├── 05-design-gateway.md          # gateway architecture (the G1–G11 PR plan)
+├── docs/09-cost.md               # running-cost model, per-component $/month, cost decisions + knobs
 │
 ├── proto/aether/v1/              # THE contract. buf lint + buf breaking gate every change.
 │   ├── aether.proto              #   client↔gateway WebSocket envelope (ClientMessage/ServerMessage)
@@ -126,7 +127,8 @@ unauthorised commit before it is appended. New kinds are **additive** oneof memb
 Go-only (both sides are Go); generated with the Connect-Go plugin. Reuses the envelope's
 `Event`/`Nack`/`EventBody`/`EphemeralBody`/`RoomState`. Five RPCs:
 - `Commit` → `CommitResponse{committed | nack | duplicate}` (three outcomes mirror `Runtime.Commit`).
-- `GetSnapshot` → current materialized state for a fresh/deep-resume join.
+- `GetSnapshot(client_id)` → current materialized state for a fresh/deep-resume join, plus that
+  client's dedup mark `last_client_seq` (read with the state; relayed as `Joined.last_client_seq`).
 - `Subscribe(from_seq)` → `stream Event`, **strict `room_seq` order, gap-free** — catch-up then live.
 - `Broadcast` → fire-and-forget ephemeral fan-out.
 - `SubscribeEphemeral` → `stream Ephemeral` (separate stream so a cursor flood can't reorder/stall events).

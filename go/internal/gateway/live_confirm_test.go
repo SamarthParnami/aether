@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -155,12 +156,26 @@ func advanceUntil(t *testing.T, budget time.Duration, what string, cond func() b
 	}
 }
 
+// devPrincipal is the principal a dev handshake for id gets: built by DevAuthenticator rather than
+// by hand, so it carries whatever room access DevAuthenticator grants (every room, once principals
+// are scoped to rooms) and the Join is not refused for want of it.
+func devPrincipal(t *testing.T, id string) Principal {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Aether-Principal", id)
+	p, err := DevAuthenticator{Header: "X-Aether-Principal"}.Authenticate(context.Background(), r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
 // joinThrough connects a client to srv, Joins room (expecting current_seq want), and starts
 // recording everything after the Joined.
 func joinThrough(ctx context.Context, t *testing.T, srv *Server, room string, want uint64) *wire {
 	t.Helper()
 	client, server := newFramePipe()
-	go newConn(srv, Principal{ID: "watcher"}, server).run(ctx)
+	go newConn(srv, devPrincipal(t, "watcher"), server).run(ctx)
 	writePipe(ctx, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
 		RoomId: room, SessionNonce: "n",
 	}}})
