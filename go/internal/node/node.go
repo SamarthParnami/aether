@@ -225,6 +225,9 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	if len(cfg.AllowedOrigins) > 0 {
 		gwOpts = append(gwOpts, gateway.WithOriginPatterns(cfg.AllowedOrigins...))
 	}
+	if az := authorizerFor(cfg); az != nil {
+		gwOpts = append(gwOpts, gateway.WithAuthorizer(az))
+	}
 	if secret != nil {
 		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
 	}

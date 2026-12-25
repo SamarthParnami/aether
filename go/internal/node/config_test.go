@@ -61,6 +61,30 @@ func TestLoadProductionDefaults(t *testing.T) {
 	}
 }
 
+// -dev alone allows dev auth only with the memory store (#74 S5): against a shared durable store it
+// needs AETHER_ALLOW_DEV_AUTH=1 too, so a stray AETHER_DEV=1 cannot open every real room.
+func TestDevAuthOnADurableStoreNeedsItsOwnOptIn(t *testing.T) {
+	for _, f := range []Flags{{Dev: true}, {}} {
+		env := map[string]string{"AETHER_NODE_ID": "dev-1", "AETHER_STORE": "dynamodb", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:8000"}
+		if !f.Dev {
+			env["AETHER_DEV"] = "1"
+		}
+		if _, err := Load(f, MapEnv(env)); err == nil || !strings.Contains(err.Error(), "AETHER_ALLOW_DEV_AUTH") {
+			t.Fatalf("dev (%+v) + dynamodb without AETHER_ALLOW_DEV_AUTH: err = %v, want refused naming it", f, err)
+		}
+		env["AETHER_ALLOW_DEV_AUTH"] = "1"
+		if cfg, err := Load(f, MapEnv(env)); err != nil || cfg.AuthMode != AuthDev || !cfg.AllowDevAuth {
+			t.Fatalf("dev (%+v) + dynamodb + AETHER_ALLOW_DEV_AUTH=1: %+v, %v", f, cfg, err)
+		}
+	}
+	// JWT under -dev on a durable store needs no opt-in.
+	if _, err := Load(Flags{Dev: true}, MapEnv(prodEnv(map[string]string{
+		"AETHER_STORE": "dynamodb", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:8000", "AETHER_AUTH_MODE": "jwt",
+	}))); err != nil {
+		t.Fatalf("-dev + dynamodb + jwt: %v", err)
+	}
+}
+
 func TestLoadDevDefaults(t *testing.T) {
 	for name, f := range map[string]struct {
 		flags Flags

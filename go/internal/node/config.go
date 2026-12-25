@@ -281,7 +281,10 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 
 	c.AuthMode = strings.ToLower(p.str("AETHER_AUTH_MODE", devOr(AuthDev, AuthJWT)))
 	allowDevAuth := p.boolean("AETHER_ALLOW_DEV_AUTH", false) // parsed even under -dev
-	c.AllowDevAuth = dev || allowDevAuth
+	// -dev allows dev auth on its own only with the memory store. Against a durable store (shared
+	// with other nodes, holding real classes) a forgotten AETHER_DEV=1 would otherwise open every
+	// room to whoever names an identity, so dev auth there needs its own explicit opt-in (#74 S5).
+	c.AllowDevAuth = allowDevAuth || (dev && c.Store == StoreMemory)
 	c.JWT = JWTConfig{
 		Issuer:          p.str("AETHER_JWT_ISSUER", ""),
 		Audience:        p.str("AETHER_JWT_AUDIENCE", ""),
@@ -400,7 +403,12 @@ func (c *Config) validate() []error {
 	switch c.AuthMode {
 	case AuthDev:
 		if !c.AllowDevAuth {
-			bad("AETHER_AUTH_MODE", "dev auth trusts an unauthenticated header; it refuses to start unless AETHER_ALLOW_DEV_AUTH=1 (or -dev)")
+			if c.Dev {
+				bad("AETHER_AUTH_MODE", "dev auth with AETHER_STORE=%s needs AETHER_ALLOW_DEV_AUTH=1 even under -dev: "+
+					"the store is shared and durable, and dev auth lets any client name any identity in every room", c.Store)
+			} else {
+				bad("AETHER_AUTH_MODE", "dev auth trusts an unauthenticated header; it refuses to start unless AETHER_ALLOW_DEV_AUTH=1 (or -dev)")
+			}
 		}
 	case AuthJWT:
 		if c.JWT.Issuer == "" {

@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/golang-jwt/jwt/v5"
 
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 )
 
@@ -71,11 +72,12 @@ func textSecret(t *testing.T) []byte {
 	return []byte(hex.EncodeToString(b))
 }
 
-// claims is a valid token's payload for sub, scoped to rooms, minted now.
+// claims is a valid tutor token's payload for sub, scoped to rooms, minted now. (A tutor may commit
+// the kv_set events these tests write; the classroom policy keeps them from students.)
 func claims(sub string, rooms ...string) jwt.MapClaims {
 	now := time.Now()
 	return jwt.MapClaims{
-		"iss": testIssuer, "aud": testAudience, "sub": sub, "role": "student",
+		"iss": testIssuer, "aud": testAudience, "sub": sub, "role": "tutor",
 		"iat": now.Unix(), "exp": now.Add(10 * time.Minute).Unix(), "rooms": rooms,
 	}
 }
@@ -139,6 +141,44 @@ func TestProcessJWTSignIn(t *testing.T) {
 		cl.commit(ctx, "room-a", 1, "k", "v")
 		if ev := cl.mustRecv(ctx).GetEvent(); ev.GetRoomSeq() != 1 {
 			t.Fatalf("echo = %v, want room_seq 1", ev)
+		}
+	})
+
+	t.Run("the classroom policy decides what a student may write", func(t *testing.T) {
+		student := claims("sam", "room-a")
+		student["role"] = "student"
+		ws, status := handshake(ctx, t, addr, nil, bearer(sign(t, jwt.SigningMethodHS256, secret, student)))
+		if ws == nil {
+			t.Fatalf("handshake = %d, want 101", status)
+		}
+		cl := &wsClient{t: t, ws: ws}
+		cl.join(ctx, "room-a", "nonce-s", 0)
+		if m := cl.mustRecv(ctx); m.GetJoined() == nil {
+			t.Fatalf("student Join: %v, want Joined", m)
+		}
+		cl.commit(ctx, "room-a", 1, "slide", "9") // kv_set is staff-only
+		if n := cl.mustRecv(ctx).GetNack(); n.GetReason() != aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED || n.GetClientSeq() != 1 {
+			t.Fatalf("student kv_set: %v, want Nack PERMISSION_DENIED seq 1", n)
+		}
+		hand := func(pid string, seq uint64) {
+			cl.send(ctx, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
+				RoomId: "room-a", ClientSeq: seq,
+				Body: &aetherv1.EventBody{Kind: &aetherv1.EventBody_HandRaise{HandRaise: &aetherv1.HandRaise{ParticipantId: pid, Raised: true}}},
+			}}})
+		}
+		hand("someone-else", 2) // raising another participant's hand is admin-only
+		if n := cl.mustRecv(ctx).GetNack(); n.GetReason() != aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED || n.GetClientSeq() != 2 {
+			t.Fatalf("student raises another's hand: %v, want Nack PERMISSION_DENIED seq 2", n)
+		}
+		hand("sam", 3) // their own hand: allowed, appended, echoed
+		for {
+			m := cl.mustRecv(ctx)
+			if ev := m.GetEvent(); ev != nil && ev.GetOriginClientSeq() == 3 {
+				break
+			}
+			if m.GetNack() != nil {
+				t.Fatalf("student raises own hand: %v, want it committed", m)
+			}
 		}
 	})
 
