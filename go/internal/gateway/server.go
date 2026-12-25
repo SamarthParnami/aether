@@ -115,6 +115,12 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal, err := s.auth.Authenticate(r.Context(), r)
 	if err != nil {
+		if errors.Is(err, ErrWildcardNotAdmin) {
+			// A correctly signed token that its issuer should never have minted: worth an operator's
+			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
+			// sentinel's text is fixed: no token, sub or room reaches the log.
+			log.Printf("gateway: handshake refused: %v", ErrWildcardNotAdmin)
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
