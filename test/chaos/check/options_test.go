@@ -224,7 +224,8 @@ func TestTakeoversCountNewOwners(t *testing.T) {
 func TestHarnessInputIsChecked(t *testing.T) {
 	logs := single("r", entry("r", 1, 1, "A", 1, kv("k", "1")))
 	ok := func(name string) history.Client {
-		return newRec(name, "r", logs).dial().join(0).joinedSnap("A", 0, 0, nil).event(1, true).final(1, st("k", "1")).c
+		return newRec(name, "r", logs).dial().join(0).joinedSnap("A", 0, 0, nil).
+			commit(1, kv("k", "1")).event(1, true).confirm(1, 1).final(1, st("k", "1")).c
 	}
 	for name, in := range map[string]Input{
 		"two histories, one name": {Clients: []history.Client{ok("c"), ok("c")}},

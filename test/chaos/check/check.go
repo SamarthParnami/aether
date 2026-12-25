@@ -175,6 +175,11 @@ type Options struct {
 	// violation (epoch-regression): the log store writes the writer's fencing epoch on every row
 	// (#61), so a row without one was written around the fence. Set it only for a build that
 	// predates #61.
+	//
+	// The epoch checks (epoch-regression, Stats.Takeovers) are only as strong as the epochs the
+	// node writes. Until the runtime passes the lease token as the fencing epoch (#118; today
+	// roomruntime appends with epoch 0), every REAL row has epoch 0: epoch-regression cannot fire
+	// and Takeovers stays 0. I4 then shows only as duplicate-seq or as divergent/phantom events.
 	AllowMissingEpoch bool
 	// Abandoned names clients expected not to finish normally — deliberately killed and never
 	// brought back, or refused on purpose (a forged sign-in): they are excused from finishing
@@ -195,7 +200,9 @@ type Options struct {
 	AllowNack map[string]bool
 	// ExpectRooms names, per client, the rooms it must have been admitted to (received a Joined).
 	// A client that never got into one is a violation (never-joined), so a driver pointed at the
-	// wrong room cannot pass by finishing cleanly somewhere else.
+	// wrong room cannot pass by finishing cleanly somewhere else. A REAL scenario should set it for
+	// every client: without it, a gateway that wrongly refuses a member's FIRST Join (Error
+	// PERMISSION_DENIED, no Final) is judged clean unless the driver also records a room Fatal.
 	ExpectRooms map[string][]string
 	// StrictAttribution makes every log row's origin_client_id one that a recorded client was
 	// given in a Joined: a row from an unknown writer is a violation (unsubmitted-commit). Use it
@@ -535,13 +542,17 @@ func (rl *roomLog) fold(upTo uint64) *aetherv1.RoomState {
 		}
 	}
 	state := reducer.Clone(base)
+	prev := from
 	for _, e := range rl.entries {
-		if e.Seq <= from {
+		// ≤ from is already in base; == prev is a second row at the seq just folded (duplicate-seq,
+		// reported by indexLog): only the first row at a seq is folded, as only it is indexed.
+		if e.Seq <= prev {
 			continue
 		}
 		if e.Seq > upTo {
 			break
 		}
+		prev = e.Seq
 		if e.Event != nil {
 			_ = reducer.Fold(state, e.Event.GetBody()) // an unfoldable body is reported by indexLog
 		}
@@ -689,6 +700,12 @@ func submittedCommits(clients []history.Client) submitted {
 			if r.Kind == history.Joined && r.ClientID != "" && ids[r.Room] == "" {
 				ids[r.Room] = r.ClientID
 			}
+		}
+		// A recorded client is judged in every room it was admitted to, not only where it committed:
+		// a row attributed to it in a room where it submitted nothing (a write routed to the wrong
+		// room) is unsubmitted.
+		for room, cid := range ids {
+			s.clients[roomCommit{room: room, commitKey: commitKey{clientID: cid}}] = true
 		}
 		anyID := firstClientID(cl)
 		for _, r := range cl.Records {
