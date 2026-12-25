@@ -466,27 +466,57 @@ describe('presence', () => {
     expect(ids(a.result)).toEqual(['a', 'old']);
   });
 
-  it('uses the interval of the app, else that of the server, else 30, and says which', async () => {
-    const said = (): number[] =>
-      server.sockets.flatMap((s) =>
-        s.received.flatMap(({ body }) =>
-          body.case === 'broadcast' && body.value.body?.kind.case === 'presence'
-            ? [body.value.body.kind.value.intervalSeconds]
-            : [],
-        ),
-      );
-    const older = renderHook(useParticipants, as(person('a')));
-    await settle();
-    expect(said()).toEqual([30]);
-    older.unmount();
+  const said = (): number[] =>
+    server.sockets.flatMap((s) =>
+      s.received.flatMap(({ body }) =>
+        body.case === 'broadcast' && body.value.body?.kind.case === 'presence'
+          ? [body.value.body.kind.value.intervalSeconds]
+          : [],
+      ),
+    );
+
+  it('uses the interval of the app, else that of the server, and says which', async () => {
     server.presenceIntervalSeconds = 60;
     const theirs = renderHook(useParticipants, as(person('a')));
     await settle();
-    expect(said().at(-1)).toBe(60);
+    expect(said()).toEqual([60]);
     theirs.unmount();
     renderHook(useParticipants, as(person('a'), { intervalSeconds: 45 }));
     await settle();
     expect(said().at(-1)).toBe(45);
+  });
+
+  it('an older server gets the usual 30 s and no word of it, also after a rollback', async () => {
+    const a = renderHook(useParticipants, as(person('a'), { intervalSeconds: 120 }));
+    const b = renderHook(useParticipants, as(person('b')));
+    await settle(5000);
+    expect(said().at(-1)).toBeGreaterThan(0);
+    server.presenceIntervalSeconds = 0;
+    act(() => server.dropAll());
+    await settle(5000);
+    const before = said().length;
+    await settle(600_000);
+    const since = said().slice(before);
+    expect(new Set(since)).toEqual(new Set([0]));
+    expect(since.length / 40).toBeCloseTo(1, 0); // twenty each
+    expect(ids(a.result)).toEqual(['a', 'b']);
+    expect(ids(b.result)).toEqual(['a', 'b']);
+
+    server.presenceIntervalSeconds = 30; // rolled forward again
+    act(() => server.dropAll());
+    await settle(5000);
+    expect(said().slice(-4)).toContain(120);
+  });
+
+  it('falls back to the interval of the server when ours is refused', async () => {
+    server.longestPresenceInterval = 90;
+    renderHook(useParticipants, as(person('a'), { intervalSeconds: 120 }));
+    const b = renderHook(useParticipants, as(person('b')));
+    await settle(5000);
+    expect(ids(b.result)).toEqual(['a', 'b']);
+    await settle(300_000);
+    expect(said().filter((s) => s === 120)).toHaveLength(1);
+    expect(ids(b.result)).toEqual(['a', 'b']);
   });
 
   it('whoever does not say is judged by the interval of the server', async () => {

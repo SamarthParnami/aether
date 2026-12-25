@@ -272,6 +272,7 @@ export class Room {
   private readonly listeners = new Listeners<[]>();
   private readonly connectionListeners = new Listeners<[]>();
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
+  private readonly refusalListeners = new Listeners<[reason: NackReason]>();
   private notifiedStatus: ConnectionStatus = 'idle';
   private closeErrorValue: Error | undefined;
 
@@ -378,6 +379,11 @@ export class Room {
   /** Subscribe to received broadcasts, alongside any `onEphemeral`; returns an unsubscribe. */
   subscribeEphemeral(fn: EphemeralListener): () => void {
     return this.ephemeralListeners.add(fn);
+  }
+
+  /** The server refused one of our broadcasts. It does not say which; nothing is sent again. */
+  subscribeBroadcastRefused(fn: (reason: NackReason) => void): () => void {
+    return this.refusalListeners.add(fn);
   }
 
   /**
@@ -790,6 +796,7 @@ export class Room {
 
   private onNack(n: Nack): void {
     if (n.roomId !== this.roomId) return;
+    if (n.clientSeq === 0n) return this.refusalListeners.emit(n.reason); // writes count from 1
     const o = this.outstanding.get(n.clientSeq);
     if (!o) return;
     this.probeStreak = 0;

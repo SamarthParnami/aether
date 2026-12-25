@@ -1,7 +1,7 @@
 'use client';
 
 import type { Room } from '@aether/client';
-import { type EphemeralBody, EphemeralBodySchema, Role } from '@aether/protocol';
+import { type EphemeralBody, EphemeralBodySchema, NackReason, Role } from '@aether/protocol';
 import { create } from '@bufbuild/protobuf';
 import {
   createContext,
@@ -51,6 +51,8 @@ export class PresenceTracker {
   private answerTimer: ReturnType<typeof setTimeout> | undefined;
   private stops: (() => void)[] = [];
   private joined = false;
+  /** The server does not take the app's interval: use the server's own until we join again. */
+  private refused = false;
   private readonly initial: readonly Participant[];
 
   constructor(
@@ -66,6 +68,7 @@ export class PresenceTracker {
     this.stops = [
       room.subscribeEphemeral((from, body) => this.receive(from, body)),
       room.subscribeConnection(() => this.onConnection()),
+      room.subscribeBroadcastRefused((reason) => this.onRefused(reason)),
     ];
     const leave = (): void => this.announce(true);
     const back = (): void => this.announce();
@@ -95,6 +98,7 @@ export class PresenceTracker {
     if (sameParticipant(me, this.me) && seconds === this.seconds) return;
     this.me = me;
     this.seconds = seconds;
+    this.refused = false;
     if (this.joined) this.beat();
     this.publish();
   }
@@ -114,6 +118,7 @@ export class PresenceTracker {
     const joined = ['live', 'frozen'].includes(this.room.status());
     if (joined === this.joined) return;
     this.joined = joined;
+    this.refused = false;
     clearTimeout(this.beatTimer);
     clearInterval(this.sweepTimer);
     if (!joined) return;
@@ -133,9 +138,16 @@ export class PresenceTracker {
     return this.room.presenceIntervalSeconds() || DEFAULT_SECONDS;
   }
 
-  /** The app's own choice, else the usual. */
+  /** The app's own choice, else the usual. A server that names no interval knows only the usual. */
   private interval(): number {
-    return this.seconds ?? this.usual();
+    const own = this.refused || !this.room.presenceIntervalSeconds() ? undefined : this.seconds;
+    return own ?? this.usual();
+  }
+
+  private onRefused(reason: NackReason): void {
+    if (reason !== NackReason.INVALID || this.refused || this.interval() === this.usual()) return;
+    this.refused = true;
+    if (this.joined) this.beat();
   }
 
   /** Drop the silent. */
@@ -179,7 +191,9 @@ export class PresenceTracker {
 
   private announce(leaving = false): void {
     const { participantId, displayName, role } = this.me;
-    const value = { participantId, displayName, role, leaving, intervalSeconds: this.interval() };
+    // An older server refuses a message with a field that it does not know.
+    const intervalSeconds = this.room.presenceIntervalSeconds() && this.interval();
+    const value = { participantId, displayName, role, leaving, intervalSeconds };
     this.room.broadcast(create(EphemeralBodySchema, { kind: { case: 'presence', value } }));
   }
 

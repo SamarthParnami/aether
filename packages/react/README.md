@@ -77,8 +77,8 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
   Only a crash, a dead network or a closed tab in Firefox takes the time above: three missed
   announcements, 10 s, and up to 5 s until the next look.
 - Each announcement carries its interval, so clients with different ones can share a room.
-- Update the gateways before the clients: an older gateway refuses announcements with an interval, and
-  then nobody sees anybody.
+- With an older gateway, which names no interval in `Joined`, everyone announces every 30 s. If the
+  gateway refuses the interval you chose, its own is used.
 - Less than 20 s is refused: a browser runs a hidden tab's timers once a minute, so its user would
   seem to leave and come back.
 
