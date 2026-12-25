@@ -48,6 +48,11 @@ type driver struct {
 	mu      sync.Mutex
 	commits []*commit
 	wg      sync.WaitGroup
+	// skipped counts ticks where a client already had maxOutstanding commits unconfirmed: a
+	// student whose app shows "saving…" does not keep typing forever. Without the cap the offered
+	// rate outruns the served one and the queue, not the rollout, sets the latency.
+	skipped        int
+	maxOutstanding int
 }
 
 func main() {
@@ -55,6 +60,7 @@ func main() {
 	rooms := flag.Int("rooms", 20, "rooms")
 	perRoom := flag.Int("clients", 5, "clients per room")
 	interval := flag.Duration("interval", time.Second, "commit interval per client")
+	maxOutstanding := flag.Int("max-outstanding", 3, "skip a client's tick while it has this many commits unconfirmed (0 = no cap)")
 	ddb := flag.String("ddb", "", "DynamoDB Local endpoint (truth)")
 	table := flag.String("table", "aether-log", "log table")
 	out := flag.String("out", "", "output dir")
@@ -71,7 +77,7 @@ func main() {
 	if *prefix == "" {
 		*prefix = fmt.Sprintf("k8s-%d", time.Now().Unix())
 	}
-	code, err := run(*url, *rooms, *perRoom, *interval, *ddb, *table, *out, *prefix, *seed, *settle, *nodeLogs, *allowMissingEpoch)
+	code, err := run(*url, *rooms, *perRoom, *interval, *ddb, *table, *out, *prefix, *seed, *settle, *nodeLogs, *allowMissingEpoch, *maxOutstanding)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "classes:", err)
 	}
@@ -79,7 +85,7 @@ func main() {
 }
 
 func run(url string, rooms, perRoom int, interval time.Duration, ddb, table, out, prefix string, seed uint64,
-	settle time.Duration, nodeLogs string, allowMissingEpoch bool,
+	settle time.Duration, nodeLogs string, allowMissingEpoch bool, maxOutstanding int,
 ) (int, error) {
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return 1, err
@@ -101,7 +107,9 @@ func run(url string, rooms, perRoom int, interval time.Duration, ddb, table, out
 				Room:        room,
 				Name:        name,
 				Rand:        rand.New(rand.NewPCG(seed, uint64(r*1000+i))),
-				CommitRetry: 500 * time.Millisecond,
+				// CommitRetry left at the driver's default (2 s, the SDK's). 500 ms made every
+				// client resend its head 2x/s: 200 resends/s for 100 clients, each one a lease
+				// claim + dedup on the owner (06:39 run: 36 resends per confirmed commit).
 			})
 			roomOf[len(clients)] = room
 			expect[name] = []string{room}
@@ -116,7 +124,7 @@ func run(url string, rooms, perRoom int, interval time.Duration, ddb, table, out
 	logf("all joined")
 	_ = os.WriteFile(filepath.Join(out, "ready"), []byte(time.Now().Format(time.RFC3339Nano)+"\n"), 0o644)
 
-	d := &driver{}
+	d := &driver{maxOutstanding: maxOutstanding}
 	var cwg sync.WaitGroup
 	stopCommits := make(chan struct{})
 	for i, c := range clients {
@@ -134,8 +142,14 @@ func run(url string, rooms, perRoom int, interval time.Duration, ddb, table, out
 			defer t.Stop()
 			n := 0
 			for {
-				d.commit(ctx, i, c, n)
-				n++
+				if d.maxOutstanding > 0 && c.Outstanding() >= d.maxOutstanding {
+					d.mu.Lock()
+					d.skipped++
+					d.mu.Unlock()
+				} else {
+					d.commit(ctx, i, c, n)
+					n++
+				}
 				select {
 				case <-t.C:
 				case <-stopCommits:
@@ -327,7 +341,7 @@ func (d *driver) report(out string, rep check.Report, reconnects, dialFailures, 
 	}
 	r := map[string]any{
 		"rooms": rooms, "clients": nClients, "commits_sent": len(d.commits),
-		"unconfirmed": unconfirmed, "failed": failed,
+		"unconfirmed": unconfirmed, "failed": failed, "skipped_backpressure": d.skipped,
 		"latency_all": all.summary(), "latency_window": window.summary(),
 		"reconnects": reconnects, "dial_failures": dialFailures,
 		"checker_stats": rep.Stats, "violations": vs,

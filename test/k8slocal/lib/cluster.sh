@@ -186,6 +186,58 @@ timed_rollout() {
   echo "$(echo "$t1 - $t0" | bc) $(echo "$t2 - $t0" | bc)"
 }
 
+# scrape_metrics OUT: every METRICS_EVERY s, each pod's aether_* series from its metrics port
+# (9091 on the pod IP) into OUT/metrics/<pod>/<unix>.prom. Takeovers (lease claims won/lost) and
+# DynamoDB trouble (append conflicts/errors, heartbeat errors) come from these: the log rows carry
+# epoch 0 until fencing epochs land, so the checker cannot count takeovers itself.
+scrape_metrics() {
+  local dir=$1/metrics ts pod ip
+  while :; do
+    ts=$(date +%s)
+    while read -r pod ip; do
+      [ -n "$ip" ] || continue
+      mkdir -p "$dir/$pod"
+      curl -fsS -m 2 "http://127.${ip#10.}:9091/metrics" 2>/dev/null | grep '^aether_' >"$dir/$pod/$ts.prom" ||
+        rm -f "$dir/$pod/$ts.prom"
+    done < <(k -n "$NS" get pods -l app.kubernetes.io/name=aether-node \
+      -o jsonpath='{range .items[*]}{.metadata.name} {.status.podIP}{"\n"}{end}' 2>/dev/null)
+    sleep "${METRICS_EVERY:-5}"
+  done
+}
+
+# metrics_summary OUT: per counter, the sum over pods of (last scrape - baseline). The baseline is
+# the first scrape for a pod that was already up, 0 for one created during the run.
+metrics_summary() {
+  python3 -I - "$1/metrics" <<'PY'
+import json, os, sys
+root, tot, pods = sys.argv[1], {}, {}
+ts = lambda f: int(f.split(".")[0])
+names = sorted(os.listdir(root)) if os.path.isdir(root) else []
+start = min((ts(f) for p in names for f in os.listdir(os.path.join(root, p))), default=0)
+for pod in names:
+    files = sorted(os.listdir(os.path.join(root, pod)), key=ts)
+    def read(f):
+        m = {}
+        for line in open(os.path.join(root, pod, f)):
+            k, _, v = line.rpartition(" ")
+            try:
+                m[k] = float(v)
+            except ValueError:
+                pass
+        return m
+    if not files:
+        continue
+    # A pod first seen after the first round was created during the run: its baseline is 0.
+    first, last = (read(files[0]) if ts(files[0]) <= start + 8 else {}), read(files[-1])
+    d = {k: v - first.get(k, 0) for k, v in last.items() if k.split("{")[0].endswith("_total")}
+    pods[pod] = {"scrapes": len(files), "span_s": ts(files[-1]) - ts(files[0]), "baseline": bool(first),
+                 "delta": {k: v for k, v in d.items() if v}}
+    for k, v in d.items():
+        tot[k.split("{")[0]] = tot.get(k.split("{")[0], 0) + v
+print(json.dumps({"total": {k: v for k, v in sorted(tot.items()) if v}, "pods": pods}, indent=1))
+PY
+}
+
 classes_bin() {
   if [ -n "${CLASSES_BIN:-}" ]; then
     echo "$CLASSES_BIN"
@@ -211,7 +263,7 @@ cmd_rollout() {
   bin=$(classes_bin)
   REPLICAS=$(k -n "$NS" get "deployment/$DEPLOY" -o jsonpath='{.spec.replicas}')
   local res=$STATE/results.tsv
-  [ -f "$res" ] || printf 'run\tstarted\tload1\treplicas\trooms\tclients\trestart_status_s\trestart_settled_s\timage\timage_status_s\timage_settled_s\tcommits\treconnects\tdial_failures\twin_p99_ms\twin_max_ms\tall_max_ms\tnacks\tviolations\tunconfirmed\tok\tout\n' >"$res"
+  [ -f "$res" ] || printf 'run\tstarted\tload1\treplicas\trooms\tclients\trestart_status_s\trestart_settled_s\timage\timage_status_s\timage_settled_s\tcommits\treconnects\tdial_failures\twin_p99_ms\twin_max_ms\tall_max_ms\tnacks\tviolations\tunconfirmed\tskipped\tok\tout\n' >"$res"
   local n
   for ((n = 1; n <= runs; n++)); do
     # DEADLINE (unix seconds): start no run that could not finish by then (RUN_BUDGET s each).
@@ -227,7 +279,7 @@ cmd_rollout() {
     log "run $n/$runs: classes ${ROOMS:-20}x${CLIENTS:-5} every ${INTERVAL:-1s} (load1 $load) -> $out"
     nice -n 10 "$bin" -url "ws://127.0.0.1:$LB_PORT/v1/ws" -rooms "${ROOMS:-20}" -clients "${CLIENTS:-5}" \
       -interval "${INTERVAL:-1s}" -ddb "http://127.0.0.1:$DDB_PORT" -out "$out" -seed "$n" -settle "${SETTLE:-120s}" \
-      -node-logs "$STATE/pods/*/aether-node.log" >"$out/classes.log" 2>&1 9>&- &
+      -max-outstanding "${MAX_OUTSTANDING:-3}" -node-logs "$STATE/pods/*/aether-node.log" >"$out/classes.log" 2>&1 9>&- &
     local cpid=$!
     echo "classes-$n $cpid" >>"$STATE/pids"
     local i
@@ -236,6 +288,9 @@ cmd_rollout() {
       kill -0 "$cpid" 2>/dev/null || die "classes exited early: $(tail -3 "$out/classes.log")"
       sleep 0.5
     done
+    scrape_metrics "$out" 9>&- &
+    local spid=$!
+    echo "metrics-$n $spid" >>"$STATE/pids"
     sleep "${WARMUP:-10}"
     date +%s%N >"$out/window-start"
     local restart image cur next
@@ -248,6 +303,9 @@ cmd_rollout() {
     log "run $n: image $cur -> $next: status/settled ${image// //}s"
     date +%s%N >"$out/window-end"
     sleep "${COOLDOWN:-10}"
+    kill "$spid" 2>/dev/null || true
+    wait "$spid" 2>/dev/null || true
+    metrics_summary "$out" >"$out/metrics-summary.json" 2>&1 || true
     curl -fsS "http://127.0.0.1:$LB_STATS_PORT/stats" >"$out/lb-stats.json" || true
     k -n "$NS" get events --sort-by=.lastTimestamp >"$out/events.txt" 2>&1 || true
     touch "$out/stop"
@@ -266,7 +324,8 @@ w, a = r.get("latency_window", {}), r.get("latency_all", {})
 import time
 row = [n, time.strftime("%H:%M:%S"), load, repl, r.get("rooms"), r.get("clients"), *restart.split(), img, *image.split(),
        r.get("commits_sent"), r.get("reconnects"), r.get("dial_failures"), w.get("p99_ms"), w.get("max_ms"), a.get("max_ms"),
-       nacks, len(r.get("violations") or []), r.get("unconfirmed"), r.get("ok", False) and rc == "0", out]
+       nacks, len(r.get("violations") or []), r.get("unconfirmed"), r.get("skipped_backpressure"),
+       r.get("ok", False) and rc == "0", out]
 print("\t".join(str(x) for x in row))
 PY
     tail -1 "$res" >&2

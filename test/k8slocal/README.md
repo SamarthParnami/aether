@@ -27,13 +27,20 @@ K8SLOCAL_STATE=/tmp/k8slocal test/k8slocal/run.sh down          # stops every pi
 
 Each rollout run writes `$STATE/runs/<time>-<n>/`: `report.json` (the checker's verdict and stats,
 latency, reconnects, Nacks), `latency.tsv` (worst commit latency per second), `histories.json`,
-`classes.log`, `lb-stats.json` (each endpoint change with its time) and `events.txt`. Each run is
+`classes.log`, `lb-stats.json` (each endpoint change with its time), `events.txt`, and
+`metrics/<pod>/<unix>.prom` (each pod's `aether_*` series every `METRICS_EVERY` s, default 5) with
+`metrics-summary.json` (each counter's increase over the run, summed over pods: lease claims won and
+lost, append conflicts and errors, drain closes). The log rows carry epoch 0 until fencing epochs
+land, so the checker cannot count takeovers itself; the lease counters can. Each run is
 also one row of `$STATE/results.tsv`. Pod logs are in `$STATE/pods/<ns>_<pod>_<uid>/<container>.log`.
 
 Knobs: `NODE_SRC` (checkout to build the node from), `IMAGES_DIR` (prebuilt `aether-node-a`/`-b`),
 `NODE_STORE` (`dynamodb`, or `memory` with `REPLICAS=1` for a bring-up only: state dies with
 each pod), `REPLICAS`, `REDIS=1` (local redis-server, `AETHER_REDIS_ADDR`), `ROOMS`, `CLIENTS`,
-`INTERVAL`, `WARMUP`, `COOLDOWN`, `CLASSES_BIN`, `K8S_BASE_REF` (where `infra/k8s` comes from while
+`INTERVAL`, `MAX_OUTSTANDING` (a client skips its tick while this many of its commits are
+unconfirmed, default 3; 0 = no cap), `SETTLE` (how long the driver waits for the last
+confirmations), `WARMUP`, `COOLDOWN`, `DEADLINE`/`RUN_BUDGET` (start no run that would end after
+the unix time `DEADLINE`), `CLASSES_BIN`, `TOOLS_DIR` (prebuilt `proclet`/`k8slb`), `K8S_BASE_REF` (where `infra/k8s` comes from while
 #104 is unmerged; default `origin/chore/infra-k8s`).
 
 ## Pieces
