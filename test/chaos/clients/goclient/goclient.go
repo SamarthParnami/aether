@@ -828,6 +828,13 @@ func (c *Client) handle(s *session, m *aetherv1.ServerMessage) bool {
 }
 
 func (c *Client) onJoined(j *aetherv1.Joined) {
+	// Only the Joined that answers this connection's Join counts, as in the SDK (room.ts onJoined).
+	// A second one is a duplicated or delayed frame: adopting its snapshot would rewind state this
+	// client already applied, so it changes nothing.
+	if c.joined {
+		c.record(history.Record{Kind: history.Note, Seq: j.GetSnapshot().GetRoomSeq(), Note: "ignored a second Joined on this connection"})
+		return
+	}
 	mark := j.GetLastClientSeq()
 	rec := history.Record{Kind: history.Joined, ClientID: j.GetClientId(), Head: j.GetCurrentSeq()}
 	if mark > 0 {
@@ -840,6 +847,12 @@ func (c *Client) onJoined(j *aetherv1.Joined) {
 	}
 	c.clientID = j.GetClientId()
 	snap := j.GetSnapshot()
+	if snap != nil && snap.GetRoomSeq() < c.cursor {
+		// The answer to our own Join, but behind what we already applied: the room's log was lost or
+		// restored. Like the SDK, start over from it, and say so; the checker judges the rewind (I5).
+		c.record(history.Record{Kind: history.Note, Seq: snap.GetRoomSeq(), Note: fmt.Sprintf(
+			"snapshot_rewind: joined at snapshot room_seq %d, behind the applied cursor %d", snap.GetRoomSeq(), c.cursor)})
+	}
 	if snap != nil {
 		c.state = reducer.Clone(snap.GetState())
 		c.cursor = snap.GetRoomSeq()

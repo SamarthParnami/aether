@@ -52,7 +52,9 @@ func seeds(t *testing.T, pinned ...uint64) []uint64 {
 //
 // Pinned: seed 3 — a student whose cursor is still 0 gets a gap, re-joins fresh and adopts a
 // snapshot that already holds its first commit; without Joined.last_client_seq (#86) that commit
-// can never be confirmed and the student hangs re-sending it.
+// can never be confirmed and the student hangs re-sending it. Seed 3 also repeats a fresh join's
+// Joined after the events that follow it (W31): a client that adopts the copy rewinds below its
+// cursor (I5). Only the Joined answering the connection's Join may count (goclient and room.ts).
 func TestW06W07W08W09_FrameFaultsDuringAClass(t *testing.T) {
 	for _, seed := range seeds(t, 3) {
 		t.Run(fmt.Sprint("seed=", seed), func(t *testing.T) {
