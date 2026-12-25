@@ -126,6 +126,9 @@ func (l *Log) ArmKillAtRebuild(kill func()) { l.mu.Lock(); l.killRebuild = kill;
 // Disarm clears any armed kill.
 func (l *Log) Disarm() { l.mu.Lock(); l.killAppend, l.killRebuild = nil, nil; l.mu.Unlock() }
 
+// DisarmRebuild cancels a pending ArmKillAtRebuild only, leaving a kill-at-append armed.
+func (l *Log) DisarmRebuild() { l.mu.Lock(); l.killRebuild = nil; l.mu.Unlock() }
+
 // SetHook installs a function called before every operation; a non-nil error is returned instead of
 // performing it. The sim harness uses it to park a call mid-write. It must not block under synctest.
 func (l *Log) SetHook(h func(LogOp) error) { l.mu.Lock(); l.hook = h; l.mu.Unlock() }

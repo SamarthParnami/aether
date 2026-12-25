@@ -115,13 +115,35 @@ func faultOwnerKillAgain(cl *mxCluster) {
 		o.log.ArmKillAtAppend(0.5, func() {
 			restart := cl.rng.Between(3*time.Second, 12*time.Second)
 			cl.killOwner(o, restart)
-			if next := cl.randomOwner(o); next != nil {
-				again := func() { cl.killOwner(next, cl.rng.Between(3*time.Second, 12*time.Second)) }
-				if cl.rng.Chance(0.5) {
-					next.log.ArmKillAtRebuild(again)
-				} else {
-					next.log.ArmKillAtAppend(0.5, again)
+			// Whoever rebuilds next dies doing it: every other live owner is armed, and the first to
+			// fire disarms the rest. (Arming one random owner left the tooth to chance: that owner
+			// was often not the one that took the room over, and 8 seeds could pass without a
+			// single kill in a rebuild.) Half the time the random successor is also armed to die at
+			// its first write after taking over.
+			var logs []*chaostest.Log // each live owner's current log, read under cl.mu (restarts replace it)
+			var owners []*mxOwner
+			cl.mu.Lock()
+			for _, n := range cl.owners {
+				if n.alive && n != o {
+					owners, logs = append(owners, n), append(logs, n.log)
 				}
+			}
+			cl.mu.Unlock()
+			var fired sync.Once
+			for i, n := range owners {
+				logs[i].ArmKillAtRebuild(func() {
+					fired.Do(func() {
+						for j, l := range logs {
+							if j != i {
+								l.DisarmRebuild()
+							}
+						}
+					})
+					cl.killOwner(n, cl.rng.Between(3*time.Second, 12*time.Second))
+				})
+			}
+			if next := cl.randomOwner(o); next != nil && cl.rng.Chance(0.5) {
+				next.log.ArmKillAtAppend(0.5, func() { cl.killOwner(next, cl.rng.Between(3*time.Second, 12*time.Second)) })
 			}
 			// The first victim, once restarted, may die rebuilding as well.
 			cl.after(restart+100*time.Millisecond, func() {
