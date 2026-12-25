@@ -1,0 +1,9 @@
+# Build-context filter for go/cmd/aether-node/Dockerfile ONLY (BuildKit reads <Dockerfile>.dockerignore
+# next to the Dockerfile), so it cannot affect other images built from the repo root.
+.git
+**/node_modules
+**/dist
+apps
+packages
+go/gen
+**/*.test
