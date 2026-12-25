@@ -308,6 +308,14 @@ func (c *Class) Verify(opts check.Options) check.Report {
 	c.mu.Unlock()
 	clients = append(clients, witness)
 	logs[c.Node.Name()+"@"+fmt.Sprint(c.Node.Pid())] = []byte(c.Node.Output())
+	// Every student and the witness must have got into the class: a gateway that wrongly refuses
+	// a first Join must not pass as a client that simply had nothing to do.
+	if opts.ExpectRooms == nil {
+		opts.ExpectRooms = map[string][]string{witness.Name: {c.cfg.Room}}
+		for _, s := range c.Students {
+			opts.ExpectRooms[s.History().Name] = []string{c.cfg.Room}
+		}
+	}
 
 	var truth map[string][]check.LogEntry
 	if c.TruthKind() == "dynamodb" {
