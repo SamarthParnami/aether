@@ -563,10 +563,14 @@ func TestCreateTablesRefusesWithoutLocalEndpoint(t *testing.T) {
 	for name, env := range map[string]map[string]string{
 		"no endpoint":  {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1"},
 		"memory store": {"AETHER_STORE": "memory", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:1"},
-		"an AWS endpoint": {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
-			"AETHER_DYNAMODB_ENDPOINT": "https://dynamodb.ap-south-1.amazonaws.com"},
-		"a VPC endpoint": {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
-			"AETHER_DYNAMODB_ENDPOINT": "https://vpce-0abc.dynamodb.ap-south-1.vpce.amazonaws.com"},
+		"an AWS endpoint": {
+			"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
+			"AETHER_DYNAMODB_ENDPOINT": "https://dynamodb.ap-south-1.amazonaws.com",
+		},
+		"a VPC endpoint": {
+			"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
+			"AETHER_DYNAMODB_ENDPOINT": "https://vpce-0abc.dynamodb.ap-south-1.vpce.amazonaws.com",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			code, out := runToExit(t, testEnv("create", env), "-dev", "-create-tables")
