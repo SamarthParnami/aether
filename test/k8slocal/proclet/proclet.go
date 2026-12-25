@@ -34,6 +34,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 )
 
@@ -287,28 +288,43 @@ func (p *Proclet) nodeStatus(now metav1.Time) corev1.NodeStatus {
 	}
 }
 
+// registerNode creates or updates the Node and posts its first status. The node lifecycle
+// controller writes the Node too (taints, annotations) right after it appears, so every write
+// re-reads and retries on a conflict.
 func (p *Proclet) registerNode(ctx context.Context, n NodeSpec) error {
 	nodes := p.cfg.Client.CoreV1().Nodes()
 	want := p.nodeObject(n)
-	got, err := nodes.Get(ctx, n.Name, metav1.GetOptions{})
-	switch {
-	case apierrors.IsNotFound(err):
-		if got, err = nodes.Create(ctx, want, metav1.CreateOptions{}); err != nil {
+	var uid types.UID
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		got, err := nodes.Get(ctx, n.Name, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			got, err = nodes.Create(ctx, want, metav1.CreateOptions{})
+		} else if err == nil {
+			got.Labels = want.Labels
+			got, err = nodes.Update(ctx, got, metav1.UpdateOptions{})
+		}
+		if err != nil {
 			return err
 		}
-	case err != nil:
+		uid = got.UID
+		return nil
+	})
+	if err != nil {
 		return err
-	default:
-		got.Labels = want.Labels
-		if got, err = nodes.Update(ctx, got, metav1.UpdateOptions{}); err != nil {
+	}
+	err = retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		got, err := nodes.Get(ctx, n.Name, metav1.GetOptions{})
+		if err != nil {
 			return err
 		}
-	}
-	got.Status = p.nodeStatus(metav1.Now())
-	if _, err := nodes.UpdateStatus(ctx, got, metav1.UpdateOptions{}); err != nil {
+		got.Status = p.nodeStatus(metav1.Now())
+		_, err = nodes.UpdateStatus(ctx, got, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
 		return err
 	}
-	return p.renewLease(ctx, n, got.UID)
+	return p.renewLease(ctx, n, uid)
 }
 
 func (p *Proclet) renewLease(ctx context.Context, n NodeSpec, nodeUID types.UID) error {
