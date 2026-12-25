@@ -437,6 +437,9 @@ type SupersededError struct {
 }
 
 func (e *SupersededError) Error() string {
+	if e == nil {
+		return "membership: superseded (no registration recorded)"
+	}
 	return fmt.Sprintf("membership: node %q epoch %d is superseded by epoch %d at %q", e.NodeID, e.Epoch,
 		e.Current.Epoch, e.Current.Node.Addr)
 }
@@ -450,7 +453,22 @@ func (e *SupersededError) Is(target error) bool {
 // the registration that superseded it is drained, has lapsed by now (the caller's clock), or is
 // published at addr — the caller's own Register, landed after the call had given up. Otherwise
 // another process is serving under the id, and the caller must not Register or Deregister it.
+// A nil *SupersededError carries no registration, and MayReclaim answers false.
+//
+// It ASSUMES an Addr is an IP:port that only one live process can hold, so "published at addr"
+// can only mean the caller itself. A live registration at any other addr under the caller's id
+// therefore means two processes were given one node id, a misconfiguration: log and alert, then
+// exit, never fight over the row.
+//
+// The lapse test is on the caller's clock. A caller whose clock leads the holder's by more than
+// the holder's remaining TTL (as little as about 4s at the binary's defaults: a 6s TTL renewed
+// every 2s) sees a live
+// holder as lapsed and may reclaim the id once. That converges: the holder's next heartbeat is
+// superseded, it sees a live registration at an addr not its own, and it exits.
 func (e *SupersededError) MayReclaim(addr string, now time.Time) bool {
+	if e == nil {
+		return false
+	}
 	c := e.Current
 	return c.Drained || !now.Before(c.Expiry) || c.Node.Addr == addr
 }
