@@ -526,3 +526,131 @@ func TestEphemeralRelayResubscribesAfterItsStreamDrops(t *testing.T) {
 		t.Fatalf("event feed froze: %q", got)
 	}
 }
+
+// claimCountingCoord counts one node's lease claims, and how many of them were refused.
+type claimCountingCoord struct {
+	coord.Coordinator
+	node             string
+	claims, refusals atomic.Int64
+}
+
+func (c *claimCountingCoord) Claim(
+	ctx context.Context, roomID, owner, addr string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	l, ok, err := c.Coordinator.Claim(ctx, roomID, owner, addr, now, ttl)
+	if owner == c.node {
+		c.claims.Add(1)
+		if !ok {
+			c.refusals.Add(1)
+		}
+	}
+	return l, ok, err
+}
+
+// serveOwner serves rt's ownerrpc handler on ln until the test ends.
+func serveOwner(t *testing.T, rt *roomruntime.Runtime, ln net.Listener) {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+}
+
+// After a live re-home the old owner A keeps serving the event stream from the shared log (Tail
+// survives a re-home: roomruntime's TestTailPollSurvivesReHome), so the attempt never ends on its
+// own. If the ephemeral stream to A then drops, re-dialing A can only be refused: A no longer holds
+// the room. The ephemeral relay must take A's refusal as the end of the attempt, so the relay
+// re-resolves to the new owner B, rather than re-dialing A (a refused, billed lease claim each
+// time) for the rest of the class while the cursors stay dark. (Found in review of #115.)
+func TestEphemeralRelayReResolvesWhenTheOldOwnerRefuses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	co := &claimCountingCoord{Coordinator: coord.NewMemory(), node: "A"}
+	log := logstore.NewMemory()
+
+	p := newDropProxy(t) // A is reached through the proxy, so its ephemeral stream can be cut
+	lnA, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtA := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithNodeID("A"), roomruntime.WithAddr(p.addr()),
+		roomruntime.WithCoordinator(co), roomruntime.WithTailPollInterval(200*time.Millisecond))
+	serveOwner(t, rtA, lnA)
+	p.serve(lnA.Addr().String())
+	lnB, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtB := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithNodeID("B"),
+		roomruntime.WithAddr(lnB.Addr().String()), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(time.Hour))
+	serveOwner(t, rtB, lnB)
+
+	commitAt(t, rtA, 1) // A claims the room
+	gw := gatewayVia(t, co)
+	ws := dial(ctx, t, gw, "watcher")
+	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
+	writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
+		RoomId: "room", SessionNonce: "n",
+	}}})
+	if j := readFrame(ctx, t, ws).GetJoined(); j == nil {
+		t.Fatal("no Joined")
+	}
+	f := readFeed(ctx, ws)
+	broadcast := func(rt *roomruntime.Runtime, v string) {
+		_ = rt.Broadcast(ctx, "room", "presenter", &aetherv1.EphemeralBody{
+			Kind: &aetherv1.EphemeralBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "cursor", Value: []byte(v)}},
+		})
+	}
+	// awaitEphemeral re-broadcasts on rt until the client sees one tagged tag.
+	awaitEphemeral := func(rt *roomruntime.Runtime, tag string, d time.Duration) []string {
+		t.Helper()
+		var got []string
+		deadline := time.Now().Add(d)
+		for time.Now().Before(deadline) {
+			broadcast(rt, tag)
+			select {
+			case s, ok := <-f.ch:
+				if !ok {
+					t.Fatalf("client connection ended; got %q", got)
+				}
+				got = append(got, s)
+				if s == "eph "+tag {
+					return got
+				}
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		t.Fatalf("no %q ephemeral reached the client in %v; got %q", tag, d, got)
+		return nil
+	}
+	awaitEphemeral(rtA, "a", 10*time.Second) // both streams are up on A
+
+	// Live re-home: A releases, B takes the room by serving a commit. The event stream stays on A.
+	if err := rtA.Release(ctx, "room"); err != nil {
+		t.Fatal(err)
+	}
+	if _, applied, err := rtB.Commit(ctx, "room", "presenter", 2, kvBody("k", "2")); err != nil || !applied {
+		t.Fatalf("commit on B: applied=%v err=%v", applied, err)
+	}
+	if got := f.until(t, "ev 2", 20*time.Second); slices.Contains(got, "FROZEN") {
+		t.Fatalf("the event stream reacted to the re-home before any drop: %q", got)
+	}
+
+	// The now-silent ephemeral stream to A is cut (a middlebox idle timeout, say).
+	refusedBefore := co.refusals.Load()
+	if n := p.cutEphemeral(); n == 0 {
+		t.Fatal("no ephemeral connection to cut")
+	}
+	awaitEphemeral(rtB, "b", 20*time.Second) // B's ephemerals reach the client: the relay re-resolved
+
+	// And it stays on B: at most the one re-dial to A that learned of the refusal.
+	time.Sleep(3 * time.Second)
+	p.mu.Lock()
+	redials := len(p.ephemerals)
+	p.mu.Unlock()
+	if refused := co.refusals.Load() - refusedBefore; redials > 1 || refused > 1 {
+		t.Fatalf("after the cut A saw %d ephemeral re-dials and refused %d claims; want <= 1 of each",
+			redials, refused)
+	}
+}
