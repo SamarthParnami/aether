@@ -1,0 +1,43 @@
+import { PresenceProvider, RoomProvider } from '@aether/react';
+import { type ReactNode, useMemo, useState } from 'react';
+
+import { Classroom } from './Classroom.js';
+import { createDialer, loadSession, saveSession, type Session, wireRole } from './session.js';
+import { SignIn } from './SignIn.js';
+
+export function App(): ReactNode {
+  const [session, setSession] = useState(loadSession);
+
+  const change = (next: Session | undefined): void => {
+    saveSession(next);
+    setSession(next);
+  };
+
+  if (!session) return <SignIn onSignIn={change} />;
+  return (
+    <InClass
+      key={`${session.room}/${session.participantId}/${session.role}`}
+      session={session}
+      onLeave={() => change(undefined)}
+    />
+  );
+}
+
+function InClass({ session, onLeave }: { session: Session; onLeave: () => void }): ReactNode {
+  const dial = useMemo(() => createDialer(session), [session]);
+  const me = useMemo(
+    () => ({
+      participantId: session.participantId,
+      displayName: session.displayName,
+      role: wireRole[session.role],
+    }),
+    [session],
+  );
+  return (
+    <RoomProvider roomId={session.room} dial={dial}>
+      <PresenceProvider me={me}>
+        <Classroom session={session} onLeave={onLeave} />
+      </PresenceProvider>
+    </RoomProvider>
+  );
+}

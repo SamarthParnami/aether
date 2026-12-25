@@ -502,11 +502,15 @@ describe('useRoomState, when something is wrong', () => {
 });
 
 describe('server rendering', () => {
-  it('hydrates without a mismatch even after the room has gone live', async () => {
+  it.each([
+    ['gone live', undefined, 'live 0 v ok'],
+    ['been refused', 'PERMISSION_DENIED', 'closed 0 none join rejected: PERMISSION_DENIED: no'],
+  ])('hydrates without a mismatch after the room has %s', async (_, refuseJoin, shown) => {
+    server.refuseJoin = refuseJoin;
     const View = (): ReactNode => {
-      const { status, pendingCommits } = useConnection();
+      const { status, pendingCommits, error } = useConnection();
       const [value = 'none'] = useRoomState<string>('k');
-      return <p>{`${status} ${pendingCommits} ${value}`}</p>;
+      return <p>{`${status} ${pendingCommits} ${value} ${error?.message ?? 'ok'}`}</p>;
     };
     const room = new Room({ roomId: 'r', dial: server.dial });
     const html = renderToString(
@@ -514,10 +518,10 @@ describe('server rendering', () => {
         <View />
       </RoomContext.Provider>,
     );
-    expect(html).toContain('idle 0 none');
+    expect(html).toContain('idle 0 none ok');
     server.append('r', kv('k', 'v'));
     await settle();
-    void room.connect();
+    room.connect().catch(() => undefined);
     await settle();
     const div = document.createElement('div');
     div.innerHTML = html;
@@ -533,7 +537,7 @@ describe('server rendering', () => {
       );
     });
     expect(mismatch).not.toHaveBeenCalled();
-    expect(div.textContent).toBe('live 0 v');
+    expect(div.textContent).toBe(shown);
     act(() => root?.unmount());
     room.close();
   });
@@ -625,6 +629,54 @@ describe('ephemeral hooks', () => {
     at(5);
     await settle();
     expect(got).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('sends what it held back when throttling is switched off', async () => {
+    const got: number[] = [];
+    const { result, rerender } = renderHook(
+      ({ ms }) => {
+        useEphemeral((_, b) => void (b.kind.case === 'cursor' && got.push(b.kind.value.x)));
+        return useBroadcast(ms);
+      },
+      { wrapper: wrapper(), initialProps: { ms: 1000 } },
+    );
+    await settle();
+    const at = (x: number) => result.current({ kind: { case: 'cursor', value: { x, y: 0 } } });
+    at(1);
+    at(2);
+    rerender({ ms: 0 });
+    at(3);
+    at(4);
+    await settle();
+    expect(got).toEqual([1, 2, 3, 4]);
+  });
+
+  it('a sender kept from the old room cannot hold back or redirect the new one', async () => {
+    const got: string[] = [];
+    let send: ReturnType<typeof useBroadcast> = () => undefined;
+    const Probe = ({ roomId }: { roomId: string }): ReactNode => {
+      const broadcast = useBroadcast(100);
+      useEffect(() => void (send = broadcast), [broadcast]);
+      useEphemeral((_, b) => {
+        if (b.kind.case === 'cursor') got.push(`${roomId}${b.kind.value.x}`);
+      });
+      return null;
+    };
+    const page = (roomId: string): ReactNode => (
+      <RoomProvider roomId={roomId} dial={server.dial}>
+        <Probe roomId={roomId} />
+      </RoomProvider>
+    );
+    const at = (x: number) => ({ kind: { case: 'cursor' as const, value: { x, y: 0 } } });
+    const { rerender } = render(page('a'));
+    await settle();
+    const old = send;
+    rerender(page('b'));
+    await settle();
+    old(at(1));
+    send(at(2));
+    await settle();
+    expect(got).toEqual(['b2']);
   });
 
   it('calls the latest handler', async () => {
