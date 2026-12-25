@@ -214,7 +214,8 @@ func TestJoinNonceMismatchRejected(t *testing.T) {
 	}
 }
 
-// A Join to a room with no reachable owner yields an error frame (FROZEN/retry lands with routing).
+// With no placement source configured, a Join to a room with no reachable owner still yields an
+// UNAVAILABLE error frame — placement is opt-in (WithPlacement), and without it the old behaviour holds.
 func TestJoinNoOwnerErrors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
