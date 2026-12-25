@@ -45,8 +45,9 @@ data "aws_vpc_endpoint" "existing_dynamodb" {
       condition = (self.vpc_endpoint_type == "Gateway" &&
         self.service_name == "com.amazonaws.${var.region}.dynamodb" &&
         self.vpc_id == var.vpc_id &&
-      length(self.route_table_ids) > 0)
-      error_message = "existing_dynamodb_vpc_endpoint_id must be a DynamoDB gateway endpoint in vpc_id, attached to at least one route table."
+        length(self.route_table_ids) > 0 &&
+      length(setsubtract(toset(var.private_route_table_ids), toset(self.route_table_ids))) == 0)
+      error_message = "existing_dynamodb_vpc_endpoint_id must be a DynamoDB gateway endpoint in vpc_id attached to every one of private_route_table_ids; a private route table without it sends all DynamoDB traffic through NAT ($42-1,178/mo)."
     }
   }
 }

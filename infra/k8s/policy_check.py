@@ -33,8 +33,15 @@ KNOWN_ENV = {
     "AETHER_LEASE_TTL", "AETHER_DRAIN_TIMEOUT", "AETHER_HEARTBEAT_INTERVAL", "AETHER_MEMBERSHIP_TTL",
     "AETHER_VIEW_REFRESH", "AETHER_DRAIN_CLOSE_SPREAD", "AETHER_RPC_TIMEOUT", "AETHER_MAX_ROOMS",
     "AETHER_RPC_MAX_STREAMS", "AETHER_LOG_LEVEL", "AETHER_LOG_FORMAT", "AETHER_LOG_RETENTION",
+    "AETHER_METRICS_ADDR",
+    # Proposed for the Redis TLS/AUTH contract gap (infra/README.md); not in #74 yet.
+    "AETHER_REDIS_TLS", "AETHER_REDIS_PASSWORD_FILE",
     "POD_NAME", "POD_IP", "GOMEMLIMIT",
 }
+METRICS_PORT = 9091
+MONITORING_NS = "monitoring"
+# NLB TLS policies whose minimum is TLS 1.2 or 1.3 (the TLS13-1-0/1-1 ones still accept 1.0/1.1).
+TLS_POLICY = re.compile(r"^ELBSecurityPolicy-TLS13-1-[23]-")
 # Never in a deployed config: dev auth, dev defaults, chaos hooks.
 FORBIDDEN_ENV = {"AETHER_DEV", "AETHER_ALLOW_DEV_AUTH", "AETHER_CHAOS_CLOCK_SKEW"}
 REQUIRED_ENV = {
@@ -158,6 +165,13 @@ class Checker:
                 self.fail("hpa", f"minReplicas must be >= 3 and a multiple of 3 (one+ per AZ), got {lo}")
             if hi < lo:
                 self.fail("hpa", f"maxReplicas {hi} < minReplicas {lo}")
+            if hi % 3:
+                self.fail("hpa", f"maxReplicas must be a multiple of 3 (AZs even at the ceiling), got {hi}")
+            cpu = [m for m in spec.get("metrics", []) if m.get("type") == "Resource" and m.get("resource", {}).get("name") == "cpu"]
+            target = cpu[0]["resource"].get("target", {}).get("averageUtilization") if cpu else None
+            # N-1 AZ headroom: losing one AZ of three puts the rest at target x 3/2.
+            if not isinstance(target, int) or target > 66:
+                self.fail("hpa", f"CPU averageUtilization target must be <= 66 (one AZ lost => x1.5), got {target!r}")
             down = spec.get("behavior", {}).get("scaleDown", {})
             pols = down.get("policies", [])
             if down.get("stabilizationWindowSeconds", 300) < 300 or not pols or any(
@@ -187,8 +201,12 @@ class Checker:
                 self.fail("az-spread", "zone spread must be DoNotSchedule (a hard rule)")
             if z.get("maxSkew") != 1:
                 self.fail("az-spread", "zone spread maxSkew must be 1")
-            if z.get("minDomains", 0) < 3:
-                self.fail("az-spread", "zone spread minDomains must be >= 3 (3 AZs)")
+            # An AZ outage must not block recovery: with minDomains (or taints ignored), the dead
+            # AZ counts as an empty domain and every replacement and scale-up stays Pending.
+            if "minDomains" in z:
+                self.fail("az-spread", "zone spread must not set minDomains (a dead AZ would block every new pod)")
+            if z.get("nodeTaintsPolicy") != "Honor":
+                self.fail("az-spread", "zone spread needs nodeTaintsPolicy: Honor (a dead AZ's tainted nodes leave the spread)")
             if z.get("labelSelector", {}).get("matchLabels") != SELECTOR:
                 self.fail("az-spread", "zone spread must select the aether-node pods")
         anti = pod.get("affinity", {}).get("podAntiAffinity", {})
@@ -201,6 +219,16 @@ class Checker:
         # No Spot for owners (cost model §4 #11): every node selector term must exclude it.
         node_terms = (pod.get("affinity", {}).get("nodeAffinity", {})
                       .get("requiredDuringSchedulingIgnoredDuringExecution", {}).get("nodeSelectorTerms", []))
+        sel = pod.get("nodeSelector", {})
+        if sel.get("karpenter.sh/capacity-type") == "spot" or sel.get("eks.amazonaws.com/capacityType") == "SPOT":
+            self.fail("no-spot", "nodeSelector must not select Spot capacity")
+        for pref in pod.get("affinity", {}).get("nodeAffinity", {}).get("preferredDuringSchedulingIgnoredDuringExecution", []):
+            for e in pref.get("preference", {}).get("matchExpressions", []):
+                if e.get("key") in ("karpenter.sh/capacity-type", "eks.amazonaws.com/capacityType") and e.get("operator") == "In" \
+                        and {v.lower() for v in e.get("values", [])} & {"spot"}:
+                    self.fail("no-spot", "preferred nodeAffinity must not prefer Spot capacity")
+        if any(t.get("key") in ("karpenter.sh/capacity-type", "eks.amazonaws.com/capacityType") for t in pod.get("tolerations", [])):
+            self.fail("no-spot", "no tolerations for capacity-type taints (Spot pools are often tainted)")
         if not node_terms:
             self.fail("no-spot", "required nodeAffinity excluding Spot is missing")
         for t in node_terms:
@@ -234,6 +262,12 @@ class Checker:
         lv = c.get("livenessProbe", {})
         if lv.get("periodSeconds", 10) * lv.get("failureThreshold", 3) < 20:
             self.fail("probes", "liveness must tolerate >= 20 s (a GC pause must not become a restart = a re-home)")
+        rd = c.get("readinessProbe", {})
+        if rd.get("periodSeconds", 10) * rd.get("failureThreshold", 3) > 10:
+            self.fail("probes", "readiness must flip within 10 s of the drain start (period x failureThreshold <= 10)")
+        sp = c.get("startupProbe", {})
+        if sp and sp.get("periodSeconds", 10) * sp.get("failureThreshold", 3) < 10:
+            self.fail("probes", "startupProbe must allow >= 10 s (a slow cold start must not crash-loop)")
 
     def check_resources(self, c: dict) -> None:
         res = c.get("resources", {})
@@ -280,6 +314,25 @@ class Checker:
                 seconds(config.get(k, ""))
             except ValueError:
                 self.fail("env", f"{k} must be a duration like 6s, got {config.get(k)!r}")
+        try:
+            ttl = seconds(config.get("AETHER_LEASE_TTL", ""))
+            if not 3 <= ttl <= 30:
+                self.fail("env", f"AETHER_LEASE_TTL {ttl:g} s outside 3-30 s (below: renewals cannot keep up; above: long hard-crash freezes)")
+        except ValueError:
+            pass
+        admin = config.get("AETHER_ADMIN_ADDR", "")
+        if admin and not re.match(r"^(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$", admin):
+            self.fail("env", f"AETHER_ADMIN_ADDR must bind loopback only, got {admin!r}")
+        jwks = config.get("AETHER_JWT_JWKS_URL", "")
+        if jwks and (not jwks.startswith("https://") or "@" in jwks.split("/", 3)[2]):
+            self.fail("auth", "AETHER_JWT_JWKS_URL must be https:// with no credentials in it")
+        if config.get("AETHER_REDIS_ADDR") and (config.get("AETHER_REDIS_TLS") != "true" or not config.get("AETHER_REDIS_PASSWORD_FILE")):
+            self.fail("env", "AETHER_REDIS_ADDR needs AETHER_REDIS_TLS=true and AETHER_REDIS_PASSWORD_FILE (the cache requires TLS + AUTH)")
+        if config.get("AETHER_METRICS_ADDR") != f":{METRICS_PORT}":
+            self.fail("env", f"AETHER_METRICS_ADDR must be :{METRICS_PORT} (the declared metrics port)")
+        zone = {e["name"]: e for e in c.get("env", [])}.get("AETHER_ZONE", {})
+        if zone.get("valueFrom", {}).get("fieldRef", {}).get("fieldPath") != "metadata.labels['topology.kubernetes.io/zone']":
+            self.fail("env", "AETHER_ZONE must come from the pod's topology label (a literal is wrong on 2 of 3 AZs)")
         if self.overlay == "prod" and config.get("AETHER_LOG_LEVEL", "info") == "debug":
             self.fail("cost", "debug logging in prod (≥ $560/mo of CloudWatch at 1,000 classes)")
 
@@ -293,6 +346,14 @@ class Checker:
             self.fail("security", "no privilege escalation, read-only root filesystem")
         if csc.get("capabilities", {}).get("drop") != ["ALL"]:
             self.fail("security", "drop ALL capabilities")
+        if csc.get("capabilities", {}).get("add"):
+            self.fail("security", "no added capabilities")
+        if csc.get("privileged"):
+            self.fail("security", "not privileged")
+        if any(pod.get(k) for k in ("hostNetwork", "hostPID", "hostIPC")):
+            self.fail("security", "no hostNetwork / hostPID / hostIPC")
+        if csc.get("runAsUser") == 0 or psc.get("runAsUser") == 0 or csc.get("runAsNonRoot") is False:
+            self.fail("security", "never run as root (runAsUser 0 / runAsNonRoot false)")
         if pod.get("automountServiceAccountToken") is not False:
             self.fail("security", "automountServiceAccountToken: false (the node never calls the API server)")
         image = c.get("image", "")
@@ -304,8 +365,8 @@ class Checker:
 
     def check_wiring(self, pod: dict, c: dict, config: dict) -> None:
         ports = {p["name"]: p["containerPort"] for p in c.get("ports", [])}
-        if ports.get("http") != 8080 or ports.get("rpc") != 9090:
-            self.fail("ports", f"ports http=8080 and rpc=9090 (NODE-CONTRACT), got {ports}")
+        if ports.get("http") != 8080 or ports.get("rpc") != 9090 or ports.get("metrics") != METRICS_PORT:
+            self.fail("ports", f"ports http=8080, rpc=9090, metrics={METRICS_PORT} (NODE-CONTRACT), got {ports}")
         env = {e["name"]: e for e in c.get("env", [])}
         adv = env.get("AETHER_ADVERTISE_RPC_URL", {}).get("value", "")
         if adv not in ("http://$(POD_IP):9090", "$(POD_IP):9090"):
@@ -329,9 +390,18 @@ class Checker:
         sa = self.one("ServiceAccount", sa_name)
         if sa is None:
             self.fail("iam", f"ServiceAccount {sa_name!r} missing")
-        elif not re.match(r"^arn:aws:iam::[0-9]{12}:role/.+$",
-                          sa["metadata"].get("annotations", {}).get("eks.amazonaws.com/role-arn", "")):
-            self.fail("iam", "ServiceAccount needs the IRSA eks.amazonaws.com/role-arn annotation")
+        else:
+            # IRSA needs the role annotation. Pod Identity needs none (the association lives in
+            # EKS), so it must be declared instead, or a forgotten annotation would pass.
+            ann = sa["metadata"].get("annotations", {})
+            arn = ann.get("eks.amazonaws.com/role-arn")
+            if arn is None and ann.get("aether.example.com/aws-auth") != "pod-identity":
+                self.fail("iam", "ServiceAccount needs the IRSA eks.amazonaws.com/role-arn annotation, or aether.example.com/aws-auth: pod-identity")
+            elif arn is not None and not re.match(r"^arn:aws:iam::[0-9]{12}:role/.+$", arn):
+                self.fail("iam", f"IRSA role annotation is not a role ARN: {arn!r}")
+        pt = self.one("Deployment", APP)["spec"]["template"]["metadata"].get("annotations", {})
+        if pt.get("prometheus.io/scrape") == "true" and pt.get("prometheus.io/port") != str(METRICS_PORT):
+            self.fail("ports", f"the scrape annotation must point at the metrics port {METRICS_PORT}")
 
     def check_disruption(self, dep: dict) -> None:
         pdbs = self.kind("PodDisruptionBudget")
@@ -358,6 +428,11 @@ class Checker:
                 self.fail("services", f"Service {s['metadata']['name']} must select exactly the aether-node pods")
         if client is None or [p.get("targetPort") for p in client["spec"]["ports"]] != ["http"]:
             self.fail("services", f"Service {APP} must target the http port only")
+        elif client["spec"].get("type", "ClusterIP") != "ClusterIP":
+            self.fail("services", f"Service {APP} must be ClusterIP (the prod NLB is its own Service)")
+        if any(p.get("targetPort") in ("metrics", METRICS_PORT) or p.get("port") == METRICS_PORT
+               for s in svcs.values() for p in s["spec"].get("ports", [])):
+            self.fail("services", "the metrics port is scraped pod-to-pod, never through a Service")
         if rpc is None:
             self.fail("services", f"headless Service {APP}-rpc missing")
             return
@@ -382,12 +457,20 @@ class Checker:
             self.fail("netpol", "NetworkPolicy must govern ingress to the aether-node pods")
         for rule in spec.get("ingress", []):
             ports = {p.get("port") for p in rule.get("ports", [])}
+            peers = rule.get("from", [])
             if not ports:
                 self.fail("netpol", "every ingress rule must name its ports")
+            if any("endPort" in p for p in rule.get("ports", [])):
+                self.fail("netpol", "no port ranges (endPort)")
+            if not peers and ports - {"http", 8080}:
+                self.fail("netpol", f"a rule open to every source may name only the http port, got {sorted(map(str, ports))}")
             if ports & {"rpc", 9090}:
-                peers = rule.get("from", [])
                 if not peers or any(p.get("podSelector", {}).get("matchLabels") != SELECTOR or len(p) != 1 for p in peers):
                     self.fail("netpol", "the RPC port may be reached only from aether-node pods")
+            if ports & {"metrics", METRICS_PORT}:
+                if not peers or any(p.get("namespaceSelector", {}).get("matchLabels") != {"kubernetes.io/metadata.name": MONITORING_NS}
+                                    or len(p) != 1 for p in peers):
+                    self.fail("netpol", f"the metrics port may be reached only from the {MONITORING_NS} namespace")
 
     def check_prod_edge(self) -> None:
         if self.kind("Ingress"):
@@ -405,18 +488,27 @@ class Checker:
             self.fail("edge", "the client NLB must be internet-facing")
         if not re.match(r"^arn:aws:acm:", a.get(p + "ssl-cert", "")) or a.get(p + "ssl-ports") != "443":
             self.fail("edge", "TLS listener on 443 with an ACM certificate")
-        if not a.get(p + "ssl-negotiation-policy", "").startswith("ELBSecurityPolicy-TLS13"):
-            self.fail("edge", "TLS 1.3 negotiation policy")
+        if not TLS_POLICY.match(a.get(p + "ssl-negotiation-policy", "")):
+            self.fail("edge", "a TLS13 negotiation policy with a TLS 1.2+ minimum (TLS13-1-2-* or TLS13-1-3-*)")
         if [(q.get("port"), q.get("targetPort")) for q in s["spec"]["ports"]] != [(443, "http")]:
             self.fail("edge", "only 443 -> http may be exposed")
         attrs = dict(kv.split("=", 1) for kv in a.get(p + "attributes", "").split(",") if "=" in kv)
         if attrs.get("load_balancing.cross_zone.enabled") != "false":
             self.fail("edge", "cross-zone load balancing must be off (no cross-AZ LB charges)")
-        if a.get(p + "healthcheck-protocol") != "http" or a.get(p + "healthcheck-path") != "/readyz":
-            self.fail("edge", "NLB health check must be HTTP /readyz (a draining pod leaves at once)")
+        if a.get(p + "healthcheck-protocol") != "http" or a.get(p + "healthcheck-path") != "/readyz" \
+                or a.get(p + "healthcheck-port", "traffic-port") != "traffic-port":
+            self.fail("edge", "NLB health check must be HTTP /readyz on the traffic port (a draining pod leaves at once)")
         tg = dict(kv.split("=", 1) for kv in a.get(p + "target-group-attributes", "").split(",") if "=" in kv)
-        cms = [d.get("data", {}) for d in self.kind("ConfigMap")]
-        drain = max((seconds(d["AETHER_DRAIN_TIMEOUT"]) for d in cms if "AETHER_DRAIN_TIMEOUT" in d), default=0)
+        if tg.get("preserve_client_ip.enabled") != "true":
+            self.fail("edge", "preserve_client_ip.enabled=true (the node sees the client's address)")
+        if tg.get("deregistration_delay.connection_termination.enabled") == "true":
+            self.fail("edge", "no connection termination at deregistration: the node's drain closes its own sockets")
+        # The effective drain timeout: ConfigMap, then any container env override.
+        dep = self.one("Deployment", APP)
+        try:
+            drain = seconds(self.config(dep["spec"]["template"]["spec"]["containers"][0]).get("AETHER_DRAIN_TIMEOUT", "0s"))
+        except (ValueError, IndexError, KeyError, TypeError):
+            drain = 0
         delay = tg.get("deregistration_delay.timeout_seconds")
         if delay is None or not delay.isdigit() or int(delay) < drain:
             self.fail("edge", f"deregistration delay {delay!r} must be >= AETHER_DRAIN_TIMEOUT ({drain:g} s)")

@@ -1,6 +1,7 @@
 # dev: the base shape (3 pods, one per AZ, 250m / 512Mi each ≈ $13/mo of c7g capacity), debug
 # logs and a dev issuer. Debug logging is for dev only: fleet-wide in prod it is ≥ $560/mo of
-# CloudWatch at 1,000 classes. Same namespace and service account as prod: dev is a separate cluster.
+# CloudWatch at 1,000 classes. Same namespace and service account name as prod (dev is a separate
+# cluster), but its own role: the dev Terraform root (name_prefix aether-dev) makes aether-dev-node.
 # No load balancer: reach it with kubectl port-forward svc/aether-node 8080:80.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -15,3 +16,12 @@ configMapGenerator:
       - AETHER_LOG_LEVEL=debug
       - AETHER_JWT_ISSUER=https://auth.dev.example.com/
       - AETHER_JWT_JWKS_URL=https://auth.dev.example.com/.well-known/jwks.json
+
+patches:
+  - target:
+      kind: ServiceAccount
+      name: aether-node
+    patch: |-
+      - op: replace
+        path: /metadata/annotations/eks.amazonaws.com~1role-arn
+        value: arn:aws:iam::123456789012:role/aether-dev-node

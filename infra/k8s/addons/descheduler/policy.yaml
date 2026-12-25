@@ -1,0 +1,28 @@
+# descheduler v0.37 policy: only the zone spread, only in the aether namespace. Each eviction goes
+# through the Eviction API, so the aether-node PDB (maxUnavailable 1) still allows one re-home at a
+# time, and the replacement pod is placed by the same hard zone spread, i.e. into the thin AZ.
+apiVersion: descheduler/v1alpha2
+kind: DeschedulerPolicy
+profiles:
+  - name: aether-zone-balance
+    pluginConfig:
+      - name: DefaultEvictor
+        args:
+          # aether-node mounts an emptyDir /tmp; nothing in it outlives the pod, so allow eviction.
+          podProtections:
+            defaultDisabled:
+              - PodsWithLocalStorage
+          # Evict only when the pod fits on another node, so an eviction never strands it Pending.
+          nodeFit: true
+      - name: RemovePodsViolatingTopologySpreadConstraint
+        args:
+          # The hard zone spread only; the hostname spread is a preference.
+          constraints:
+            - DoNotSchedule
+          namespaces:
+            include:
+              - aether
+    plugins:
+      balance:
+        enabled:
+          - RemovePodsViolatingTopologySpreadConstraint

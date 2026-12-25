@@ -65,6 +65,56 @@ MUTATIONS = {
 }
 
 
+def env_entry(docs: list[dict], name: str) -> dict:
+    return next(e for e in container(docs)["env"] if e["name"] == name)
+
+
+# More guarantees, from the #104 review's mutants: (rule that must fire, what breaks, mutation).
+MORE_MUTATIONS = [
+    ("az-spread", "minDomains back (an AZ outage blocks recovery)",
+     lambda d: pod(d)["topologySpreadConstraints"][0].update(minDomains=3)),
+    ("az-spread", "taints ignored (a dead AZ stays a domain)",
+     lambda d: pod(d)["topologySpreadConstraints"][0].pop("nodeTaintsPolicy")),
+    ("edge", "drain raised in the container env past the deregistration delay",
+     lambda d: (container(d)["env"].append({"name": "AETHER_DRAIN_TIMEOUT", "value": "60s"}),
+                pod(d).update(terminationGracePeriodSeconds=70))),
+    ("no-spot", "nodeSelector picks Spot", lambda d: pod(d).update(nodeSelector={"karpenter.sh/capacity-type": "spot"})),
+    ("no-spot", "Spot preferred", lambda d: pod(d)["affinity"]["nodeAffinity"].update(
+        preferredDuringSchedulingIgnoredDuringExecution=[{"weight": 100, "preference": {"matchExpressions": [
+            {"key": "karpenter.sh/capacity-type", "operator": "In", "values": ["spot"]}]}}])),
+    ("probes", "readiness too slow to leave the NLB", lambda d: container(d)["readinessProbe"].update(periodSeconds=60, failureThreshold=10)),
+    ("probes", "startup crash-loops a slow start", lambda d: container(d)["startupProbe"].update(failureThreshold=1)),
+    ("netpol", "metrics open to every source", lambda d: find(d, "NetworkPolicy")["spec"]["ingress"][2].pop("from")),
+    ("netpol", "http rule also opens metrics", lambda d: find(d, "NetworkPolicy")["spec"]["ingress"][0].update(
+        ports=[{"port": 8080, "protocol": "TCP"}, {"port": 9091}])),
+    ("netpol", "port range", lambda d: find(d, "NetworkPolicy")["spec"]["ingress"].append(
+        {"ports": [{"port": 9000, "endPort": 9100, "protocol": "TCP"}]})),
+    ("env", "admin port on every interface", lambda d: config(d).update(AETHER_ADMIN_ADDR=":6060")),
+    ("auth", "credentials in the JWKS URL", lambda d: config(d).update(AETHER_JWT_JWKS_URL="https://u:p@auth.example.com/jwks")),
+    ("env", "lease TTL too short to renew", lambda d: config(d).update(AETHER_LEASE_TTL="1s")),
+    ("env", "plain Redis without TLS/AUTH", lambda d: config(d).update(AETHER_REDIS_ADDR="redis.example.internal:6379")),
+    ("env", "zone hard-coded", lambda d: env_entry(d, "AETHER_ZONE").update(value="ap-south-1a") or env_entry(d, "AETHER_ZONE").pop("valueFrom")),
+    ("env", "metrics on another port", lambda d: config(d).update(AETHER_METRICS_ADDR=":8081")),
+    ("ports", "scrape points at the http port", lambda d: find(d, "Deployment", "aether-node")["spec"]["template"]["metadata"]["annotations"].update(
+        {"prometheus.io/port": "8080"})),
+    ("hpa", "CPU target leaves no N-1 headroom", lambda d: find(d, "HorizontalPodAutoscaler")["spec"]["metrics"][0]["resource"]["target"].update(
+        averageUtilization=90)),
+    ("hpa", "ceiling not a multiple of 3", lambda d: find(d, "HorizontalPodAutoscaler")["spec"].update(maxReplicas=7)),
+    ("services", "client Service as NodePort", lambda d: find(d, "Service", "aether-node")["spec"].update(type="NodePort")),
+    ("security", "capability added", lambda d: container(d)["securityContext"]["capabilities"].update(add=["SYS_ADMIN"])),
+    ("security", "privileged", lambda d: container(d)["securityContext"].update(privileged=True)),
+    ("security", "host network", lambda d: pod(d).update(hostNetwork=True)),
+    ("security", "root in the container", lambda d: container(d)["securityContext"].update(runAsUser=0, runAsNonRoot=False)),
+    ("edge", "TLS 1.0 still accepted", lambda d: nlb(d).update({P + "ssl-negotiation-policy": "ELBSecurityPolicy-TLS13-1-0-2021-06"})),
+    ("edge", "health check on the RPC port", lambda d: nlb(d).update({P + "healthcheck-port": "9090"})),
+    ("edge", "client IP not preserved", lambda d: nlb(d).update({P + "target-group-attributes": "deregistration_delay.timeout_seconds=30"})),
+    ("edge", "NLB cuts sockets at deregistration", lambda d: nlb(d).update({P + "target-group-attributes":
+        "deregistration_delay.timeout_seconds=30,preserve_client_ip.enabled=true,deregistration_delay.connection_termination.enabled=true"})),
+    ("iam", "IRSA annotation not a role ARN", lambda d: find(d, "ServiceAccount")["metadata"]["annotations"].update(
+        {"eks.amazonaws.com/role-arn": "aether-node"})),
+]
+
+
 class PolicyCheckCanFail(unittest.TestCase):
     def test_rendered_prod_passes(self) -> None:
         self.assertEqual(policy_check.Checker("prod", copy.deepcopy(RENDERED)).run(), [])
@@ -76,6 +126,19 @@ class PolicyCheckCanFail(unittest.TestCase):
                 mutate(docs)
                 errors = policy_check.Checker("prod", docs).run()
                 self.assertTrue(any(f"] {rule}:" in e for e in errors), f"{rule} not reported; got {errors}")
+
+    def test_each_review_mutation_is_caught_by_its_rule(self) -> None:
+        for rule, what, mutate in MORE_MUTATIONS:
+            with self.subTest(rule=rule, what=what):
+                docs = copy.deepcopy(RENDERED)
+                mutate(docs)
+                errors = policy_check.Checker("prod", docs).run()
+                self.assertTrue(any(f"] {rule}:" in e for e in errors), f"{what}: no {rule} error in {errors}")
+
+    def test_pod_identity_needs_no_irsa_annotation(self) -> None:
+        docs = copy.deepcopy(RENDERED)
+        find(docs, "ServiceAccount")["metadata"]["annotations"] = {"aether.example.com/aws-auth": "pod-identity"}
+        self.assertEqual(policy_check.Checker("prod", docs).run(), [])
 
     def test_an_ingress_is_refused_in_prod(self) -> None:
         docs = copy.deepcopy(RENDERED) + [{"kind": "Ingress", "metadata": {"name": "aether-node"}, "spec": {}}]

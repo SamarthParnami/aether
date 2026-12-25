@@ -33,7 +33,7 @@ spec:
         app.kubernetes.io/component: node
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "8080"
+        prometheus.io/port: "9091"
         prometheus.io/path: /metrics
     spec:
       serviceAccountName: aether-node
@@ -51,14 +51,18 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      # Hard spread over the 3 AZs (design §6.5): a dead AZ takes at most ceil(n/3) owners with it.
-      # minDomains: 3 keeps pods Pending rather than piling into 2 AZs if one has no nodes, so
-      # Karpenter provisions in the third. pod-template-hash spreads each rollout's pods too.
+      # Hard spread over the AZs (design §6.5): a dead AZ takes at most ceil(n/3) owners with it.
+      # nodeTaintsPolicy: Honor and NO minDomains, so an AZ outage does not block recovery: a dead
+      # AZ's NotReady nodes carry the unreachable/not-ready NoSchedule taints, which the pods do not
+      # tolerate, so that AZ drops out of the spread and replacements and HPA scale-up land in the
+      # two surviving AZs. With minDomains: 3 (or the default taint policy, Ignore) the dead AZ
+      # counted as an empty domain and held every new pod Pending. Karpenter balances new nodes
+      # over its NodePool's zones without minDomains. pod-template-hash spreads each rollout too.
       topologySpreadConstraints:
         - maxSkew: 1
           topologyKey: topology.kubernetes.io/zone
           whenUnsatisfiable: DoNotSchedule
-          minDomains: 3
+          nodeTaintsPolicy: Honor
           labelSelector:
             matchLabels:
               app.kubernetes.io/name: aether-node
@@ -108,6 +112,10 @@ spec:
               protocol: TCP
             - name: rpc
               containerPort: 9090
+              protocol: TCP
+            # /metrics (AETHER_METRICS_ADDR), reachable only from the monitoring namespace.
+            - name: metrics
+              containerPort: 9091
               protocol: TCP
           envFrom:
             - configMapRef:

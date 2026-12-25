@@ -56,13 +56,13 @@ variable "vpc_id" {
 }
 
 variable "private_route_table_ids" {
-  description = "Route tables of the private subnets the aether-node pods run in (one per AZ). The DynamoDB gateway endpoint is attached to them. Required unless existing_dynamodb_vpc_endpoint_id is set."
+  description = "Route tables of the private subnets the aether-node pods run in (one per AZ). The DynamoDB gateway endpoint is attached to them; with existing_dynamodb_vpc_endpoint_id, the plan checks that the existing endpoint covers every one."
   type        = list(string)
   default     = []
 
   validation {
-    condition     = var.existing_dynamodb_vpc_endpoint_id != null || length(var.private_route_table_ids) > 0
-    error_message = "The DynamoDB gateway VPC endpoint is mandatory (free; keeps $42-1,178/mo of DynamoDB traffic off NAT): give private_route_table_ids, or existing_dynamodb_vpc_endpoint_id if the VPC already has one."
+    condition     = length(var.private_route_table_ids) > 0
+    error_message = "The DynamoDB gateway VPC endpoint is mandatory (free; keeps $42-1,178/mo of DynamoDB traffic off NAT): give the private route tables, also with existing_dynamodb_vpc_endpoint_id, so the plan can check the endpoint covers them."
   }
 }
 

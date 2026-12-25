@@ -276,7 +276,7 @@ run "existing_dynamodb_endpoint_is_reused" {
   command = plan
 
   variables {
-    private_route_table_ids           = []
+    private_route_table_ids           = ["rtb-0aaaaaaaaaaaaaaa1"]
     existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
   }
 
@@ -287,7 +287,7 @@ run "existing_dynamodb_endpoint_is_reused" {
       vpc_endpoint_type = "Gateway"
       service_name      = "com.amazonaws.ap-south-1.dynamodb"
       vpc_id            = "vpc-0123456789abcdef0"
-      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1", "rtb-0ffffffffffffff99"]
     }
   }
 
@@ -335,6 +335,93 @@ run "existing_interface_endpoint_is_rejected" {
     values = {
       id                = "vpce-0e1157140000000ab"
       vpc_endpoint_type = "Interface"
+      service_name      = "com.amazonaws.ap-south-1.dynamodb"
+      vpc_id            = "vpc-0123456789abcdef0"
+      route_table_ids   = []
+    }
+  }
+
+  expect_failures = [data.aws_vpc_endpoint.existing_dynamodb[0]]
+}
+
+run "existing_endpoint_missing_a_private_route_table_is_rejected" {
+  command = plan
+
+  variables {
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  # The file's three private route tables; the endpoint covers only the first.
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Gateway"
+      service_name      = "com.amazonaws.ap-south-1.dynamodb"
+      vpc_id            = "vpc-0123456789abcdef0"
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+    }
+  }
+
+  expect_failures = [data.aws_vpc_endpoint.existing_dynamodb[0]]
+}
+
+run "existing_endpoint_needs_the_private_route_tables" {
+  command = plan
+
+  variables {
+    private_route_table_ids           = []
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Gateway"
+      service_name      = "com.amazonaws.ap-south-1.dynamodb"
+      vpc_id            = "vpc-0123456789abcdef0"
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+    }
+  }
+
+  expect_failures = [var.private_route_table_ids]
+}
+
+run "existing_interface_endpoint_with_route_tables_is_rejected" {
+  command = plan
+
+  variables {
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  # Everything else right, including all three route tables: only the type is wrong.
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Interface"
+      service_name      = "com.amazonaws.ap-south-1.dynamodb"
+      vpc_id            = "vpc-0123456789abcdef0"
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1", "rtb-0bbbbbbbbbbbbbbb2", "rtb-0ccccccccccccccc3"]
+    }
+  }
+
+  expect_failures = [data.aws_vpc_endpoint.existing_dynamodb[0]]
+}
+
+run "existing_gateway_endpoint_without_route_tables_is_rejected" {
+  command = plan
+
+  variables {
+    existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
+  }
+
+  override_data {
+    target = data.aws_vpc_endpoint.existing_dynamodb[0]
+    values = {
+      id                = "vpce-0e1157140000000ab"
+      vpc_endpoint_type = "Gateway"
       service_name      = "com.amazonaws.ap-south-1.dynamodb"
       vpc_id            = "vpc-0123456789abcdef0"
       route_table_ids   = []
