@@ -45,6 +45,11 @@ type MemoryOption func(*Memory)
 // WithRetention sets how long Reap keeps a registration after it lapses or is drained (default
 // DefaultRetention). Reaped rows are gone: a heartbeat for one is refused, and the next Register
 // starts it afresh. Non-positive values are ignored.
+//
+// The retention is also the margin against a skewed reaper: Reap running ahead of a node's clock
+// by more than about retention + TTL deletes that node's LIVE row. At the default hour that is
+// ample; a short retention shrinks it to almost nothing (16s at a 10s retention and the binary's
+// 6s TTL). Run Reap from the process's real clock, never from a clock skewed for testing.
 func WithRetention(d time.Duration) MemoryOption {
 	return func(m *Memory) {
 		if d > 0 {
@@ -128,7 +133,7 @@ func (m *Memory) Heartbeat(ctx context.Context, nodeID string, epoch uint64, now
 	case !ok:
 		return fmt.Errorf("%w: node %q is not registered", ErrNotRegistered, nodeID)
 	case r.epoch != epoch:
-		return fmt.Errorf("%w: node %q is at epoch %d, not %d", ErrNotRegistered, nodeID, r.epoch, epoch)
+		return r.superseded(nodeID, epoch)
 	case r.drained:
 		return fmt.Errorf("%w: node %q epoch %d is drained", ErrNotRegistered, nodeID, epoch)
 	case !now.Before(r.expiry):
@@ -157,8 +162,7 @@ func (m *Memory) Deregister(ctx context.Context, nodeID string, epoch uint64, no
 	case !ok:
 		return nil
 	case r.epoch != epoch:
-		return fmt.Errorf("%w: node %q is at epoch %d, not %d; this drain did not happen", ErrNotRegistered,
-			nodeID, r.epoch, epoch)
+		return r.superseded(nodeID, epoch) // this drain did not happen
 	}
 	r.expiry = now
 	r.drained = true
@@ -184,6 +188,13 @@ func (m *Memory) View(ctx context.Context, now time.Time) (View, error) {
 		rows = append(rows, Registration{Node: r.node, Epoch: r.epoch, Expiry: r.expiry, Drained: r.drained})
 	}
 	return LiveView(rows, now) // NewView sorts, so map iteration order does not leak out
+}
+
+// superseded is the refusal for a call naming epoch on a row that holds another one.
+func (r registration) superseded(nodeID string, epoch uint64) error {
+	return &SupersededError{NodeID: nodeID, Epoch: epoch, Current: Registration{
+		Node: r.node, Epoch: r.epoch, Expiry: r.expiry, Drained: r.drained,
+	}}
 }
 
 // EpochSeed is the value a registry adds one to for the first epoch of a row it has never held:
