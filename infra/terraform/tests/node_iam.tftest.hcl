@@ -64,7 +64,7 @@ run "least_privilege_per_table" {
         {
           Sid      = "AetherSnapshots"
           Effect   = "Allow"
-          Action   = ["dynamodb:PutItem", "dynamodb:Query"]
+          Action   = ["dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:Query"]
           Resource = var.table_arns["snapshots"]
         },
         {
@@ -92,6 +92,45 @@ run "least_privilege_per_table" {
     condition = alltrue([for s in jsondecode(aws_iam_role_policy.tables.policy).Statement :
     !contains(s.Action, "dynamodb:DeleteItem") if s.Sid == "AetherLeases" || s.Sid == "AetherLog"])
     error_message = "Nothing may delete lease rows (the fencing token) or log rows."
+  }
+}
+
+# PruneSnapshots (#123) needs DeleteItem on the snapshots table. Deletes stay where an adapter
+# calls them and nowhere else: never on the log (the truth) or the leases (the fencing tokens), and
+# never through a broader action that also deletes (BatchWriteItem, PartiQLDelete, DeleteTable).
+run "delete_is_granted_only_to_prune_snapshots_and_deregister_members" {
+  command = plan
+
+  module {
+    source = "./modules/node-iam"
+  }
+
+  assert {
+    condition = toset([for s in jsondecode(aws_iam_role_policy.tables.policy).Statement : s.Sid
+    if contains(s.Action, "dynamodb:DeleteItem")]) == toset(["AetherSnapshots", "AetherMembers"])
+    error_message = "dynamodb:DeleteItem may be granted only on the snapshots table (pruning) and the members table (Deregister)."
+  }
+
+  assert {
+    condition = alltrue([for s in jsondecode(aws_iam_role_policy.tables.policy).Statement :
+    s.Resource == var.table_arns["snapshots"] if s.Sid == "AetherSnapshots"])
+    error_message = "The snapshot delete must be scoped to the snapshots table ARN alone (no index, no wildcard, no list)."
+  }
+
+  assert {
+    condition = alltrue([for a in ["dynamodb:BatchWriteItem", "dynamodb:PartiQLDelete", "dynamodb:DeleteTable", "dynamodb:DeleteBackup"] :
+    !strcontains(aws_iam_role_policy.tables.policy, a)])
+    error_message = "No action that deletes beyond one item at a time: BatchWriteItem, PartiQLDelete, DeleteTable, DeleteBackup."
+  }
+
+  # The policy is built from one map, so the string literal must appear exactly twice in the module
+  # and nowhere else in the configuration (a second policy or an inline grant would bypass the map).
+  assert {
+    condition = (length(regexall("\"dynamodb:DeleteItem\"", file("modules/node-iam/main.tf"))) == 2 &&
+      sum(concat([0], [for f in setsubtract(setunion(fileset(".", "*.tf"), fileset(".", "modules/*/*.tf")), ["modules/node-iam/main.tf"]) :
+      length(regexall("dynamodb:DeleteItem|dynamodb:\\*|BatchWriteItem|PartiQLDelete", file(f)))])) == 0 &&
+    aws_iam_role_policy.tables.name == "aether-tables")
+    error_message = "dynamodb:DeleteItem is granted only through the node-iam table map (snapshots and members), and no other file grants a delete."
   }
 }
 

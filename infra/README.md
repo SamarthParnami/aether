@@ -141,9 +141,21 @@ primary at that scale (its write-up is not on `main` yet).
   | table     | actions | why (adapter call) |
   | --------- | ------- | ------------------ |
   | log       | `GetItem` `PutItem` `Query` `UpdateItem` | `Append` = one `TransactWriteItems` of an Update of the room's META row (`room_seq` 0) + a Put of the event; `Fence` updates META; `Head` gets META; reads are Queries |
-  | snapshots | `PutItem` `Query` | `WriteSnapshot` = `TransactWriteItems` (Update META on the log + Put here); `ReadSnapshot` is a Query. `DeleteItem` comes with pruning. |
+  | snapshots | `DeleteItem` `PutItem` `Query` | `WriteSnapshot` = `TransactWriteItems` (Update META on the log + Put here); `ReadSnapshot` is a Query; `PruneSnapshots` (#123) deletes all but the newest `keep` with `DeleteItem` |
   | leases    | `GetItem` `UpdateItem` | `Claim`/`Renew`/`Release` are conditional UpdateItems; `Current` is a GetItem. No Put/Delete: the token must never be reset. |
   | members   | `DeleteItem` `GetItem` `PutItem` `Scan` `UpdateItem` | heartbeat, deregister, fleet view |
+
+  `DeleteItem` is granted on the snapshots and members tables only, never on the log or the leases,
+  and no batch or PartiQL delete action is granted anywhere; `tests/node_iam.tftest.hcl` checks both
+  the plan and the source. No condition key narrows the snapshot delete (`dynamodb:LeadingKeys`
+  would have to list every room id), so its scope is the table ARN. **Cost:** a delete is billed like
+  a write of the deleted item, 1 WRU per KB, so one 4 KB snapshot (≈ 5 KB row) is 5 WRU, or 10 in a
+  transaction. Keeping the newest 3 of 7 snapshots per class-hour deletes 4, ≈ $2.6/month at 1,000
+  classes ($0.5 / $12.8 at 200 / 5,000; double if each prune is fenced in a transaction). Not
+  pruning grows the table ≈ 3.6 GB/month at 1,000 classes, ≈ $1.8/month more every month (storage +
+  PITR): the monthly storage that pruning saves passes the delete cost in month 2 (month 3 if fenced). A TTL instead of deletes was
+  rejected: the snapshots table has no TTL by design (the newest snapshot must never expire), and
+  stamping one per row costs the same write.
 
   There is no `dynamodb:TransactWriteItems` IAM action: a transaction is authorised item by item,
   as the Put, Update, Delete or ConditionCheck it contains. There is no table management, no streams
@@ -199,7 +211,7 @@ It runs, offline, with AWS credentials stripped from the environment:
 1. `terraform fmt -check -recursive`
 2. `terraform init -backend=false` + `terraform validate` in the root (against the committed lock
    file, read-only) and in each module on its own
-3. `terraform test` — 47 runs in `terraform/tests/` against a **mock provider** (plan only; no
+3. `terraform test` — 48 runs in `terraform/tests/` against a **mock provider** (plan only; no
    credentials, no AWS calls). Module runs assert the table names, keys, billing, PITR and its
    window, deletion protection and TTL; Valkey with cluster mode off, Multi-AZ failover, TLS, AUTH,
    `noeviction`, no backups, security-group-only ingress (and, from the module source, no other
