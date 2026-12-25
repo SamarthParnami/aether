@@ -50,12 +50,14 @@ means the machine failed (a port in use, a store that does not answer).
 | `AETHER_NODE_ID` | `$POD_NAME`, else hostname | The configured name. The process runs as **`<name>-<8 hex>`**, the suffix drawn from `crypto/rand` at every start (e.g. `aether-node-7-3f9a0c1e`); that full id is the lease owner and the membership id, is on every log line (`node_id`), on `aether_build_info`, and on the admin listener's `GET /node`. See "Node id" below. |
 | `AETHER_ZONE` | `""` | AZ label (logged; topology). |
 | `AETHER_ADVERTISE_RPC_URL` | derived | `http://host:port` or `host:port`, and it must be dialable by peers. **Published in leases as bare `host:port`**, because the locator dials `http://`+Addr. `https` is refused: owner RPC is plaintext h2c. If unset, the node uses `POD_IP`:rpc-port, then the bound RPC address when that address names a concrete host or the node runs in dev. A wildcard bind with nothing to advertise refuses to start. |
-| `AETHER_STORE` | `memory` | `memory` or `dynamodb`. |
-| `AWS_REGION`, `AETHER_DYNAMODB_*` | see contract | `AETHER_DYNAMODB_ENDPOINT` must be an absolute URL (DynamoDB Local). |
+| `AETHER_STORE` | `memory` | `memory` or `dynamodb`. With `dynamodb` the log, the snapshots, the room leases and the membership registry all live in DynamoDB (all four, or the node does not start). At start the node reads each table once (lease and log-head `GetItem`, a snapshot `Query`, a membership `Scan`, bounded by 10s); a missing table or a store that does not answer exits 1 naming the table. |
+| `AWS_REGION`, `AETHER_DYNAMODB_*` | see contract | `AETHER_DYNAMODB_{LOG,SNAPSHOT,LEASE,MEMBERSHIP}_TABLE` name the tables. `AETHER_DYNAMODB_ENDPOINT` must be an absolute URL (DynamoDB Local). With an endpoint and no `AWS_ACCESS_KEY_ID`, the node signs with the static key `aetherlocal` (DynamoDB Local scopes tables by key and region); otherwise credentials come from the default AWS chain (IRSA in the cluster). |
+| `-create-tables` | — | Creates the four tables (on-demand) and exits 0 once they are active; idempotent. **Only with `AETHER_DYNAMODB_ENDPOINT` set** (exit 2 otherwise): in AWS the tables belong to Terraform. |
+| `AETHER_LOG_RETENTION` | `360h` | How long the DynamoDB log keeps a room's events (Go duration). `0` keeps them forever; otherwise at least `24h`, so a log outlives a class day. Not applied yet: the log adapter's `WithRetention` arrives with #149. |
 | `AETHER_REDIS_ADDR` | `""` | `host:port`. Unset means no Redis (the default): the owner pushes to its own subscribers and every reader also polls the log. |
 | `AETHER_REDIS_TLS` | off | `1` connects with `rediss://`. An error without `AETHER_REDIS_ADDR`. |
 | `AETHER_REDIS_PASSWORD_FILE` | — | File holding the Redis AUTH token (mounted from the Secrets Manager secret). Read at start, never logged. An error without `AETHER_REDIS_ADDR`, and when missing or empty. |
-| `AETHER_AUTH_MODE` | `jwt` (dev: `dev`) | `dev` refuses to start unless `AETHER_ALLOW_DEV_AUTH=1` or `-dev`. Dev auth takes the principal from the `X-Aether-Principal` header **or the `?principal=` query parameter**, because browsers cannot set headers on a WebSocket. |
+| `AETHER_AUTH_MODE` | `jwt` (dev: `dev`) | `dev` refuses to start unless `AETHER_ALLOW_DEV_AUTH=1` or `-dev`; with a durable store (`AETHER_STORE` other than `memory`) it needs `AETHER_ALLOW_DEV_AUTH=1` even under `-dev`, because the store is shared. Dev auth takes the principal from the `X-Aether-Principal` header **or the `?principal=` query parameter**, because browsers cannot set headers on a WebSocket. |
 | `AETHER_JWT_ISSUER`, `AETHER_JWT_AUDIENCE` | — | Required in jwt mode: every token's `iss` must equal the issuer and its `aud` contain the audience. |
 | `AETHER_JWT_HS256_SECRET_FILE` / `_PUBLIC_KEY_FILE` / `_JWKS_URL` | — | Exactly one must be set. The HS256 file holds the shared secret as text (≥ 32 bytes; a trailing newline is trimmed; a public key or certificate is refused). The public key file is a PEM `PUBLIC KEY`: Ed25519 verifies EdDSA only, RSA ≥ 2048 bits RS256 only. Keys are read once at start (rotate with a rolling deploy). `_JWKS_URL` is not built yet: exit 2. Tokens come as `Authorization: Bearer` or, for browsers, `?access_token=`; leeway 10s, longest lifetime 24h; a session is closed with 4401 when its token expires. The verifier and that timer run on the node's clock (so `AETHER_CHAOS_CLOCK_SKEW` moves them too). |
 | `AETHER_ALLOWED_ORIGINS` | `""` | Comma-separated browser origins, besides the node's own, that may open the WebSocket: `class.example.com`, `localhost:*`, `https://class.example.com` (path.Match on the Origin's host, or on scheme://host when the pattern has `://`). Empty: same-origin only. A request without an `Origin` (non-browser clients) is not origin-checked. A malformed pattern, one with a path, or one matching every origin (`*`, `*://*`) outside `-dev` exits 2. |
@@ -71,9 +73,8 @@ means the machine failed (a port in use, a store that does not answer).
 | `AETHER_RPC_MAX_STREAMS` | `10000` | HTTP/2 concurrent streams per RPC connection. |
 | `AETHER_LOG_LEVEL` / `AETHER_LOG_FORMAT` | `info` / `json` (dev `text`) | |
 
-Seams that are not wired yet: `AETHER_STORE=dynamodb`, `AETHER_REDIS_ADDR` and
-`AETHER_JWT_JWKS_URL` are parsed and validated, but startup fails with "not available in this
-build yet". The node never quietly falls back to memory. Each one becomes a single constructor call
+Seams that are not wired yet: `AETHER_REDIS_ADDR` and `AETHER_JWT_JWKS_URL` are parsed and
+validated, but startup fails with "not available in this build yet". The node never quietly falls back to memory. Each one becomes a single constructor call
 in `internal/node/{backends,auth}.go` once its adapter lands.
 
 ### Running cost

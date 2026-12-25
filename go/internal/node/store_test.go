@@ -413,12 +413,15 @@ func TestProcessDynamoDBMissingTablesExitOne(t *testing.T) {
 	if code, out := runToExit(t, testEnv("again", s.env), "-dev", "-create-tables"); code != 0 {
 		t.Fatalf("second -create-tables: exit %d\n%s", code, out)
 	}
-	env := s.with(map[string]string{"AETHER_DYNAMODB_LEASE_TABLE": "no-such-leases", "AETHER_DYNAMODB_LOG_TABLE": "no-such-log"})
+	env := s.with(map[string]string{
+		"AETHER_DYNAMODB_LEASE_TABLE": "no-such-leases", "AETHER_DYNAMODB_LOG_TABLE": "no-such-log",
+		"AETHER_DYNAMODB_SNAPSHOT_TABLE": "no-such-snapshots",
+	})
 	code, out := runToExit(t, testEnv("missing", env), "-dev")
 	if code != 1 {
 		t.Fatalf("exit %d, want 1; output:\n%s", code, out)
 	}
-	for _, want := range []string{"no-such-leases", "no-such-log", "store not reachable"} {
+	for _, want := range []string{"no-such-leases", "no-such-log", "no-such-snapshots", "store not reachable"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output does not name %q:\n%s", want, out)
 		}

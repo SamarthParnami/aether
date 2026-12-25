@@ -62,8 +62,8 @@ func newDynamoDB(ctx context.Context, cfg Config, log *slog.Logger) (*dynamodb.C
 // COST (docs/09-cost.md §3, Mumbai on-demand: $0.71 per M write units, $0.1425 per M read units). The
 // request mix is the runtime's, not this wiring's: Append 4 WRU (TransactWriteItems), each Tail
 // stream 1 RRU per wake and per idle 3s tick, 1 WRU per lease claim, membership ≈ $1.1 per
-// node-month. This wiring adds the startup probe — 3 reads per process start, nothing at fleet
-// scale — and shares one HTTP pool among the three adapters instead of opening three (fewer TLS
+// node-month. This wiring adds the startup probe — 4 reads (≈ 4 RRU, $0.0000006) per process start,
+// nothing at fleet scale — and shares one HTTP pool among the three adapters instead of opening three (fewer TLS
 // handshakes to the DynamoDB endpoint, no cost difference).
 func dynamoBackends(ctx context.Context, cfg Config, log *slog.Logger) (Backends, error) {
 	db, err := newDynamoDB(ctx, cfg, log)
@@ -99,10 +99,10 @@ const probeTimeout = 10 * time.Second
 // configuration's syntax, so Main exits 1.
 var errStoreUnreachable = errors.New("store not reachable")
 
-// probeStore reads each table once — the lease and log rows of a room nobody can name, and the
-// membership view — so a node with a wrong endpoint, a missing table or no credentials fails at
+// probeStore reads each table once — the lease, log head and newest snapshot of a room nobody can
+// name, and the membership view — so a node with a wrong endpoint, a missing table or no credentials fails at
 // start, naming the table, instead of serving and failing every Join. Each read is one the node is
-// granted anyway (GetItem on leases, Query on the log, Scan on members).
+// granted anyway (GetItem on leases and the log head, Query on snapshots, Scan on members).
 func probeStore(ctx context.Context, b Backends, cfg Config) error {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
@@ -113,6 +113,9 @@ func probeStore(ctx context.Context, b Backends, cfg Config) error {
 	}
 	if _, err := b.Log.Head(ctx, probeRoom); err != nil {
 		errs = append(errs, fmt.Errorf("log table %q: %w", cfg.DynamoDB.LogTable, err))
+	}
+	if _, _, _, err := b.Log.ReadSnapshot(ctx, probeRoom); err != nil {
+		errs = append(errs, fmt.Errorf("snapshot table %q: %w", cfg.DynamoDB.SnapshotTable, err))
 	}
 	if _, err := b.Members.View(ctx, now); err != nil {
 		errs = append(errs, fmt.Errorf("membership table %q: %w", cfg.DynamoDB.MembershipTable, err))
