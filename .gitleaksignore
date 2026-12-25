@@ -1,0 +1,8 @@
+# gitleaks findings that are reviewed false positives. One fingerprint per line:
+# <commit>:<file>:<rule>:<line>. Add an entry only with a comment that says why.
+
+# RFC 6455 §1.3's sample Sec-WebSocket-Key ("the sample nonce", base64), used as a
+# handshake header in a gateway test on the fix/gateway-auth-shoulds branch (#125).
+# It is a public protocol example, not a secret. The scheduled scan covers every
+# branch (--all), so this finding turned main's security check red.
+b6c1bacd02d45b7e27f61fc7f1aa67f79515626c:go/internal/gateway/jwt_test.go:generic-api-key:1095
