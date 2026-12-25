@@ -393,3 +393,108 @@ func TestRunPlacementBoundsAHangingRegistry(t *testing.T) {
 		<-done
 	})
 }
+
+// A clock that steps BACKWARD (a skew corrected, or any injected clock without a monotonic reading)
+// must not pin the view. Refreshes are ordered by when they started, not by their clock reading, so
+// every refresh after the step lands; and the view read "in the future" is stale the moment the
+// clock steps back, so it is not used even before the next refresh.
+func TestBackwardClockStepDoesNotPinTheView(t *testing.T) {
+	var mu sync.Mutex
+	t0 := time.Unix(10_000, 0)
+	now := t0.Add(30 * time.Minute) // starts 30 min fast
+	clock := func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	set := func(t time.Time) { mu.Lock(); now = t; mu.Unlock() }
+
+	reg := membership.NewMemory()
+	oldNode := membership.Node{ID: "old", Addr: "10.0.0.1:9090"}
+	newNode := membership.Node{ID: "new", Addr: "10.0.0.2:9090"}
+	if err := reg.Heartbeat(t.Context(), oldNode, t0, 48*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithLocatorClock(clock), gateway.WithPlacement(reg, time.Second))
+	if err := loc.RefreshView(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); err != nil || addr != oldNode.Addr {
+		t.Fatalf("before the step OwnerOrPlace = %q, %v; want %q", addr, err, oldNode.Addr)
+	}
+
+	// The skew is corrected: the clock steps back 30 minutes, and the fleet changes.
+	set(t0)
+	if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); !errors.Is(err, gateway.ErrNoPlacement) {
+		t.Fatalf("right after a backward step OwnerOrPlace = %q, %v; want ErrNoPlacement (a view read in the future has no known age)", addr, err)
+	}
+	if err := reg.Deregister(t.Context(), "old", t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Heartbeat(t.Context(), newNode, t0, 48*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	set(t0.Add(time.Second))
+	if err := loc.RefreshView(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); err != nil || addr != newNode.Addr {
+		t.Fatalf("one refresh after a backward step OwnerOrPlace = %q, %v; want the current fleet's %q", addr, err, newNode.Addr)
+	}
+}
+
+// A fleet that empties (every node deregistered or expired) freezes new rooms at the next refresh:
+// the empty view replaces the last non-empty one, it is not treated as a failed read.
+func TestFleetGoingEmptyFreezesPlacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := membership.NewMemory()
+		n := membership.Node{ID: "node-0", Addr: "10.0.0.1:9090"}
+		if err := reg.Heartbeat(t.Context(), n, time.Now(), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithPlacement(reg, time.Second))
+		if err := loc.RefreshView(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); err != nil || addr != n.Addr {
+			t.Fatalf("OwnerOrPlace = %q, %v; want %q", addr, err, n.Addr)
+		}
+		if err := reg.Deregister(t.Context(), n.ID, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if err := loc.RefreshView(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); !errors.Is(err, gateway.ErrNoPlacement) {
+			t.Fatalf("after the fleet emptied OwnerOrPlace = %q, %v; want ErrNoPlacement", addr, err)
+		}
+	})
+}
+
+// ViewMaxAge is the bound a draining node waits out (with one refresh for a read in flight) before it
+// refuses new rooms; it must be exactly the age at which the locator stops using a view.
+func TestViewMaxAgeIsWhenAViewStopsBeingUsed(t *testing.T) {
+	for _, refresh := range []time.Duration{0, time.Second, 2 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			reg := &flakyRegistry{Registry: membership.NewMemory()}
+			n := membership.Node{ID: "node-0", Addr: "10.0.0.1:9090"}
+			if err := reg.Heartbeat(t.Context(), n, time.Now(), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+			loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithPlacement(reg, refresh))
+			if err := loc.RefreshView(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			reg.fail(errors.New("registry down")) // every later refresh fails: the last good view ages
+			maxAge := gateway.ViewMaxAge(refresh)
+			time.Sleep(maxAge - time.Nanosecond)
+			_ = loc.RefreshView(t.Context())
+			if _, _, err := loc.OwnerOrPlace(t.Context(), "room"); err != nil {
+				t.Fatalf("refresh %v: a view %v old is unusable (%v), want usable until ViewMaxAge %v", refresh, maxAge-time.Nanosecond, err, maxAge)
+			}
+			time.Sleep(time.Nanosecond)
+			if _, _, err := loc.OwnerOrPlace(t.Context(), "room"); !errors.Is(err, gateway.ErrNoPlacement) {
+				t.Fatalf("refresh %v: a view ViewMaxAge (%v) old = %v, want ErrNoPlacement", refresh, maxAge, err)
+			}
+		})
+	}
+	if got := gateway.ViewMaxAge(0); got != 3*time.Second {
+		t.Fatalf("ViewMaxAge(0) = %v, want the default refresh's 3s", got)
+	}
+}

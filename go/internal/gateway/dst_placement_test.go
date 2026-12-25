@@ -1180,3 +1180,135 @@ func TestJoinRidesOutABriefGapButNotABrownout(t *testing.T) {
 		browned.disconnect()
 	})
 }
+
+// P1's payoff. While the directory cannot be read, nothing is placed — not by a fresh Join, not by
+// a resume, and not by a relay re-resolving after its owner released the room and died — even
+// though every node in the fleet would claim the room if asked. The relay keeps retrying at its
+// backoff pace, and places the room within one capped retry once the store answers again.
+//
+// On fake time: the relay's backoff grows to the 5s cap, and a wall-clock budget raced it on a
+// loaded machine (the real-TCP version of this test failed 2 of 3 -race runs there).
+func TestDirectoryBrownoutFreezesAndNeverPlaces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		store := coord.NewMemory()
+		claims := &claimRecorder{Coordinator: store, log: map[string][]claimRecord{}}
+		faulty := coordtest.New(store)
+		dir := &countingDir{Coordinator: faulty, reads: map[string]int{}}
+		log := logstore.NewMemory()
+		reg := membership.NewMemory()
+		pn := newPartNet()
+		stops := map[string]func(){}
+		defer func() {
+			for _, stop := range stops {
+				stop()
+			}
+		}()
+		start := func(id string) *roomruntime.Runtime {
+			rt := roomruntime.New(log, fanout.NewMemory(),
+				roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(claims))
+			stops[id] = pn.serve(id, rt)
+			return rt
+		}
+		fleet := []string{"node-0", "node-1", "node-2"}
+		var nodes []membership.Node
+		for _, id := range fleet {
+			start(id)
+			nodes = append(nodes, membership.Node{ID: id, Addr: id})
+			if err := reg.Heartbeat(ctx, membership.Node{ID: id, Addr: id}, time.Now(), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		}
+		primary, _ := membership.NewView(nodes).Primary("relayed")
+		outsider := start("outsider") // serves, but is not in the fleet view
+
+		loc := NewOwnerLocator(dir, WithLocatorHTTPClient(pn.client("gw")), WithPlacement(reg, time.Second))
+		gwCtx, stopGW := context.WithCancel(ctx)
+		go loc.RunPlacement(gwCtx)
+		gw := NewServer(DevAuthenticator{Header: "X"}, loc, WithRand(newLockedRand(1)))
+		synctest.Wait()
+
+		// A relay mid-recovery: the outsider owns the room and serves a watcher, then releases the
+		// room and dies just as the directory fails. The relay's next resolve would place.
+		if _, _, err := outsider.Commit(ctx, "relayed", "teacher", 1, eventBody("k", "1")); err != nil {
+			t.Fatal(err)
+		}
+		watcher := newDSTClient("watcher", "relayed")
+		watcher.connect(ctx, gw, 0)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		watcher.mu.Lock()
+		at, frozenBefore := watcher.cursor, watcher.frozen
+		watcher.mu.Unlock()
+		if at != 1 || frozenBefore {
+			t.Fatalf("the watcher is at %d (frozen %v) before the fault, want LIVE at 1", at, frozenBefore)
+		}
+		faulty.FailCurrent(errors.New("store down"))
+		outsider.SetDraining(true)
+		if err := outsider.Release(ctx, "relayed"); err != nil {
+			t.Fatal(err)
+		}
+		stops["outsider"]()
+		since := time.Now()
+		readsBefore := dir.readsOf("relayed")
+
+		// A fresh Join and a resume into a room nobody owns: both refused at once.
+		fresh, resume := newDSTClient("fresh", "cold"), newDSTClient("resume", "cold")
+		resume.cursor = 5
+		fresh.connect(ctx, gw, 0)
+		resume.connect(ctx, gw, 0)
+
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		for _, cl := range []*dstClient{fresh, resume} {
+			cl.mu.Lock()
+			state, errs := cl.state, cl.joinErrors
+			cl.mu.Unlock()
+			if state != joinFailed || errs != 1 {
+				t.Fatalf("%s Join during a directory brownout: state %v after %d UNAVAILABLE answers, want refused once", cl.name, state, errs)
+			}
+		}
+		watcher.mu.Lock()
+		frozen := watcher.frozen
+		watcher.mu.Unlock()
+		if !frozen {
+			t.Fatal("the watcher is not FROZEN during the brownout")
+		}
+		// The relay kept trying at its backoff pace: 200ms doubling to the 5s cap is ~10 reads in 30s.
+		if n := dir.readsOf("relayed") - readsBefore; n < 3 || n > 15 {
+			t.Fatalf("the frozen relay read the directory %d times in 30s of brownout, want 3..15 (retrying, backing off)", n)
+		}
+		if got := claims.claimants("cold", false); len(got) != 0 {
+			t.Fatalf("nodes asked to claim an unowned room during the brownout: %v", got)
+		}
+		if got := claims.claimants("relayed", false); !slices.Equal(got, []string{"outsider"}) {
+			t.Fatalf("nodes asked to claim the relayed room during the brownout: %v, want only the outsider's own", got)
+		}
+		for _, id := range fleet {
+			if rpcs := pn.rpcsTo(id, since); len(rpcs) != 0 {
+				t.Fatalf("fleet node %s was asked %v during the brownout, want nothing", id, rpcs)
+			}
+		}
+
+		// The store answers again: the relay places the room on its primary within one capped retry.
+		faulty.FailCurrent(nil)
+		time.Sleep(relayRetryCap + time.Second)
+		synctest.Wait()
+		if l, ok, _ := store.Current(ctx, "relayed", time.Now()); !ok || l.Owner != primary.ID {
+			t.Fatalf("after the brownout the room is owned by %q (live %v), want its primary %s", l.Owner, ok, primary.ID)
+		}
+		watcher.mu.Lock()
+		frozen = watcher.frozen
+		watcher.mu.Unlock()
+		if frozen {
+			t.Fatal("the watcher is still FROZEN one capped retry after the directory came back")
+		}
+
+		for _, cl := range []*dstClient{watcher, fresh, resume} {
+			cl.disconnect()
+		}
+		stopGW()
+		synctest.Wait()
+	})
+}

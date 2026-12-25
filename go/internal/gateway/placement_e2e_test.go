@@ -17,7 +17,6 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/coord"
-	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
@@ -439,47 +438,6 @@ func TestRelayRePlacesARoomWhoseOwnerDied(t *testing.T) {
 	sendCommit(ctx, t, ws, "room", 1, "after-failover")
 	awaitStatus(ctx, t, ws, aetherv1.RoomStatus_STATUS_LIVE)
 	awaitEvent(ctx, t, ws, 3)
-}
-
-// P1's payoff, end to end. While the directory cannot be read, nothing is placed — not by a fresh
-// Join, not by a resume, and not by a relay re-resolving after its owner died — even though every
-// node in the fleet would claim the room if asked. When the store answers again, placement resumes.
-func TestDirectoryBrownoutFreezesAndNeverPlaces(t *testing.T) {
-	ctx := testCtx(t)
-	faulty := coordtest.New(coord.NewMemory())
-	f := newFleet(t, faulty, 3)
-	gw, _ := f.gateway(t, nil)
-
-	// A relay mid-recovery: its owner released the room and died, so its next resolve would place.
-	x, relayed := outsiderRoom(ctx, t, f, gw, "relayed")
-	faulty.FailCurrent(errDirectory)
-	x.stop()
-	awaitStatus(ctx, t, relayed, aetherv1.RoomStatus_STATUS_FROZEN)
-
-	ws := dial(ctx, t, gw, "user-2")
-	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
-	for _, fromSeq := range []uint64{0, 5} { // fresh, then resume
-		sendJoin(ctx, t, ws, "cold", fromSeq, "n2")
-		if e := readFrame(ctx, t, ws).GetError(); e.GetCode() != "UNAVAILABLE" {
-			t.Fatalf("Join(from_seq=%d) during a directory brownout = %v, want UNAVAILABLE", fromSeq, e)
-		}
-	}
-
-	// Let the frozen relay re-resolve several times against the failing directory (each attempt is a
-	// directory read, which the recorder counts even though the fault fails it).
-	base := f.co.currentCalls("relayed")
-	eventually(ctx, t, "the relay to retry through the brownout", func() bool { return f.co.currentCalls("relayed") >= base+3 })
-
-	if got := f.co.claimants("cold"); len(got) != 0 {
-		t.Fatalf("nodes asked to claim an unowned room during the brownout: %v", got)
-	}
-	if got := f.co.claimants("relayed"); !slices.Equal(got, []string{"outsider"}) {
-		t.Fatalf("nodes asked to claim the relayed room during the brownout: %v, want only the outsider's own", got)
-	}
-
-	faulty.FailCurrent(nil)
-	want := f.primary(t, "relayed")
-	eventually(ctx, t, "the relay to place the room once the directory answers", func() bool { return f.owner(t, "relayed") == want })
 }
 
 // An empty fleet view freezes (never "place locally" — #52's doc) and recovers by itself once a node

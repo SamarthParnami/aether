@@ -61,6 +61,20 @@ const defaultViewRefresh = time.Second
 // but freezing is the answer the rest of this layer gives to "we do not know".
 const viewStaleRefreshes = 3
 
+// ViewMaxAge is the longest a gateway keeps placing new rooms on a fleet view after reading it, for a
+// locator built with WithPlacement(_, refresh): viewStaleRefreshes refresh intervals. A view whose
+// refreshes fail is kept that long, then dropped.
+//
+// A node leaving the fleet must therefore Deregister and then wait at least ViewMaxAge(refresh)
+// plus one refresh (a read in flight when it deregistered) before it refuses new rooms
+// (SetDraining): until then a gateway on its last good view may still ask it.
+func ViewMaxAge(refresh time.Duration) time.Duration {
+	if refresh <= 0 {
+		refresh = defaultViewRefresh
+	}
+	return viewStaleRefreshes * refresh
+}
+
 // placement is the locator's cached fleet view. The cache is refreshed off the request path
 // (RunPlacement, or RefreshView directly), so a resolve never waits on the registry.
 type placement struct {
@@ -70,6 +84,8 @@ type placement struct {
 	mu        sync.Mutex
 	view      membership.View
 	fetchedAt time.Time // the now the view was read at; zero means no view has ever loaded
+	reads     uint64    // refreshes started so far; each takes the next number before it reads
+	viewRead  uint64    // the number of the refresh that produced view
 	failing   bool      // last refresh errored (logged on the transition only)
 	empty     bool      // last successful refresh returned an empty fleet (logged on the transition only)
 }
@@ -110,6 +126,10 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 		return nil
 	}
 	now := l.now()
+	p.mu.Lock()
+	p.reads++
+	read := p.reads
+	p.mu.Unlock()
 	v, err := p.registry.View(ctx, now)
 
 	p.mu.Lock()
@@ -126,8 +146,10 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 	}
 	p.failing = false
 	// Two refreshes can be in flight at once (the loop and a direct call). Never let an older read
-	// that finished late overwrite a newer one.
-	if now.Before(p.fetchedAt) {
+	// that finished late overwrite a newer one. Ordered by when each read STARTED, not by clock: a
+	// clock stepped backward (skew corrected) would otherwise make every later read look older than
+	// the cached one and pin a view the fleet has left.
+	if read < p.viewRead {
 		return nil
 	}
 	if empty := v.Len() == 0; empty != p.empty {
@@ -139,7 +161,7 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 		}
 		p.empty = empty
 	}
-	p.view, p.fetchedAt = v, now
+	p.view, p.fetchedAt, p.viewRead = v, now, read
 	return nil
 }
 
@@ -202,11 +224,13 @@ func (l *OwnerLocator) OwnerOrPlace(
 }
 
 // usableView returns the cached fleet view, or the empty view if none has loaded or it is older
-// than viewStaleRefreshes refresh intervals at now.
+// than viewStaleRefreshes refresh intervals at now. A view read "in the future" (the clock has since
+// stepped backward) is stale too: its age is unknown, and the next refresh replaces it.
 func (p *placement) usableView(now time.Time) membership.View {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.fetchedAt.IsZero() || now.Sub(p.fetchedAt) >= viewStaleRefreshes*p.refresh {
+	age := now.Sub(p.fetchedAt)
+	if p.fetchedAt.IsZero() || age < 0 || age >= viewStaleRefreshes*p.refresh {
 		return membership.View{}
 	}
 	return p.view
