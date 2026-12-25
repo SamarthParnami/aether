@@ -13,10 +13,15 @@
 //   - Head is the highest stored room_seq (0 for an empty room); snapshots never move it.
 //   - ReadSnapshot returns the snapshot with the highest room_seq written so far (a later write at
 //     the same room_seq replaces it); an empty blob is a real snapshot.
+//   - Fencing: every write carries the writer's epoch; a write below the room's fencing epoch is
+//     logstore.ErrFenced (preferred over ErrConflict), a successful write raises the epoch, a
+//     rejected write changes nothing, and epochs recorded along a log never decrease. In
+//     particular, once a new owner's Fence returns the old owner cannot write even head+1.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
 //     that wraps the context's error, is never a lost-ownership error, and writes nothing — even
-//     when the write would also have conflicted (precedence: context, then the write's own checks).
+//     when the write would also have failed (precedence: context, then the event's validity, then
+//     the fence, then the sequence).
 package logstoretest
 
 import (
@@ -96,6 +101,7 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 		{"RacingAppendersOneWinnerPerSeq", testRacingAppenders},
 		{"ConcurrentRoomsDoNotInterfere", plain(testConcurrentRooms)},
 	}
+	cases = append(cases, fencingCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -126,17 +132,25 @@ func Event(room string, seq uint64, writer string) *aetherv1.Event {
 // isLostOwnership reports whether err is one of the errors that tell a writer it is no longer the
 // owner. A context or infrastructure failure must never look like one.
 func isLostOwnership(err error) bool {
-	return errors.Is(err, logstore.ErrConflict)
+	return errors.Is(err, logstore.ErrConflict) || errors.Is(err, logstore.ErrFenced)
 }
 
-// appendEv and writeSnap are the only places the suite calls Append and WriteSnapshot, so a change
-// to their signatures changes one line each.
+// appendAt and writeSnapAt are the only places the suite calls Append and WriteSnapshot. The
+// non-fencing cases write at epoch 0 through appendEv and writeSnap.
+func appendAt(ctx context.Context, s logstore.LogStore, room string, seq, epoch uint64, ev *aetherv1.Event) error {
+	return s.Append(ctx, room, seq, epoch, ev)
+}
+
+func writeSnapAt(ctx context.Context, s logstore.LogStore, room string, seq, epoch uint64, data []byte) error {
+	return s.WriteSnapshot(ctx, room, seq, epoch, data)
+}
+
 func appendEv(ctx context.Context, s logstore.LogStore, room string, seq uint64, ev *aetherv1.Event) error {
-	return s.Append(ctx, room, seq, ev)
+	return appendAt(ctx, s, room, seq, 0, ev)
 }
 
 func writeSnap(ctx context.Context, s logstore.LogStore, room string, seq uint64, data []byte) error {
-	return s.WriteSnapshot(ctx, room, seq, data)
+	return writeSnapAt(ctx, s, room, seq, 0, data)
 }
 
 func ctxT(t *testing.T) context.Context {
@@ -487,8 +501,8 @@ func testSnapshotHighestSeqWins(t *testing.T, s logstore.LogStore) {
 	}
 	mustSnapshot(t, s, "r", 9, []byte("nine"))
 
-	// Same seq, later write: it replaces. (Once writes carry a fencing epoch, only for a writer the
-	// room has not fenced; a fenced writer's same-seq snapshot is refused.)
+	// Same seq, later write: it replaces — for a writer the room has not fenced (a fenced writer's
+	// same-seq snapshot is refused; see SnapshotIsFenced).
 	mustWriteSnap(t, s, "r", 9, []byte("nine-again"))
 	mustSnapshot(t, s, "r", 9, []byte("nine-again"))
 	assertSnapshotsLeftLogAlone(t, s, "r")
@@ -550,6 +564,14 @@ func deadCtxChecks(dead context.Context, t *testing.T, s logstore.LogStore, want
 	checkCtxErr(t, appendEv(dead, s, "r", 1, Event("r", 1, "w")), want, "Append (would overwrite)")
 	checkCtxErr(t, appendEv(dead, s, "r", 5, Event("r", 5, "w")), want, "Append (would gap)")
 	checkCtxErr(t, writeSnap(dead, s, "r", 2, []byte("after")), want, "WriteSnapshot")
+	checkCtxErr(t, s.Fence(dead, "r", 1), want, "Fence")
+	// Precedence again: a dead context wins over a fence as well.
+	if err := s.Fence(ctxT(t), "dead-fenced", 9); err != nil {
+		t.Fatalf("Fence: %v", err)
+	}
+	checkCtxErr(t, appendAt(dead, s, "dead-fenced", 1, 1, Event("dead-fenced", 1, "w")), want, "Append (would be fenced)")
+	checkCtxErr(t, writeSnapAt(dead, s, "dead-fenced", 1, 1, []byte("x")), want, "WriteSnapshot (would be fenced)")
+	checkCtxErr(t, s.Fence(dead, "dead-fenced", 1), want, "Fence (would be fenced)")
 	_, err := s.Read(dead, "r", 0)
 	checkCtxErr(t, err, want, "Read")
 	_, err = s.Head(dead, "r")
@@ -557,9 +579,12 @@ func deadCtxChecks(dead context.Context, t *testing.T, s logstore.LogStore, want
 	_, _, _, err = s.ReadSnapshot(dead, "r")
 	checkCtxErr(t, err, want, "ReadSnapshot")
 
-	// Nothing was written by the failed calls.
+	// Nothing was written by the failed calls: not the log, not the snapshot, not the epoch.
 	assertLog(t, s, "r", want1)
 	mustSnapshot(t, s, "r", 1, []byte("before"))
+	if err := appendEv(ctxT(t), s, "r", 2, Event("r", 2, "w")); err != nil {
+		t.Fatalf("Append at epoch 0 after a dead-context Fence(1): %v (the failed Fence raised the epoch)", err)
+	}
 }
 
 func testCancelledContext(t *testing.T, s logstore.LogStore) {
