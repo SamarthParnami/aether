@@ -119,7 +119,7 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
    can be rebuilt by replaying the log (`roomcore.RestoreAndReplay`).
 2. **Ack-after-persist.** A durable event becomes "real" only when `logstore.Append` succeeds; only
    then is it fanned out. Never ack a commit before the append. Fan-out *is* the ack (matched by
-   `origin_client_seq`).
+   `origin_client_seq`) — or, for commits a snapshot Join already holds, `Joined.last_client_seq`.
 3. **Exactly-once via dedup.** `(client_id, client_seq)` high-water in `roomcore` makes replays no-ops.
    `client_id` must be stable across reconnects — hence HMAC derivation from principal + session nonce,
    never a per-connection server assignment.
