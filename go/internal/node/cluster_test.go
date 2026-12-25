@@ -45,6 +45,11 @@ const (
 	// classBackstop bounds a class that keeps progressing but never finishes. Progress is bounded
 	// (commits × clients, and the log head), so this only fires on a run slower than any seen.
 	classBackstop = 5 * time.Minute
+	// slowAck is an ack that missed two of the SDK's re-drives. A class that passes still prints the
+	// trace of its slowest ones (summary), so a slow ack is explained, not just counted. It is not a
+	// ceiling: under load the acks measure the machine (a passing run on 2 starved cores had one of
+	// 49s), and a stuck client already fails the class through stallAfter.
+	slowAck = 2 * sdkCommitRetry
 )
 
 // pool is the load balancer in front of the gateways: the set of HTTP addresses clients may dial.
@@ -210,8 +215,15 @@ type classClient struct {
 	frozen     int
 	redrives   int
 	violations []string
-	trace      []string
+	trace      []traceLine
 }
+
+type traceLine struct {
+	at   time.Duration // since the class's start
+	line string
+}
+
+func (l traceLine) String() string { return fmt.Sprintf("%6dms %s", l.at.Milliseconds(), l.line) }
 
 func newClassClient(name, room string, p *pool, commits uint64, t0 time.Time, start chan struct{}, target func() uint64) *classClient {
 	return &classClient{
@@ -224,7 +236,7 @@ func newClassClient(name, room string, p *pool, commits uint64, t0 time.Time, st
 }
 
 func (c *classClient) tracef(format string, args ...any) {
-	c.trace = append(c.trace, fmt.Sprintf("%6dms ", time.Since(c.t0).Milliseconds())+fmt.Sprintf(format, args...))
+	c.trace = append(c.trace, traceLine{at: time.Since(c.t0), line: fmt.Sprintf(format, args...)})
 }
 
 func (c *classClient) violate(format string, args ...any) {
@@ -353,6 +365,7 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 			return sendHead()
 		}
 		redrives++
+		c.tracef("re-drive client_seq %d", c.next)
 		return write()
 	}
 
@@ -640,7 +653,7 @@ func (cl *class) fail(format string, args ...any) {
 			c.name, c.clientID, c.next, c.commits, c.base, c.cursor(), cl.getTarget(), c.sockets, c.frozen, c.redrives, c.settled, c.violations)
 		if c.next <= c.commits || len(c.settled) > 0 {
 			for _, line := range c.trace {
-				fmt.Fprintf(&b, "\n      %s", line)
+				fmt.Fprintf(&b, "\n      %v", line)
 			}
 		}
 	}
@@ -740,10 +753,12 @@ func (cl *class) verify(ctx context.Context) {
 }
 
 // summary is one line per client: sockets, FROZEN signals, re-drives, and the commit→ack latency
-// (median and worst, with when the worst commit was first sent), then the class's slowest acks.
+// (median and worst, with when the worst commit was first sent), then the class's slowest acks, and
+// the client's trace from send to ack for each of the slowest that took over slowAck.
 func (cl *class) summary() string {
 	type slow struct {
 		client string
+		c      *classClient
 		cs     uint64
 		at, d  time.Duration
 	}
@@ -754,7 +769,7 @@ func (cl *class) summary() string {
 		worst := slow{client: c.name}
 		for cs, d := range c.latency {
 			ds = append(ds, d)
-			s := slow{client: c.name, cs: cs, at: c.sentAt[cs].Sub(cl.t0).Round(time.Millisecond), d: d.Round(time.Millisecond)}
+			s := slow{client: c.name, c: c, cs: cs, at: c.sentAt[cs].Sub(cl.t0).Round(time.Millisecond), d: d.Round(time.Millisecond)}
 			all = append(all, s)
 			if s.d > worst.d {
 				worst = s
@@ -772,6 +787,17 @@ func (cl *class) summary() string {
 	b.WriteString("\n  slowest acks:")
 	for _, s := range all[:min(8, len(all))] {
 		fmt.Fprintf(&b, " %s/%d sent at %v took %v;", s.client, s.cs, s.at, s.d)
+	}
+	for _, s := range all[:min(3, len(all))] {
+		if s.d <= slowAck {
+			break
+		}
+		fmt.Fprintf(&b, "\n  slow ack %s/%d (over %v), the client's trace from its send to its ack:", s.client, s.cs, slowAck)
+		for _, l := range s.c.trace {
+			if l.at >= s.at-10*time.Millisecond && l.at <= s.at+s.d+10*time.Millisecond {
+				fmt.Fprintf(&b, "\n      %v", l)
+			}
+		}
 	}
 	return b.String()
 }
@@ -858,7 +884,10 @@ func TestOwnerKilledMidWriteAndAgainWhileRecovering(t *testing.T) {
 // closes them) before it applied any event. This pins that interleaving deterministically, so the
 // SDK model stays honest about the mark.
 func TestCommitHeldBySnapshotOnRejoinIsAckedByMark(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), classBackstop)
+	// One node, one client, three commits: it takes a second or two even under -race on a loaded
+	// machine. The bound only has to let a model that ignores the mark fail by its stall (stallAfter)
+	// rather than by the context.
+	ctx, cancel := context.WithTimeout(context.Background(), stallAfter+30*time.Second)
 	defer cancel()
 	c := newCluster(t, 3, nil)
 	c.start()
