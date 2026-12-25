@@ -790,6 +790,26 @@ func TestReadsAreStronglyConsistent(t *testing.T) {
 	if _, _, _, err := rig.store.ReadSnapshot(ctx, "r"); err != nil {
 		t.Fatal(err)
 	}
+	// The compaction paths: a snapshot in parts (META checked before the parts), its parts read
+	// back, a walk to an older one, a prune with its sweep, the floor, and a Read past it.
+	if err := rig.store.WriteSnapshot(ctx, "r", 4, 0, bytes.Repeat([]byte{1}, logstore.MaxEventBytes+1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := rig.store.ReadSnapshotBefore(ctx, "r", 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.PruneSnapshots(ctx, "r", 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.store.Compact(ctx, "r", 5, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.Floor(ctx, "r"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.Read(ctx, "r", 5); err != nil {
+		t.Fatal(err)
+	}
 	reads := 0
 	for _, op := range []string{"Query", "GetItem"} {
 		for _, body := range rig.fh.recorded(op) {
@@ -803,7 +823,7 @@ func TestReadsAreStronglyConsistent(t *testing.T) {
 			reads++
 		}
 	}
-	if reads < 5 {
+	if reads < 10 {
 		t.Fatalf("audited only %d reads", reads)
 	}
 	// And every transaction carries an idempotency token, so the SDK's resends are safe.

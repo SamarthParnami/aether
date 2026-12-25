@@ -51,8 +51,9 @@
 // fence; a ConditionCheck on "room_seq = seq-1 exists" plus the Put stops gaps too, but costs the
 // same 4 units (a ConditionCheck is billed as a write) and still has nowhere to keep an epoch
 // atomically with the write. The META item buys fencing at no extra cost over that, makes Head a
-// single strongly consistent GetItem (1 read unit) instead of a reverse Query, and is where the
-// compaction floor will live. The price is a hot item per room: one item takes at most about
+// single strongly consistent GetItem (1 read unit) instead of a reverse Query, and holds the
+// compaction floor and cover, so Compact is one conditional UpdateItem (1 WRU) and Read's floor
+// check one GetItem (1 RRU; compaction.go). The price is a hot item per room: one item takes at most about
 // 1000 write units/s, so a single room tops out near 500 appends/s — far above what a classroom's
 // durable events need (ephemeral traffic never touches the log).
 //

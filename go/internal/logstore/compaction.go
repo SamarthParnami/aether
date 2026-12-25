@@ -85,12 +85,17 @@ var ErrInvalidArgument = errors.New("logstore: invalid argument")
 // the writer's clock plus the retention, set in the same write as the item, so it costs nothing:
 //   - META's expiry only moves forward (a writer whose clock is behind never shortens it) and is
 //     never earlier than any other item's.
-//   - While the room is live — an owner write (Append, Fence, WriteSnapshot, PruneSnapshots,
-//     Compact) or a store's keep-alive within the retention — no event above the floor expires, and
-//     neither does the newest snapshot, its manifest and every part. A store refreshes those
-//     expiries no later than when the oldest of them comes within a margin of now (2 days for
-//     dynamolog), on the next owner write; it may refresh earlier.
+//   - Every owner write (Append, Fence, WriteSnapshot, PruneSnapshots, Compact; a store's
+//     keep-alive counts as one) refreshes the room's live items: each event above the floor, and
+//     the newest snapshot with its manifest and every part. After the write none of them expires
+//     before the write's time plus the retention less the store's refresh lag. dynamolog's lag is
+//     2 days: it refreshes once the oldest of them is more than 2 days behind a fresh stamp. Memory
+//     refreshes at every write, a lag of 0. A store may refresh more often. So a room whose owner
+//     writes at least once every retention less the lag (13 days for dynamolog) loses nothing above
+//     its floor: that is a live room.
 //   - Events at or below the floor, and snapshots other than the newest, may expire freely.
+//   - Nothing outlives the last write by more than the retention: a room nobody writes is gone,
+//     every item of it, a retention after its last write (by a clock that was not ahead).
 //
 // A room that lost a live event anyway (it stayed quiet past its retention with META kept alive) is
 // broken: its reads and writes return ErrTooOld until it expires.
