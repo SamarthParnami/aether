@@ -12,11 +12,11 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/protocol"
 )
 
-// Limits pinned so a silent change to one fails a test. The event limit is the SDK's MAX_BODY_BYTES
-// (packages/client/src/room.ts): lowering it would refuse commits the SDK lets through.
+// The field limits are pinned so a silent change to one fails a test. The body caps belong to
+// limits.go and are pinned by its tests; the cases below apply whatever they are.
 const (
-	wantEventCap     = 256 << 10
-	wantEphemeralCap = 16 << 10
+	wantEventCap     = protocol.MaxEventBodyBytes
+	wantEphemeralCap = protocol.MaxEphemeralBodyBytes
 	wantID           = 128
 	wantKey          = 256
 	wantName         = 256
@@ -219,12 +219,10 @@ func TestValidateEphemeralBody(t *testing.T) {
 // The exported limits are the contract; a change to one must be deliberate.
 func TestBodyLimits(t *testing.T) {
 	for name, got := range map[string][2]int{
-		"MaxEventBodyBytes":     {protocol.MaxEventBodyBytes, wantEventCap},
-		"MaxEphemeralBodyBytes": {protocol.MaxEphemeralBodyBytes, wantEphemeralCap},
-		"MaxIDBytes":            {protocol.MaxIDBytes, wantID},
-		"MaxKeyBytes":           {protocol.MaxKeyBytes, wantKey},
-		"MaxNameBytes":          {protocol.MaxNameBytes, wantName},
-		"MaxReasonBytes":        {protocol.MaxReasonBytes, wantReason},
+		"MaxIDBytes":     {protocol.MaxIDBytes, wantID},
+		"MaxKeyBytes":    {protocol.MaxKeyBytes, wantKey},
+		"MaxNameBytes":   {protocol.MaxNameBytes, wantName},
+		"MaxReasonBytes": {protocol.MaxReasonBytes, wantReason},
 	} {
 		if got[0] != got[1] {
 			t.Errorf("%s = %d, want %d", name, got[0], got[1])

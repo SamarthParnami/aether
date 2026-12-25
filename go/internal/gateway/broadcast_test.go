@@ -92,9 +92,11 @@ func TestBroadcastEchoesAsEphemeral(t *testing.T) {
 	}
 }
 
-// A Broadcast to a room the client hasn't joined is a usage error, answered with an Error frame
-// (the ephemeral tier has no Nack), rather than silently forwarded under an unset identity.
-func TestBroadcastNotJoinedErrors(t *testing.T) {
+// A Broadcast to a room the client hasn't joined is a usage error, answered with
+// Nack{NOT_JOINED, client_seq 0, room_id} rather than silently forwarded under an unset identity.
+// It is a Nack, not an Error: an Error names no room, and the SDK reads an Error that arrives during
+// an unanswered Join as that Join's refusal (and closes the Room). The SDK ignores client_seq 0.
+func TestBroadcastNotJoinedNacked(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -110,7 +112,8 @@ func TestBroadcastNotJoinedErrors(t *testing.T) {
 	writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
 		RoomId: "room", Body: ephBody("cursor", "1,1"),
 	}}})
-	if code := readFrame(ctx, t, ws).GetError().GetCode(); code != "INVALID" {
-		t.Fatalf("error code = %q, want INVALID", code)
+	m := readFrame(ctx, t, ws)
+	if n := m.GetNack(); n.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED || n.GetClientSeq() != 0 || n.GetRoomId() != "room" {
+		t.Fatalf("got %v, want Nack{NOT_JOINED, client_seq 0, room_id room}", m)
 	}
 }

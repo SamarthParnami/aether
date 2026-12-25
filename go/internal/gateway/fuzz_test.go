@@ -182,9 +182,9 @@ func fuzzSeedFrames() [][]byte {
 			bcastTo("other", eph(&aetherv1.Cursor{ParticipantId: "p"})), bcastTo("room", eph(&aetherv1.Cursor{ParticipantId: "__proto__"})),
 			bcastTo("room", eph(&aetherv1.Presence{ParticipantId: "p", DisplayName: strings.Repeat("n", 257)})),
 			bcastTo("room", eph(&aetherv1.Presence{ParticipantId: long(129)})),
-			bcastTo("room", ephOfSize(16<<10+1)), bcastTo("room", ephOfSize(16<<10))),
+			bcastTo("room", ephOfSize(protocol.MaxEphemeralBodyBytes+1)), bcastTo("room", ephOfSize(protocol.MaxEphemeralBodyBytes))),
 		// [14] Commit body size: 256 KiB + 1 refused, exactly 256 KiB applied.
-		joinFuzzFrames(join, commitTo("room", 1, fuzzKVOfSize("big", 256<<10+1)), commitTo("room", 2, fuzzKVOfSize("big", 256<<10))),
+		joinFuzzFrames(join, commitTo("room", 1, fuzzKVOfSize("big", protocol.MaxEventBodyBytes+1)), commitTo("room", 2, fuzzKVOfSize("big", protocol.MaxEventBodyBytes))),
 	}
 }
 

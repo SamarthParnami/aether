@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	maxFrameBytes     = 320 << 10 // per-frame read cap; larger closes the socket 1009 (sizing: limits.go)
+	maxFrameBytes     = 1 << 20 // per-frame read cap (1 MiB)
 	writeTimeout      = 10 * time.Second
 	outQueue          = 64                     // buffered outbound frames per connection
 	opsQueue          = 64                     // buffered inbound room frames awaiting the ops worker
@@ -625,7 +625,9 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 		return
 	}
 	if _, joined := c.rooms[room]; !joined {
-		c.send(errorFrame("INVALID", "broadcast to a room the client has not joined"))
+		// A Nack, not an Error: the SDK reads an Error during an unanswered Join as that Join's
+		// refusal, and an Error names no room. client_seq 0: a broadcast has none.
+		c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_NOT_JOINED))
 		return
 	}
 

@@ -21,21 +21,14 @@ import (
 // the decision to the policy. A deployment without that policy keeps forward compatibility instead:
 // the fold ignores an unknown kind.
 //
-// Sizing and cost. A durable event is one log item. DynamoDB bills 1 write unit per KB and a
-// TransactWriteItems write twice that, so a body at MaxEventBodyBytes costs about 512 WRU (≈ $0.00036
-// at ap-south-1's $0.71 per million on-demand, docs/09-cost.md), against 2–4 WRU for a typical
-// 300-byte classroom event. It also stays under DynamoDB's 400 KB item limit with room for the item's
-// other attributes, so it can never be a poison write the store refuses forever.
-// Classroom state is bytes, not kilobytes. The limit is the SDK's MAX_BODY_BYTES, so an SDK never
-// sends a commit the gateway refuses on size. Ephemerals are fanned to every subscriber, so their
-// cost multiplies by the audience; they get a much tighter limit.
+// The size caps, MaxEventBodyBytes and MaxEphemeralBodyBytes, are defined with the other wire limits
+// in limits.go (the size-limits change owns them and their sizing and cost notes). This file applies
+// them to the encoded body, together with the field caps below.
 const (
-	MaxEventBodyBytes     = 256 << 10 // = the SDK's MAX_BODY_BYTES
-	MaxEphemeralBodyBytes = 16 << 10
-	MaxIDBytes            = 128  // participant_id, deck_id
-	MaxKeyBytes           = 256  // KeyValueSet.key
-	MaxNameBytes          = 256  // Presence.display_name
-	MaxReasonBytes        = 1024 // AdminOverride.reason (audit text)
+	MaxIDBytes     = 128  // participant_id, deck_id
+	MaxKeyBytes    = 256  // KeyValueSet.key
+	MaxNameBytes   = 256  // Presence.display_name
+	MaxReasonBytes = 1024 // AdminOverride.reason (audit text)
 )
 
 // ErrInvalidBody is wrapped by every validation failure.

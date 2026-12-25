@@ -2,7 +2,6 @@ package gateway_test
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -12,13 +11,14 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/protocol"
 )
 
-// Contract sizes (limits.go). Pinned here so a silent change to a limit fails a test.
+// The body caps are the shared wire limits (protocol/limits.go, pinned by its own tests); the room id
+// cap is ValidRoomID's.
 const (
-	wantFrameCap     = 320 << 10
-	wantCommitCap    = 256 << 10 // the SDK's MAX_BODY_BYTES
-	wantBroadcastCap = 16 << 10
+	wantCommitCap    = protocol.MaxEventBodyBytes
+	wantBroadcastCap = protocol.MaxEphemeralBodyBytes
 	wantRoomIDCap    = 128
 )
 
@@ -227,11 +227,11 @@ func TestMalformedFramesRejectedEndToEnd(t *testing.T) {
 	}
 }
 
-// W27 — oversized messages: a commit body over 256 KiB (the SDK's MAX_BODY_BYTES), or a broadcast
-// body over 16 KiB, is Nacked INVALID — permanent — and never forwarded (exactly at the cap is
-// accepted); a frame over 320 KiB closes that
-// socket 1009 without disturbing anyone else, and the client reconnects with the same token and
-// resumes from its cursor with nothing lost.
+// W27 — oversized messages: a commit body over protocol.MaxEventBodyBytes, or a broadcast body over
+// protocol.MaxEphemeralBodyBytes, is Nacked INVALID — permanent — and never forwarded (exactly at
+// the cap is accepted). Nobody else in the room notices, and the client reconnects with the same
+// token and resumes from its cursor with nothing lost. (The frame cap and its close 1009 are the
+// size-limits change's tests.)
 func TestOversizedFramesEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -269,31 +269,7 @@ func TestOversizedFramesEndToEnd(t *testing.T) {
 	}}})
 	wantNack(ctx, t, ws, "class-a", 0, aetherv1.NackReason_NACK_REASON_INVALID)
 
-	// A frame exactly at the frame cap is read (a Ping whose id fills it is answered) …
-	atCap := pingMsg("")
-	for n := wantFrameCap; proto.Size(atCap) != wantFrameCap; n-- {
-		if n == 0 {
-			t.Fatal("no Ping encodes to exactly the frame cap")
-		}
-		atCap.GetPing().Id = strings.Repeat("p", n)
-	}
-	writeFrame(ctx, t, ws, atCap)
-	if p := readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetPong() != nil }).GetPong(); len(p.GetId()) != len(atCap.GetPing().GetId()) {
-		t.Fatal("frame at the cap not answered")
-	}
-
-	// … one byte more closes the socket with 1009 (message too big).
-	over := make([]byte, wantFrameCap+1)
-	rawFrame(ctx, t, ws, websocket.MessageBinary, over)
-	var err error
-	for err == nil {
-		_, _, err = ws.Read(ctx)
-	}
-	if websocket.CloseStatus(err) != websocket.StatusMessageTooBig {
-		var ce websocket.CloseError
-		_ = errors.As(err, &ce)
-		t.Fatalf("oversized frame: close %v (%v), want 1009", websocket.CloseStatus(err), err)
-	}
+	_ = ws.Close(websocket.StatusNormalClosure, "") // the student hangs up
 
 	// Nobody else noticed: the tutor still commits and sees its event right after the student's.
 	writeFrame(ctx, t, tutor, commitMsg("class-a", 1, "after"))
