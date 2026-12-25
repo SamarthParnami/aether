@@ -89,11 +89,21 @@ message Cursor {
 }
 
 // Presence announces that a participant is here, or is leaving.
+//
+// A client repeats its Presence (a "beat") every interval_seconds while it is in the room. The room's
+// owner, and every other client, treats a participant as gone after 3 × interval_seconds + 10 s with
+// no beat (100 s at 30 s, 190 s at 60 s); the owner then broadcasts Presence{participant_id,
+// leaving: true} on their behalf.
 message Presence {
   string participant_id = 1;
   string display_name = 2;
   Role role = 3; // for display only; never an authorisation input
   bool leaving = 4;
+  // interval_seconds is how often this sender beats. 0 means not stated: the server's default
+  // (Joined.presence_interval_seconds, 30 s unless configured). A value outside the server's bounds
+  // (20–120 s unless configured) is refused with Nack{INVALID, client_seq 0}. The latest beat's
+  // value wins.
+  uint32 interval_seconds = 5;
 }
 
 // Role is what a participant is in the room.
