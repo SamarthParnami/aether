@@ -1,5 +1,5 @@
 # guarantee: I2 nothing applied twice: client_id stays the same across reconnects
-# run: TestDST_Matrix
+# run: ^TestDST_Matrix$
 diff --git a/go/internal/gateway/server.go b/go/internal/gateway/server.go
 index 527e3bd..26bff16 100644
 --- a/go/internal/gateway/server.go

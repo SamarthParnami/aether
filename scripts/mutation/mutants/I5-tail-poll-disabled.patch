@@ -1,5 +1,5 @@
 # guarantee: I5 every client catches up: Tail polls the log when no wake comes (fan-out dropped or wiped)
-# run: TestDST_Matrix
+# run: ^TestDST_Matrix$
 diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
 index 0f5310a..be345c5 100644
 --- a/go/internal/roomruntime/tail.go

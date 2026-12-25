@@ -1,5 +1,5 @@
 # guarantee: I4 one owner writing: the log append is conditional (no overwrite, no gap)
-# run: TestDST_Matrix
+# run: ^TestDST_Matrix$
 diff --git a/go/internal/logstore/memory.go b/go/internal/logstore/memory.go
 index 7f898e1..0862ff2 100644
 --- a/go/internal/logstore/memory.go

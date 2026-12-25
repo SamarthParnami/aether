@@ -1,5 +1,5 @@
 # guarantee: I3 same order for everyone: the relay resumes from its cursor after a failover
-# run: TestDST_Matrix
+# run: ^TestDST_Matrix$
 diff --git a/go/internal/gateway/server.go b/go/internal/gateway/server.go
 index 527e3bd..6605bfd 100644
 --- a/go/internal/gateway/server.go

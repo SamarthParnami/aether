@@ -1,5 +1,5 @@
 # guarantee: I4 one owner writing: a node that loses the claim stops writing
-# run: TestDST_Matrix
+# run: ^TestDST_Matrix$
 # pkgs: ./internal/gateway/
 diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
 index 2239c3f..7bb48e0 100644

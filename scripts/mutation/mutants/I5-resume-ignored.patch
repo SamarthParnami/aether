@@ -1,5 +1,5 @@
 # guarantee: I5 catch up without a reload: a re-Join with a cursor resumes and never re-snapshots
-# run: TestDST_Matrix
+# run: ^TestDST_Matrix$
 diff --git a/go/internal/gateway/server.go b/go/internal/gateway/server.go
 index dbdac3a..a7f260e 100644
 --- a/go/internal/gateway/server.go

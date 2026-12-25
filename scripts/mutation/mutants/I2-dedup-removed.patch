@@ -1,5 +1,5 @@
 # guarantee: I2 nothing applied twice: the (client_id, client_seq) dedup high-water
-# run: TestDST_Matrix
+# run: ^TestDST_Matrix$
 diff --git a/go/internal/roomcore/roomcore.go b/go/internal/roomcore/roomcore.go
 index ed3cac5..fb9bce0 100644
 --- a/go/internal/roomcore/roomcore.go
