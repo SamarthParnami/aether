@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,20 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
+
+// devPrincipal is the principal DevAuthenticator yields for id, so these tests get whatever access
+// a dev principal has (every room, once per-room authorization lands) instead of hand-building a
+// Principal that a room check would refuse.
+func devPrincipal(t *testing.T, id string) Principal {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set("X-Aether-Principal", id)
+	p, err := DevAuthenticator{Header: "X-Aether-Principal"}.Authenticate(context.Background(), r)
+	if err != nil {
+		t.Fatalf("dev principal %q: %v", id, err)
+	}
+	return p
+}
 
 // readCountingLog counts the events the owner reads back out of the log: each one is a paid item
 // read once the log is DynamoDB.
@@ -162,6 +178,7 @@ func TestSlowClientResumeCatchesUp(t *testing.T) {
 				const startCursor = 1
 				cursor, cuts := uint64(startCursor), 0
 				deadline := time.Now().Add(2 * time.Minute)
+				slow := devPrincipal(t, "slow")
 				caughtUp := false
 				for !caughtUp && time.Now().Before(deadline) {
 					client, server := newFramePipe()
@@ -169,7 +186,7 @@ func TestSlowClientResumeCatchesUp(t *testing.T) {
 					done := make(chan struct{})
 					go func() {
 						defer close(done)
-						newConn(srv, Principal{ID: "slow"}, newSockBuf(server, tc.sockBuf)).run(ctx)
+						newConn(srv, slow, newSockBuf(server, tc.sockBuf)).run(ctx)
 					}()
 					writePipe(ctx, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
 						RoomId: "room", SessionNonce: "n", FromSeq: cursor,
@@ -315,7 +332,8 @@ func TestStuckClientIsStillCut(t *testing.T) {
 				client, server := newFramePipe()
 				done := make(chan struct{})
 				start := time.Now()
-				go func() { defer close(done); newConn(srv, Principal{ID: "stuck"}, tc.conn(server)).run(bg) }()
+				stuck := devPrincipal(t, "stuck")
+				go func() { defer close(done); newConn(srv, stuck, tc.conn(server)).run(bg) }()
 				writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
 					RoomId: "room", SessionNonce: "n", FromSeq: 1,
 				}}})
@@ -355,7 +373,8 @@ func TestControlFramesPassAWaitingRelay(t *testing.T) {
 			NewOwnerLocator(co, WithLocatorHTTPClient(httpClient)))
 		client, server := newFramePipe()
 		done := make(chan struct{})
-		go func() { defer close(done); newConn(srv, Principal{ID: "paused"}, server).run(bg) }()
+		paused := devPrincipal(t, "paused")
+		go func() { defer close(done); newConn(srv, paused, server).run(bg) }()
 		writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
 			RoomId: "room", SessionNonce: "n", FromSeq: 1,
 		}}})
