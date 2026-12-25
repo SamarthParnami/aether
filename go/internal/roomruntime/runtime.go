@@ -106,6 +106,12 @@ var ErrNotOwner = errors.New("roomruntime: not the room owner")
 // every store brownout reported to clients as an internal error.
 var ErrCoordUnavailable = errors.New("roomruntime: coordinator unavailable")
 
+// ErrZeroToken is returned when the coordinator grants a lease at token 0. The token is the log's
+// fencing epoch, and 0 is the epoch of a log nobody has fenced: a term at 0 would fence nothing.
+// Tokens start at 1 (coord.Lease), so this is a broken coordinator adapter — a bug, reported as
+// such (INTERNAL), and nothing is served under that grant.
+var ErrZeroToken = errors.New("roomruntime: coordinator granted token 0")
+
 // ErrDraining and ErrAtCapacity are REFUSALS, not ownership verdicts: this node could serve the
 // room and is choosing not to. They are distinct from ErrNotOwner because the caller must do
 // something different with them — ErrNotOwner says "go find the owner", these say "go find ANOTHER
@@ -732,6 +738,13 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 // record. Caller must hold r.mu.
 func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 	rec := r.owned[roomID]
+	if rec.token == 0 {
+		// 0 is the log's epoch before any fence, and "never fenced" here: a term at token 0 would
+		// count as fenced without a Fence, and write at an epoch every older writer still passes.
+		// The coordinator contract starts tokens at 1 (coord/dynamo refuses to hand out a 0), so
+		// this is a broken adapter. Serve nothing, and say so.
+		return fmt.Errorf("%w: room %q granted at token 0, which cannot fence the log", ErrZeroToken, roomID)
+	}
 	if rec.fenced == rec.token {
 		return nil
 	}
@@ -744,10 +757,26 @@ func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 		}
 		// Unknown outcome. The lease is ours, but nothing is served until a fence lands; the next
 		// request retries it (Fence is idempotent at an equal epoch).
-		return fmt.Errorf("fence %q at epoch %d: %w", roomID, rec.token, err)
+		return fenceErr(ctx, roomID, rec.token, err)
 	}
 	rec.fenced = rec.token
 	return nil
+}
+
+// fenceErr wraps a Fence whose outcome is unknown. It reads as the log being unavailable
+// (logstore.ErrUnavailable, so UNAVAILABLE on the wire: retry), whatever the adapter returned, unless
+// the caller's own context is done, which reads as that. A plain store error would otherwise fall
+// through to INTERNAL, which says "bug" about what is a store that did not answer, and which
+// clients do not retry.
+func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, ctx.Err(), err)
+	case errors.Is(err, logstore.ErrUnavailable):
+		return fmt.Errorf("fence %q at epoch %d: %w", roomID, epoch, err)
+	default:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, logstore.ErrUnavailable, err)
+	}
 }
 
 // deposedLocked ends this node's term on a room the log has fenced it out of: a newer owner has

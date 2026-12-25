@@ -87,8 +87,8 @@ var ErrUnavailable = errors.New("logstore: store unavailable")
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
-	// epoch is already higher, and is idempotent for an equal epoch. A new owner is meant to call
-	// it with its lease token before it serves the room (wired in roomruntime separately).
+	// epoch is already higher, and is idempotent for an equal epoch. roomruntime calls it with its
+	// lease token once per ownership term, before it serves the room, and then writes at that token.
 	Fence(ctx context.Context, roomID string, epoch uint64) error
 
 	// Append writes event as room_seq == expectedSeq on behalf of a writer at epoch. It fails

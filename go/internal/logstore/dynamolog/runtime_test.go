@@ -371,8 +371,11 @@ func TestDeposedOwnerIsFencedByTheLog(t *testing.T) {
 	if err := store.Append(ctx, "room", 4, 7, next); err != nil {
 		t.Fatalf("new owner's append: %v", err)
 	}
+	// The old owner wrote under its own lease token: the runtime fences the log at the token it
+	// holds before its first write of a term (coord.Memory's first grant is token 1), so its three
+	// events carry epoch 1 and the new owner's carries 7.
 	got, err := store.ReadWithEpochs(ctx, "room", 0)
-	if err != nil || len(got) != 4 || got[2].Epoch != 0 || got[3].Epoch != 7 {
-		t.Fatalf("ReadWithEpochs = %v, %v; want epochs 0,0,0,7", got, err)
+	if err != nil || len(got) != 4 || got[0].Epoch != 1 || got[1].Epoch != 1 || got[2].Epoch != 1 || got[3].Epoch != 7 {
+		t.Fatalf("ReadWithEpochs = %v, %v; want epochs 1,1,1,7", got, err)
 	}
 }

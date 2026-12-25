@@ -1221,6 +1221,16 @@ what was decided; the other tags mean what they mean above.
   backwards is fenced behind `ErrFenced`. The backstop covers only rows that are missing. This is why
   #62 gives `aether-leases` no PITR ("restoring old leases would rewind tokens"). Never deleting and
   never restoring are the guarantee. [#62; the rest is inferred]
+  - Such a room is not lost for good. Each refused term releases its lease, and the next claim takes
+    token+1, so the token climbs one step per refused request until it equals the log's epoch E.
+    `Fence` is idempotent at an equal epoch, so that term serves at E. While it does, it shares E with
+    the last term that fenced the log, and only the `room_seq` condition separates their writes.
+    That older writer stops at its next renewal, which meets the rewound row.
+    `TestATokenRegressionClimbsBackToTheLogsEpoch` pins this.
+    [decision, #118]: accepted. A strict new-term fence would need the log to record which term
+    fenced it, so that an idempotent retry is not mistaken for a second term. That is a change to
+    logstore's contract and to the DynamoDB item. Without that record, every lost `Fence` answer
+    would cost a term (see `coord.go`).
 - **Consequences.** [inferred, apart from the tagged items]
   - Tokens from the DynamoDB adapter start near the first claim's wall-clock milliseconds, not at 1,
     because a first claim and a recreated row look the same to the condition expression. They stay
