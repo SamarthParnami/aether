@@ -34,3 +34,13 @@ output "auth_secret_arn" {
   description = "Secrets Manager secret holding the AUTH token (deployment = node); null for Serverless."
   value       = local.node ? aws_secretsmanager_secret.auth[0].arn : null
 }
+
+output "node_type" {
+  description = "Node type of the replication group (deployment = node); null for Serverless."
+  value       = local.node ? aws_elasticache_replication_group.this[0].node_type : null
+}
+
+output "auth_token_version" {
+  description = "AUTH token version the replication group was given (bump redis_auth_token_version to rotate); null for Serverless."
+  value       = local.node ? aws_elasticache_replication_group.this[0].auth_token_wo_version : null
+}
