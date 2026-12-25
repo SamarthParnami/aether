@@ -295,7 +295,8 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 //     and relay only the gap (events > from_seq) then live — the cheap reconnect path. The owner's
 //     Subscribe replays the gap from the log, so it's correct even across a gateway change or
 //     re-home. (A from_seq below the log floor will deep-resume via snapshot once compaction exists;
-//     no floor today, so every cursor is replayable — see ownerrpc Subscribe's OUT_OF_RANGE TODO.)
+//     no floor today, so every cursor is replayable — see ownerrpc Subscribe's OUT_OF_RANGE TODO.
+//     That snapshot reply must carry Joined.last_client_seq exactly as the fresh path does.)
 //
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
 // as the client is gone, even when the Join is served while the queue drains.
@@ -330,7 +331,11 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	// resume takes the client's supplied cursor and skips the snapshot entirely.
 	fromSeq := join.GetFromSeq()
 	if fromSeq == 0 {
-		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: room}))
+		// client_id is the HMAC-derived id above, never one from the frame: the mark it returns
+		// tells the client which of its commits are durable, so it may only ever be the caller's own.
+		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{
+			RoomId: room, ClientId: clientID,
+		}))
 		if err != nil {
 			c.send(errorFrame("UNAVAILABLE", "could not fetch room snapshot"))
 			return
@@ -341,6 +346,9 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			ClientId:   clientID,
 			CurrentSeq: fromSeq,
 			Snapshot:   &aetherv1.Snapshot{RoomSeq: fromSeq, State: resp.Msg.GetState()},
+			// The relay streams only events after the snapshot, so a commit the snapshot already
+			// holds is never acked by an Event; this mark is how the client learns it is durable.
+			LastClientSeq: resp.Msg.GetLastClientSeq(),
 		}}})
 	} else {
 		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor.
