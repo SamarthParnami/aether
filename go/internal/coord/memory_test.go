@@ -113,6 +113,39 @@ func TestReleaseFreesRoom(t *testing.T) {
 	}
 }
 
+// The token is the log's fencing epoch, so it must strictly rise across every change of
+// ownership, a voluntary Release included. If a Release dropped the entry (or a re-claim reused
+// the released token), the next owner would write at the same epoch as the one it replaced, and
+// the log could not fence the old one out.
+func TestReleaseThenClaimRaisesToken(t *testing.T) {
+	for _, tc := range []struct{ name, next string }{
+		{"by another node", "B"},
+		{"by the same node", "A"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := coord.NewMemory()
+			first, _ := claim(t, m, "r", "A", "a.example:7001", t0, 100*time.Second)
+			release(t, m, "r", "A")
+
+			// Still well inside the released lease's original TTL.
+			l, ok := claim(t, m, "r", tc.next, "n.example:7003", t0.Add(time.Second), 100*time.Second)
+			if !ok || l.Owner != tc.next {
+				t.Fatalf("claim after release = %+v, %v; want %s to own it", l, ok, tc.next)
+			}
+			if l.Token <= first.Token {
+				t.Fatalf("token after Release->Claim = %d, want > %d", l.Token, first.Token)
+			}
+
+			// And again: every round of Release->Claim moves it up.
+			release(t, m, "r", tc.next)
+			again, ok := claim(t, m, "r", tc.next, "n.example:7003", t0.Add(2*time.Second), 100*time.Second)
+			if !ok || again.Token <= l.Token {
+				t.Fatalf("second Release->Claim = %+v, %v; want token > %d", again, ok, l.Token)
+			}
+		})
+	}
+}
+
 func TestCurrentRespectsExpiry(t *testing.T) {
 	m := coord.NewMemory()
 	claim(t, m, "r", "A", "a.example:7001", t0, 10*time.Second)
