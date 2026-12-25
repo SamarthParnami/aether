@@ -57,7 +57,7 @@ function eventMsg(roomSeq: bigint, body: EventBody): ServerMessage {
 
 async function join(state?: RoomState): Promise<{ room: Room; server: ServerEnd }> {
   const { transport, server } = memoryTransportPair();
-  const room = new Room({ dial: () => transport, roomId: 'r', sessionNonce: 'n' });
+  const room = new Room({ dial: () => transport, roomId: 'r' });
   const connected = room.connect();
   const frame = await server.recv();
   if (frame === null) throw new Error('expected the Join');
