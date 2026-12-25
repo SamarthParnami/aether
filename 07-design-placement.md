@@ -307,6 +307,18 @@ fan-out handler only signals a coalescing wake (`tail.go:47-53`) while the event
 `r.log.Read` (`tail.go:63`) — and its 3s poll (`runtime.go:41-48`) makes the loser's watchers pick up the
 winner's commits within one tick. *[§5 and §10 ask for the opposite; open question, §11.7.]*
 
+**Qualified for a co-located node.** The first bound assumes the gateway and the claiming runtime
+run on different clocks. On a node that runs both in one process (as `aether-node` does), the
+trigger's clock *is* the deciding clock. A node fast by more than a live lease's remaining time sees
+that lease as expired, sees only its own registration as live (the others expire on its clock), so
+it places every room its clients touch on itself and takes each over. The second bound still holds:
+the deposed owner's next acquire is refused and its next append conflicts, so the room never has
+two owners writing and no committed event is lost. The cost is a needless takeover per room touched.
+`TestKnownLimitCoLocatedFastNodeTakesALiveRoom` pins this as a known limit. The fix belongs in
+`coord.Claim`: take a lease over only once it has been expired for longer than the maximum
+inter-node skew, on the claimant's clock. That costs the same margin on every real failover, so it
+is owed to the coord lane as its own decision, not taken here. *[#92 review, S2]*
+
 Observable damage is bounded to: one duplicate rebuild, one bumped token, ≤3s of extra read latency
 for watchers attached to the loser. Failover *timing* assumes TTL ≫ max inter-node skew — 10s against
 NTP-synced nodes at <100ms is two orders of margin.
@@ -1114,8 +1126,8 @@ As of `main` at `960a28c`. The PR descriptions are in §8's table.
 | P2 | claim coalescing + `WithClaimSkew` | in progress | — | §11.3 |
 | P3 | `go/internal/membership` | **merged** (#50, then the fix #52) | — | §11.5 |
 | P4 | draining + capacity refusal | **merged** (#53, `04be253`) | — | §11.6 |
-| P5 | `OwnerOrPlace` + `WithPlacement` + penalty-on-`Invalidate` | in progress | — | §11.1 |
-| P6 | wire it on | in progress | adjacent fixes: [#79](https://github.com/SamarthParnami/aether/pull/79) (signal `LIVE` only after the owner confirms the subscription), open; [#76](https://github.com/SamarthParnami/aether/pull/76) (bound owner unary calls, so a frozen owner yields Nack `UNAVAILABLE`), merged as `c201ca0` | §11.9 |
+| P5 | `OwnerOrPlace` + `WithPlacement` (the penalty-on-`Invalidate` part moved to P6) | in review | [#92](https://github.com/SamarthParnami/aether/pull/92) | §11.1, §4.2 |
+| P6 | wire it on | in progress | adjacent fixes: [#79](https://github.com/SamarthParnami/aether/pull/79) (signal `LIVE` only after the owner confirms the subscription), merged as `81167ac`; [#76](https://github.com/SamarthParnami/aether/pull/76) (bound owner unary calls, so a frozen owner yields Nack `UNAVAILABLE`), merged as `c201ca0` | §11.9 |
 | P7 | DST faults + teeth | in progress | — | §11.8, item 10 |
 | P8 | de-duplicate the policy | in progress | — | — |
 | P9 | `cmd/aether-node` | in progress | [#74](https://github.com/SamarthParnami/aether/pull/74) (`aether-node` service binary) | §11.2, §11.4 |

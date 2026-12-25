@@ -88,6 +88,7 @@ type placement struct {
 	viewRead  uint64    // the number of the refresh that produced view
 	failing   bool      // last refresh errored (logged on the transition only)
 	empty     bool      // last successful refresh returned an empty fleet (logged on the transition only)
+	unloaded  bool      // a placement was refused because no view has ever loaded (logged once)
 }
 
 // WithPlacement enables placement of unowned rooms over the live fleet in registry, refreshed every
@@ -101,6 +102,11 @@ type placement struct {
 // The fleet view's expiry is evaluated against the locator's clock (WithLocatorClock), the same
 // clock that judges lease expiry — see membership's package doc for why a reader running ahead of
 // the fleet by more than the registration TTL sees an empty fleet, and so freezes.
+//
+// Until P6 walks the ranking on a refusal, a node at its room cap (roomruntime.WithMaxRooms)
+// refuses a room placed on it with RESOURCE_EXHAUSTED, and the request fails rather than moving to
+// the next-ranked node: the Join answers UNAVAILABLE and the relay keeps asking the same node. Run
+// with no room cap (WithMaxRooms(0); AETHER_MAX_ROOMS=0 in aether-node) while placement is on.
 func WithPlacement(registry membership.Registry, refresh time.Duration) LocatorOption {
 	return func(l *OwnerLocator) {
 		if registry == nil {
@@ -229,6 +235,11 @@ func (l *OwnerLocator) OwnerOrPlace(
 func (p *placement) usableView(now time.Time) membership.View {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.fetchedAt.IsZero() && !p.unloaded {
+		// The likely cause is wiring, not the fleet: nothing runs RunPlacement. Say so once.
+		log.Printf("gateway: placement asked before any fleet view has loaded — unowned rooms freeze until RunPlacement (or RefreshView) succeeds")
+		p.unloaded = true
+	}
 	age := now.Sub(p.fetchedAt)
 	if p.fetchedAt.IsZero() || age < 0 || age >= viewStaleRefreshes*p.refresh {
 		return membership.View{}
