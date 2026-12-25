@@ -52,13 +52,13 @@ func (f *failingLog) ReadSnapshot(ctx context.Context, roomID string) ([]byte, u
 
 // What a DynamoDB log returns when its own call timeout fires under a live caller: unavailability,
 // with no deadline error in the chain.
-var logBrownout = fmt.Errorf("dynamolog: read %q: %w: no answer within the call timeout", "room", logstore.ErrUnavailable)
+var errLogBrownout = fmt.Errorf("dynamolog: read %q: %w: no answer within the call timeout", "room", logstore.ErrUnavailable)
 
 // A log that does not answer is UNAVAILABLE on every RPC that reads it, never INTERNAL: the gateway
 // freezes the room and the SDK resubmits, instead of a "bug" being reported for a brownout.
 func TestLogUnavailableIsUnavailable(t *testing.T) {
 	ctx := context.Background()
-	client := newClient(t, roomruntime.New(&failingLog{LogStore: logstore.NewMemory(), err: logBrownout}, fanout.NewMemory()))
+	client := newClient(t, roomruntime.New(&failingLog{LogStore: logstore.NewMemory(), err: errLogBrownout}, fanout.NewMemory()))
 
 	_, err := client.Commit(ctx, commitReq("room", "x", 1, "k", "v"))
 	wantCode(t, "Commit", err, connect.CodeUnavailable)
@@ -75,7 +75,7 @@ func TestLogUnavailableIsUnavailable(t *testing.T) {
 // An append whose outcome is unknown because the log did not answer is UNAVAILABLE too. Resubmitting
 // it is safe: the commit is deduplicated by (client_id, client_seq) if it did land.
 func TestCommitAppendUnavailableIsUnavailable(t *testing.T) {
-	log := &failingLog{LogStore: logstore.NewMemory(), err: logBrownout, appendOnly: true}
+	log := &failingLog{LogStore: logstore.NewMemory(), err: errLogBrownout, appendOnly: true}
 	client := newClient(t, roomruntime.New(log, fanout.NewMemory()))
 	_, err := client.Commit(context.Background(), commitReq("room", "x", 1, "k", "v"))
 	wantCode(t, "Commit", err, connect.CodeUnavailable)
@@ -84,7 +84,7 @@ func TestCommitAppendUnavailableIsUnavailable(t *testing.T) {
 // Unavailability outranks a deadline error in the same chain, as it does for the coordinator.
 func TestLogUnavailabilityOutranksTheDeadline(t *testing.T) {
 	for name, err := range map[string]error{
-		"own timeout":             logBrownout,
+		"own timeout":             errLogBrownout,
 		"with a deadline in it":   fmt.Errorf("%w: %w", logstore.ErrUnavailable, context.DeadlineExceeded),
 		"throttled, then wrapped": fmt.Errorf("commit: %w", fmt.Errorf("%w: ThrottlingException", logstore.ErrUnavailable)),
 	} {

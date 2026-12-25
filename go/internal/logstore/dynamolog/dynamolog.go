@@ -189,21 +189,21 @@ func key(roomID, sortAttr string, seq uint64) map[string]types.AttributeValue {
 
 func metaKey(roomID string) map[string]types.AttributeValue { return key(roomID, attrSeq, metaSeq) }
 
-// uintAttr reads a numeric attribute; ok is false if it is absent.
-func uintAttr(item map[string]types.AttributeValue, name string) (v uint64, ok bool, err error) {
+// uintAttr reads a numeric attribute; an absent one reads as 0.
+func uintAttr(item map[string]types.AttributeValue, name string) (uint64, error) {
 	av, present := item[name]
 	if !present {
-		return 0, false, nil
+		return 0, nil
 	}
 	n, isNum := av.(*types.AttributeValueMemberN)
 	if !isNum {
-		return 0, false, fmt.Errorf("dynamolog: attribute %q is %T, want a number", name, av)
+		return 0, fmt.Errorf("dynamolog: attribute %q is %T, want a number", name, av)
 	}
-	v, err = strconv.ParseUint(n.Value, 10, 64)
+	v, err := strconv.ParseUint(n.Value, 10, 64)
 	if err != nil {
-		return 0, false, fmt.Errorf("dynamolog: attribute %q: %w", name, err)
+		return 0, fmt.Errorf("dynamolog: attribute %q: %w", name, err)
 	}
-	return v, true, nil
+	return v, nil
 }
 
 func bytesAttr(item map[string]types.AttributeValue, name string) ([]byte, error) {
@@ -232,10 +232,12 @@ func bytesAttr(item map[string]types.AttributeValue, name string) ([]byte, error
 //     misconfiguration, not something a retry clears.
 func fail(ctx context.Context, op string, err error) error {
 	if cerr := callerOf(ctx).Err(); cerr != nil {
-		return fmt.Errorf("dynamolog: %s: %w (%v)", op, cerr, err)
+		// The cause is kept as text only: the caller's error alone is in the chain.
+		return fmt.Errorf("dynamolog: %s: %w (%s)", op, cerr, err.Error())
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return fmt.Errorf("dynamolog: %s: %w: no answer within the call timeout (%v)", op, logstore.ErrUnavailable, err)
+		// As text, not wrapped: the deadline error must not be in the chain (see above).
+		return fmt.Errorf("dynamolog: %s: %w: no answer within the call timeout (%s)", op, logstore.ErrUnavailable, err.Error())
 	}
 	if unavailable(err) {
 		return fmt.Errorf("dynamolog: %s: %w: %w", op, logstore.ErrUnavailable, err)
@@ -497,11 +499,11 @@ type rejection struct {
 // stored epoch is above the writer's. A taken seq is refused even when the event there is the
 // same one (see logstore.LogStore.Append): no look at the stored event, so no extra read.
 func rejected(op string, rj rejection) error {
-	stored, _, err := uintAttr(rj.meta, attrEpoch)
+	stored, err := uintAttr(rj.meta, attrEpoch)
 	if err != nil {
 		return fmt.Errorf("dynamolog: %s: %w", op, err)
 	}
-	head, _, err := uintAttr(rj.meta, attrHead)
+	head, err := uintAttr(rj.meta, attrHead)
 	if err != nil {
 		return fmt.Errorf("dynamolog: %s: %w", op, err)
 	}
@@ -540,7 +542,7 @@ func (s *Store) Head(ctx context.Context, roomID string) (uint64, error) {
 	if err != nil {
 		return 0, fail(ctx, "head "+roomID, err)
 	}
-	head, _, err := uintAttr(out.Item, attrHead)
+	head, err := uintAttr(out.Item, attrHead)
 	if err != nil {
 		return 0, fmt.Errorf("dynamolog: head %q: %w", roomID, err)
 	}
@@ -611,7 +613,7 @@ func (s *Store) queryPage(ctx context.Context, in *dynamodb.QueryInput) (*dynamo
 }
 
 func decodeEvent(item map[string]types.AttributeValue) (logstore.EpochEvent, error) {
-	seq, _, err := uintAttr(item, attrSeq)
+	seq, err := uintAttr(item, attrSeq)
 	if err != nil {
 		return logstore.EpochEvent{}, err
 	}
@@ -623,7 +625,7 @@ func decodeEvent(item map[string]types.AttributeValue) (logstore.EpochEvent, err
 	if err := proto.Unmarshal(raw, ev); err != nil {
 		return logstore.EpochEvent{}, fmt.Errorf("room_seq %d: unmarshal event: %w", seq, err)
 	}
-	epoch, _, err := uintAttr(item, attrEpoch)
+	epoch, err := uintAttr(item, attrEpoch)
 	if err != nil {
 		return logstore.EpochEvent{}, err
 	}
@@ -653,7 +655,7 @@ func (s *Store) ReadSnapshot(ctx context.Context, roomID string) ([]byte, uint64
 		return nil, 0, false, nil
 	}
 	item := out.Items[0]
-	seq, _, err := uintAttr(item, attrSnapSeq)
+	seq, err := uintAttr(item, attrSnapSeq)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("dynamolog: read snapshot %q: %w", roomID, err)
 	}
