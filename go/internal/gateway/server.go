@@ -103,6 +103,13 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 }
 
 // ServeHTTP authenticates the handshake, upgrades to a WebSocket, and serves the connection.
+//
+// THE BINARY'S JOB: the connection runs until its client leaves or r.Context() is cancelled, and
+// http.Server.Shutdown does NOT cancel that context, because the server stops tracking a connection
+// once it is hijacked for the WebSocket. A drain (SIGTERM) must cancel it: give the http.Server a
+// BaseContext that is cancelled on drain, or cancel each request's context itself, as aether-node's
+// wsTracker does. Otherwise shutdown neither closes open sockets nor cuts short the bounded drain
+// of frames a departed client had queued (see finishOps).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal, err := s.auth.Authenticate(r.Context(), r)
 	if err != nil {
@@ -182,8 +189,8 @@ func (c *conn) run(parent context.Context) {
 
 // drainTimeout bounds how long a connection whose client has gone keeps serving the room frames it
 // had already queued (see finishOps). A healthy owner answers in milliseconds, so it only fires on a
-// hung one. Cost: nothing in steady state; at most one goroutine per closed connection for ≤1s,
-// running owner calls the client had asked for anyway.
+// hung one. Cost: nothing in steady state; at most two goroutines per closed connection (run and
+// the ops worker) for ≤1s, running owner calls the client had asked for anyway.
 const drainTimeout = time.Second
 
 // finishOps gives the ops worker at most drainTimeout to serve the frames the client queued before
@@ -299,7 +306,7 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 //     That snapshot reply must carry Joined.last_client_seq exactly as the fresh path does.)
 //
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
-// as the client is gone, even when the Join is served while the queue drains.
+// as the client is gone; a Join served while the queue drains starts none.
 func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	if join.GetSessionNonce() == "" {
 		// Without a nonce, all of a principal's sessions collapse onto one client_id and their
@@ -321,6 +328,15 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	}
 
 	room := join.GetRoomId()
+	if live.Err() != nil {
+		// The client is gone and this Join is being drained: nobody will read the Joined or the
+		// relay's events, so do no owner work (no snapshot read, no stream). Register the room all
+		// the same, so a Commit or Broadcast queued behind this Join is still served.
+		if _, ok := c.rooms[room]; !ok {
+			c.rooms[room] = func() {}
+		}
+		return
+	}
 	owner, _, err := c.srv.locator.Owner(ctx, room)
 	if err != nil {
 		c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
