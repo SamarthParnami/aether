@@ -48,7 +48,27 @@ var mxRegressionSeeds = []struct {
 	scenario string
 	seed     uint64
 	found    string
-}{}
+}{
+	// Found by the nightly's first PR run (shard 5, seeds 41..48, -race): the rolling deploy wrote
+	// an owner's draining flag under chaosMu while the placer read it under cl.mu, a data race in
+	// the harness that failed every test of the run. The flag is now read and written under cl.mu.
+	{"storm", 41, "harness data race: rolling deploy vs placer on mxOwner.draining"},
+	{"storm", 42, "same"},
+	{"storm", 43, "same"},
+	{"storm", 44, "same"},
+	{"storm", 45, "same"},
+	{"storm", 46, "same"},
+	{"storm", 47, "same"},
+	{"storm", 48, "same"},
+	{"rolling-deploy-mid-class", 41, "same race, in the scenario that owns the fault"},
+	{"rolling-deploy-mid-class", 42, "same"},
+	{"rolling-deploy-mid-class", 43, "same"},
+	{"rolling-deploy-mid-class", 44, "same"},
+	{"rolling-deploy-mid-class", 45, "same"},
+	{"rolling-deploy-mid-class", 46, "same"},
+	{"rolling-deploy-mid-class", 47, "same"},
+	{"rolling-deploy-mid-class", 48, "same"},
+}
 
 // ---- the matrix -----------------------------------------------------------------------------------
 
@@ -263,6 +283,14 @@ func faultRedisWipe(cl *mxCluster) {
 // faultStoreSlow: the owner's store answers slowly. In this harness latency is injected on the
 // owner's RPC (request and reply), never inside the runtime mutex (see chaostest); the sim owner
 // matrix parks a genuinely slow Append.
+// faultQuietWakeLost: the fan-out loses every subscription once, early, in a room that is quiet
+// apart from a few spaced-out commits, and nothing else goes wrong: no reconnect, no failover, no
+// other traffic that would re-subscribe anyone. Every later commit's wake-up goes nowhere, so the
+// only way a subscriber (the presenter's own ack included) sees it is Tail's poll of the log.
+func faultQuietWakeLost(cl *mxCluster) {
+	cl.after(3*time.Second, func() { cl.fan.Wipe() })
+}
+
 func faultStoreSlow(cl *mxCluster) {
 	cl.prof.UpdateNet(func(f *chaostest.NetFaults) { f.Delay, f.MaxDelay = 0.6, 4*time.Second })
 }
@@ -393,9 +421,16 @@ func faultRollingDeploy(cl *mxCluster) {
 		for i := range cl.owners {
 			o := cl.owners[i]
 			if !cl.do(func() {
-				if o.alive {
-					o.rt.SetDraining(true)
+				// The placer reads alive and draining under cl.mu (not chaosMu), so they are read and
+				// written under it here too; SetDraining runs outside it, as every runtime call does.
+				cl.mu.Lock()
+				alive, rt := o.alive, o.rt
+				if alive {
 					o.draining = true
+				}
+				cl.mu.Unlock()
+				if alive {
+					rt.SetDraining(true)
 				}
 			}) {
 				return
@@ -508,6 +543,11 @@ func mxScenarios() []mxScenario {
 		{
 			name: "reordered-messages", rows: "W9", chaos: faultReorder, cfg: mxConfig{presenters: 4, gateways: 3},
 			teeth: []string{"net.delayed", "fanout.delayed", "link.outDelayed"},
+		},
+		{
+			name: "quiet-room-wake-lost", rows: "W10", chaos: faultQuietWakeLost,
+			cfg:   mxConfig{presenters: 1, watchers: 3, quota: 2, mintMin: 10 * time.Second, mintMax: 15 * time.Second, chaos: 40 * time.Second},
+			teeth: []string{"fanout.wipes", "fanout.lostToWipe"},
 		},
 		{
 			name: "redis-wiped", rows: "W10", chaos: faultRedisWipe,
