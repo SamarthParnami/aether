@@ -15,6 +15,14 @@ name: nightly-dst
 on:
   schedule:
     - cron: "7 21 * * *" # 02:37 IST, after chaos.yml's nightly has started
+  # A PR that changes this workflow, the mutants or the DST harness runs it too, with fewer seeds per
+  # shard (8: 128 seeds of every scenario), so the change proves itself before the first nightly.
+  pull_request:
+    paths:
+      - .github/workflows/nightly-dst.yml
+      - scripts/mutation/**
+      - go/internal/chaostest/**
+      - go/internal/gateway/dst_*_test.go
   workflow_dispatch:
     inputs:
       seeds_per_shard:
@@ -28,8 +36,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: nightly-dst
-  cancel-in-progress: false
+  group: nightly-dst-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   dst-sweep:
@@ -41,7 +49,7 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:
-      SEEDS: ${{ inputs.seeds_per_shard || '200' }}
+      SEEDS: ${{ inputs.seeds_per_shard || (github.event_name == 'pull_request' && '8') || '200' }}
       RUN: ${{ inputs.run || 'TestDST_Matrix' }}
     steps:
       - uses: actions/checkout@v4
