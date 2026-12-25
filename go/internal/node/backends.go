@@ -95,14 +95,14 @@ func redisURL(cfg Config) (string, error) {
 	if cfg.RedisTLS {
 		u.Scheme = "rediss"
 	}
-	if cfg.RedisPasswordFile != "" {
-		raw, err := os.ReadFile(cfg.RedisPasswordFile) //nolint:gosec // the path is operator configuration
+	if cfg.RedisAuthFile != "" {
+		raw, err := os.ReadFile(cfg.RedisAuthFile) //nolint:gosec // the path is operator configuration
 		if err != nil {
 			return "", fmt.Errorf("%w: AETHER_REDIS_PASSWORD_FILE: %w", ErrInvalidConfig, err)
 		}
 		pw := strings.TrimRight(string(raw), "\r\n")
 		if pw == "" {
-			return "", fmt.Errorf("%w: AETHER_REDIS_PASSWORD_FILE: %s is empty", ErrInvalidConfig, cfg.RedisPasswordFile)
+			return "", fmt.Errorf("%w: AETHER_REDIS_PASSWORD_FILE: %s is empty", ErrInvalidConfig, cfg.RedisAuthFile)
 		}
 		u.User = url.UserPassword("", pw)
 	}

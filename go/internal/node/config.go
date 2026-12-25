@@ -66,9 +66,9 @@ type Config struct {
 	AWS      AWSConfig
 	DynamoDB DynamoDBConfig
 
-	RedisAddr         string // host:port; "" = no Redis (the default): local direct push + log poll only
-	RedisTLS          bool   // rediss:// instead of redis://
-	RedisPasswordFile string // file holding the Redis AUTH token; read at Start, never logged
+	RedisAddr     string // host:port; "" = no Redis (the default): local direct push + log poll only
+	RedisTLS      bool   // rediss:// instead of redis://
+	RedisAuthFile string // file holding the Redis AUTH token; read at Start, never logged
 
 	AuthMode           string
 	AllowDevAuth       bool
@@ -248,7 +248,7 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 	}
 	c.RedisAddr = p.str("AETHER_REDIS_ADDR", "")
 	c.RedisTLS = p.boolean("AETHER_REDIS_TLS", false)
-	c.RedisPasswordFile = p.str("AETHER_REDIS_PASSWORD_FILE", "")
+	c.RedisAuthFile = p.str("AETHER_REDIS_PASSWORD_FILE", "")
 
 	c.AuthMode = strings.ToLower(p.str("AETHER_AUTH_MODE", devOr(AuthDev, AuthJWT)))
 	allowDevAuth := p.boolean("AETHER_ALLOW_DEV_AUTH", false) // parsed even under -dev
@@ -361,7 +361,7 @@ func (c *Config) validate() []error {
 		if c.RedisTLS {
 			bad("AETHER_REDIS_TLS", "set without AETHER_REDIS_ADDR")
 		}
-		if c.RedisPasswordFile != "" {
+		if c.RedisAuthFile != "" {
 			bad("AETHER_REDIS_PASSWORD_FILE", "set without AETHER_REDIS_ADDR")
 		}
 	}

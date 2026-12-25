@@ -450,7 +450,7 @@ func TestRedisURL(t *testing.T) {
 	}{
 		{Config{RedisAddr: "redis.internal:6379"}, "redis://redis.internal:6379"},
 		{Config{RedisAddr: "redis.internal:6379", RedisTLS: true}, "rediss://redis.internal:6379"},
-		{Config{RedisAddr: "10.0.0.9:6380", RedisTLS: true, RedisPasswordFile: pw}, "rediss://:s3cr%3Aet%2F%40@10.0.0.9:6380"},
+		{Config{RedisAddr: "10.0.0.9:6380", RedisTLS: true, RedisAuthFile: pw}, "rediss://:s3cr%3Aet%2F%40@10.0.0.9:6380"},
 	} {
 		got, err := redisURL(tc.cfg)
 		if err != nil || got != tc.want {
