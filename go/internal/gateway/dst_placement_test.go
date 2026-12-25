@@ -504,7 +504,10 @@ func (cl *dstClient) connect(ctx context.Context, srv *Server, gw int) {
 	client, server := newFramePipe()
 	connCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	go func() { defer close(done); newConn(srv, Principal{ID: cl.name, Rooms: []string{AllRooms}}, server).run(connCtx) }()
+	go func() {
+		defer close(done)
+		newConn(srv, Principal{ID: cl.name, Rooms: []string{AllRooms}}, server).run(connCtx)
+	}()
 	cl.mu.Lock()
 	cl.gen++
 	gen := cl.gen
@@ -901,10 +904,15 @@ func placedScenario(t *testing.T, seed uint64, cfg placedConfig, fault func(r *p
 		}
 		synctest.Wait()
 		r.check(map[*dstClient]uint64{r.presenter: n2})
-		t.Logf("LIVE frames per client %v, ends frozen %v, reconnects %v",
+		var reads []int
+		for _, g := range c.gws {
+			_, n := g.dir.stats()
+			reads = append(reads, n)
+		}
+		t.Logf("LIVE frames per client %v, ends frozen %v, reconnects %v, directory reads per gateway %v",
 			r.count(func(cl *dstClient) int { return cl.lives }),
 			r.count(func(cl *dstClient) int { return map[bool]int{true: 1}[cl.frozen] }),
-			r.count(func(cl *dstClient) int { return cl.reconnects }))
+			r.count(func(cl *dstClient) int { return cl.reconnects }), reads)
 	})
 }
 
