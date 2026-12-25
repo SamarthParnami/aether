@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -100,31 +101,71 @@ const probeTimeout = 10 * time.Second
 // configuration's syntax, so Main exits 1.
 var errStoreUnreachable = errors.New("store not reachable")
 
-// probeStore reads each table once — the lease, log head and newest snapshot of a room nobody can
-// name, and the membership view — so a node with a wrong endpoint, a missing table or no credentials fails at
+// probeStore reads each table — the lease, log head and newest snapshot of a room nobody can
+// name, and the membership view, all four at once — so a node with a wrong endpoint, a missing table or no credentials fails at
 // start, naming the table, instead of serving and failing every Join. Each read is one the node is
 // granted anyway (GetItem on leases and the log head, Query on snapshots, Scan on members).
 func probeStore(ctx context.Context, b Backends, cfg Config) error {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	now := time.Now()
-	var errs []error
-	if _, _, err := b.Coord.Current(ctx, probeRoom, now); err != nil {
-		errs = append(errs, fmt.Errorf("lease table %q: %w", cfg.DynamoDB.LeaseTable, err))
+	reads := []struct {
+		what string
+		read func(context.Context) error
+	}{
+		{fmt.Sprintf("lease table %q", cfg.DynamoDB.LeaseTable), func(ctx context.Context) error {
+			_, _, err := b.Coord.Current(ctx, probeRoom, now)
+			return err
+		}},
+		{fmt.Sprintf("log table %q", cfg.DynamoDB.LogTable), func(ctx context.Context) error {
+			_, err := b.Log.Head(ctx, probeRoom)
+			return err
+		}},
+		{fmt.Sprintf("snapshot table %q", cfg.DynamoDB.SnapshotTable), func(ctx context.Context) error {
+			_, _, _, err := b.Log.ReadSnapshot(ctx, probeRoom)
+			return err
+		}},
+		{fmt.Sprintf("membership table %q", cfg.DynamoDB.MembershipTable), func(ctx context.Context) error {
+			_, err := b.Members.View(ctx, now)
+			return err
+		}},
 	}
-	if _, err := b.Log.Head(ctx, probeRoom); err != nil {
-		errs = append(errs, fmt.Errorf("log table %q: %w", cfg.DynamoDB.LogTable, err))
+	errs := make([]error, len(reads))
+	var wg sync.WaitGroup
+	for i, r := range reads {
+		wg.Go(func() {
+			if err := probeRead(ctx, r.read); err != nil {
+				errs[i] = fmt.Errorf("%s: %w", r.what, err)
+			}
+		})
 	}
-	if _, _, _, err := b.Log.ReadSnapshot(ctx, probeRoom); err != nil {
-		errs = append(errs, fmt.Errorf("snapshot table %q: %w", cfg.DynamoDB.SnapshotTable, err))
-	}
-	if _, err := b.Members.View(ctx, now); err != nil {
-		errs = append(errs, fmt.Errorf("membership table %q: %w", cfg.DynamoDB.MembershipTable, err))
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("AETHER_STORE=dynamodb (%s): %w:\n%w", endpointName(cfg), errStoreUnreachable, errors.Join(errs...))
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
+		return fmt.Errorf("AETHER_STORE=dynamodb (%s): %w:\n%w", endpointName(cfg), errStoreUnreachable, err)
 	}
 	return nil
+}
+
+// probeRetryEvery spaces a probe read's retries.
+const probeRetryEvery = 250 * time.Millisecond
+
+// probeRead runs one probe read, retrying it until it succeeds or ctx (the probe's bound) ends.
+// Each adapter bounds a call at about a second, and a cold or loaded store (DynamoDB Local's JVM
+// warming up on a busy CI machine) can miss that on its first calls while being perfectly able to
+// serve. A missing table is final at once: no retry makes it appear.
+func probeRead(ctx context.Context, read func(context.Context) error) error {
+	for {
+		err := read(ctx)
+		var missing *types.ResourceNotFoundException
+		if err == nil || errors.As(err, &missing) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(probeRetryEvery):
+		}
+	}
 }
 
 func endpointName(cfg Config) string {
