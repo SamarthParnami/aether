@@ -28,6 +28,17 @@ func pacedRoom(t *testing.T, backlog int) (*roomruntime.Runtime, *coord.Memory, 
 	co := coord.NewMemory()
 	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
 		roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co))
+	// Run the lease renewal loop, as a production host does, where the runtime has one: #101 adds
+	// Start/Stop and moves renewal out of Tail into that loop. Asserted through an interface so this
+	// compiles before #101 too; there TestLeaseHeldDuringPacedCatchUp fails, as it should. Once #101
+	// is on main this becomes a plain rt.Start() / rt.Stop().
+	if loop, ok := any(rt).(interface {
+		Start()
+		Stop()
+	}); ok {
+		loop.Start()
+		t.Cleanup(loop.Stop)
+	}
 	httpClient, stop := serveInMemOwner(rt)
 	t.Cleanup(stop)
 	for i := 1; i <= backlog; i++ {
@@ -286,7 +297,7 @@ func TestQueuedEphemeralsThenBurstKeepReserve(t *testing.T) {
 			writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: fmt.Sprint(i)}}})
 		}
 		synctest.Wait()
-		cursor, pongs := uint64(1), 0
+		cursor, pongs, ephsFirst := uint64(1), 0, 0
 		rctx, rc := context.WithTimeout(bg, time.Minute)
 		defer rc()
 		for cursor < 101 || pongs < pings {
@@ -299,7 +310,16 @@ func TestQueuedEphemeralsThenBurstKeepReserve(t *testing.T) {
 				cursor++
 			case m.GetPong() != nil:
 				pongs++
+			case m.GetEphemeral() != nil && cursor == 1:
+				ephsFirst++
 			}
+		}
+		// Ephemerals drop first: they stop queueing at ephemeralOutLimit, so the events wait behind at
+		// most that many (plus the one the writer was handing over when the client paused), not behind
+		// every stream slot.
+		if ephsFirst > ephemeralOutLimit+1 {
+			t.Errorf("the first event waited behind %d ephemerals; ephemerals stop queueing at %d",
+				ephsFirst, ephemeralOutLimit)
 		}
 		stopAll()
 		_ = client.Close()
