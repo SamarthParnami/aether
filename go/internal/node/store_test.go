@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -485,4 +486,41 @@ func TestLogRetention(t *testing.T) {
 			t.Errorf("AETHER_LOG_RETENTION=%q: err = %v, want refused", bad, err)
 		}
 	}
+}
+
+// Which credentials sign the node's DynamoDB requests. Nothing here sends a request: Retrieve only
+// resolves the provider, and TestMain leaves the default chain empty with metadata disabled.
+func TestDynamoDBCredentialSource(t *testing.T) {
+	ctx := context.Background()
+	retrieve := func(t *testing.T, endpoint string) (aws.Credentials, error) {
+		t.Helper()
+		cfg := Config{Store: StoreDynamoDB}
+		cfg.AWS.Region = testRegion
+		cfg.DynamoDB.Endpoint = endpoint
+		db, err := newDynamoDB(ctx, cfg, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db.Options().Credentials.Retrieve(ctx)
+	}
+	t.Run("local endpoint, no keys: static local key", func(t *testing.T) {
+		c, err := retrieve(t, "http://127.0.0.1:1")
+		if err != nil || c.AccessKeyID != localAccessKey {
+			t.Fatalf("got %q (%v), want the static %q", c.AccessKeyID, err, localAccessKey)
+		}
+	})
+	t.Run("local endpoint, keys in the environment: those keys", func(t *testing.T) {
+		t.Setenv("AWS_ACCESS_KEY_ID", "AKIDLOCALTEST")
+		t.Setenv("AWS_SECRET_ACCESS_KEY", "not-a-secret")
+		c, err := retrieve(t, "http://127.0.0.1:1")
+		if err != nil || c.AccessKeyID != "AKIDLOCALTEST" {
+			t.Fatalf("got %q (%v), want the environment's key", c.AccessKeyID, err)
+		}
+	})
+	t.Run("no endpoint: the default chain, never the local key", func(t *testing.T) {
+		c, err := retrieve(t, "")
+		if err == nil || c.AccessKeyID == localAccessKey {
+			t.Fatalf("got %q (err %v); want the default chain, which is empty here and fails", c.AccessKeyID, err)
+		}
+	})
 }
