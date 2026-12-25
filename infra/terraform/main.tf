@@ -75,6 +75,7 @@ module "fanout_redis" {
   engine_version             = var.redis_engine_version
   replicas                   = var.redis_replicas
   serverless_client_verified = var.redis_serverless_client_verified
+  serverless_user_group_id   = var.redis_serverless_user_group_id
   auth_token_version         = var.redis_auth_token_version
 }
 

@@ -1,6 +1,17 @@
 # Offline: a mock provider, plan only. Nothing reaches AWS and no credentials are needed.
 mock_provider "aws" {}
 
+# A secret version's id is computed by AWS; fix it at plan time so the cache's token version
+# (derived from it) can be asserted. version_id is all the override sets: the secret's ARN stays
+# unknown at plan, so the ephemeral read of the token is deferred to apply, as it is for real.
+override_resource {
+  target          = aws_secretsmanager_secret_version.auth[0]
+  override_during = plan
+  values = {
+    version_id = "11111111-1111-4111-8111-111111111111"
+  }
+}
+
 variables {
   name                       = "aether-fanout"
   vpc_id                     = "vpc-0123456789abcdef0"
@@ -41,17 +52,18 @@ run "node_valkey_cluster_off_multi_az_tls" {
 
   assert {
     condition = (aws_elasticache_replication_group.this[0].auth_token == null &&
-      aws_elasticache_replication_group.this[0].auth_token_wo_version == 1 &&
+      aws_elasticache_replication_group.this[0].auth_token_wo_version == parseint(substr(sha256("11111111-1111-4111-8111-111111111111"), 0, 7), 16) &&
     aws_elasticache_replication_group.this[0].auth_token_update_strategy == "ROTATE")
-    error_message = "AUTH must be set write-only (never in state, no plain auth_token), versioned, and rotated without a gap."
+    error_message = "AUTH must be set write-only (never in state, no plain auth_token), re-sent for each new secret version, and rotated without a gap."
   }
 
   assert {
     condition = (length(aws_secretsmanager_secret.auth) == 1 &&
       aws_secretsmanager_secret.auth[0].name == "aether-fanout/valkey-auth-token" &&
+      aws_secretsmanager_secret.auth[0].recovery_window_in_days == 0 &&
       aws_secretsmanager_secret_version.auth[0].secret_string == null &&
-    aws_secretsmanager_secret_version.auth[0].secret_string_wo_version == aws_elasticache_replication_group.this[0].auth_token_wo_version)
-    error_message = "The token lives in Secrets Manager, written write-only at the same version the cache gets."
+    aws_secretsmanager_secret_version.auth[0].secret_string_wo_version == 1)
+    error_message = "The token lives in Secrets Manager, written write-only at version 1, with no recovery window (turning the cache off and on again must not hit a reserved name)."
   }
 
   assert {
@@ -103,6 +115,7 @@ run "serverless_alternative" {
   variables {
     deployment                 = "serverless"
     serverless_client_verified = true
+    serverless_user_group_id   = "aether-fanout-users"
   }
 
   assert {
@@ -135,6 +148,26 @@ run "serverless_alternative" {
     condition     = toset(aws_elasticache_serverless_cache.this[0].subnet_ids) == toset(var.subnet_ids)
     error_message = "Serverless endpoints go in the given private subnets."
   }
+
+  assert {
+    condition     = aws_elasticache_serverless_cache.this[0].user_group_id == "aether-fanout-users"
+    error_message = "Serverless has no AUTH token, so its RBAC user group must be attached."
+  }
+}
+
+run "serverless_needs_a_user_group" {
+  command = plan
+
+  module {
+    source = "./modules/redis"
+  }
+
+  variables {
+    deployment                 = "serverless"
+    serverless_client_verified = true
+  }
+
+  expect_failures = [var.serverless_user_group_id]
 }
 
 run "reachable_only_from_the_node_security_groups" {
@@ -162,6 +195,47 @@ run "reachable_only_from_the_node_security_groups" {
   }
 }
 
+# A plan shows the rules the module declares, but no assertion can enumerate "every rule of a type",
+# so an extra rule (say 6379 from 0.0.0.0/0) would pass the run above. Check the module's source:
+# the only network rules it may declare are the security-group-referencing ingress rules.
+run "no_other_network_rules_in_the_module" {
+  command = plan
+
+  module {
+    source = "./modules/redis"
+  }
+
+  assert {
+    condition = length(aws_vpc_security_group_ingress_rule.clients) == length(var.allowed_security_group_ids) && length(regexall(
+      "cidr_ipv4|cidr_ipv6|cidr_blocks|prefix_list_id|0\\.0\\.0\\.0/0|::/0|aws_security_group_rule|aws_vpc_security_group_egress_rule|(?m)^\\s*(ingress|egress)\\s*\\{",
+      join("\n", [for f in fileset("modules/redis", "*.tf") : file("modules/redis/${f}")])
+    )) == 0
+    error_message = "modules/redis may declare no CIDR, prefix-list, egress or inline rule: only ingress from the node security groups."
+  }
+
+  assert {
+    condition = length(aws_vpc_security_group_ingress_rule.clients) >= 1 && length(regexall(
+      "resource\\s+\"aws_vpc_security_group_ingress_rule\"",
+      join("\n", [for f in fileset("modules/redis", "*.tf") : file("modules/redis/${f}")])
+    )) == 1
+    error_message = "modules/redis declares exactly one ingress rule resource (the per-security-group rule)."
+  }
+}
+
+run "rejects_a_cidr_as_a_security_group" {
+  command = plan
+
+  module {
+    source = "./modules/redis"
+  }
+
+  variables {
+    allowed_security_group_ids = ["10.0.0.0/8"]
+  }
+
+  expect_failures = [var.allowed_security_group_ids]
+}
+
 run "rejects_fewer_than_three_subnets" {
   command = plan
 
@@ -187,10 +261,62 @@ run "token_rotation_bumps_both_writes" {
     auth_token_version = 2
   }
 
+  # A bumped secret_string_wo_version replaces the secret version (aws provider: write-only changes
+  # force a new version, with a new version_id), and the cache's token version follows that id.
   assert {
-    condition = (aws_elasticache_replication_group.this[0].auth_token_wo_version == 2 &&
-    aws_secretsmanager_secret_version.auth[0].secret_string_wo_version == 2)
-    error_message = "Rotation must send the new token to the cache and the secret in the same apply."
+    condition = (aws_secretsmanager_secret_version.auth[0].secret_string_wo_version == 2 &&
+    aws_elasticache_replication_group.this[0].auth_token_wo_version == parseint(substr(sha256(aws_secretsmanager_secret_version.auth[0].version_id), 0, 7), 16))
+    error_message = "Rotation must write a new token to the secret and re-send the cache that secret version's token in the same apply."
+  }
+}
+
+run "cache_is_resent_the_token_for_every_new_secret_version" {
+  command = plan
+
+  module {
+    source = "./modules/redis"
+  }
+
+  override_resource {
+    target          = aws_secretsmanager_secret_version.auth[0]
+    override_during = plan
+    values = {
+      version_id = "22222222-2222-4222-8222-222222222222"
+    }
+  }
+
+  assert {
+    condition = (aws_elasticache_replication_group.this[0].auth_token_wo_version == parseint(substr(sha256("22222222-2222-4222-8222-222222222222"), 0, 7), 16) &&
+    aws_elasticache_replication_group.this[0].auth_token_wo_version != parseint(substr(sha256("11111111-1111-4111-8111-111111111111"), 0, 7), 16))
+    error_message = "A new secret version (rotation, or the version recreated on its own) must change the cache's token version, so the cache is re-sent the token."
+  }
+}
+
+# The token is write-only, so no plan or state shows which value reaches the cache. Check the
+# module's source instead: the cache reads the secret version it just wrote, and the generated
+# value goes to the secret only.
+run "the_cache_token_has_one_source" {
+  command = plan
+
+  module {
+    source = "./modules/redis"
+  }
+
+  assert {
+    condition     = aws_elasticache_replication_group.this[0].auth_token == null && can(regex("auth_token_wo\\s*=\\s*ephemeral\\.aws_secretsmanager_secret_version\\.auth\\[0\\]\\.secret_string\\s", file("modules/redis/main.tf")))
+    error_message = "The cache's auth_token_wo must be read from the secret (ephemeral aws_secretsmanager_secret_version), not generated separately."
+  }
+
+  assert {
+    condition     = length(aws_secretsmanager_secret_version.auth) == 1 && can(regex("ephemeral\\s+\"aws_secretsmanager_secret_version\"\\s+\"auth\"\\s*\\{[^}]*version_id\\s*=\\s*aws_secretsmanager_secret_version\\.auth\\[0\\]\\.version_id\\s", file("modules/redis/main.tf")))
+    error_message = "The ephemeral read must be pinned to the secret version just written; unpinned, it can read the previous token during a rotation."
+  }
+
+  assert {
+    condition = (aws_secretsmanager_secret_version.auth[0].secret_string == null &&
+      length(regexall("ephemeral\\.random_password\\.auth", file("modules/redis/main.tf"))) == 1 &&
+    can(regex("secret_string_wo\\s*=\\s*ephemeral\\.random_password\\.auth\\[0\\]\\.result\\s", file("modules/redis/main.tf"))))
+    error_message = "The generated token may feed only the secret (secret_string_wo); a second sink can diverge from it."
   }
 }
 
@@ -216,7 +342,8 @@ run "serverless_is_refused_with_the_current_client" {
   }
 
   variables {
-    deployment = "serverless"
+    deployment               = "serverless"
+    serverless_user_group_id = "aether-fanout-users"
   }
 
   expect_failures = [var.deployment]

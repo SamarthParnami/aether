@@ -23,9 +23,10 @@
 #               so it is refused unless var.serverless_client_verified is set.
 # The 2-shard × 3-node r7g.large cluster first proposed would have cost ≈ $981/mo.
 #
-# The AUTH token never enters Terraform plan or state: it is generated ephemeral, written
-# write-only to a Secrets Manager secret and to the replication group, and read by the pods from
-# Secrets Manager (see the README). Bump var.auth_token_version to rotate it.
+# The AUTH token never enters Terraform plan or state, and it has ONE source: the Secrets Manager
+# secret. A fresh value is generated ephemerally and written (write-only) to the secret on create
+# and on each bump of var.auth_token_version; the replication group is then given exactly what that
+# secret version holds, read back ephemerally. The pods read the same secret (see the README).
 
 locals {
   node       = var.deployment == "node"
@@ -81,10 +82,9 @@ resource "aws_vpc_security_group_ingress_rule" "clients" {
   tags                         = var.tags
 }
 
-# The token is ephemeral: generated at apply time, never stored in plan or state, and sent only
-# through write-only attributes to the secret and the cache. 64 alphanumeric characters: within
-# ElastiCache's 16-128 limit, and nothing to escape in a rediss:// URL. Secrets Manager costs
-# $0.40/secret-month + $0.05 per 10,000 reads.
+# The token is generated ephemerally (never stored in plan or state) and written only to the secret.
+# 64 alphanumeric characters: within ElastiCache's 16-128 limit, and nothing to escape in a
+# rediss:// URL. Secrets Manager costs $0.40/secret-month + $0.05 per 10,000 reads.
 ephemeral "random_password" "auth" {
   count = local.node ? 1 : 0
 
@@ -95,9 +95,11 @@ ephemeral "random_password" "auth" {
 resource "aws_secretsmanager_secret" "auth" {
   count = local.node ? 1 : 0
 
-  name                    = "${var.name}/valkey-auth-token"
-  description             = "aether ${var.name}: Valkey AUTH token (rediss://:<token>@<primary endpoint>:${var.port})"
-  recovery_window_in_days = 7
+  name        = "${var.name}/valkey-auth-token"
+  description = "aether ${var.name}: Valkey AUTH token (rediss://:<token>@<primary endpoint>:${var.port})"
+  # 0: delete at once, with no recovery window. The token is worth nothing without its cache, and a
+  # 7-day window would make turning the cache off and on again fail (the name stays reserved).
+  recovery_window_in_days = 0
   tags                    = var.tags
 }
 
@@ -107,6 +109,24 @@ resource "aws_secretsmanager_secret_version" "auth" {
   secret_id                = aws_secretsmanager_secret.auth[0].id
   secret_string_wo         = ephemeral.random_password.auth[0].result
   secret_string_wo_version = var.auth_token_version
+}
+
+# The cache's token is read back from the secret version just written, so the two cannot diverge:
+# not after a partial first apply, not when the replication group is replaced, not when the secret
+# version is recreated on its own.
+ephemeral "aws_secretsmanager_secret_version" "auth" {
+  count = local.node ? 1 : 0
+
+  secret_id  = aws_secretsmanager_secret.auth[0].arn
+  version_id = aws_secretsmanager_secret_version.auth[0].version_id
+}
+
+locals {
+  # The cache is re-sent the token exactly when the secret gets a new version. A version is never
+  # updated in place (a new value or a bumped auth_token_version replaces it, with a new
+  # version_id), so a number derived from version_id changes then and only then. 28 bits fit the
+  # provider's integer on every platform; two versions colliding is a 1-in-268M chance.
+  cache_auth_token_version = local.node ? parseint(substr(sha256(aws_secretsmanager_secret_version.auth[0].version_id), 0, 7), 16) : null
 }
 
 resource "aws_elasticache_replication_group" "this" {
@@ -138,8 +158,10 @@ resource "aws_elasticache_replication_group" "this" {
   kms_key_id                 = var.kms_key_arn
   transit_encryption_enabled = true
   transit_encryption_mode    = "required"
-  auth_token_wo              = ephemeral.random_password.auth[0].result
-  auth_token_wo_version      = var.auth_token_version
+  auth_token_wo              = ephemeral.aws_secretsmanager_secret_version.auth[0].secret_string
+  auth_token_wo_version      = local.cache_auth_token_version
+  # ROTATE keeps the previous token valid next to the new one (ElastiCache holds the two most
+  # recent), so pods still on the old value keep working while they roll.
   auth_token_update_strategy = "ROTATE"
 
   snapshot_retention_limit   = 0
