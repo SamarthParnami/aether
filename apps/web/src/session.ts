@@ -68,8 +68,8 @@ export function createDialer(session: Session): () => Transport {
           ttl_seconds: ttlSeconds,
         }),
       });
-      // Signed out, or no longer allowed: asking again cannot help. Anything else may pass.
-      if (res.status === 401 || res.status === 403) throw new SignInRefusedError();
+      // Malformed, signed out, or no longer allowed: asking again cannot help. Anything else may pass.
+      if ([400, 401, 403].includes(res.status)) throw new SignInRefusedError();
       if (!res.ok) throw new Error(`sign-in failed: ${res.status}`);
       const { token: value } = (await res.json()) as { token: string };
       token = { value, reuseUntil: Date.now() + (ttlSeconds * 1000) / 2 };
