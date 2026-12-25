@@ -32,8 +32,10 @@ const jwtLeeway = 10 * time.Second
 func TestW23_TokenExpiresMidClass(t *testing.T) {
 	for _, seed := range seeds(t) {
 		t.Run(fmt.Sprint("seed=", seed), func(t *testing.T) {
-			c := New(t, Config{Seed: seed, Students: 3, JWT: true, CommitRetry: 300 * time.Millisecond,
-				TokenTTL: map[int]time.Duration{0: 2 * time.Second}})
+			c := New(t, Config{
+				Seed: seed, Students: 3, JWT: true, CommitRetry: 300 * time.Millisecond,
+				TokenTTL: map[int]time.Duration{0: 2 * time.Second},
+			})
 			c.WarmUp()
 			// Commit across two expiries of s0's connection, so commits straddle each close.
 			deadline := time.Now().Add(bound)
@@ -97,9 +99,12 @@ func TestW24_ForgedSignInIsRefused(t *testing.T) {
 		"admin self-granted":      swapPayload(other, c.Auth.claims(with(func(cl *Claims) { cl.Role = "admin"; cl.Rooms = []string{"*"} }))),
 		"wrong issuer":            c.Auth.Token(with(func(cl *Claims) { cl.Iss = "https://issuer.attacker.example.com" })),
 		"wrong audience":          c.Auth.Token(with(func(cl *Claims) { cl.Aud = "someone-else" })),
-		"expired past the leeway": c.Auth.Token(with(func(cl *Claims) { cl.IssuedAt = now.Add(-2 * time.Minute); cl.Expires = now.Add(-jwtLeeway - 20*time.Second) })),
-		"garbage":                 "not.a.jwt",
-		"no token":                "",
+		"expired past the leeway": c.Auth.Token(with(func(cl *Claims) {
+			cl.IssuedAt = now.Add(-2 * time.Minute)
+			cl.Expires = now.Add(-jwtLeeway - 20*time.Second)
+		})),
+		"garbage":  "not.a.jwt",
+		"no token": "",
 	}
 	for name, tok := range forged {
 		for _, url := range []string{c.Proxy.URL() + "/v1/ws", c.Node.WSURL()} {

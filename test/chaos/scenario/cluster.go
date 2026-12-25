@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/test/chaos/check"
@@ -81,7 +83,8 @@ type Cluster struct {
 	Proxies  []*faultproxy.WSProxy
 	Students []*goclient.Client
 	commits  map[*goclient.Client][]uint64
-	nodeLogs map[string][]byte // output of every process that already exited
+	nodeLogs map[string][]byte         // output of every process that already exited
+	ids      map[*nodeproc.Node]string // each process's node id, read once at start
 	kills    int
 }
 
@@ -104,7 +107,7 @@ func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 	}
 	t.Logf("cluster seed %d, room %s, %d nodes, %d students, needs %s", cfg.Seed, cfg.Room, cfg.Nodes, cfg.Students, cfg.Needs)
 	ctx, stop := context.WithCancel(context.Background())
-	c := &Cluster{t: t, cfg: cfg, ctx: ctx, stop: stop, commits: map[*goclient.Client][]uint64{}, nodeLogs: map[string][]byte{}}
+	c := &Cluster{t: t, cfg: cfg, ctx: ctx, stop: stop, commits: map[*goclient.Client][]uint64{}, nodeLogs: map[string][]byte{}, ids: map[*nodeproc.Node]string{}}
 	t.Cleanup(c.close)
 
 	c.DDB = testenv.DynamoDB(t)
@@ -121,6 +124,12 @@ func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 		t.Fatal(err)
 	}
 	if c.Dynamo, err = faultproxy.NewDynamo("ddb", "127.0.0.1:0", c.DDB, faultproxy.NewRand(cfg.Seed)); err != nil {
+		t.Fatal(err)
+	}
+	// A cold DynamoDB Local (a JVM) on a loaded machine answers its first requests in seconds;
+	// each node's startup probe allows 10 s for its reads. Warm it, through the proxy, until the
+	// probe's reads are quick.
+	if err := c.warmDynamo(ctx); err != nil {
 		t.Fatal(err)
 	}
 	c.baseEnv = c.tables.env(c.Dynamo.URL())
@@ -172,12 +181,30 @@ func (c *Cluster) startNode(slot int) *nodeproc.Node {
 	c.t.Helper()
 	env := maps.Clone(c.baseEnv)
 	maps.Copy(env, c.cfg.SlotEnv[slot])
-	n, err := nodeproc.Start(c.t, nodeproc.Config{Binary: nodeproc.Binary(c.t), Name: fmt.Sprintf("n%d", slot), Env: env})
+	var n *nodeproc.Node
+	var err error
+	for attempt := 1; ; attempt++ {
+		n, err = nodeproc.Start(c.t, nodeproc.Config{Binary: nodeproc.Binary(c.t), Name: fmt.Sprintf("n%d", slot), Env: env})
+		// A node refuses to start when its startup probe of the store times out (10 s): correct,
+		// and on a loaded machine DynamoDB Local can be that slow. Start it again, as a pod
+		// would be restarted; anything else is a failure.
+		if err != nil && attempt < 3 && strings.Contains(err.Error(), "store not reachable") {
+			c.t.Logf("slot %d: start %d: the store probe timed out; starting again", slot, attempt)
+			continue
+		}
+		break
+	}
 	if err != nil {
 		c.t.Fatalf("slot %d: %v", slot, err)
 	}
+	// The id is read once, while the process surely answers: a frozen one never would.
+	id, err := n.ID()
+	if err != nil {
+		c.t.Fatalf("slot %d: node id: %v", slot, err)
+	}
 	c.mu.Lock()
 	c.Nodes[slot] = n
+	c.ids[n] = id
 	c.mu.Unlock()
 	return n
 }
@@ -284,18 +311,15 @@ func (c *Cluster) slotOf(owner string) int {
 		return -1
 	}
 	c.mu.Lock()
-	nodes := append([]*nodeproc.Node(nil), c.Nodes...)
-	c.mu.Unlock()
-	for slot, n := range nodes {
-		if n == nil {
+	defer c.mu.Unlock()
+	for slot, n := range c.Nodes {
+		if n == nil || c.ids[n] != owner {
 			continue
 		}
 		select {
 		case <-n.Exited():
-			continue
+			return -1
 		default:
-		}
-		if id, err := n.ID(); err == nil && id == owner {
 			return slot
 		}
 	}
@@ -528,4 +552,104 @@ func (c *Cluster) close() {
 		cancel()
 	}
 	c.stop()
+}
+
+// Replace is one step of a rolling deploy on slot: a new process starts, the slot's gateway
+// address moves to it (new connections land there), then the old process gets SIGTERM and must
+// drain cleanly — exit 0 within its drain budget — handing its rooms and students over.
+func (c *Cluster) Replace(slot int) *nodeproc.Node {
+	c.t.Helper()
+	old := c.Node(slot)
+	n := c.startNode(slot)
+	c.Proxies[slot].SetUpstream("ws://" + n.HTTP)
+	code, err := old.Term(30 * time.Second)
+	c.Retire(old)
+	if err != nil || code != 0 {
+		c.t.Fatalf("slot %d: the drained %s exited %d (%v), want 0\n%s", slot, old.Name(), code, err, old.Output())
+	}
+	c.t.Logf("replaced slot %d: %s drained, %s serving", slot, old.Name(), n.Name())
+	return n
+}
+
+// Metric reads one sample from slot's /metrics (0 when absent).
+func (c *Cluster) Metric(slot int, name string) float64 {
+	c.t.Helper()
+	m, err := c.Node(slot).Metrics()
+	if err != nil {
+		c.t.Fatalf("slot %d metrics: %v", slot, err)
+	}
+	return m[name]
+}
+
+// OnSlot are the students whose first gateway is slot.
+func (c *Cluster) OnSlot(slot int) []int {
+	var out []int
+	for i := range c.Students {
+		if i%c.cfg.Nodes == slot {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// Other is a slot that is not any of not (the cluster has at least len(not)+1 nodes).
+func (c *Cluster) Other(not ...int) int {
+	for slot := range c.cfg.Nodes {
+		if !slices.Contains(not, slot) {
+			return slot
+		}
+	}
+	c.t.Fatalf("no slot other than %v", not)
+	return -1
+}
+
+// warmDynamo runs the node's startup-probe reads (a lease GetItem, a snapshot and a log Query, a
+// member GetItem) through the fault proxy until one round takes under a second, or bound passes.
+func (c *Cluster) warmDynamo(ctx context.Context) error {
+	r, err := check.NewDynamoReader(ctx, c.Dynamo.URL(), check.WithTable(c.tables.Log))
+	if err != nil {
+		return err
+	}
+	db := r.Client()
+	key := func(k, v string) map[string]types.AttributeValue {
+		return map[string]types.AttributeValue{k: &types.AttributeValueMemberS{Value: v}}
+	}
+	query := func(rctx context.Context, table string) error {
+		_, err := db.Query(rctx, &dynamodb.QueryInput{
+			TableName: aws.String(table), KeyConditionExpression: aws.String("room_id = :r"),
+			ExpressionAttributeValues: key(":r", "warm-up"), ConsistentRead: aws.Bool(true), Limit: aws.Int32(1),
+		})
+		return err
+	}
+	round := func(rctx context.Context) error {
+		if _, err := db.GetItem(rctx, &dynamodb.GetItemInput{TableName: aws.String(c.tables.Leases), Key: key("room_id", "warm-up"), ConsistentRead: aws.Bool(true)}); err != nil {
+			return err
+		}
+		if err := query(rctx, c.tables.Snapshots); err != nil {
+			return err
+		}
+		if err := query(rctx, c.tables.Log); err != nil {
+			return err
+		}
+		if _, err := db.GetItem(rctx, &dynamodb.GetItemInput{TableName: aws.String(c.tables.Members), Key: key("node_id", "warm-up"), ConsistentRead: aws.Bool(true)}); err != nil {
+			return err
+		}
+		_, err := db.Scan(rctx, &dynamodb.ScanInput{TableName: aws.String(c.tables.Members), ConsistentRead: aws.Bool(true)})
+		return err
+	}
+	deadline := time.Now().Add(bound)
+	for i := 0; ; i++ {
+		start := time.Now()
+		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		err := round(rctx)
+		cancel()
+		took := time.Since(start)
+		if err == nil && took < time.Second {
+			c.t.Logf("dynamodb local warm after %d slow rounds", i)
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("dynamodb local still slow after %s (last round %s: %v)", bound, took, err)
+		}
+	}
 }

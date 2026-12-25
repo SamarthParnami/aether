@@ -112,9 +112,9 @@ func (tb tables) env(endpoint string) map[string]string {
 		// DynamoDB Local does not check signatures, but the SDK must have something to sign with.
 		// Every client of one scenario signs with the same key and region (a DynamoDB Local
 		// started without -sharedDb keeps one database per key and region).
-		"AWS_REGION":            "ap-south-1",
-		"AWS_ACCESS_KEY_ID":     "chaos",
-		"AWS_SECRET_ACCESS_KEY": "chaos",
+		"AWS_REGION":                "ap-south-1",
+		"AWS_ACCESS_KEY_ID":         "chaos",
+		"AWS_SECRET_ACCESS_KEY":     "chaos",
 		"AWS_EC2_METADATA_DISABLED": "true",
 	}
 }
