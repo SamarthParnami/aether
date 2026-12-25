@@ -245,6 +245,7 @@ export class Room {
   private clientIdValue: string | undefined;
   private clientSeq = 0n; // last assigned per-client commit sequence
   private liveValue = false;
+  private presenceIntervalValue = 0;
 
   private closedByUser = false;
   private joinPending = false; // a Join is on the wire and no Joined has come back yet
@@ -273,6 +274,7 @@ export class Room {
   private readonly listeners = new Listeners<[]>();
   private readonly connectionListeners = new Listeners<[]>();
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
+  private readonly refusalListeners = new Listeners<[reason: NackReason]>();
   private notifiedStatus: ConnectionStatus = 'idle';
   private closeErrorValue: Error | undefined;
 
@@ -327,6 +329,11 @@ export class Room {
     return this.clientIdValue;
   }
 
+  /** Seconds between presence announcements that the server asks for; 0 if it has not said. */
+  presenceIntervalSeconds(): number {
+    return this.presenceIntervalValue;
+  }
+
   /** The highest room_seq applied — the resume cursor. */
   currentSeq(): bigint {
     return this.cursor;
@@ -373,6 +380,11 @@ export class Room {
   /** Subscribe to received broadcasts, alongside any `onEphemeral`; returns an unsubscribe. */
   subscribeEphemeral(fn: EphemeralListener): () => void {
     return this.ephemeralListeners.add(fn);
+  }
+
+  /** The server refused one of our broadcasts. It does not say which; nothing is sent again. */
+  subscribeBroadcastRefused(fn: (reason: NackReason) => void): () => void {
+    return this.refusalListeners.add(fn);
   }
 
   /**
@@ -722,6 +734,7 @@ export class Room {
     // its snapshot would rewind state already applied. It touches nothing, timers included.
     if (!this.joinPending) return;
     this.clientIdValue = j.clientId;
+    this.presenceIntervalValue = j.presenceIntervalSeconds;
     this.joinPending = false;
     this.joined = true;
     this.clearTimer('handshakeTimer');
@@ -795,6 +808,7 @@ export class Room {
 
   private onNack(n: Nack): void {
     if (n.roomId !== this.roomId) return;
+    if (n.clientSeq === 0n) return this.refusalListeners.emit(n.reason); // writes count from 1
     const o = this.outstanding.get(n.clientSeq);
     if (!o) return;
     this.probeStreak = 0;
