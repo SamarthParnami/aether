@@ -40,7 +40,8 @@
 //
 // The converse matters as much: no Registry method DELETES anything, and none reads `ttl`.
 // Reaping is the sweeper's (see "Reaping" on membership.Registry): Sweep, which every node runs
-// about hourly on its own real clock, and DynamoDB's TTL deleter on AWS's clock as the backstop. A
+// about hourly and which judges expiry on DynamoDB's clock (see Sweep), and DynamoDB's TTL deleter,
+// also on AWS's clock, as the backstop. A
 // row past its retention that neither has reached yet is still a row: View counts it as lapsed,
 // Heartbeat refuses it as lapsed, Deregister drains it, Register continues its epoch. Treating it
 // as absent instead would let a reader whose clock runs a retention ahead make every live row
@@ -73,6 +74,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
@@ -98,6 +100,12 @@ const (
 	// before DynamoDB may reap it. Same value and reasoning as membership.DefaultRetention: every
 	// retained row is read by every View's Scan until it is reaped, so an hour, not a day.
 	DefaultRetention = membership.DefaultRetention
+
+	// MaxSweepLead is how far a sweeper's clock may run ahead of DynamoDB's before Sweep refuses
+	// to delete anything and reports the skew instead (see Sweep). A minute is far above NTP
+	// error and the one-second resolution of the server's Date header, and far below any
+	// retention.
+	MaxSweepLead = time.Minute
 )
 
 // Attribute names. They go through ExpressionAttributeNames because TTL and ZONE are DynamoDB
@@ -136,9 +144,9 @@ func WithCallTimeout(d time.Duration) Option {
 // WithRetention sets how long lapsed and drained rows are kept before Sweep, or DynamoDB's TTL,
 // may delete them; non-positive values are ignored. Keep it far above any plausible clock skew: a
 // reaped row is recreated with an epoch seeded from the clock (see membership.EpochSeed), and a
-// row's expiry is written from its node's clock but judged by a sweeper's (another node's for
-// Sweep, AWS's for `ttl`), so a node running behind its sweeper by more than about retention + TTL
-// has its LIVE row deleted (16s at a 10s retention and a 6s TTL).
+// row's expiry is written from its node's clock but judged on AWS's (by Sweep and by `ttl`), so a
+// node running behind AWS by more than about retention + TTL has its LIVE row deleted (16s at a
+// 10s retention and a 6s TTL). A sweeper running AHEAD deletes nothing early: see Sweep.
 func WithRetention(d time.Duration) Option {
 	return func(r *Registry) {
 		if d > 0 {
@@ -320,10 +328,17 @@ func (r *Registry) View(ctx context.Context, now time.Time) (membership.View, er
 // before now — expiry + retention <= now, the rule membership.Memory.Reap applies — and returns
 // how many rows it deleted. It is the registry's sweeper (see "Why a sweeper as well as TTL").
 //
-// Pass the process's REAL clock: every node runs Sweep (membership.RunSweeper does the loop), so
-// a node whose clock led the fleet's by more than retention + TTL would delete LIVE rows. With the
-// one-hour DefaultRetention that is a clock an hour wrong; keep WithRetention far above any
-// plausible skew.
+// Expiry is judged on DynamoDB's clock, not only on now. Every node runs Sweep
+// (membership.RunSweeper does the loop), and a row's expiry is its own node's clock plus the TTL,
+// so judging it on the sweeper's clock alone would let ONE node whose clock led the fleet's by
+// retention + TTL (an hour and six seconds at the defaults) delete every other live row, every
+// sweep, while reporting success. So each Scan page's cutoff is min(now, the response's Date
+// header) minus the retention: the clock the TTL backstop uses, which the fleet must already stay
+// within retention + TTL of. If now leads the Date header by more than MaxSweepLead, Sweep deletes
+// nothing more and returns an error naming the lead, so a fast clock is reported (RunSweeper's
+// report) instead of acted on; the other nodes, and TTL, keep sweeping. A response without a Date
+// header is refused the same way. The header has one-second resolution and is stamped before the
+// deletes, so it can only make Sweep delete less, never more. Pass the process's real clock.
 //
 // Each delete is conditioned on the row still being past its retention, at the epoch the Scan
 // saw: `epoch = :seen AND expiry_ms <= :cutoff`. So a row that was registered again, heartbeated
@@ -340,10 +355,6 @@ func (r *Registry) Sweep(ctx context.Context, now time.Time) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	// expiry_ms is an integral count of ms, so expiry_ms <= floor(now - retention) is exactly
-	// expiry + retention <= now.
-	cutoff := now.Add(-r.retention).UnixMilli()
-
 	in := &dynamodb.ScanInput{TableName: aws.String(r.table)}
 	if r.pageSize > 0 {
 		in.Limit = aws.Int32(r.pageSize)
@@ -353,6 +364,10 @@ func (r *Registry) Sweep(ctx context.Context, now time.Time) (int, error) {
 		out, err := r.scanPage(ctx, in)
 		if err != nil {
 			return deleted, fmt.Errorf("membership/dynamo: sweep: %w", err)
+		}
+		cutoff, err := sweepCutoff(out, now, r.retention)
+		if err != nil {
+			return deleted, err
 		}
 		for _, item := range out.Items {
 			row, ok := decode(item)
@@ -372,6 +387,26 @@ func (r *Registry) Sweep(ctx context.Context, now time.Time) (int, error) {
 		}
 		in.ExclusiveStartKey = out.LastEvaluatedKey
 	}
+}
+
+// sweepCutoff is the expiry_ms at or below which a row on this Scan page is past its retention:
+// min(now, DynamoDB's clock) - retention (see Sweep). expiry_ms is an integral count of ms, so
+// expiry_ms <= floor(at - retention) is exactly expiry + retention <= at.
+func sweepCutoff(out *dynamodb.ScanOutput, now time.Time, retention time.Duration) (int64, error) {
+	server, ok := awsmiddleware.GetServerTime(out.ResultMetadata)
+	if !ok {
+		return 0, errors.New("membership/dynamo: sweep: the Scan response has no Date header, " +
+			"so expiry cannot be judged on DynamoDB's clock; deleted nothing more")
+	}
+	if lead := now.Sub(server); lead > MaxSweepLead {
+		return 0, fmt.Errorf("membership/dynamo: sweep: this node's clock leads DynamoDB's by %s "+
+			"(more than %s); deleted nothing more", lead, MaxSweepLead)
+	}
+	at := now
+	if server.Before(at) {
+		at = server
+	}
+	return at.Add(-retention).UnixMilli(), nil
 }
 
 func (r *Registry) scanPage(ctx context.Context, in *dynamodb.ScanInput) (*dynamodb.ScanOutput, error) {

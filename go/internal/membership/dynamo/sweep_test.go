@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -253,5 +254,116 @@ func TestSweepWithADoneContextDoesNothing(t *testing.T) {
 	}
 	if len(e.rawItem(t, table, nodeA.ID)) == 0 {
 		t.Fatal("Sweep with a cancelled ctx deleted a row")
+	}
+}
+
+// noServerTime strips the response metadata from every Scan, as a response without a Date header
+// (or a wrapper that dropped it) would arrive.
+type noServerTime struct{ dynamo.API }
+
+func (n noServerTime) Scan(ctx context.Context, in *dynamodb.ScanInput, o ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error) {
+	out, err := n.API.Scan(ctx, in, o...)
+	if out != nil {
+		var zero dynamodb.ScanOutput
+		out.ResultMetadata = zero.ResultMetadata
+	}
+	return out, err
+}
+
+// liveFleet registers n nodes at the production defaults on the honest clock vnow, half of them
+// mid-cycle (their last heartbeat 2s ago, as a 2s heartbeat leaves them), and returns their ids.
+func liveFleet(t *testing.T, r *dynamo.Registry, vnow time.Time, n int) []string {
+	t.Helper()
+	ids := make([]string, 0, n)
+	for i := range n {
+		node := membership.Node{ID: fmt.Sprintf("live-%d", i), Addr: fmt.Sprintf("10.9.0.%d:7001", i)}
+		at := vnow
+		if i%2 == 1 {
+			at = vnow.Add(-2 * time.Second)
+		}
+		mustRegister(t, r, node, at)
+		ids = append(ids, node.ID)
+	}
+	return ids
+}
+
+// W15: every node sweeps, and a row's expiry is its own node's clock plus the TTL. Judged on the
+// sweeper's clock alone, ONE node whose clock led the fleet's by retention + TTL (1h6s at the
+// defaults) deleted every other live row, every sweep, and reported success — the honest View was
+// then (empty, nil), not ErrFleetExpired, so nothing paged. Sweep now judges on DynamoDB's clock
+// and refuses a lead of more than MaxSweepLead, so no lead deletes a live row. This runs on the
+// real clock on purpose: DynamoDB Local stamps its responses with this machine's clock.
+func TestSweepFromAFastClockNeverDeletesALiveRow(t *testing.T) {
+	for _, lead := range []time.Duration{
+		0,
+		30 * time.Second, // within MaxSweepLead: sweeps, on DynamoDB's clock
+		2 * time.Minute,
+		59 * time.Minute,
+		time.Hour + 6*time.Second,    // retention + TTL: every live row went before the fix
+		2 * time.Hour,                // the "wrong by hours" reader of the package doc
+		5*time.Hour + 30*time.Minute, // a hardware clock kept in IST and read as UTC
+	} {
+		t.Run(lead.String(), func(t *testing.T) {
+			e := newEnv(t)
+			r, table := e.registry(t) // production defaults: DefaultRetention, MaxSweepLead
+			vnow := time.Now()
+			ids := liveFleet(t, r, vnow, 5)
+
+			n, err := e.on(table).Sweep(t.Context(), vnow.Add(lead))
+			switch {
+			case lead <= dynamo.MaxSweepLead && (err != nil || n != 0):
+				t.Fatalf("Sweep %s ahead = (%d, %v), want (0, nil): nothing is past its retention", lead, n, err)
+			case lead > dynamo.MaxSweepLead && (err == nil || n != 0 || !strings.Contains(err.Error(), "leads DynamoDB's")):
+				t.Fatalf("Sweep %s ahead = (%d, %v), want (0, an error naming the lead)", lead, n, err)
+			}
+			for _, id := range ids {
+				if len(e.rawItem(t, table, id)) == 0 {
+					t.Errorf("a sweeper %s ahead deleted the LIVE row %s", lead, id)
+				}
+			}
+			if v, err := r.View(t.Context(), vnow); err != nil || v.Len() != len(ids) {
+				t.Fatalf("honest View after a sweep %s ahead = (%d nodes, %v), want %d", lead, v.Len(), err, len(ids))
+			}
+		})
+	}
+}
+
+// Within MaxSweepLead the cutoff is DynamoDB's clock, not the sweeper's: a row whose retention has
+// 20s left on DynamoDB's clock is kept by a sweeper 45s ahead, and a row past it on DynamoDB's
+// clock is still deleted, so a slightly fast node keeps sweeping.
+func TestSweepCutoffIsNeverLaterThanDynamoDBsClock(t *testing.T) {
+	e := newEnv(t)
+	r, table := e.registry(t)
+	vnow := time.Now()
+	// expiry = vnow - retention + 20s: inside its retention for 20 more seconds of real time.
+	inside := membership.Node{ID: "inside-retention", Addr: "10.9.1.1:7001"}
+	mustRegister(t, r, inside, vnow.Add(-dynamo.DefaultRetention+20*time.Second-ttl))
+	// expiry = vnow - retention - 20s: past its retention on every clock.
+	past := membership.Node{ID: "past-retention", Addr: "10.9.1.2:7001"}
+	mustRegister(t, r, past, vnow.Add(-dynamo.DefaultRetention-20*time.Second-ttl))
+
+	if n, err := e.on(table).Sweep(t.Context(), vnow.Add(45*time.Second)); err != nil || n != 1 {
+		t.Fatalf("Sweep 45s ahead = (%d, %v), want (1, nil): only the row past its retention on DynamoDB's clock", n, err)
+	}
+	if len(e.rawItem(t, table, inside.ID)) == 0 {
+		t.Fatal("a sweeper 45s ahead deleted a row with 20s of retention left on DynamoDB's clock")
+	}
+	if len(e.rawItem(t, table, past.ID)) != 0 {
+		t.Fatal("the row past its retention on DynamoDB's clock is still there")
+	}
+}
+
+// Without DynamoDB's clock there is nothing to bound the sweeper's by, so Sweep deletes nothing
+// and says so, rather than falling back to its own clock.
+func TestSweepWithoutServerTimeDeletesNothing(t *testing.T) {
+	e := newEnv(t)
+	plain, table := e.registry(t, dynamo.WithRetention(sweepRetention))
+	mustRegister(t, plain, nodeA, t0) // long past its retention on every clock
+	r := dynamo.New(noServerTime{e.client}, table, dynamo.WithCallTimeout(functionalTimeout), dynamo.WithRetention(sweepRetention))
+	if n, err := r.Sweep(t.Context(), t0.Add(time.Hour)); err == nil || n != 0 || !strings.Contains(err.Error(), "no Date header") {
+		t.Fatalf("Sweep without a Date header = (%d, %v), want (0, an error saying so)", n, err)
+	}
+	if len(e.rawItem(t, table, nodeA.ID)) == 0 {
+		t.Fatal("Sweep without a Date header deleted a row")
 	}
 }

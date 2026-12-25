@@ -341,8 +341,9 @@ func splitmix64(x uint64) uint64 {
 //
 // Lapsed and drained rows are kept for a retention (DefaultRetention) and then deleted by a
 // sweeper on a real clock: for the durable registry, dynamo's Sweep, which every node runs about
-// hourly with RunSweeper, with DynamoDB's TTL deleter (on AWS time, days late) as the backstop;
-// Memory.Reap for the in-memory one. No Registry method ever deletes a row. Every method takes the
+// hourly with RunSweeper and which judges expiry on DynamoDB's clock (never later than the
+// response's Date header, so one node with a fast clock cannot sweep the fleet), with DynamoDB's
+// TTL deleter (on AWS time, days late) as the backstop; Memory.Reap for the in-memory one. No Registry method ever deletes a row. Every method takes the
 // caller's now, and a caller's clock can be wrong by hours — a View that reaped against a reader
 // running two hours ahead would delete every live row in the fleet, and every honest node's next
 // heartbeat would then be refused: one skewed reader would become a fleet-wide outage. So a row

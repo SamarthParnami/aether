@@ -29,7 +29,9 @@ type SweepFunc func(ctx context.Context, now time.Time) (int, error)
 // every means DefaultSweepInterval.
 //
 // The clock is time.Now on purpose. A sweeper deletes rows, so it must judge expiry on a real
-// clock (see "Reaping" on Registry), never on a caller's or a test's.
+// clock (see "Reaping" on Registry), never on a caller's or a test's. A real clock can still be
+// wrong: dynamo's Sweep never judges later than DynamoDB's own clock, and reports a lead of more
+// than a minute as an error, which is what report is for.
 func RunSweeper(ctx context.Context, every time.Duration, sweep SweepFunc, report func(deleted int, err error)) {
 	if every <= 0 {
 		every = DefaultSweepInterval
