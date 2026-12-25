@@ -27,7 +27,8 @@ const ORDER = Object.keys(ENGINES) as Engine[];
 
 const CYCLE_MIN = 5;
 const WINDOW_MIN = 10;
-const WARM_UP_H = 1 / 6;
+/** Caches and compiled code fill for about 6 minutes. */
+const WARM_UP_H = 8 / 60;
 /** A page may grow by this much. See README.md for the measurements. */
 const HEAP_MB_PER_HOUR = 3;
 const HEAP_MB = 0.5;
@@ -446,11 +447,7 @@ class Soak {
     this.loop.reset();
   }
 
-  /** Points after the warm-up; all but the first if the run was too short for one. */
-  private warm = () => {
-    const warm = this.memory.filter((m) => m.hours > WARM_UP_H);
-    return warm.length >= 6 ? warm : this.memory.slice(1);
-  };
+  private warm = () => this.memory.filter((m) => m.hours > WARM_UP_H);
 
   private checkHeap(): void {
     for (const name of this.steady) {
@@ -560,6 +557,7 @@ class Soak {
       '',
       '## Memory in MB, after the warm-up',
       '',
+      ...(warm.length < 3 ? ['NOT JUDGED: a run needs 20 minutes or more for a trend.', ''] : []),
       ...head(['', 'first third', 'last third', 'per hour']),
       ...names.map((k) =>
         grown(

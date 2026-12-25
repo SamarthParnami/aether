@@ -75,7 +75,9 @@ The seed decides all the faults; `soak.jsonl` starts with their list.
   write takes over 5 s, the time after which the SDK sends it again, or if one page's median in a
   10-minute window is over 150 ms (measured: at most 24 ms, with 26 pages on a busy laptop).
 - **Memory** is taken at each pause: per browser with all its processes, the server, and the heap of
-  the untouched Chromium pages after a garbage collection. Limits are still provisional.
+  the untouched Chromium pages after a garbage collection. A page that grows by more than 3 MB an hour
+  and 0.5 MB in all fails the run (measured: under 1 MB an hour; about 10 with a copy of the state kept
+  for every event). The first 8 minutes do not count, so a run under 20 minutes cannot tell.
 
 The results are in the `--out` folder: `summary.md`, `soak.jsonl` (every write, fault, window and
 reading, as it goes), the room's log, and for the first two failures of a kind a folder with the
