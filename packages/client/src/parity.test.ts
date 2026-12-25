@@ -58,7 +58,7 @@ async function materializeViaSDK(
   events: { key: string; value: string }[],
 ): Promise<Record<string, string>> {
   const { transport, server } = memoryTransportPair();
-  const room = new Room({ dial: () => transport, roomId: 'r', sessionNonce: 'n' });
+  const room = new Room({ dial: () => transport, roomId: 'r' });
   const connected = room.connect();
   await recvJoin(server);
   sendServer(server, joinedFresh);
