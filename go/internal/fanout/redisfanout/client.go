@@ -31,8 +31,28 @@
 //
 // Channels are aether:{<room>}:ev (durable wake-ups) and aether:{<room>}:eph (ephemerals). Sharded
 // pub/sub (SPUBLISH/SSUBSCRIBE, Redis ≥ 7) is used when the server supports it, else classic
-// PUBLISH/SUBSCRIBE. The Client speaks to a single endpoint (standalone Redis or a cluster-mode-
-// disabled primary); a cluster-mode deployment would need one subscription connection per shard.
+// PUBLISH/SUBSCRIBE.
+//
+// Deployment. Redis is OPTIONAL: the launch configuration runs without it (no AETHER_REDIS_ADDR),
+// each node fanning out through its own in-memory buses, and is fully correct that way. This
+// Client is the opt-in accelerator.
+//
+//   - Supported: a single non-cluster endpoint — standalone Redis/Valkey, or an ElastiCache
+//     replication group with cluster mode disabled (point it at the primary endpoint). NewURL takes
+//     a redis:// or rediss:// URL for TLS and AUTH.
+//   - NOT supported: cluster mode, including ElastiCache Serverless (which is cluster-mode). The
+//     Client has no cluster slot routing; cluster mode would need one subscription connection per
+//     shard.
+//   - ACL: the user needs pub/sub on aether:* (e.g. "&aether:*"), not only aether:{*. The breaker's
+//     probe and the capability probe publish to aether:probe; a user that may not publish there
+//     keeps the breaker open after the first outage, and cross-node delivery never resumes.
+//
+// Only standalone Redis 7 and 8 have been tested (locally and in CI); no ElastiCache endpoint has.
+// Cost of turning it on (docs/09-cost.md §3.2): none $0; when enabled, #63's cache.m7g.large Valkey
+// pair with cluster mode off, ~$192/mo in Mumbai (a cache.t4g.small pair, ~$48/mo, is for dev and
+// staging only: its CPU credits drain under sustained pub/sub). Serverless Valkey (~$5–29/mo) needs
+// a cluster-aware client, which this one is not. What it buys over direct push alone is only
+// latency for streams left on a node that lost the room (TestDefaultPathWithoutRedis).
 //
 // Wire format. Every message is a frame: a 9-byte header — byte 0 the frame version (1), bytes 1–8
 // the publishing Client's origin id (big-endian uint64, what lets a Client drop its own echoes) —
@@ -46,8 +66,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,6 +95,8 @@ const (
 	defaultReconnectFloor = 50 * time.Millisecond
 	defaultReconnectCeil  = 2 * time.Second
 	defaultIOTimeout      = 500 * time.Millisecond
+	defaultBreakerFloor   = 100 * time.Millisecond
+	defaultBreakerCeil    = 5 * time.Second
 	subscribeChunk        = 256 // channels per (S)SUBSCRIBE command when re-subscribing in bulk
 
 	// minBackoff is the shortest wait between attempts at a dead Redis that any option can set:
@@ -118,6 +142,8 @@ type config struct {
 	reconnectFloor time.Duration
 	reconnectCeil  time.Duration
 	logger         *slog.Logger
+	breakerFloor   time.Duration
+	breakerCeil    time.Duration
 }
 
 // Option configures a Client.
@@ -159,6 +185,14 @@ func WithQueues(publish, dispatch int) Option {
 	return func(c *config) { c.publishQueue, c.dispatchQueue = publish, dispatch }
 }
 
+// WithBreakerCooldown sets the publish circuit breaker's cooldown range: how long remote publishes
+// are dropped after a failure before Redis is probed again (doubling per failure, up to hi, until
+// a real batch gets through). A non-positive bound means the default; the floor is never below
+// 10 ms.
+func WithBreakerCooldown(lo, hi time.Duration) Option {
+	return func(c *config) { c.breakerFloor, c.breakerCeil = lo, hi }
+}
+
 // WithLogger sets where state transitions (Redis lost / Redis back) are logged.
 func WithLogger(l *slog.Logger) Option { return func(c *config) { c.logger = l } }
 
@@ -176,7 +210,8 @@ type Stats struct {
 	EventPublishDropped  uint64
 	EventDispatchDropped uint64
 
-	Sessions uint64 // subscription connections that came up (1 + reconnects); failed attempts are not counted
+	Sessions     uint64 // subscription connections that came up (1 + reconnects); failed attempts are not counted
+	BreakerOpens uint64 // times the publish breaker opened (closed → open)
 }
 
 // lane is one tier's pair of bounded queues: messages waiting to be published, and messages
@@ -219,6 +254,7 @@ type Client struct {
 	events *tier[*aetherv1.Event]
 	ephem  *tier[*aetherv1.Ephemeral]
 
+	brk       *breaker      // publish-path circuit breaker; driven by publishLoop
 	evq, ephq *lane         // the durable and the ephemeral tier's queues (never shared)
 	kick      chan struct{} // one-slot: the desired channel set changed
 
@@ -235,6 +271,7 @@ type Client struct {
 	downCh  chan struct{} // closed (and replaced) whenever a session ends
 
 	published, received, echoes, malformed, sessions atomic.Uint64
+	breakerOpens                                     atomic.Uint64
 }
 
 // New returns a Client for the Redis at addr and starts its background goroutines. It does not
@@ -264,6 +301,8 @@ func New(addr string, opts ...Option) *Client {
 		reconnectFloor: defaultReconnectFloor,
 		reconnectCeil:  defaultReconnectCeil,
 		logger:         slog.Default(),
+		breakerFloor:   defaultBreakerFloor,
+		breakerCeil:    defaultBreakerCeil,
 	}
 	for _, o := range opts {
 		o(&cfg)
@@ -284,6 +323,7 @@ func New(addr string, opts ...Option) *Client {
 		ctx:     ctx,
 		cancel:  cancel,
 		done:    make(chan struct{}),
+		brk:     newBreaker(cfg.breakerFloor, cfg.breakerCeil, time.Now),
 		evq:     newLane(cfg.publishQueue, cfg.dispatchQueue),
 		ephq:    newLane(cfg.publishQueue, cfg.dispatchQueue),
 		kick:    make(chan struct{}, 1),
@@ -306,6 +346,40 @@ func New(addr string, opts ...Option) *Client {
 	return c
 }
 
+// NewURL is New for a redis:// or rediss:// (TLS) URL, which carries the credentials and TLS that
+// an in-transit-encrypted, AUTH-protected endpoint needs. From the URL it takes the address, user,
+// password, database and TLS; anything else is refused rather than silently ignored — other
+// schemes (unix://) and query parameters (timeouts and pool settings are this package's own).
+// Options apply after the URL, so WithRedisOptions can still adjust what it set.
+//
+// An error never quotes the URL or any part of it, because the URL carries the AUTH password. The
+// parsers' own errors are not safe to wrap: url.Parse's prints the whole URL, and theirs quote
+// whatever fragment they choke on, which is part of the password whenever the password holds an
+// unescaped reserved character (a '/' makes the rest of it a "database path", a ':' a "port").
+// A typo in the node's AETHER_REDIS_ADDR would otherwise put the token in the startup log.
+func NewURL(rawURL string, opts ...Option) (*Client, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errors.New("redisfanout: malformed Redis URL (not shown: it may hold the AUTH password; " +
+			"check the host and port, and percent-encode reserved characters in the user and password)")
+	}
+	if u.Scheme != "redis" && u.Scheme != "rediss" {
+		return nil, errors.New("redisfanout: unsupported Redis URL scheme (want redis:// or rediss://)")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, errors.New("redisfanout: Redis URL query parameters are not supported (set timeouts and pools with Options)")
+	}
+	o, err := redis.ParseURL(rawURL)
+	if err != nil {
+		return nil, errors.New("redisfanout: Redis URL rejected: its host, port or database number is invalid " +
+			"(not shown: it may hold the AUTH password; percent-encode reserved characters in the password)")
+	}
+	fromURL := WithRedisOptions(func(r *redis.Options) {
+		r.Username, r.Password, r.DB, r.TLSConfig = o.Username, o.Password, o.DB, o.TLSConfig
+	})
+	return New(o.Addr, append([]Option{fromURL}, opts...)...), nil
+}
+
 // Events returns the durable tier: committed events, used by roomruntime.Tail as wake-ups. A
 // subscriber on this node gets each Event exactly as it was published here; a subscriber on another
 // node gets a wake-up carrying only room_id and room_seq — all Tail needs, since it reads the events
@@ -316,10 +390,14 @@ func (c *Client) Events() fanout.Fanout { return c.events }
 // Ephemerals returns the best-effort ephemeral tier (cursors, presence, reactions).
 func (c *Client) Ephemerals() fanout.EphemeralFanout { return c.ephem }
 
-// Healthy reports whether the subscription connection is up, i.e. whether this node is currently
-// receiving other nodes' messages. It is for metrics and alerting only: readiness must NOT depend
-// on it, because a node without Redis is still fully correct (local direct push + the log poll).
+// Healthy reports whether this node is currently exchanging messages with other nodes through
+// Redis: the subscription connection is up AND the publish breaker is closed. It is for metrics and
+// alerting only — readiness must NOT depend on it, because a node without Redis is still fully
+// correct (local direct push + the log poll).
 func (c *Client) Healthy() bool {
+	if c.brk.open() {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.state == stateUp
@@ -338,6 +416,7 @@ func (c *Client) Stats() Stats {
 		EventPublishDropped:  evPub,
 		EventDispatchDropped: evDisp,
 		Sessions:             c.sessions.Load(),
+		BreakerOpens:         c.breakerOpens.Load(),
 	}
 }
 
@@ -356,9 +435,10 @@ func (c *Client) Close() error {
 }
 
 // enqueue hands a framed message to the publisher through its tier's queue without ever blocking:
-// a full queue drops it, and so does a body over the frame cap (no node would accept it).
+// a full queue drops it, and so does a body over the frame cap (no node would accept it). While the
+// breaker is open it drops at once, before even marshalling.
 func (c *Client) enqueue(l *lane, channel string, msg proto.Message) {
-	if c.closed.Load() {
+	if c.closed.Load() || c.brk.open() {
 		l.publishDropped.Add(1)
 		return
 	}
@@ -378,10 +458,22 @@ func (c *Client) enqueue(l *lane, channel string, msg proto.Message) {
 // It is the only goroutine that publishes, so each tier's messages reach Redis in Publish order.
 // Durable wake-ups go first: with a backlog in both queues (a Redis stall, an ephemeral burst) a
 // batch fills with events before any ephemeral, so the lossy tier is the one that waits.
+//
+// It also drives the circuit breaker. A batch that gets nothing through opens it; the queues are
+// then emptied (what queued behind a failure is stale — the log poll covers it), and while it is
+// open Publish drops at once and this loop only waits out the cooldown and probes Redis with a
+// real (S)PUBLISH. One breaker serves both tiers: Redis being unreachable fails both alike, and
+// within a batch events always go first.
 func (c *Client) publishLoop() {
 	defer c.wg.Done()
 	batch := make([]outMsg, 0, max(c.cfg.publishBatch, 1))
 	for {
+		if c.brk.open() {
+			if !c.recoverPublishing() {
+				return
+			}
+			continue
+		}
 		select {
 		case <-c.done:
 			return
@@ -392,9 +484,82 @@ func (c *Client) publishLoop() {
 		}
 		batch = fillBatch(batch, c.evq.pubQ)
 		batch = fillBatch(batch, c.ephq.pubQ)
-		c.sendBatch(batch)
+		switch err := c.sendBatch(batch); {
+		case err == nil:
+			if c.brk.success() {
+				c.cfg.logger.Info("redisfanout: Redis publish restored", "addr", c.cfg.redis.Addr)
+			}
+		case c.ctx.Err() != nil:
+			// Closing: the failure is ours, not Redis's.
+		default:
+			c.openBreaker(err)
+		}
 		clear(batch) // drop payload references while idle
 	}
+}
+
+// openBreaker records a failure (a batch or a probe that got nothing through) and empties the
+// queues. The outage is logged once, when it begins — not on every failed probe.
+func (c *Client) openBreaker(err error) {
+	opened, began := c.brk.failure()
+	if opened {
+		c.breakerOpens.Add(1)
+	}
+	if began {
+		c.cfg.logger.Warn("redisfanout: Redis publish failing; other nodes get no wake-ups until it recovers",
+			"addr", c.cfg.redis.Addr, "err", err)
+	}
+	c.drainQueues()
+}
+
+// drainQueues drops everything queued for Redis, counting each message against its tier.
+func (c *Client) drainQueues() {
+	for _, l := range []*lane{c.evq, c.ephq} {
+		for drained := false; !drained; {
+			select {
+			case <-l.pubQ:
+				l.publishDropped.Add(1)
+			default:
+				drained = true
+			}
+		}
+	}
+}
+
+// recoverPublishing runs one half-open cycle of the open breaker: wait out the cooldown, drop
+// anything that slipped into the queues as the breaker opened, then probe with the command a batch
+// would use — (S)PUBLISH to a channel no node subscribes to — so a Redis that answers PING but
+// refuses or chokes on publishes stays open instead of flapping. A good probe closes the breaker
+// but keeps its cooldown; only a real batch getting through resets it (breaker.success). It
+// reports false if the Client closed meanwhile.
+func (c *Client) recoverPublishing() bool {
+	timer := time.NewTimer(c.brk.probeIn())
+	defer timer.Stop()
+	select {
+	case <-c.done:
+		return false
+	case <-timer.C:
+	}
+	c.drainQueues()
+	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.commandTimeout)
+	defer cancel()
+	sharded, err := c.sharded(ctx)
+	if err == nil {
+		if sharded {
+			err = c.rdb.SPublish(ctx, probeChannel, "").Err()
+		} else {
+			err = c.rdb.Publish(ctx, probeChannel, "").Err()
+		}
+	}
+	switch {
+	case c.ctx.Err() != nil:
+		return false
+	case err != nil:
+		c.openBreaker(err)
+	default:
+		c.brk.probeOK()
+	}
+	return true
 }
 
 func fillBatch(batch []outMsg, q <-chan outMsg) []outMsg {
@@ -409,7 +574,12 @@ func fillBatch(batch []outMsg, q <-chan outMsg) []outMsg {
 	return batch
 }
 
-func (c *Client) sendBatch(batch []outMsg) {
+// sendBatch publishes batch, counting each message as published or dropped. Its error is the
+// breaker's business: it is non-nil only when NOTHING got through (Redis unreachable, timed out,
+// the connection broke before the first reply, or Redis refused every command). When some commands
+// were taken, Redis is working, and the refused ones are just counted. On a broken connection
+// go-redis fails every command it has no reply for, so the count is exact, not pessimistic.
+func (c *Client) sendBatch(batch []outMsg) error {
 	ctx, cancel := context.WithTimeout(c.ctx, c.cfg.commandTimeout)
 	defer cancel()
 	sharded, err := c.sharded(ctx)
@@ -417,9 +587,9 @@ func (c *Client) sendBatch(batch []outMsg) {
 		for _, m := range batch {
 			m.lane.publishDropped.Add(1)
 		}
-		return
+		return err
 	}
-	cmds, _ := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
+	cmds, err := c.rdb.Pipelined(ctx, func(p redis.Pipeliner) error {
 		for _, m := range batch {
 			if sharded {
 				p.SPublish(ctx, m.channel, m.payload)
@@ -431,13 +601,22 @@ func (c *Client) sendBatch(batch []outMsg) {
 	})
 	// Count per command: a pipeline can fail part-way, or Redis refuse one command, and only the
 	// messages Redis took were published.
+	sent := 0
 	for i, m := range batch {
 		if i < len(cmds) && cmds[i].Err() == nil {
-			c.published.Add(1)
+			sent++
 		} else {
 			m.lane.publishDropped.Add(1)
 		}
 	}
+	c.published.Add(uint64(sent))
+	if sent > 0 {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("redisfanout: Redis took none of the batch")
+	}
+	return err
 }
 
 const (

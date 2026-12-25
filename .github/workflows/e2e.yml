@@ -1,0 +1,63 @@
+# Browser tests: the demo classroom in real browsers against a real server that gets killed, cut off
+# and slowed down. Not a required check. Everything runs inside the runner.
+name: e2e
+
+on:
+  pull_request:
+    paths:
+      - 'apps/web/**'
+      - 'packages/client/**'
+      - 'packages/protocol/**'
+      - 'packages/react/**'
+      - 'proto/**'
+      - 'go/**'
+      - 'scripts/demo.mjs'
+      - 'buf.gen.yaml'
+      - 'package.json'
+      - 'yarn.lock'
+      - '.github/workflows/e2e.yml'
+  # Once a week every test runs five times. There are no retries, so a flaky test shows up here.
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Times to run each test
+        default: '5'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: ${{ matrix.browser }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
+    env:
+      REPEAT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeat || '5' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - run: corepack enable
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      - run: yarn install --immutable
+      - run: yarn workspace @aether/web playwright install --with-deps ${{ matrix.browser }}
+      - run: yarn e2e --project=${{ matrix.browser }} --repeat-each="$REPEAT"
