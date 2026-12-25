@@ -114,6 +114,9 @@ func testFenceRaisesAndRejectsLower(t *testing.T, s logstore.LogStore) {
 	mustFence(t, s, "r", 5)
 	mustFence(t, s, "r", 5) // idempotent at an equal epoch
 	wantFenced(t, s.Fence(ctx, "r", 4), "Fence(4) after Fence(5)")
+	// A refused Fence changes nothing: epoch 4 is still fenced, for a Fence and for an Append.
+	wantFenced(t, s.Fence(ctx, "r", 4), "Fence(4) again after a refused Fence(4)")
+	wantFenced(t, appendAt(ctx, s, "r", 1, 4, Event("r", 1, "w")), "Append(epoch 4) after a refused Fence(4)")
 	wantFenced(t, s.Fence(ctx, "r", 0), "Fence(0) after Fence(5)")
 	mustFence(t, s, "r", 6)
 	wantFenced(t, s.Fence(ctx, "r", 5), "Fence(5) after Fence(6)")
@@ -395,7 +398,9 @@ func testRacingOwnersDistinctEpochs(t *testing.T, s logstore.LogStore) {
 			errs  = make([]error, writers)
 		)
 		for w := range writers {
-			epoch := seq*writers - uint64(w) // a different interleaving of epochs each round
+			// Distinct per writer within a round, and every one above the previous round's, so
+			// whichever writer wins, the epochs along the log rise.
+			epoch := seq*writers - uint64(w)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()

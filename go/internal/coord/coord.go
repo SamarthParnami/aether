@@ -18,8 +18,9 @@
 // clock but evaluated by a survivor's on failover. Failover *timing* therefore assumes
 // TTL >> max inter-node clock skew. This is not a safety hole — the hard backstop above
 // (the room_seq conditional write today; the fencing token too once it is wired in) still
-// prevents a double-owner write; skew can only widen the failover-detection window. Lease *renewal scheduling* should read a monotonic
-// clock; only the expiry comparisons here use these wall-clock instants.
+// prevents a double-owner write; skew can only widen the failover-detection window. Lease
+// *renewal scheduling* should read a monotonic clock; only the expiry comparisons here use these
+// wall-clock instants.
 package coord
 
 import (
