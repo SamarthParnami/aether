@@ -519,12 +519,14 @@ type resolveBlockingDir struct {
 	coord.Coordinator
 	blocked atomic.Bool
 	parked  atomic.Int32
+	ended   atomic.Int32 // parked reads whose ctx has since ended
 }
 
 func (d *resolveBlockingDir) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
 	if d.blocked.Load() {
 		d.parked.Add(1)
 		<-ctx.Done()
+		d.ended.Add(1)
 		return coord.Lease{}, false, ctx.Err()
 	}
 	return d.Coordinator.Current(ctx, roomID, now)
@@ -567,5 +569,16 @@ func TestBroadcastBoundCoversTheOwnerResolve(t *testing.T) {
 			t.Fatalf("%d directory reads parked, want the broadcast's resolve to have hung", got)
 		}
 		dir.blocked.Store(false)
+
+		// The resolve is a shared directory read (the locator's per-room singleflight), detached
+		// from the Broadcast that started it: the Broadcast stopped waiting at its own bound above,
+		// and the read itself ends at the locator's read bound, DefaultOwnerCallTimeout with the
+		// owner-call bound off. It must end there, not hang on: wait for it, so nothing outlives the
+		// bubble.
+		time.Sleep(DefaultOwnerCallTimeout - broadcastCallTimeout)
+		synctest.Wait()
+		if parked, ended := dir.parked.Load(), dir.ended.Load(); ended != parked {
+			t.Fatalf("%d of %d parked directory reads ended by the read bound", ended, parked)
+		}
 	})
 }
