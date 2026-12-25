@@ -187,6 +187,10 @@ describe('Room', () => {
     room.close();
   });
 
+  it('has the limits agreed with the server', () => {
+    expect([MAX_BODY_BYTES, MAX_BROADCAST_BYTES]).toEqual([65_536, 16_384]);
+  });
+
   it('drops a broadcast over the limit and says so', async () => {
     const onError = vi.fn();
     const { room, server } = await joinedRoom({ onError });
