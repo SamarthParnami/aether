@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
@@ -50,8 +51,10 @@ func audit(ctx context.Context, rpcURL string, idle time.Duration, clients []*cl
 	t0 := time.Now()
 	a := &Audit{}
 	rpc := aetherv1connect.NewRoomServiceClient(&http.Client{}, rpcURL)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16) // rooms read at once: each waits idle at its end
 	for _, room := range slices.Sorted(maps.Keys(ledgers)) {
-		a.Rooms++
 		lg := ledgers[room]
 		lg.mu.Lock()
 		var head uint64
@@ -59,16 +62,32 @@ func audit(ctx context.Context, rpcURL string, idle time.Duration, clients []*cl
 			head = max(head, s)
 		}
 		lg.mu.Unlock()
-		log, err := readLog(ctx, rpc, room, head, idle)
-		if err != nil {
-			a.Errors = append(a.Errors, fmt.Sprintf("%s: %v", room, err))
-			continue
-		}
-		a.check(room, log, lg, clients)
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			part := &Audit{Rooms: 1}
+			if log, err := readLog(ctx, rpc, room, head, idle); err != nil {
+				part.Errors = []string{fmt.Sprintf("%s: %v", room, err)}
+			} else {
+				part.check(room, log, lg, clients)
+			}
+			mu.Lock()
+			a.add(part)
+			mu.Unlock()
+		})
 	}
+	wg.Wait()
 	a.OK = len(a.Errors) == 0 && a.Missing+a.LogHoles+a.Mismatch+a.DuplicateInLog+a.AckedNotInLog == 0
 	a.Seconds = time.Since(t0).Seconds()
 	return a
+}
+
+func (a *Audit) add(p *Audit) {
+	a.Rooms, a.LogEvents, a.Acked = a.Rooms+p.Rooms, a.LogEvents+p.LogEvents, a.Acked+p.Acked
+	a.Missing, a.LogHoles, a.Mismatch = a.Missing+p.Missing, a.LogHoles+p.LogHoles, a.Mismatch+p.Mismatch
+	a.DuplicateInLog, a.AckedNotInLog = a.DuplicateInLog+p.DuplicateInLog, a.AckedNotInLog+p.AckedNotInLog
+	a.Unseen, a.NackedInLog = a.Unseen+p.Unseen, a.NackedInLog+p.NackedInLog
+	a.Errors = append(a.Errors, p.Errors...)
 }
 
 // readLog streams room's events from room_seq 0 until it has passed head and then idle has gone
