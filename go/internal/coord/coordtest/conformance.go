@@ -880,6 +880,7 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 		clock    atomic.Int64 // the writer's now, in ms past base
 		seen     atomic.Int64 // held leases the readers observed
 		alive    atomic.Int32 // readers still polling
+		reads    atomic.Int64 // Current calls the readers completed
 		ready    sync.WaitGroup
 		done     = make(chan struct{})
 		readerWG sync.WaitGroup
@@ -901,6 +902,7 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 				}
 				now := base.Add(time.Duration(clock.Load()) * time.Millisecond)
 				l, ok, err := c.Current(context.Background(), room, now)
+				reads.Add(1)
 				if first {
 					first = false
 					ready.Done()
@@ -939,10 +941,20 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 		}
 		// So the case can never pass by having looked at nothing: at each checkpoint, wait until
 		// a reader has seen a lease since the last one. The lease just granted is live at the
-		// writer's now, so a polling reader sees it. This waits on the readers, not on a clock.
+		// writer's now, so a polling reader sees it. This waits on the readers, not on a clock,
+		// and it is bounded by their reads: if they poll Current 1000 times at the writer's now
+		// and never see the lease just granted, the case FAILS instead of hanging. An adapter that
+		// judges liveness on its own clock, or reads eventually, would otherwise spin here until
+		// the package -timeout, and that panic would hide every other case's result.
 		if (i+1)%checkpoint == 0 {
-			for seen.Load() <= checkpoints && alive.Load() > 0 {
+			const polls = 1000
+			r0 := reads.Load()
+			for seen.Load() <= checkpoints && reads.Load()-r0 < polls && alive.Load() > 0 {
 				runtime.Gosched()
+			}
+			if seen.Load() <= checkpoints && alive.Load() > 0 {
+				writeErr = fmt.Errorf("takeover %d: readers polled Current %d times at the writer's now and never saw the lease just granted", i, polls)
+				break
 			}
 			checkpoints = seen.Load()
 		}
