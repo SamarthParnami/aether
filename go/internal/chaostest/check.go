@@ -1,10 +1,10 @@
 package chaostest
 
 import (
-	"bytes"
 	"fmt"
-	"maps"
 	"sort"
+
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/roomcore"
@@ -24,13 +24,13 @@ type ClientReport struct {
 	ClientID string // the client_id it SHOULD commit under (derived, stable across reconnects)
 	// Join point: the snapshot adopted on the first Join, and the room_seq it stood at.
 	BaseSeq   uint64
-	BaseState map[string][]byte
-	Applied   []*aetherv1.Event // events applied, in apply order
-	State     map[string][]byte // final materialised state (BaseState + Applied)
-	Acked     map[uint64]uint64 // client_seq -> room_seq of its own event that came back
-	Minted    []Minted          // every commit this client created
-	Reloads   int               // Joined frames that carried a snapshot after the first one
-	Gaps      int               // events that arrived ahead of the cursor
+	BaseState *aetherv1.RoomState
+	Applied   []*aetherv1.Event   // events applied, in apply order
+	State     *aetherv1.RoomState // final materialised state (BaseState + Applied): every kind, not just kv
+	Acked     map[uint64]uint64   // client_seq -> room_seq of its own event that came back
+	Minted    []Minted            // every commit this client created
+	Reloads   int                 // Joined frames that carried a snapshot after the first one
+	Gaps      int                 // events that arrived ahead of the cursor
 	Cursor    uint64
 }
 
@@ -43,36 +43,51 @@ type CheckInput struct {
 	Clients   []ClientReport
 	// TagOf extracts a commit's unique tag from an event body.
 	TagOf func(*aetherv1.Event) (string, bool)
-	// RequireFencing makes a superseded (zombie) write a violation. Off until the log is fenced.
+	// Epochs is the fencing epoch the log STORED with each entry (index i = room_seq i+1), read back
+	// from the store (logstore.Memory.ReadWithEpochs) — the log's own word, not the harness's record.
+	Epochs []uint64
+	// Grants maps every fencing token granted on the room to the node it was granted to.
+	Grants map[uint64]string
+	// RequireFencing makes a superseded (zombie) write a violation: a write that landed after its
+	// writer's term was over (see AppendRecord.Superseded).
 	RequireFencing bool
+	// RequireEpochs makes an unfenced write (epoch 0) a violation: every write must carry its
+	// writer's lease token, so the log itself refuses a deposed owner.
+	RequireEpochs bool
 }
 
+// sameEvent compares everything a client applies: position, origin and the whole body, whatever its
+// kind (kv, slide, mute, hand, override).
 func sameEvent(a, b *aetherv1.Event) bool {
 	return a.GetRoomSeq() == b.GetRoomSeq() &&
 		a.GetOriginClientId() == b.GetOriginClientId() &&
 		a.GetOriginClientSeq() == b.GetOriginClientSeq() &&
-		a.GetBody().GetKvSet().GetKey() == b.GetBody().GetKvSet().GetKey() &&
-		bytes.Equal(a.GetBody().GetKvSet().GetValue(), b.GetBody().GetKvSet().GetValue())
+		proto.Equal(a.GetBody(), b.GetBody())
 }
 
-func equalState(a, b map[string][]byte) bool {
-	if len(a) != len(b) {
-		return false
+// equalState compares two whole room states: kv entries, slide, mutes, raised hands and overrides.
+func equalState(a, b *aetherv1.RoomState) bool { return proto.Equal(norm(a), norm(b)) }
+
+// norm makes an absent state and an empty one equal (a fresh client and an empty room).
+func norm(s *aetherv1.RoomState) *aetherv1.RoomState {
+	out := &aetherv1.RoomState{Entries: map[string][]byte{}, Mutes: map[string]bool{}}
+	if s == nil {
+		return out
 	}
-	for k, v := range a {
-		w, ok := b[k]
-		if !ok || !bytes.Equal(v, w) {
-			return false
-		}
+	c := proto.Clone(s).(*aetherv1.RoomState)
+	if c.Entries == nil {
+		c.Entries = map[string][]byte{}
 	}
-	return true
+	if c.Mutes == nil {
+		c.Mutes = map[string]bool{}
+	}
+	return c
 }
 
-// Fold applies events on top of base and returns the resulting state (a copy).
-func Fold(base map[string][]byte, events []*aetherv1.Event) map[string][]byte {
-	st := &aetherv1.RoomState{Entries: map[string][]byte{}}
-	maps.Copy(st.Entries, base)
-	return roomcore.Replay(st, events).GetEntries()
+// Fold applies events on top of base (nil = empty) and returns the resulting state (a copy) — the
+// reducer's whole state, every kind.
+func Fold(base *aetherv1.RoomState, events []*aetherv1.Event) *aetherv1.RoomState {
+	return roomcore.Replay(norm(base), events)
 }
 
 // CheckRoom asserts every end-of-run guarantee for one room and returns each violation found (empty
@@ -193,30 +208,46 @@ func CheckRoom(in CheckInput) []string {
 		}
 	}
 
-	// At most one effective owner.
+	// At most one effective owner (I4). Each landed write's TERM is the epoch it passed (or, for an
+	// unfenced write, its writer's latest grant — see AppendRecord.Token).
 	recs := append([]AppendRecord(nil), in.Appends...)
 	sort.Slice(recs, func(i, j int) bool { return recs[i].Seq < recs[j].Seq })
+	if head > 0 && len(recs) == 0 {
+		// Not a pass: nothing below could have run.
+		add("HARNESS ERROR: the log holds %d entries but no landed append was recorded, so I4 was not checked", head)
+	}
 	bySeq := map[uint64]int{}
 	tokenNode := map[uint64]string{}
 	var lastTok uint64
 	for _, r := range recs {
 		bySeq[r.Seq]++
 		if r.Token == 0 {
-			add("room_seq %d was written by %s, which was never granted the room", r.Seq, r.Node)
+			add("room_seq %d was written by %s, which was never granted the room (epoch %d)", r.Seq, r.Node, r.Epoch)
 		}
 		if r.Token < lastTok {
-			add("room_seq %d was written by %s under token %d after token %d had written (two owners writing)",
+			add("room_seq %d was written by %s under term %d after term %d had written (two owners writing)",
 				r.Seq, r.Node, r.Token, lastTok)
 		}
 		if r.Token > lastTok {
 			lastTok = r.Token
 		}
 		if n, ok := tokenNode[r.Token]; ok && n != r.Node && r.Token != 0 {
-			add("token %d wrote from two nodes: %s and %s", r.Token, n, r.Node)
+			add("term %d wrote from two nodes: %s and %s", r.Token, n, r.Node)
 		}
 		tokenNode[r.Token] = r.Node
+		if r.Epoch > 0 && in.Grants != nil {
+			if g, ok := in.Grants[r.Epoch]; !ok || g != r.Node {
+				add("room_seq %d was written by %s at epoch %d, which was granted to %q", r.Seq, r.Node, r.Epoch, g)
+			}
+		}
+		if in.Epochs != nil && r.Seq >= 1 && r.Seq <= uint64(len(in.Epochs)) && in.Epochs[r.Seq-1] != r.Epoch {
+			add("room_seq %d: the writer passed epoch %d, the log stored %d", r.Seq, r.Epoch, in.Epochs[r.Seq-1])
+		}
 		if in.RequireFencing && r.Superseded {
-			add("room_seq %d was written by %s under superseded token %d (zombie write)", r.Seq, r.Node, r.Token)
+			add("room_seq %d was written by %s under superseded term %d (zombie write)", r.Seq, r.Node, r.Token)
+		}
+		if in.RequireEpochs && r.Unfenced {
+			add("room_seq %d was written by %s at epoch 0: unfenced, so the log would also take a deposed owner's write", r.Seq, r.Node)
 		}
 	}
 	for seq, n := range bySeq {
@@ -226,6 +257,12 @@ func CheckRoom(in CheckInput) []string {
 	}
 	if uint64(len(bySeq)) != head && len(recs) > 0 {
 		add("%d appends landed for %d log entries", len(bySeq), head)
+	}
+	// The log's own epochs never go back (what the store enforces, read back from the store).
+	for i := 1; i < len(in.Epochs); i++ {
+		if in.Epochs[i] < in.Epochs[i-1] {
+			add("the log stored epoch %d at room_seq %d after epoch %d at room_seq %d", in.Epochs[i], i+1, in.Epochs[i-1], i)
+		}
 	}
 	return v
 }
@@ -241,6 +278,23 @@ func brief(ev *aetherv1.Event) string {
 	if ev == nil {
 		return "nothing"
 	}
-	return fmt.Sprintf("{@%d %s/%d %s=%q}", ev.GetRoomSeq(), short(ev.GetOriginClientId()), ev.GetOriginClientSeq(),
-		ev.GetBody().GetKvSet().GetKey(), ev.GetBody().GetKvSet().GetValue())
+	body := ev.GetBody()
+	var what string
+	switch {
+	case body.GetKvSet() != nil:
+		v := body.GetKvSet().GetValue()
+		if len(v) > 40 {
+			v = append(v[:40:40], "…"...)
+		}
+		what = fmt.Sprintf("%s=%q", body.GetKvSet().GetKey(), v)
+	case body.GetSlideSet() != nil:
+		what = fmt.Sprintf("slide %s/%d", body.GetSlideSet().GetDeckId(), body.GetSlideSet().GetSlideIndex())
+	case body.GetMuteSet() != nil:
+		what = fmt.Sprintf("mute %s=%v", body.GetMuteSet().GetParticipantId(), body.GetMuteSet().GetMuted())
+	case body.GetHandRaise() != nil:
+		what = fmt.Sprintf("hand %s=%v", body.GetHandRaise().GetParticipantId(), body.GetHandRaise().GetRaised())
+	default:
+		what = fmt.Sprintf("%T", body.GetKind())
+	}
+	return fmt.Sprintf("{@%d %s/%d %s}", ev.GetRoomSeq(), short(ev.GetOriginClientId()), ev.GetOriginClientSeq(), what)
 }
