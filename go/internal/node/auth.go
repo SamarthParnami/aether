@@ -40,7 +40,9 @@ func (d devAuthenticator) Authenticate(ctx context.Context, r *http.Request) (ga
 		return p, nil
 	}
 	if id := r.URL.Query().Get(DevPrincipalQuery); id != "" {
-		return gateway.Principal{ID: id}, nil
+		// Every room, as gateway.DevAuthenticator grants: a principal with no Rooms may join none
+		// (fail closed, #66), and dev auth already lets the caller pick any identity.
+		return gateway.Principal{ID: id, Rooms: []string{gateway.AllRooms}}, nil
 	}
 	return gateway.Principal{}, gateway.ErrUnauthenticated
 }
