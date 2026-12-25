@@ -70,7 +70,11 @@ export interface RoomOptions {
   dial: Dialer;
   /** The room to join. */
   roomId: string;
-  /** Invoked on a server Error frame, or when a room_seq gap is detected (code `seq_gap`). */
+  /**
+   * Invoked on a server Error frame, when a room_seq gap is detected (code `seq_gap`), and when a
+   * Join is answered with a snapshot behind the applied cursor (code `snapshot_rewind`: the room's
+   * log was lost or restored, and the Room starts over from the snapshot).
+   */
   onError?: (code: string, message: string) => void;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
   onEphemeral?: (originClientId: string, body: EphemeralBody) => void;
@@ -713,6 +717,10 @@ export class Room {
   }
 
   private onJoined(j: Joined): void {
+    // Only the Joined that answers this connection's Join counts. Any other — a duplicated or
+    // delayed frame, or a late answer to a Join this Room no longer waits for — is dropped: adopting
+    // its snapshot would rewind state already applied. It touches nothing, timers included.
+    if (!this.joinPending) return;
     this.clientIdValue = j.clientId;
     this.joinPending = false;
     this.joined = true;
@@ -720,6 +728,14 @@ export class Room {
     this.armKeepAlive();
     // A successful join resets backoff, unless each join only leads to another gap.
     this.reconnectAttempt = this.gapStreak;
+    if (j.snapshot && j.snapshot.roomSeq < this.cursor) {
+      // The answer to our own Join, but behind what we already applied: the room's log was lost or
+      // restored. Start over from it (the log is the truth), and say so: never silently.
+      this.reportError(
+        'snapshot_rewind',
+        `joined at snapshot room_seq ${j.snapshot.roomSeq}, behind the applied cursor ${this.cursor}: starting over from the snapshot`,
+      );
+    }
     if (j.snapshot) {
       // Fresh join, or a deep resume where our cursor fell below the log's floor: adopt the snapshot
       // wholesale as the new base. Copy each value (protobuf-es decodes `bytes` as a view aliasing the
