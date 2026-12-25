@@ -254,6 +254,10 @@ func (l *fileLog) Append(ctx context.Context, room string, seq, epoch uint64, e 
 	if e.GetRoomSeq() != seq { // before the fence: a caller bug, not lost ownership
 		return cmp.Or(ctx.Err(), logstore.ErrInvalidEvent)
 	}
+	if n := proto.Size(e); n > logstore.MaxEventBytes { // before the fence too, like Memory
+		return cmp.Or(ctx.Err(), fmt.Errorf("event is %d bytes, over MaxEventBytes (%d): %w",
+			n, logstore.MaxEventBytes, logstore.ErrTooLarge))
+	}
 	data, err := proto.Marshal(e)
 	if err != nil {
 		return err
@@ -263,6 +267,10 @@ func (l *fileLog) Append(ctx context.Context, room string, seq, epoch uint64, e 
 
 // WriteSnapshot implements logstore.LogStore.
 func (l *fileLog) WriteSnapshot(ctx context.Context, room string, seq, epoch uint64, data []byte) error {
+	if len(data) > logstore.MaxEventBytes { // before the fence, like Memory (see logstore.ErrTooLarge)
+		return cmp.Or(ctx.Err(), fmt.Errorf("snapshot is %d bytes, over MaxEventBytes (%d): %w",
+			len(data), logstore.MaxEventBytes, logstore.ErrTooLarge))
+	}
 	return l.write(ctx, room, record{kind: recordSnapshot, epoch: epoch, seq: seq, data: data})
 }
 
