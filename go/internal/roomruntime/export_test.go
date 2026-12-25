@@ -50,6 +50,16 @@ func (r *Runtime) FencedEpoch(roomID string) uint64 {
 	return 0
 }
 
+// RebuildWaiters returns how many requests are waiting on the room's in-flight rebuild (0 if none).
+func (r *Runtime) RebuildWaiters(roomID string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rb := r.rebuilds[roomID]; rb != nil {
+		return rb.waiters
+	}
+	return 0
+}
+
 // WithManualRenewal declares that the caller drives RenewOwned itself, on its own schedule, instead
 // of calling Start: a seeded simulator does. It only silences the report of a missing renewal loop
 // (see Start); renewal itself is whatever the caller makes it. Test-only on purpose: a production

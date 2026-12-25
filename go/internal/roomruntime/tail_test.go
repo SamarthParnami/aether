@@ -228,7 +228,7 @@ func TestTailHealthyStreamSkipsPollReads(t *testing.T) {
 		rt := roomruntime.New(cl, fanout.NewMemory(),
 			roomruntime.WithTailPollInterval(50*time.Millisecond))
 
-		rt.Commit(ctx, "room", "A", 1, kvBody("k", "v")) // 1 read (ensureRoom); the room is now cached
+		rt.Commit(ctx, "room", "A", 1, kvBody("k", "v")) // 1 read (the rebuild); the room is now cached
 
 		got := make(chan uint64, 64)
 		go func() {
@@ -248,7 +248,7 @@ func TestTailHealthyStreamSkipsPollReads(t *testing.T) {
 			recvSeq(t, got)
 		}
 
-		// Expected reads: 1 (first commit's ensureRoom) + 1 (Tail initial) + one per wake (= n) ≈ n+2.
+		// Expected reads: 1 (first commit's rebuild) + 1 (Tail initial) + one per wake (= n) ≈ n+2.
 		// Without the reset, ~window/tailPoll (≈6) extra empty poll reads would push it well past n+5.
 		if reads, limit := cl.reads.Load(), int64(n+5); reads > limit {
 			t.Fatalf("Tail did %d log reads over %d wakes; want <= %d — the poll is firing on a wake-fed stream", reads, n, limit)
