@@ -297,7 +297,7 @@ describe('Room under failures that raise no event', () => {
     at(0).answersPings = true;
     let outcome = 'pending';
     void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
-    for (let seq = 1n; seq <= 20n; seq++) {
+    for (let seq = 3n; seq <= 22n; seq++) {
       await vi.advanceTimersByTimeAsync(2000);
       at(0).event(seq, 'other', seq);
     }
