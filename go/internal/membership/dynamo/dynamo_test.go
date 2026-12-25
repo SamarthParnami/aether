@@ -196,16 +196,23 @@ const ttl = 6 * time.Second
 // --- the contract -----------------------------------------------------------------------------
 
 // TestConformance holds the DynamoDB registry to the same suite as Memory, against DynamoDB
-// Local, with a fresh table per case (and per property check).
+// Local, with a fresh table per case (and per property check). The suite's sweeper is the real
+// one, Sweep; TestRowPastItsTTLIsStillARowUntilTheSweeperDeletesIt covers the TTL backstop.
 func TestConformance(t *testing.T) {
 	e := newEnv(t)
 	membershiptest.Run(t, func(t *testing.T, retention time.Duration) membershiptest.Subject {
-		r, table := e.registry(t, dynamo.WithRetention(retention))
-		return membershiptest.Subject{Registry: r, Reap: func(now time.Time) int { return e.sweep(t, table, now) }}
+		r, _ := e.registry(t, dynamo.WithRetention(retention))
+		return membershiptest.Subject{Registry: r, Reap: func(now time.Time) int {
+			n, err := r.Sweep(context.Background(), now)
+			if err != nil {
+				t.Fatalf("Sweep(%s): %v", now.Sub(t0), err)
+			}
+			return n
+		}}
 	})
 }
 
-// sweep plays DynamoDB's TTL deleter, which DynamoDB Local does not run (and which on AWS lags by
+// sweep plays DynamoDB's TTL deleter (the backstop behind Sweep), which DynamoDB Local does not run (and which on AWS lags by
 // up to two days, so no test could wait for it anyway): it deletes every item whose `ttl` — Unix
 // seconds — is at or before now, and returns how many it deleted. Each delete is conditioned on
 // the `ttl` it saw, so a row rewritten since the Scan is left alone, as the real deleter does.
