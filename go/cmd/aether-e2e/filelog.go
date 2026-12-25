@@ -143,6 +143,9 @@ func (l *fileLog) load(name string) error {
 	if err != nil {
 		return err
 	}
+	if fileNames.EncodeToString(room) != name { // else the room would open under another name, empty
+		return errors.New("not the name of a room")
+	}
 	j, err := l.journal(string(room))
 	if err != nil {
 		return err
