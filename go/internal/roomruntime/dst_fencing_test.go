@@ -183,12 +183,12 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 	for i := range rooms {
 		rooms[i] = fmt.Sprintf("room-%d", i)
 	}
-	violation := ""                 // the first broken invariant, found on whichever goroutine ran the Append
-	served := map[string]uint64{}   // highest epoch any node was acknowledged a Join/Commit under
+	violation := ""                            // the first broken invariant, found on whichever goroutine ran the Append
+	served := map[string]uint64{}              // highest epoch any node was acknowledged a Join/Commit under
 	grants := map[string]map[string]uint64{}   // node -> room -> token of its latest grant
 	writerAt := map[string]map[uint64]string{} // room -> epoch -> the node whose Append landed at it
-	byClient := map[string]*fzOp{}  // what each write's client knows
-	landedBy := map[string]uint64{} // client -> room_seq it landed at
+	byClient := map[string]*fzOp{}             // what each write's client knows
+	landedBy := map[string]uint64{}            // client -> room_seq it landed at
 
 	nodes := make([]*fzNode, fzNodes)
 	for i := range nodes {
