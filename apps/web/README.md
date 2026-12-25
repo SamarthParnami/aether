@@ -17,4 +17,4 @@ machine. In Chrome, set the tab to Offline in the developer tools instead.)
 `window.aether` in the browser console has the `room` and a `write(key, value)`
 (refused for students). The outermost
 element carries `data-status` and `data-seq`: two tabs with the same `data-seq` show the same state.
-`?ttl=10` asks for tokens that expire after ten seconds.
+Add `&ttl=10` to a link for tokens that expire after ten seconds.

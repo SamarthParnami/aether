@@ -68,7 +68,10 @@ async function demo() {
   let stopping = false;
   const stop = (code) => {
     stopping = true;
-    for (const c of children) c.kill();
+    for (const c of children) {
+      c.kill();
+      c.kill('SIGCONT'); // a frozen process would not hear it
+    }
     process.exitCode = code;
   };
   process.on('SIGINT', () => stop(0));
