@@ -114,17 +114,45 @@ type statusCloser interface {
 	closeWithStatus(code websocket.StatusCode, reason string) error
 }
 
+// expiryGrace is how long after Principal.ExpiresAt a frame READ before it may still be served: it
+// arrived under a valid credential and was only queued behind a slow one. A frame read at or after
+// ExpiresAt is never served, and nothing at all is served once the grace has passed.
+const expiryGrace = time.Second
+
 // closeAtExpiry closes the connection when its principal's credentials expire (Principal.ExpiresAt),
-// so a token's lifetime bounds the session it opened rather than only the handshake. It sends close
-// code closeExpired where the transport supports it, then tears the connection down.
+// so a token's lifetime bounds the session it opened rather than only the handshake.
 func (c *conn) closeAtExpiry(ctx context.Context) {
 	select {
 	case <-ctx.Done():
 		return
 	case <-c.srv.clock.After(c.principal.ExpiresAt.Sub(c.srv.clock.Now())):
 	}
-	if sc, ok := c.ft.(statusCloser); ok {
-		_ = sc.closeWithStatus(CloseTokenExpired, CloseTokenExpiredReason)
-	}
-	c.cancel()
+	c.expire()
+}
+
+// expiredAt reports whether a frame read at t arrived at or after the credential's expiry.
+func (c *conn) expiredAt(t time.Time) bool {
+	return !c.principal.ExpiresAt.IsZero() && !t.Before(c.principal.ExpiresAt)
+}
+
+// pastExpiryGrace reports whether, at t, even a frame read before expiry may no longer be served.
+func (c *conn) pastExpiryGrace(t time.Time) bool {
+	return !c.principal.ExpiresAt.IsZero() && !t.Before(c.principal.ExpiresAt.Add(expiryGrace))
+}
+
+// expire ends a session whose credential has expired. It sends close code CloseTokenExpired where the
+// transport supports it, then tears the connection down. The close handshake can block for seconds,
+// so serving does not wait for it: the read loop refuses every frame it reads from ExpiresAt on, and
+// the ops worker refuses every frame once expiryGrace has passed (both call expire, which is
+// idempotent: whichever comes first, the timer or a refused frame, runs the close). A refused frame
+// gets no answer. The client reconnects with a fresh token and re-sends any commit that was never
+// acknowledged; dedup keeps that exactly-once. A PERMISSION_DENIED Nack would instead be final and
+// make the SDK drop a write that was merely late.
+func (c *conn) expire() {
+	c.expireOnce.Do(func() {
+		if sc, ok := c.ft.(statusCloser); ok {
+			_ = sc.closeWithStatus(CloseTokenExpired, CloseTokenExpiredReason)
+		}
+		c.cancel()
+	})
 }
