@@ -3,6 +3,7 @@ package roomruntime_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,21 +116,64 @@ func TestAStreamOnALapsedRoomWaitsForTheDirectory(t *testing.T) {
 	endsWithNotOwner(t, events, "a room nobody owns")
 }
 
-// A stream on a room this node still owns (by the store) is never ended, whatever the node's own
-// bookkeeping lags behind.
+// lostRenewAnswers applies every Renew at the store and then, while lose is set, loses the answer:
+// the store extended the lease, the node never hears so.
+type lostRenewAnswers struct {
+	coord.Coordinator
+	lose atomic.Bool
+}
+
+func (l *lostRenewAnswers) Renew(
+	ctx context.Context, roomID, owner string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	lease, ok, err := l.Coordinator.Renew(ctx, roomID, owner, now, ttl)
+	if err == nil && l.lose.Load() {
+		return coord.Lease{}, false, errors.New("dynamodb: request timed out (the write was applied)")
+	}
+	return lease, ok, err
+}
+
+// A stream on a room this node still owns by the store is never ended, however far the node's own
+// bookkeeping lags behind. Here every Renew lands at the store but its answer is lost, so by A's
+// own record the confirmed lease runs out while the store has kept extending it. The directory
+// still names A: the stream stays, and the next request takes the room up again.
 func TestAStreamIsNotEndedWhileTheDirectoryNamesThisNode(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	c := newCluster(coord.NewMemory())
+	co := &lostRenewAnswers{Coordinator: coord.NewMemory()}
+	c := newCluster(co)
 	a := c.node("A")
 
 	mustCommit(t, a, "room", "x", 1)
 	events := startReader(ctx, t, a, "room")
-	c.passTime(ctx, 4*testTTL, a)
+	c.passTime(ctx, 2*testTTL, a)
 	stillStreaming(t, events, "healthy renewal")
-	if !a.HoldsLease("room") {
-		t.Fatal("A lost a room it was renewing")
+
+	co.lose.Store(true)
+	c.clk.advance(testTTL / 3)
+	if stats := a.RenewOwned(ctx); stats.Unknown != 1 {
+		t.Fatalf("stats = %+v, want the renewal's answer lost", stats)
 	}
+	c.clk.advance(testTTL - testTTL/3) // A's confirmed lease has run out; the store's has not
+	if a.HoldsLease("room") {
+		t.Fatal("A believes it holds the room past the lease it saw confirmed")
+	}
+	if got := c.owner(t, "room"); got != "A" {
+		t.Fatalf("directory owner = %q, want A — the lost Renew landed", got)
+	}
+	if stats := a.RenewOwned(ctx); stats.Ended != 0 {
+		t.Fatalf("stats = %+v: the streams were ended while the directory names this node", stats)
+	}
+	stillStreaming(t, events, "a room the directory still says is ours")
+
+	co.lose.Store(false)
+	if _, err := a.Join(ctx, "room"); err != nil {
+		t.Fatalf("Join on a room the store still gives A = %v", err)
+	}
+	if !a.HoldsLease("room") {
+		t.Fatal("A did not take the room up again")
+	}
+	stillStreaming(t, events, "taking the room up again")
 }
 
 // Losing a Claim — a request finds another node holding the room — ends the streams too.
