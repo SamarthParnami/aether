@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"sync"
@@ -26,15 +27,24 @@ import (
 )
 
 const (
-	maxFrameBytes     = 1 << 20 // per-frame read cap (1 MiB)
-	writeTimeout      = 10 * time.Second
-	outQueue          = 64                     // buffered outbound frames per connection
-	opsQueue          = 64                     // buffered inbound room frames awaiting the ops worker
-	ephemeralOutLimit = outQueue * 3 / 4       // ephemerals may fill up to here; the top reserves room for events
-	relayRetryBase    = 200 * time.Millisecond // first owner re-resolve delay during failover (re-homes are usually quick)
-	relayRetryCap     = 5 * time.Second        // backoff ceiling — bounds the sustained re-resolve rate per watcher
-	pingInterval      = 30 * time.Second
-	pingTimeout       = 10 * time.Second
+	maxFrameBytes = 1 << 20 // per-frame read cap (1 MiB)
+	writeTimeout  = 10 * time.Second
+	outQueue      = 64 // buffered outbound frames per connection
+	opsQueue      = 64 // buffered inbound room frames awaiting the ops worker
+	// ephemeralOpsLimit: a Broadcast is admitted to the ops queue only while fewer frames than this
+	// wait in it. A healthy worker keeps the queue near empty, so this drops nothing in normal use;
+	// on a frozen owner it caps the Broadcasts a later Commit can be stuck behind, and keeps the
+	// rest of the queue for durable frames, which disconnect the client when they find it full.
+	ephemeralOpsLimit = opsQueue / 8
+	// broadcastCallTimeout bounds one Broadcast (resolve + RPC) on the ops worker. An ephemeral a
+	// second late is worthless, and with ephemeralOpsLimit it caps how long Broadcasts can hold up a
+	// Commit queued behind them: (1 in flight + ephemeralOpsLimit queued) × 1s = 9s.
+	broadcastCallTimeout = time.Second
+	ephemeralOutLimit    = outQueue * 3 / 4       // ephemerals may fill up to here; the top reserves room for events
+	relayRetryBase       = 200 * time.Millisecond // first owner re-resolve delay during failover (re-homes are usually quick)
+	relayRetryCap        = 5 * time.Second        // backoff ceiling — bounds the sustained re-resolve rate per watcher
+	pingInterval         = 30 * time.Second
+	pingTimeout          = 10 * time.Second
 )
 
 // defaultClientIDSecret is a DEV-ONLY HMAC key for client_id derivation, used only when no secret
@@ -56,6 +66,17 @@ type Server struct {
 	locator *OwnerLocator
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
+	obs     Observer   // optional metrics hooks
+}
+
+// Observer receives gateway events for metrics. Every field is optional. Hooks run on the
+// connection's own goroutines, so they must be cheap and must not block (a counter increment).
+type Observer struct {
+	// RoomStatus is called for every RoomStatus frame queued to a client: FROZEN when a relay loses
+	// its owner feed, LIVE when it recovers.
+	RoomStatus func(roomID string, status aetherv1.RoomStatus_Status)
+	// SlowClient is called once per connection dropped because its outbound queue filled up.
+	SlowClient func()
 }
 
 // jitterRand is the randomness the relay backoff jitter draws from. Production uses the global
@@ -97,6 +118,9 @@ func WithOriginPatterns(patterns ...string) ServerOption {
 // WithRand injects the source for the relay backoff jitter. Defaults to the global math/rand/v2
 // pool; DST passes a seeded source so relay retry timing is reproducible under a chaos seed.
 func WithRand(r jitterRand) ServerOption { return func(s *Server) { s.rng = r } }
+
+// WithObserver installs metrics hooks (see Observer).
+func WithObserver(o Observer) ServerOption { return func(s *Server) { s.obs = o } }
 
 // NewServer returns a gateway WebSocket server: it authenticates handshakes with auth and routes
 // room traffic to owners via locator.
@@ -189,6 +213,7 @@ type conn struct {
 	wg    sync.WaitGroup                // writeLoop + pingLoop + opsLoop + per-room relays
 	rooms map[string]context.CancelFunc // joined room -> its relay's cancel (ops-worker goroutine only)
 
+	slowOnce   sync.Once // reports a slow-client disconnect to the observer once, not per dropped frame
 	expireOnce sync.Once // the credential-expiry close runs once (authz.go: expire)
 }
 
@@ -276,21 +301,28 @@ func (c *conn) readLoop(ctx context.Context) {
 	}
 }
 
-// enqueue hands a decoded room frame to the ops worker without blocking the read loop. On a full
-// queue the outcome depends on the tier: an ephemeral Broadcast is droppable (design §9 — ephemerals
-// are dropped first under load), so a cursor flood is dropped, not fatal; a durable frame is not
-// droppable, so an over-producing client is disconnected (it resumes from lastSeq on reconnect)
-// rather than blocking the read loop and starving WS keepalive.
+// enqueue hands a decoded room frame to the ops worker without blocking the read loop. The outcome
+// under pressure depends on the tier:
+//
+//   - An ephemeral Broadcast is droppable (design §9: ephemerals are dropped first under load). It is
+//     dropped once ephemeralOpsLimit frames are waiting, well before the queue is full: otherwise a
+//     cursor stream against a frozen owner fills the whole queue, one 1s Broadcast at a time, and
+//     the client's next Commit finds it full and is disconnected. So a cursor flood is dropped,
+//     never fatal, and a Broadcast never reaches a full queue.
+//   - A durable frame is not droppable. One that finds the queue full disconnects the client (it
+//     resumes from lastSeq on reconnect), rather than blocking the read loop and starving WS
+//     keepalive.
 func (c *conn) enqueue(m *aetherv1.ClientMessage) {
+	if _, ok := m.GetBody().(*aetherv1.ClientMessage_Broadcast); ok {
+		if len(c.ops) >= ephemeralOpsLimit { // only this read loop sends, so the check holds
+			return // drop the ephemeral broadcast
+		}
+	}
 	select {
 	case c.ops <- m:
-		return
 	default:
+		c.cancel() // a durable frame and a full queue (a Broadcast cannot get here: see above)
 	}
-	if _, ok := m.GetBody().(*aetherv1.ClientMessage_Broadcast); ok {
-		return // drop the ephemeral broadcast
-	}
-	c.cancel()
 }
 
 // opsLoop serves room frames in arrival order, OFF the read loop, so a slow owner RPC (a Join
@@ -515,10 +547,15 @@ func (c *conn) streamRoom(
 	// Pair the ephemeral relay to this attempt: re-subscribed with the event stream, torn down with it.
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	defer attemptCancel()
+	// The ephemeral relay retries on its own goroutine, so it jitters from its own source, seeded
+	// here on the relay goroutine: its draws then never interleave with this relay's, and a seeded
+	// DST run replays the same retry cadence (invariant 7). If the owner refuses its stream, it ends
+	// this whole attempt (attemptCancel) so the supervisor re-resolves both streams.
+	jitter := newAttemptJitter(c.srv.rng)
 	c.wg.Add(1)
-	go func() { defer c.wg.Done(); c.ephemeralRelay(attemptCtx, roomID, owner) }()
+	go func() { defer c.wg.Done(); c.ephemeralRelay(attemptCtx, roomID, owner, jitter, attemptCancel) }()
 
-	stream, err := owner.Subscribe(ctx, connect.NewRequest(&aetherv1.SubscribeRequest{
+	stream, err := owner.Subscribe(attemptCtx, connect.NewRequest(&aetherv1.SubscribeRequest{
 		RoomId: roomID, FromSeq: cursor, WantReady: true,
 	}))
 	if err != nil {
@@ -547,22 +584,73 @@ func (c *conn) streamRoom(
 }
 
 // ephemeralRelay streams a room's live ephemerals from its owner to the client WS until the relay
-// ctx is cancelled or the stream ends. Paired with the event relay (started together at Join). It
-// does NOT signal FROZEN: the ephemeral tier gives no independent re-home signal (on re-home it just
-// goes silent), so the event relay is what detects a dropped feed and drives re-subscribing both
+// ctx is cancelled. Paired with the event relay (started together at Join, torn down with that
+// attempt). It does NOT signal FROZEN: the ephemeral tier gives no independent re-home signal (on
+// re-home it just goes silent), so the event relay is what detects a re-home and re-subscribes both
 // (G10). Frames go via sendEphemeral, which drops under outbound-queue pressure rather than
 // disconnecting — so a cursor flood can't starve committed events on the shared socket (design §9).
-func (c *conn) ephemeralRelay(ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient) {
-	stream, err := owner.SubscribeEphemeral(ctx, connect.NewRequest(&aetherv1.SubscribeEphemeralRequest{
-		RoomId: roomID,
-	}))
-	if err != nil {
-		return // best-effort; the paired event relay surfaces a dropped feed
+//
+// Its stream is its own connection, though, and can drop while the event stream stays up (a FIN or
+// RST between messages, an idle-timeout on a middlebox). So after a TRANSPORT drop it re-subscribes
+// on its own, on the relay's backoff schedule (jittered from the attempt's own source), for as long
+// as its attempt lives: ending for good would leave cursors and presence dark until the EVENT
+// stream next failed, which in a healthy class is never. Whatever was broadcast in the gap is lost,
+// as ephemerals are by design; nothing durable rides this stream.
+//
+// A REFUSAL is different: the owner itself answering FAILED_PRECONDITION (not the owner) or
+// RESOURCE_EXHAUSTED (draining, at capacity) means re-dialing it can never succeed. After a live
+// re-home the old owner's event stream keeps serving from the shared log, so the attempt would
+// never end, and every re-dial would cost the old owner a refused (billed) lease claim for the rest
+// of the class while the cursors stayed dark. So a refusal calls endAttempt and returns; the
+// supervisor then re-resolves the owner and re-subscribes both streams.
+//
+// The backoff resets only after a message is RECEIVED, never when SubscribeEphemeral returns: a
+// Connect server stream returns before the owner has answered at all. So a quiet room, whose
+// ephemeral stream carries nothing (there is no ready marker on this stream), keeps its grown
+// backoff across drops, up to the 5 s cap.
+func (c *conn) ephemeralRelay(
+	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, jitter jitterRand,
+	endAttempt context.CancelFunc,
+) {
+	backoff := relayRetryBase
+	for {
+		stream, err := owner.SubscribeEphemeral(ctx, connect.NewRequest(&aetherv1.SubscribeEphemeralRequest{
+			RoomId: roomID,
+		}))
+		if err == nil {
+			for stream.Receive() {
+				backoff = relayRetryBase // it served: a later drop retries fast
+				c.sendEphemeral(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Ephemeral{Ephemeral: stream.Msg().GetEphemeral()}})
+			}
+			err = stream.Err()
+			_ = stream.Close()
+		}
+		if refusedByOwner(err) {
+			endAttempt() // this node no longer serves the room: re-resolve both streams
+			return
+		}
+		if !sleepJittered(ctx, backoff, jitter) {
+			return // attempt over (event stream ended, Leave, disconnect)
+		}
+		backoff = nextBackoff(backoff)
 	}
-	defer func() { _ = stream.Close() }()
-	for stream.Receive() {
-		c.sendEphemeral(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Ephemeral{Ephemeral: stream.Msg().GetEphemeral()}})
+}
+
+// refusedByOwner reports whether err is the owner itself declining the room — not the owner
+// (FAILED_PRECONDITION) or draining / at capacity (RESOURCE_EXHAUSTED) — as opposed to a transport
+// drop, which connect-go reports with whatever code the cut produced and never as a wire error.
+func refusedByOwner(err error) bool {
+	if !connect.IsWireError(err) {
+		return false
 	}
+	code := connect.CodeOf(err)
+	return code == connect.CodeFailedPrecondition || code == connect.CodeResourceExhausted
+}
+
+// newAttemptJitter returns a relay attempt's own jitter source, seeded with one draw from r. The
+// draw yields 63 bits (Int64N's range), plenty for spreading retries.
+func newAttemptJitter(r jitterRand) *rand.Rand {
+	return rand.New(rand.NewPCG(uint64(r.Int64N(math.MaxInt64)), 0))
 }
 
 // signalRoomStatus reports a room's live-feed status (LIVE | FROZEN) to the client, unless the relay
@@ -575,6 +663,9 @@ func (c *conn) signalRoomStatus(ctx context.Context, roomID string, status aethe
 		RoomId: roomID,
 		Status: status,
 	}}})
+	if h := c.srv.obs.RoomStatus; h != nil {
+		h(roomID, status)
+	}
 }
 
 // freeze emits RoomStatus{FROZEN} once on the live→frozen transition (idempotent while frozen, so a
@@ -590,8 +681,13 @@ func (c *conn) freeze(ctx context.Context, roomID string, frozen *bool) {
 // waitRetry sleeps one retry interval, returning false if ctx is cancelled meanwhile (so the relay
 // stops promptly on disconnect instead of waiting out the backoff).
 func (c *conn) waitRetry(ctx context.Context, d time.Duration) bool {
+	return sleepJittered(ctx, d, c.srv.rng)
+}
+
+// sleepJittered is waitRetry with the jitter drawn from r.
+func sleepJittered(ctx context.Context, d time.Duration, r jitterRand) bool {
 	// Half jitter: sleep within [d/2, d] so a freed herd of watchers doesn't re-resolve in lockstep.
-	jittered := d/2 + time.Duration(c.srv.rng.Int64N(int64(d/2)+1))
+	jittered := d/2 + time.Duration(r.Int64N(int64(d/2)+1))
 	t := time.NewTimer(jittered)
 	defer t.Stop()
 	select {
@@ -681,7 +777,13 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 		return
 	}
 
-	owner, addr, err := c.srv.locator.Owner(ctx, room)
+	// Shorter than the owner-call bound, and applied even when that bound is disabled: see
+	// broadcastCallTimeout. The earlier of the two deadlines wins.
+	ctx, cancel := context.WithTimeout(ctx, broadcastCallTimeout)
+	defer cancel()
+	// Lookup only: an ephemeral must never place an unowned room (07-design-placement §2 — the lossy
+	// tier never drives durable-tier work).
+	owner, addr, err := c.srv.locator.Owner(withLookupOnly(ctx), room)
 	if err != nil {
 		return // no reachable owner — drop the ephemeral (best-effort)
 	}
@@ -742,6 +844,9 @@ func (c *conn) send(m *aetherv1.ServerMessage) {
 	select {
 	case c.out <- m:
 	default:
+		if c.srv != nil && c.srv.obs.SlowClient != nil {
+			c.slowOnce.Do(c.srv.obs.SlowClient)
+		}
 		c.cancel()
 	}
 }
