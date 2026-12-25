@@ -151,7 +151,11 @@ export class FakeSocket implements Transport {
             entries[e.body.kind.value.key] = e.body.kind.value.value;
         }
         const state = { ...classroomToRoomState(classroom), entries };
-        this.push({ case: 'joined', value: { ...base, snapshot: { roomSeq: currentSeq, state } } });
+        const lastClientSeq = log
+          .filter((e) => e.origin === this.clientId)
+          .reduce((max, e) => (e.originSeq > max ? e.originSeq : max), 0n);
+        const snapshot = { roomSeq: currentSeq, state };
+        this.push({ case: 'joined', value: { ...base, snapshot, lastClientSeq } });
         break;
       }
       case 'commit': {
