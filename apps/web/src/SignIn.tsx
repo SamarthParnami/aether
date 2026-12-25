@@ -20,8 +20,10 @@ export const toId = (name: string, maxChars = PERSON_CHARS): string => {
     .toLowerCase()
     .replace(/[^\p{L}\p{M}\p{N}]+/gu, '-')
     .replace(/^-/, '');
-  return [...words].slice(0, maxChars).join('').replace(/-$/, '');
+  return shorten(words, maxChars).replace(/-$/, '');
 };
+
+const shorten = (text: string, maxChars: number): string => [...text].slice(0, maxChars).join('');
 
 export function SignIn({ onSignIn }: { onSignIn: (session: Session) => void }): ReactNode {
   const params = new URLSearchParams(location.search);
@@ -39,7 +41,12 @@ export function SignIn({ onSignIn }: { onSignIn: (session: Session) => void }): 
         onSubmit={(e) => {
           e.preventDefault();
           if (participantId && roomId)
-            onSignIn({ room: roomId, participantId, displayName: name.trim(), role });
+            onSignIn({
+              room: roomId,
+              participantId,
+              displayName: shorten(name.trim(), PERSON_CHARS),
+              role,
+            });
         }}
       >
         <h1>Join a class</h1>
