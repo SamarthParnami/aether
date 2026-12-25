@@ -58,7 +58,7 @@ func (c *conn) withOwner(
 		owner, addr, rerr := c.srv.locator.OwnerOrPlace(ctx, roomID)
 		if rerr != nil {
 			gap := errors.Is(rerr, ErrNoOwner) || errors.Is(rerr, ErrNoPlacement)
-			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.waitRetry(ctx, relayRetryBase) {
+			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.rideOut(ctx) {
 				return rerr
 			}
 			continue

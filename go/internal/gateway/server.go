@@ -474,12 +474,32 @@ func (c *conn) freeze(ctx context.Context, roomID string, frozen *bool) {
 	*frozen = true
 }
 
-// waitRetry sleeps one retry interval, returning false if ctx is cancelled meanwhile (so the relay
-// stops promptly on disconnect instead of waiting out the backoff).
+// waitRetry sleeps one relay retry interval, returning false if ctx is cancelled meanwhile (so the
+// relay stops promptly on disconnect instead of waiting out the backoff).
+//
+// The first retry after a failure (d at relayRetryBase) is fully jittered, within [0, d]. A failover
+// frees every watcher of the room in the same instant, and each of their re-resolves and
+// re-Subscribes (whose Tail starts with a log read on the new owner) then lands anywhere in the
+// window rather than all in its second half: the peak rate halves at no cost in mean delay (100 ms
+// either way at the 200 ms base). Later retries keep half jitter, within [d/2, d], so a sustained
+// outage still backs off at the doubling pace.
 func (c *conn) waitRetry(ctx context.Context, d time.Duration) bool {
-	// Half jitter: sleep within [d/2, d] so a freed herd of watchers doesn't re-resolve in lockstep.
-	jittered := d/2 + time.Duration(c.srv.rng.Int64N(int64(d/2)+1))
-	t := time.NewTimer(jittered)
+	lo := d / 2
+	if d <= relayRetryBase {
+		lo = 0
+	}
+	return c.sleep(ctx, lo+time.Duration(c.srv.rng.Int64N(int64(d-lo)+1)))
+}
+
+// rideOut waits out a brief placement gap on a Join (see rideOutGap): half jitter around
+// relayRetryBase, so the attempts of one Join span at least relayRetryBase in all.
+func (c *conn) rideOut(ctx context.Context) bool {
+	return c.sleep(ctx, relayRetryBase/2+time.Duration(c.srv.rng.Int64N(int64(relayRetryBase/2)+1)))
+}
+
+// sleep waits d, returning false if ctx is cancelled first.
+func (c *conn) sleep(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():

@@ -159,8 +159,8 @@ func (l *OwnerLocator) lookup(ctx context.Context, roomID string, now time.Time)
 // current reads roomID's lease, sharing one directory read among every concurrent resolve of that
 // room on this gateway (a per-room singleflight).
 //
-// When an owner dies, every connection in its rooms resolves the room again in the same window: the
-// room's relay, each client's in-flight commit, and every client that reconnects and re-Joins. A
+// When an owner dies, every connection in its rooms resolves the room again in the same window: each
+// connection's relay, each in-flight commit, and every client that reconnects and re-Joins. A
 // 200-student class is then ~200 reads of ONE directory item per gateway in about 100 ms, aimed at
 // the store at the worst moment — close to a single partition's read ceiling, so a throttle (W12)
 // would turn a failover into a freeze. Coalesced, a gateway sends at most one read per room at a
