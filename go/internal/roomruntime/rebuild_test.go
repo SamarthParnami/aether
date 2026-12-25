@@ -242,3 +242,28 @@ func TestARebuildFromAnEndedTermIsNotServed(t *testing.T) {
 		t.Fatalf("full reads = %d, want 2 (one per term)", got)
 	}
 }
+
+// A read can outlast the lease. A 6s lease and an 8s read, with one caller willing to wait: while
+// the read runs nobody else touches the room, so only the renewal loop can keep the term alive. If
+// it lapsed, the caller's next look would re-claim under a new token, throw the read away and start
+// it again, and an 8s room would never be served on a 6s lease.
+func TestARebuildLongerThanTheLeaseKeepsItsTerm(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mem, co := logstore.NewMemory(), coord.NewMemory()
+		seedRoom(t, mem, co, "room", 3)
+		slow := &slowLog{LogStore: mem, delay: 8 * time.Second}
+		a := roomruntime.New(slow, fanout.NewMemory(), roomruntime.WithNodeID("A"), roomruntime.WithCoordinator(co))
+		a.Start()
+		defer a.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		joined, err := a.Join(ctx, "room")
+		if err != nil || joined.GetCurrentSeq() != 3 {
+			t.Fatalf("Join over an 8s read on a 6s lease = seq %d, err %v; want seq 3", joined.GetCurrentSeq(), err)
+		}
+		if got := slow.fullReads.Load(); got != 1 {
+			t.Fatalf("full reads = %d, want 1 — the lease lapsed under the read and the term changed", got)
+		}
+	})
+}
