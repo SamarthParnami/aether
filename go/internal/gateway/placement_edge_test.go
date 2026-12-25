@@ -46,7 +46,7 @@ func TestTransportFailureDropsThePooledClient(t *testing.T) {
 		defer cancel()
 		reg := membership.NewMemory()
 		pn := newPartNet() // nothing serves "ghost": every dial fails at the transport
-		if err := reg.Heartbeat(ctx, membership.Node{ID: "ghost", Addr: "ghost"}, time.Now(), time.Hour); err != nil {
+		if _, err := reg.Register(ctx, membership.Node{ID: "ghost", Addr: "ghost"}, time.Now(), time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		loc := NewOwnerLocator(coord.NewMemory(), WithLocatorHTTPClient(pn.client("gw")), WithPlacement(reg, time.Second))

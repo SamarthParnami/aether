@@ -89,6 +89,7 @@ type placement struct {
 	failing   bool      // last refresh errored (logged on the transition only)
 	empty     bool      // last successful refresh returned an empty fleet (logged on the transition only)
 	unloaded  bool      // a placement was refused because no view has ever loaded (logged once)
+	expired   bool      // last answer was membership.ErrFleetExpired (logged on the transition only)
 }
 
 // WithPlacement enables placement of unowned rooms over the live fleet in registry, refreshed every
@@ -122,7 +123,9 @@ func WithPlacement(registry membership.Registry, refresh time.Duration) LocatorO
 
 // RefreshView reads the fleet view from the registry once, synchronously, and caches it for
 // placement. On error the previous view is kept (it ages out after viewStaleRefreshes intervals) and
-// the error is returned. A no-op without WithPlacement.
+// the error is returned. The exception is membership.ErrFleetExpired: the registry did answer, and
+// its answer is that no registration is live, so the cached view becomes empty at once (placement
+// freezes) and the error is still returned so the caller can alert. A no-op without WithPlacement.
 //
 // It is the hook tests and the DST harness use to make the cache deterministic; production runs it
 // from RunPlacement.
@@ -140,6 +143,23 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if errors.Is(err, membership.ErrFleetExpired) {
+		// Not a failed read: every registration has lapsed. That is a fleet-wide heartbeat stall or
+		// this gateway's clock running ahead of the fleet's, and either way no node in the last good
+		// view is known to be live, so do not keep asking them for ViewMaxAge. Freeze, loudly.
+		if read >= p.viewRead {
+			if !p.expired {
+				log.Printf("gateway: placement view EXPIRED — every registration has lapsed (a fleet-wide heartbeat stall, or this gateway's clock runs ahead of the fleet); unowned rooms freeze: %v", err)
+			}
+			p.expired, p.failing = true, false
+			p.view, p.fetchedAt, p.viewRead = membership.View{}, now, read
+		}
+		return fmt.Errorf("gateway: refresh placement view: %w", err)
+	}
+	if p.expired {
+		log.Printf("gateway: placement view no longer expired")
+		p.expired = false
+	}
 	if err != nil {
 		if !p.failing {
 			log.Printf("gateway: placement view refresh failing, keeping the last good view: %v", err)

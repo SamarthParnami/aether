@@ -210,8 +210,8 @@ type writerLog struct {
 	rec  *appendRecorder
 }
 
-func (w *writerLog) Append(ctx context.Context, roomID string, expectedSeq uint64, ev *aetherv1.Event) error {
-	err := w.LogStore.Append(ctx, roomID, expectedSeq, ev)
+func (w *writerLog) Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, ev *aetherv1.Event) error {
+	err := w.LogStore.Append(ctx, roomID, expectedSeq, epoch, ev)
 	w.rec.mu.Lock()
 	defer w.rec.mu.Unlock()
 	switch {
@@ -231,6 +231,7 @@ type placedOwner struct {
 	rt       *roomruntime.Runtime
 	stop     func()
 	stopBeat context.CancelFunc
+	epoch    uint64 // its membership registration
 	dead     bool
 }
 
@@ -273,9 +274,11 @@ func newPlacedCluster(ctx context.Context, t *testing.T, seed uint64, cfg placed
 		rt := roomruntime.New(&writerLog{LogStore: c.log, node: id, rec: c.appends}, fanout.NewMemory(),
 			roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(c.claims))
 		o := &placedOwner{id: id, rt: rt, stop: c.net.serve(id, rt)}
-		if err := c.reg.Heartbeat(ctx, membership.Node{ID: id, Addr: id}, time.Now(), placedRegTTL); err != nil {
+		epoch, err := c.reg.Register(ctx, membership.Node{ID: id, Addr: id}, time.Now(), placedRegTTL)
+		if err != nil {
 			t.Fatal(err)
 		}
+		o.epoch = epoch
 		beatCtx, stopBeat := context.WithCancel(ctx)
 		o.stopBeat = stopBeat
 		go c.heartbeat(beatCtx, o)
@@ -334,7 +337,7 @@ func (c *placedCluster) heartbeat(ctx context.Context, o *placedOwner) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			_ = c.reg.Heartbeat(ctx, membership.Node{ID: o.id, Addr: o.id}, time.Now(), placedRegTTL)
+			_ = c.reg.Heartbeat(ctx, o.id, o.epoch, time.Now(), placedRegTTL)
 		}
 	}
 }
@@ -747,7 +750,7 @@ func (r *placedRun) drain(grace time.Duration) (string, time.Time) {
 	id := r.c.ownerOf(r.room)
 	o := r.c.owner(id)
 	o.stopBeat()
-	if err := r.c.reg.Deregister(r.ctx, id, time.Now()); err != nil {
+	if err := r.c.reg.Deregister(r.ctx, id, o.epoch, time.Now()); err != nil {
 		r.t.Fatal(err)
 	}
 	r.idle(2 * placedRefresh)
@@ -1232,7 +1235,7 @@ func TestDirectoryBrownoutFreezesAndNeverPlaces(t *testing.T) {
 		for _, id := range fleet {
 			start(id)
 			nodes = append(nodes, membership.Node{ID: id, Addr: id})
-			if err := reg.Heartbeat(ctx, membership.Node{ID: id, Addr: id}, time.Now(), time.Hour); err != nil {
+			if _, err := reg.Register(ctx, membership.Node{ID: id, Addr: id}, time.Now(), time.Hour); err != nil {
 				t.Fatal(err)
 			}
 		}

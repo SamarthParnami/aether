@@ -140,7 +140,7 @@ func newFleet(t *testing.T, inner coord.Coordinator, n int) *fleet {
 // join registers nd in the fleet's membership registry.
 func (f *fleet) join(t *testing.T, nd *node) {
 	t.Helper()
-	if err := f.reg.Heartbeat(context.Background(), membership.Node{ID: nd.id, Addr: nd.addr}, time.Now(), time.Hour); err != nil {
+	if _, err := f.reg.Register(context.Background(), membership.Node{ID: nd.id, Addr: nd.addr}, time.Now(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	f.nodes = append(f.nodes, nd)
@@ -637,10 +637,10 @@ func TestKnownLimitCoLocatedFastNodeTakesALiveRoom(t *testing.T) {
 	sane := startNode(t, co, log, "sane")
 	fastNode := startNode(t, co, log, "fast", roomruntime.WithClock(fast))
 	// Each node heartbeats on its own clock, with a 6s registration TTL.
-	if err := reg.Heartbeat(ctx, membership.Node{ID: sane.id, Addr: sane.addr}, time.Now(), 6*time.Second); err != nil {
+	if _, err := reg.Register(ctx, membership.Node{ID: sane.id, Addr: sane.addr}, time.Now(), 6*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Heartbeat(ctx, membership.Node{ID: fastNode.id, Addr: fastNode.addr}, fast(), 6*time.Second); err != nil {
+	if _, err := reg.Register(ctx, membership.Node{ID: fastNode.id, Addr: fastNode.addr}, fast(), 6*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	// The sane node owns the room, live: a 10s lease claimed just now.

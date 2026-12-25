@@ -35,8 +35,8 @@ func registryOf(t *testing.T, now time.Time, nodes ...membership.Node) *membersh
 	t.Helper()
 	reg := membership.NewMemory()
 	for _, n := range nodes {
-		if err := reg.Heartbeat(context.Background(), n, now, time.Hour); err != nil {
-			t.Fatalf("Heartbeat(%v): %v", n, err)
+		if _, err := reg.Register(context.Background(), n, now, time.Hour); err != nil {
+			t.Fatalf("Register(%v): %v", n, err)
 		}
 	}
 	return reg
@@ -146,9 +146,10 @@ func TestOwnerOrPlaceNeverPlacesWhenTheDirectoryIsUnreadable(t *testing.T) {
 	}
 }
 
-// No usable fleet view means freeze. Three ways to get there, all indistinguishable to the caller:
-// nothing loaded yet, a genuinely empty fleet, and a reader whose clock runs past every registration
-// (membership's package doc: "rows, all expired" looks exactly like "no rows").
+// No usable fleet view means freeze. Three ways to get there, all the same to OwnerOrPlace: nothing
+// loaded yet, a genuinely empty fleet, and a reader whose clock runs past every registration. Since
+// #71 the registry tells the last apart ("rows, all expired" is membership.ErrFleetExpired, which
+// RefreshView returns for alerting), but placement freezes on it all the same.
 func TestOwnerOrPlaceFreezesWithoutAFleet(t *testing.T) {
 	t0 := time.Unix(1000, 0)
 	cases := map[string]func(t *testing.T) *gateway.OwnerLocator{
@@ -161,8 +162,12 @@ func TestOwnerOrPlaceFreezesWithoutAFleet(t *testing.T) {
 		},
 		"reader clock past every registration": func(t *testing.T) *gateway.OwnerLocator {
 			reg := registryOf(t, t0, fleetNodes()...) // live until t0+1h
-			return placingLocator(t, coord.NewMemory(), reg,
+			loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithPlacement(reg, time.Second),
 				gateway.WithLocatorClock(func() time.Time { return t0.Add(2 * time.Hour) }))
+			if err := loc.RefreshView(t.Context()); !errors.Is(err, membership.ErrFleetExpired) {
+				t.Fatalf("RefreshView with the reader past every registration = %v, want ErrFleetExpired", err)
+			}
+			return loc
 		},
 	}
 	for name, build := range cases {
@@ -272,10 +277,15 @@ type orderedRegistry struct {
 	entered chan struct{} // closed once the held View is in progress
 }
 
-func (o *orderedRegistry) Heartbeat(context.Context, membership.Node, time.Time, time.Duration) error {
+func (o *orderedRegistry) Register(context.Context, membership.Node, time.Time, time.Duration) (uint64, error) {
+	return 1, nil
+}
+
+func (o *orderedRegistry) Heartbeat(context.Context, string, uint64, time.Time, time.Duration) error {
 	return nil
 }
-func (o *orderedRegistry) Deregister(context.Context, string, time.Time) error { return nil }
+
+func (o *orderedRegistry) Deregister(context.Context, string, uint64, time.Time) error { return nil }
 
 func (o *orderedRegistry) View(_ context.Context, now time.Time) (membership.View, error) {
 	if now.Equal(o.hold) {
@@ -337,7 +347,7 @@ func TestRunPlacementFollowsTheFleetUntilCancelled(t *testing.T) {
 		}
 
 		n := membership.Node{ID: "node-0", Addr: "10.0.0.1:9090"}
-		if err := reg.Heartbeat(ctx, n, time.Now(), time.Hour); err != nil {
+		if _, err := reg.Register(ctx, n, time.Now(), time.Hour); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Second - time.Nanosecond)
@@ -408,7 +418,8 @@ func TestBackwardClockStepDoesNotPinTheView(t *testing.T) {
 	reg := membership.NewMemory()
 	oldNode := membership.Node{ID: "old", Addr: "10.0.0.1:9090"}
 	newNode := membership.Node{ID: "new", Addr: "10.0.0.2:9090"}
-	if err := reg.Heartbeat(t.Context(), oldNode, t0, 48*time.Hour); err != nil {
+	oldEpoch, err := reg.Register(t.Context(), oldNode, t0, 48*time.Hour)
+	if err != nil {
 		t.Fatal(err)
 	}
 	loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithLocatorClock(clock), gateway.WithPlacement(reg, time.Second))
@@ -424,10 +435,10 @@ func TestBackwardClockStepDoesNotPinTheView(t *testing.T) {
 	if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); !errors.Is(err, gateway.ErrNoPlacement) {
 		t.Fatalf("right after a backward step OwnerOrPlace = %q, %v; want ErrNoPlacement (a view read in the future has no known age)", addr, err)
 	}
-	if err := reg.Deregister(t.Context(), "old", t0); err != nil {
+	if err := reg.Deregister(t.Context(), "old", oldEpoch, t0); err != nil {
 		t.Fatal(err)
 	}
-	if err := reg.Heartbeat(t.Context(), newNode, t0, 48*time.Hour); err != nil {
+	if _, err := reg.Register(t.Context(), newNode, t0, 48*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	set(t0.Add(time.Second))
@@ -445,7 +456,8 @@ func TestFleetGoingEmptyFreezesPlacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		reg := membership.NewMemory()
 		n := membership.Node{ID: "node-0", Addr: "10.0.0.1:9090"}
-		if err := reg.Heartbeat(t.Context(), n, time.Now(), time.Hour); err != nil {
+		epoch, err := reg.Register(t.Context(), n, time.Now(), time.Hour)
+		if err != nil {
 			t.Fatal(err)
 		}
 		loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithPlacement(reg, time.Second))
@@ -455,7 +467,7 @@ func TestFleetGoingEmptyFreezesPlacement(t *testing.T) {
 		if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); err != nil || addr != n.Addr {
 			t.Fatalf("OwnerOrPlace = %q, %v; want %q", addr, err, n.Addr)
 		}
-		if err := reg.Deregister(t.Context(), n.ID, time.Now()); err != nil {
+		if err := reg.Deregister(t.Context(), n.ID, epoch, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		if err := loc.RefreshView(t.Context()); err != nil {
@@ -474,7 +486,7 @@ func TestViewMaxAgeIsWhenAViewStopsBeingUsed(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			reg := &flakyRegistry{Registry: membership.NewMemory()}
 			n := membership.Node{ID: "node-0", Addr: "10.0.0.1:9090"}
-			if err := reg.Heartbeat(t.Context(), n, time.Now(), time.Hour); err != nil {
+			if _, err := reg.Register(t.Context(), n, time.Now(), time.Hour); err != nil {
 				t.Fatal(err)
 			}
 			loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithPlacement(reg, refresh))
@@ -497,4 +509,28 @@ func TestViewMaxAgeIsWhenAViewStopsBeingUsed(t *testing.T) {
 	if got := gateway.ViewMaxAge(0); got != 3*time.Second {
 		t.Fatalf("ViewMaxAge(0) = %v, want the default refresh's 3s", got)
 	}
+}
+
+// membership.ErrFleetExpired (every registration lapsed) is an answer, not a failed read: the view
+// empties at once instead of the last good view being kept for ViewMaxAge, so placement never asks
+// a node whose registration has lapsed. The error is still returned, for alerting.
+func TestFleetExpiredEmptiesTheViewAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := membership.NewMemory()
+		n := membership.Node{ID: "node-0", Addr: "10.0.0.1:9090"}
+		if _, err := reg.Register(t.Context(), n, time.Now(), time.Second); err != nil {
+			t.Fatal(err)
+		}
+		loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithPlacement(reg, time.Second))
+		if err := loc.RefreshView(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1500 * time.Millisecond) // the registration lapses; the cached view is only 1.5s old
+		if err := loc.RefreshView(t.Context()); !errors.Is(err, membership.ErrFleetExpired) {
+			t.Fatalf("RefreshView over a lapsed fleet = %v, want ErrFleetExpired", err)
+		}
+		if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); !errors.Is(err, gateway.ErrNoPlacement) {
+			t.Fatalf("after the fleet expired OwnerOrPlace = %q, %v; want ErrNoPlacement at once", addr, err)
+		}
+	})
 }
