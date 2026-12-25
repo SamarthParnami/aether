@@ -28,10 +28,13 @@ type ClientReport struct {
 	Applied   []*aetherv1.Event   // events applied, in apply order
 	State     *aetherv1.RoomState // final materialised state (BaseState + Applied): every kind, not just kv
 	Acked     map[uint64]uint64   // client_seq -> room_seq of its own event that came back
-	Minted    []Minted            // every commit this client created
-	Reloads   int                 // Joined frames that carried a snapshot after the first one
-	Gaps      int                 // events that arrived ahead of the cursor
-	Cursor    uint64
+	// AckedByMark is the commits a snapshot Join settled through Joined.last_client_seq (room.ts
+	// settleUpTo): no event of theirs came back, the server's dedup mark said they are in.
+	AckedByMark map[uint64]bool
+	Minted      []Minted // every commit this client created
+	Reloads     int      // Joined frames that carried a snapshot after the first one
+	Gaps        int      // events that arrived ahead of the cursor
+	Cursor      uint64
 }
 
 // CheckInput is the final state of one room of one run.
@@ -165,8 +168,20 @@ func CheckRoom(in CheckInput) []string {
 			if ev.GetOriginClientSeq() != m.Seq {
 				add("client %s commit %s landed as client_seq %d, want %d", cl.Name, m.Tag, ev.GetOriginClientSeq(), m.Seq)
 			}
-			if _, acked := cl.Acked[m.Seq]; !acked {
+			if _, acked := cl.Acked[m.Seq]; !acked && !cl.AckedByMark[m.Seq] {
 				add("client %s commit %d (%s) is durable @%d but was never acked", cl.Name, m.Seq, m.Tag, seq)
+			}
+		}
+		for cseq := range cl.AckedByMark {
+			found := false
+			for _, ev := range in.Log {
+				if ev.GetOriginClientId() == cl.ClientID && ev.GetOriginClientSeq() == cseq {
+					found = true
+					break
+				}
+			}
+			if !found {
+				add("client %s commit %d was settled by Joined.last_client_seq, but the log holds no such commit", cl.Name, cseq)
 			}
 		}
 		for cseq, rseq := range cl.Acked {

@@ -197,6 +197,32 @@ func faultGatewayKillMidWrite(cl *mxCluster) {
 	})
 }
 
+// faultEmptyRoomFirstCommit kills gateways at the first commits into EMPTY rooms (cfg.emptyRooms):
+// every live gateway is armed, and re-armed, through the first 6 s of chaos, so a presenter's first
+// commit dies with its gateway (landed or not) while every cursor in its room is still 0. The
+// re-join is fresh (from_seq 0) and gets a snapshot, and only Joined.last_client_seq can ack a commit
+// the snapshot holds (room.ts settleUpTo); a commit that did not land must be sent again.
+func faultEmptyRoomFirstCommit(cl *mxCluster) {
+	until := time.Now().Add(6 * time.Second)
+	cl.loop(50*time.Millisecond, 300*time.Millisecond, func(r *chaostest.Rand) {
+		if !time.Now().Before(until) {
+			return
+		}
+		cl.mu.Lock()
+		var gws []*mxGateway
+		for _, g := range cl.gws {
+			if g.alive {
+				gws = append(gws, g)
+			}
+		}
+		cl.mu.Unlock()
+		for _, g := range gws {
+			restart := r.Between(500*time.Millisecond, 3*time.Second)
+			cl.net.ArmKillCaller(g.id, 0.5, func() { cl.killGateway(g, restart) })
+		}
+	})
+}
+
 // faultGatewayKillAgain kills a presenter's gateway mid-write, then kills the gateway the presenter
 // recovers through — at its first resent commit, or outright while everyone is reconnecting.
 func faultGatewayKillAgain(cl *mxCluster) {
@@ -654,6 +680,13 @@ func mxBaseScenarios() []mxScenario {
 			teeth: []string{"net.gwKilledMidWrite", "net.gwKillLanded", "gateway.kills", "client.reconnects", "client.resends"},
 		},
 		{
+			// S2: the first commit into an empty room, its link lost before the echo. Only the
+			// snapshot's Joined.last_client_seq acks it (the J2 mutant, a mark one ahead, loses it).
+			name: "empty-room-first-commit", rows: "W3-empty", chaos: faultEmptyRoomFirstCommit,
+			cfg:   mxConfig{gateways: 3, rooms: 4, emptyRooms: true},
+			teeth: []string{"net.gwKilledMidWrite", "net.gwKillLanded", "client.freshRejoins", "client.settledByMark"},
+		},
+		{
 			name: "gateway-killed-again-while-recovering", rows: "W4", chaos: faultGatewayKillAgain,
 			cfg:   mxConfig{gateways: 3},
 			teeth: []string{"net.gwKilledMidWrite", "gateway.kills>=2", "client.reconnects"},
@@ -942,7 +975,7 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 	var mu sync.Mutex
 	total := map[string]int{}
 	var failed []uint64
-	var lastMin, lastMax time.Duration = -1, -1
+	var shortest, longest time.Duration = -1, -1
 	t.Run("seeds", func(t *testing.T) {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
@@ -957,10 +990,10 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 					}
 				}
 				if d := res.lastBeforeHeal; d >= 0 {
-					if lastMin < 0 || d < lastMin {
-						lastMin = d
+					if shortest < 0 || d < shortest {
+						shortest = d
 					}
-					lastMax = max(lastMax, d)
+					longest = max(longest, d)
 				}
 				if len(res.violations) > 0 {
 					failed = append(failed, seed)
@@ -998,7 +1031,7 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 	}
 	// Always shown, zero or not: how busy the log was when the faults stopped, and the I4 evidence.
 	t.Logf("%s (%s) over %d seeds: last commit before heal %v..%v; log.appendsAfterHeal=%d log.zombieWrites=%d log.unfencedWrites=%d;%s",
-		sc.name, sc.rows, len(seeds), lastMin, lastMax, total["log.appendsAfterHeal"], total["log.zombieWrites"],
+		sc.name, sc.rows, len(seeds), shortest, longest, total["log.appendsAfterHeal"], total["log.zombieWrites"],
 		total["log.unfencedWrites"], b.String())
 }
 

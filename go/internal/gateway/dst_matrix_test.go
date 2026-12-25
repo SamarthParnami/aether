@@ -1102,6 +1102,7 @@ func (cl *mxCluster) verdict(converged bool, stuck string) mxResult {
 			"client.ephemerals": s.ephemerals, "client.malformedSent": s.malformedSent,
 			"client.invalidSeen": s.invalidSeen, "client.sdkWouldGiveUp": s.sdkWouldGiveUp,
 			"client.dialFails": s.dialFails, "client.overCapSent": s.overCapSent, "client.overCapRefused": s.overCapRefused, "client.gaps": s.gaps,
+			"client.freshRejoins": s.freshRejoins, "client.settledByMark": s.settledByMark,
 		} {
 			res.counters[k] += v
 		}
