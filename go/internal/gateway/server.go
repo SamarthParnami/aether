@@ -167,7 +167,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
 			// sentinel's text is fixed: no token, sub or room reaches the log. A replayed token must
 			// not flood the log either, so this is at most one line per refusalLogEvery.
-			s.wildcardLog.event(time.Now(), "gateway: handshake refused: "+ErrWildcardNotAdmin.Error())
+			s.wildcardLog.event(s.clock.Now(), "gateway: handshake refused: "+ErrWildcardNotAdmin.Error())
 		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
