@@ -239,13 +239,23 @@ func TestDrainRefusesNewWebSockets(t *testing.T) {
 	dialNode(ctx, t, n, "alice")
 	dialNode(ctx, t, n, "bob")
 
-	go func() { _ = n.Drain(context.Background()) }()
+	drained := make(chan error, 1)
+	go func() { drained <- n.Drain(context.Background()) }()
 	eventually(t, 2*time.Second, "the drain to refuse handshakes", func() bool {
 		_, err := dialWS(ctx, n, "carol")
 		return err != nil && strings.Contains(err.Error(), "503")
 	})
 	if m := scrape(t, n); m["aether_ws_rejected_draining_total"] < 1 || m["aether_draining"] != 1 {
 		t.Fatalf("rejections not counted: %v / draining %v", m["aether_ws_rejected_draining_total"], m["aether_draining"])
+	}
+	// Wait the drain out: a drain still running when the test ends logs into a finished test.
+	select {
+	case err := <-drained:
+		if err != nil {
+			t.Fatalf("drain: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the drain did not finish")
 	}
 }
 

@@ -227,7 +227,12 @@ func TestHeartbeatRejoinsAfterTheRegistrationLapses(t *testing.T) {
 		time.Now, discardLogger(), m)
 	defer func() { _, _ = h.stop(context.Background()) }()
 	inView := func() bool { v, err := reg.View(ctx, time.Now()); return err == nil && v.Len() == 1 }
-	eventually(t, 2*time.Second, "the node in the view", inView)
+	// The row is in the view as soon as Register writes it, a moment before the loop records the
+	// epoch, so wait on the loop's own state, not only the view.
+	registered := func(n int64) func() bool {
+		return func() bool { return m.registrations.Load() >= n && h.currentEpoch() != 0 && inView() }
+	}
+	eventually(t, 2*time.Second, "the node registered and in the view", registered(1))
 	first := h.currentEpoch()
 
 	reg.refusing.Store(true)
@@ -235,7 +240,7 @@ func TestHeartbeatRejoinsAfterTheRegistrationLapses(t *testing.T) {
 	time.Sleep(100 * time.Millisecond) // well past the TTL
 	reg.refusing.Store(false)
 
-	eventually(t, 2*time.Second, "the node back in the view", inView)
+	eventually(t, 2*time.Second, "the node registered again and back in the view", registered(2))
 	if e := h.currentEpoch(); e <= first {
 		t.Fatalf("epoch %d after rejoining, want a new one above %d", e, first)
 	}
