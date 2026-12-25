@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/SamarthParnami/aether/go/internal/gateway"
+	"github.com/SamarthParnami/aether/go/internal/policy/classroom"
 )
 
 // Dev-auth handshake inputs. Browsers cannot set headers on a WebSocket handshake, so the local
@@ -48,8 +52,9 @@ func (d devAuthenticator) Authenticate(ctx context.Context, r *http.Request) (ga
 }
 
 // buildAuth returns the handshake authenticator and the client_id HMAC secret (nil = the gateway's
-// dev secret, which it warns about).
-func buildAuth(cfg Config) (gateway.Authenticator, []byte, error) {
+// dev secret, which it warns about). now is the node's clock: the JWT verifier checks exp/nbf/iat
+// on it, so a chaos clock skew moves sign-in with the lease clock, as on a real skewed host.
+func buildAuth(cfg Config, now func() time.Time) (gateway.Authenticator, []byte, error) {
 	var secret []byte
 	if cfg.ClientIDSecretFile != "" {
 		s, err := readSecretFile(cfg.ClientIDSecretFile)
@@ -62,13 +67,86 @@ func buildAuth(cfg Config) (gateway.Authenticator, []byte, error) {
 	case AuthDev:
 		return newDevAuthenticator(), secret, nil
 	case AuthJWT:
-		// Seam: the JWT verifier (gateway.JWTAuthenticator) lands with the auth lane; this case
-		// becomes a constructor call over cfg.JWT.
-		return nil, nil, fmt.Errorf("AETHER_AUTH_MODE=jwt: %w (use AETHER_AUTH_MODE=dev with AETHER_ALLOW_DEV_AUTH=1 for local runs)", errNotWired)
+		keys, err := jwtKeys(cfg.JWT)
+		if err != nil {
+			return nil, nil, err
+		}
+		// Leeway (10s) and the longest accepted token lifetime (24h) keep the gateway defaults.
+		a, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
+			Issuer: cfg.JWT.Issuer, Audience: cfg.JWT.Audience, Keys: keys, Now: now,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("AETHER_JWT_*: %w", err)
+		}
+		return a, secret, nil
 	default:
 		return nil, nil, fmt.Errorf("AETHER_AUTH_MODE: unknown mode %q", cfg.AuthMode)
 	}
 }
+
+// authorizerFor is the per-room permission check for the auth mode. Signed-in principals (jwt) get
+// the classroom policy: deny by default, role- and room-scoped (policy/classroom). Dev principals
+// keep the gateway's RoomScopeAuthorizer: they name their own identity and carry no role, which the
+// classroom policy would deny everything, and a dev node is already open to whoever connects.
+func authorizerFor(cfg Config) gateway.Authorizer {
+	if cfg.AuthMode == AuthJWT {
+		return classroomAuthorizer{}
+	}
+	return nil // the gateway's default, gateway.RoomScopeAuthorizer
+}
+
+// classroomAuthorizer applies policy/classroom to every Join, Commit and Broadcast. A denial is a
+// gateway.ErrForbidden carrying the policy's reason (logged, sent as PERMISSION_DENIED). The policy
+// is pure and in memory: no running cost.
+type classroomAuthorizer struct{}
+
+func (classroomAuthorizer) Authorize(_ context.Context, p gateway.Principal, roomID string, a gateway.Action, body proto.Message) error {
+	s := classroom.Subject{ID: p.ID, Role: p.Role, Rooms: p.Rooms}
+	if d := classroom.Decide(s, roomID, classroom.Action(a), body); !d.Allow {
+		return fmt.Errorf("%w: %s", gateway.ErrForbidden, d.Reason)
+	}
+	return nil
+}
+
+// jwtKeys loads the one verification key Config.Validate allows. The key is read once, here: a
+// rotated key needs a restart (a rolling deploy) until the JWKS source lands.
+func jwtKeys(c JWTConfig) (gateway.KeySource, error) {
+	switch {
+	case c.HS256SecretFile != "":
+		// The file holds the shared secret as text (base64 or hex, as issuers configure it); a
+		// trailing newline is not part of it. NewHS256Key refuses a secret under 32 bytes and one
+		// that is recognisably a public key — the alg-confusion setup.
+		b, err := readSecretFile(c.HS256SecretFile)
+		if err != nil {
+			return nil, fmt.Errorf("AETHER_JWT_HS256_SECRET_FILE: %w", err)
+		}
+		k, err := gateway.NewHS256Key(b)
+		if err != nil {
+			return nil, fmt.Errorf("AETHER_JWT_HS256_SECRET_FILE: %s: %w", c.HS256SecretFile, err)
+		}
+		return k, nil
+	case c.PublicKeyFile != "":
+		b, err := os.ReadFile(c.PublicKeyFile) //nolint:gosec // the path is operator configuration
+		if err != nil {
+			return nil, fmt.Errorf("AETHER_JWT_PUBLIC_KEY_FILE: %w", err)
+		}
+		k, err := gateway.ParsePublicKeyPEM(b) // Ed25519 → EdDSA only, RSA ≥ 2048 → RS256 only
+		if err != nil {
+			return nil, fmt.Errorf("AETHER_JWT_PUBLIC_KEY_FILE: %s: %w", c.PublicKeyFile, err)
+		}
+		return k, nil
+	case c.JWKSURL != "":
+		return nil, fmt.Errorf("AETHER_JWT_JWKS_URL: %w (use AETHER_JWT_PUBLIC_KEY_FILE or AETHER_JWT_HS256_SECRET_FILE)", errNotWired)
+	}
+	return nil, errors.New("AETHER_JWT_*: no key source") // Validate refuses this first
+}
+
+// expiryClock is the gateway's ExpiryClock on the node's clock: a connection closes (4401) when
+// its token expires by the same clock that verified it. After is relative, so the real timer serves.
+type expiryClock struct{ now func() time.Time }
+
+func (c expiryClock) Now() time.Time                         { return c.now() }
+func (c expiryClock) After(d time.Duration) <-chan time.Time { return time.After(d) }
 
 // readSecretFile reads a mounted secret, trimming the trailing newline editors and `echo` add, and
 // rejects one too short to be a real key.
