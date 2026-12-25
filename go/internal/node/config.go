@@ -496,7 +496,8 @@ func normalizeAdvertise(raw string) (string, error) {
 			return "", fmt.Errorf("%q: only http:// is supported (owner RPC is plaintext h2c)", raw)
 		}
 		if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.User != nil {
-			return "", fmt.Errorf("%q: must be scheme://host:port with no path, query or credentials", raw)
+			// Redacted: a URL with credentials must not echo its password into the startup error.
+			return "", fmt.Errorf("%q: must be scheme://host:port with no path, query or credentials", u.Redacted())
 		}
 		hostport = u.Host
 	}

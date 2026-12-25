@@ -758,8 +758,9 @@ func inViewAt(t *testing.T, reg membership.Registry, id string, now time.Time) b
 
 // A Register whose write landed after the loop gave up on it leaves the node registered under an
 // epoch the loop never learned, and Deregister of the old epoch is refused. The drain has then NOT
-// happened; it must Register once more and drain the epoch that returns (membership.Registry type
-// doc), or the exiting node stays placeable for a whole membership TTL.
+// happened; it must follow the refusal (the SupersededError names the epoch now registered at its
+// own address) and drain that epoch, never Register again (deregisterOwn), or the exiting node
+// stays placeable for a whole membership TTL.
 func TestDrainDeregistersAnEpochItNeverLearned(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

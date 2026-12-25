@@ -62,11 +62,15 @@ type drainPlan struct {
 //     timeout (#92 review S5);
 //  5. SetDraining — a new room that still reaches this node is refused (ErrDraining, which the
 //     owner RPC maps to RESOURCE_EXHAUSTED) and is not placed here; rooms already owned keep being
-//     served. What the gateway does with the refusal is the gateway's business (#92);
+//     served. What the gateway does with the refusal is the gateway's business (#92). It takes the
+//     runtime lock, so it is bounded too (by the early deadline): a wedged Append holds that lock;
 //  6. refuse new WebSockets and close the existing ones gradually, so clients resume elsewhere as a
 //     trickle rather than a herd;
 //  7. stop the RPC server, which ends the owner streams other gateways hold to this node;
 //  8. Runtime.Shutdown — release every lease so survivors claim at once instead of after the TTL.
+//     Bounded by ctx like the store calls above: a lease store that ignores ctx, or a log Append
+//     wedged while it holds the runtime lock (Shutdown takes it), is abandoned at the deadline and
+//     the drain returns ErrDrainTimeout, rather than hanging past AETHER_DRAIN_TIMEOUT.
 //
 // Steps 1–6 run under a context that ends leaseReserve before ctx does, and step 7 under one that
 // ends half of it before, so a stuck client close, a wedged RPC connection or a slow store can never
@@ -103,11 +107,12 @@ func runDrain(ctx context.Context, p drainPlan, log *slog.Logger) error {
 	step(stepStopHeartbeat, callBounded(early, p.storeBound, p.stopHeartbeat))
 	step(stepDeregister, callBounded(early, p.storeBound, p.deregister))
 	step(stepViewWait, p.sleep(early, p.viewWait))
-	p.setDraining()
-	step(stepSetDraining, nil)
+	// SetDraining takes the runtime lock, which a log Append that ignores ctx holds: bounded like a
+	// store call, so a wedged Append costs the steps before stop-rpc their slice of the budget only.
+	step(stepSetDraining, callBounded(early, 0, func(context.Context) error { p.setDraining(); return nil }))
 	step(stepCloseClients, p.closeClients(early, p.spread))
 	step(stepStopRPC, p.stopRPC(rpc))
-	step(stepReleaseLeases, p.releaseLeases(ctx))
+	step(stepReleaseLeases, callBounded(ctx, 0, p.releaseLeases))
 
 	err := errors.Join(errs...)
 	if ctx.Err() != nil {
@@ -188,6 +193,9 @@ func callBounded(ctx context.Context, d time.Duration, fn func(context.Context) 
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		if d <= 0 {
+			return fmt.Errorf("abandoned at the deadline: %w", ctx.Err())
+		}
 		return fmt.Errorf("abandoned after %v: %w", d, ctx.Err())
 	}
 }
@@ -269,18 +277,16 @@ func (n *Node) finish() {
 
 // Run serves until the first SIGTERM/SIGINT on sigs, then drains with a fresh context bounded by
 // AETHER_DRAIN_TIMEOUT. It returns the process exit code: 0 for a clean drain; 1 for a drain error
-// or timeout, a second signal (the operator insisting), a listener failure, or another process
-// found serving under this node id.
+// or timeout, a second signal (the operator insisting), a listener failure, another process found
+// serving under this node id, or a drain still running drainHardSlack past its budget.
 func Run(n *Node, sigs <-chan os.Signal) int {
+	code, insist := 0, sigs
 	select {
 	case sig := <-sigs:
 		n.log.Info("signal received; draining", "signal", sig.String())
 	case err := <-n.Failed():
 		n.log.Error("node failed; draining", "err", err)
-		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.DrainTimeout)
-		defer cancel()
-		_ = n.Drain(ctx)
-		return 1
+		code, insist = 1, nil // a signal does not cut short a drain the node started itself
 	}
 
 	// FRESH context: nothing derived from the signal. See Drain.
@@ -288,18 +294,32 @@ func Run(n *Node, sigs <-chan os.Signal) int {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- n.Drain(ctx) }()
+	hard := time.NewTimer(n.cfg.DrainTimeout + drainHardSlack)
+	defer hard.Stop()
 
 	select {
 	case err := <-done:
 		if err != nil {
 			return 1
 		}
-		return 0
-	case sig := <-sigs:
+		return code
+	case sig := <-insist:
 		n.log.Error("second signal during drain; exiting now", "signal", sig.String())
+		return 1
+	case <-hard.C:
+		n.log.Error("drain still running past its budget; exiting with it unfinished",
+			"budget", n.cfg.DrainTimeout, "slack", drainHardSlack)
 		return 1
 	}
 }
+
+// drainHardSlack is how long past AETHER_DRAIN_TIMEOUT Run waits for Drain before it exits 1
+// anyway. Every drain step is bounded by the drain's context, but only as far as the code under it
+// honours a context: finish() closes the backends after the steps, and a client Close that ignores
+// its context would otherwise keep the process up until the kubelet's SIGKILL. The slack covers
+// finish()'s own 1s after a drain that used its whole budget. Exiting with work unfinished costs
+// what a crash costs: rooms whose leases were not released wait one lease TTL.
+const drainHardSlack = 2 * time.Second
 
 // ShutdownSignals are the signals that start a drain.
 var ShutdownSignals = []os.Signal{syscall.SIGTERM, os.Interrupt}

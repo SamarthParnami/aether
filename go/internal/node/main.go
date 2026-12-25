@@ -35,7 +35,6 @@ func Main(args []string, getenv Getenv, stderr io.Writer) int {
 		return 2
 	}
 	log := newLogger(cfg, stderr)
-	slog.SetDefault(log)
 
 	// Subscribe before Start so a SIGTERM that races startup still drains rather than killing the
 	// process with the default disposition.
@@ -43,7 +42,8 @@ func Main(args []string, getenv Getenv, stderr io.Writer) int {
 	signal.Notify(sigs, ShutdownSignals...)
 	defer signal.Stop(sigs)
 
-	n, err := Start(context.Background(), cfg, WithLogger(log), WithGetenv(getenv))
+	// withProcessLogger: Start makes its node_id logger the process default once it has the id.
+	n, err := Start(context.Background(), cfg, WithLogger(log), WithGetenv(getenv), withProcessLogger())
 	if errors.Is(err, ErrInvalidConfig) {
 		// The environment parsed but cannot run (a secret file too short, a bad chaos skew, a seam
 		// this build does not have): the same exit as a parse error, so a deployment tells it apart

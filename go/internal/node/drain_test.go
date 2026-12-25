@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync"
 	"testing"
@@ -146,6 +147,70 @@ func TestDrainReportsTimeout(t *testing.T) {
 	}
 }
 
+// drainWithin runs runDrain in a goroutine and reports its error, or finished=false if it is still
+// running after d (the goroutine is left behind: a wedged step never returns).
+func drainWithin(ctx context.Context, p drainPlan, log *slog.Logger, d time.Duration) (finished bool, err error) {
+	done := make(chan error, 1)
+	go func() { done <- runDrain(ctx, p, log) }()
+	select {
+	case err := <-done:
+		return true, err
+	case <-time.After(d):
+		return false, nil
+	}
+}
+
+// A lease release that never returns — a lease store that ignores its context, or Runtime.Shutdown
+// waiting on the runtime lock behind a wedged log Append — is abandoned at the drain's deadline:
+// the drain returns ErrDrainTimeout with the release reported, instead of hanging past
+// AETHER_DRAIN_TIMEOUT.
+func TestDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
+	rec, plan := newRecordingPlan()
+	wedged := make(chan struct{})
+	defer close(wedged)
+	plan.releaseLeases = func(context.Context) error { rec.record(stepReleaseLeases); <-wedged; return nil }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	ok, err := drainWithin(ctx, plan, testLogger(t), 5*time.Second)
+	if !ok {
+		t.Fatal("drain still running 5s after its 200ms budget, behind a wedged lease release")
+	}
+	if !errors.Is(err, ErrDrainTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want ErrDrainTimeout with the abandoned release", err)
+	}
+	rec.mu.Lock() // the abandoned release recorded itself on a goroutine nothing joined
+	defer rec.mu.Unlock()
+	if !slices.Equal(rec.calls, drainOrder) {
+		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
+	}
+}
+
+// SetDraining waits on the runtime lock, which a log Append that ignores its context holds: the
+// drain abandons it at the early deadline and still runs every later step, instead of hanging
+// past AETHER_DRAIN_TIMEOUT.
+func TestDrainAbandonsAWedgedSetDraining(t *testing.T) {
+	rec, plan := newRecordingPlan()
+	wedged := make(chan struct{})
+	defer close(wedged)
+	plan.setDraining = func() { rec.record(stepSetDraining); <-wedged }
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	ok, err := drainWithin(ctx, plan, testLogger(t), 5*time.Second)
+	if !ok {
+		t.Fatal("drain still running 5s after its 200ms budget, behind a wedged SetDraining")
+	}
+	if !errors.Is(err, ErrDrainTimeout) {
+		t.Fatalf("err = %v, want ErrDrainTimeout", err)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if !slices.Equal(rec.calls, drainOrder) {
+		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
+	}
+}
+
 // A membership call that never returns — it ignores its context, as a wedged store client can —
 // costs the drain at most storeBound per call, never the rest of the sequence.
 func TestDrainAbandonsAWedgedMembershipCall(t *testing.T) {
@@ -158,12 +223,12 @@ func TestDrainAbandonsAWedgedMembershipCall(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	start := time.Now()
-	err := runDrain(ctx, plan, testLogger(t))
 	// Liveness only, with a wide margin (the calls are bounded at 100ms each): unbounded, they
-	// never return and neither does the drain. The ctx and order checks below are the proof.
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("drain took %v behind two wedged membership calls", took)
+	// never return and neither does the drain. The ctx and order checks below are the proof. In a
+	// goroutine, so an unbounded call fails here in 5s rather than at the test binary's timeout.
+	ok, err := drainWithin(ctx, plan, testLogger(t), 5*time.Second)
+	if !ok {
+		t.Fatal("drain still running 5s behind two wedged membership calls")
 	}
 	if !slices.Equal(rec.calls, drainOrder) {
 		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)

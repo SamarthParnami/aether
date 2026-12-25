@@ -111,6 +111,28 @@ func (c *child) wait(t *testing.T, d time.Duration) int {
 	}
 }
 
+// Every log line of the process carries node_id — also the ones from code that logs through the std
+// log package, like the gateway's DEV client_id secret warning, which Start triggers. (Main used to
+// make its logger the process default before Start had attached node_id; #74 review S3.)
+func TestProcessLogLinesCarryTheNodeID(t *testing.T) {
+	c := spawn(t, nil, "-dev")
+	deadline := time.After(10 * time.Second)
+	sawGateway := false
+	for !sawGateway {
+		select {
+		case rec := <-c.logs:
+			id, _ := rec["node_id"].(string)
+			if !strings.HasPrefix(id, "exec-node-") {
+				t.Fatalf("log line without this process's node_id (got %q): %v", rec["node_id"], rec)
+			}
+			msg, _ := rec["msg"].(string)
+			sawGateway = strings.HasPrefix(msg, "gateway: WARNING using the DEV client_id secret")
+		case <-deadline:
+			t.Fatal("no gateway DEV-secret warning among the JSON log lines within 10s")
+		}
+	}
+}
+
 // The real binary, a real client, a real SIGTERM: serve a commit, drain, exit 0.
 func TestProcessServesAndDrainsOnSIGTERM(t *testing.T) {
 	c := spawn(t, nil, "-dev")
