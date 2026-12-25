@@ -16,7 +16,6 @@ import (
 
 	"connectrpc.com/connect"
 
-	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/buildinfo"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/membership"
@@ -304,8 +303,8 @@ func (n *Node) newHTTPServer() *http.Server {
 
 func (n *Node) newRPCServer() *http.Server {
 	mux := http.NewServeMux()
-	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(n.rt),
-		connect.WithInterceptors(rpcInterceptor{m: n.m})))
+	// NewHandler, not the raw RoomService handler: it carries the owner's request size limit.
+	mux.Handle(ownerrpc.NewHandler(n.rt, connect.WithInterceptors(rpcInterceptor{m: n.m})))
 
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)

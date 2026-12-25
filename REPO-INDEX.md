@@ -225,6 +225,9 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
   pipes `Tail`→`Subscribe` and `TailEphemeral`→`SubscribeEphemeral`. **Error mapping:** `ErrNotOwner` /
   `ErrConflict` / `ErrFenced` → Connect `FAILED_PRECONDITION` (gateway re-resolves); a cancelled ctx is a clean end,
   not a failed stream. `OUT_OF_RANGE` (deep-resume) is a documented TODO pending compaction.
+- [limits.go](go/internal/ownerrpc/limits.go): `NewHandler` — the mount every owner uses, with a 512 KiB
+  request limit (`RESOURCE_EXHAUSTED` over it); a body over `protocol.MaxEventBodyBytes`
+  (`roomruntime.ErrEventBodyTooLarge`) is answered `Nack{INVALID}`, a response, so nothing retries it.
 
 ### `gateway` — the client-facing WS terminator + router
 The first layer that faces the client. Holds **no durable state**.
@@ -257,7 +260,9 @@ The first layer that faces the client. Holds **no durable state**.
 
 ### `protocol` / `buildinfo`
 - [protocol/protocol.go](go/internal/protocol/protocol.go): conformance/round-trip over the generated
-  wire types + `PROTOCOL_VERSION`. [buildinfo/buildinfo.go](go/internal/buildinfo/buildinfo.go): `Name`/`Version`
+  wire types + `PROTOCOL_VERSION`. [protocol/limits.go](go/internal/protocol/limits.go): the size caps —
+  `MaxEventBodyBytes` (64 KiB), `MaxEphemeralBodyBytes` (16 KiB), `MaxClientFrameBytes` (128 KiB, the
+  gateway's WS read limit) — with their cost notes and a compile-time check against the log's item cap. [buildinfo/buildinfo.go](go/internal/buildinfo/buildinfo.go): `Name`/`Version`
   (stamped at release via `-ldflags`).
 
 ---

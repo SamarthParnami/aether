@@ -115,6 +115,10 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
 - **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
   broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
+- **`protocol`** — helpers over the wire types, and the size caps in `limits.go`: encoded event body
+  64 KiB, ephemeral body 16 KiB, client WS frame 128 KiB (over it the gateway closes 1009). Over a body
+  cap the answer is a definite `INVALID`, never a retryable code; the owner re-checks the event cap
+  itself, and owners mount `ownerrpc.NewHandler` (512 KiB request limit). The TS SDK's cap must match.
 
 ## Load-bearing invariants (do not break these)
 

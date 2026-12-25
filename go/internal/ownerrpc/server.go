@@ -69,6 +69,9 @@ func (s *Server) Commit(
 ) (*connect.Response[aetherv1.CommitResponse], error) {
 	m := req.Msg
 	ev, applied, err := s.rt.Commit(ctx, m.GetRoomId(), m.GetClientId(), m.GetClientSeq(), m.GetBody())
+	if nack := refusedCommit(err, m); nack != nil {
+		return nack, nil // a definite refusal (see limits.go)
+	}
 	if ce := routingError(err); ce != nil {
 		return nil, ce
 	}
