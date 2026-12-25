@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"pgregory.net/rapid"
@@ -165,5 +166,9 @@ func TestProp_LogPreservesOrderForReplay(t *testing.T) {
 
 // The in-memory store passes the same conformance suite as every durable adapter.
 func TestMemoryConformance(t *testing.T) {
-	logstoretest.Run(t, func(*testing.T) logstore.LogStore { return logstore.NewMemory() })
+	logstoretest.Run(t, func(*testing.T) logstore.LogStore { return logstore.NewMemory() },
+		logstoretest.WithRetention(func(_ *testing.T, clock func() time.Time, retention time.Duration) (logstore.LogStore, logstoretest.Reaper) {
+			m := logstore.NewMemory(logstore.WithRetention(clock, retention))
+			return m, func(_ *testing.T, now time.Time) int { return m.Reap(now) }
+		}, 0)) // Memory refreshes at every owner write and reads its own clock exactly
 }

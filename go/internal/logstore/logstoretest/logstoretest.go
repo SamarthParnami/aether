@@ -22,6 +22,11 @@
 //     rises above the newest snapshot and turns reads below it into logstore.ErrTooOld, a head that
 //     compaction never moves, a room recoverable after any interrupted snapshot → prune → compact,
 //     and the same fencing as Append.
+//   - Retention (retention.go, only for a store registered WithRetention): on a fake clock, a room
+//     an owner keeps writing loses nothing above its floor, its newest snapshot included; an ended
+//     room is gone, with nothing left in the store, a retention after its last write; a reused id
+//     shows nothing of its expired lifetime; a skewed clock shortens no expiry; and a reaper
+//     deleting under a Read never makes it short.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
 //     that wraps the context's error, is never a lost-ownership error, and writes nothing — even
@@ -61,6 +66,7 @@ type Option func(*config)
 
 type config struct {
 	unknownOutcomes bool
+	retention       *retentionConfig // nil: the store does not expire rooms
 }
 
 // WithUnknownOutcomes relaxes the racing-writers case for a store whose losers may fail with an
@@ -114,6 +120,9 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 			t.Parallel()
 			c.fn(t, newStore(t), cfg)
 		})
+	}
+	if cfg.retention != nil {
+		runRetention(t, cfg.retention)
 	}
 }
 
