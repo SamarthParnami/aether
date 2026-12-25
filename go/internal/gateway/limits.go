@@ -1,34 +1,33 @@
 package gateway
 
 import (
-	"google.golang.org/protobuf/proto"
-
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/protocol"
 )
 
 // Inbound shape and size limits for room frames (malformed / oversized messages). They are checked
 // in dispatch, before authorization and before anything reaches an owner, so a broken frame can
-// neither land junk in a room's log nor cost a store write.
+// neither land junk in a room's log nor cost a store write. Body rules and limits live in
+// internal/protocol (ValidateEventBody / ValidateEphemeralBody), where an owner can apply the same
+// ones.
 //
-// Sizing (and cost): a durable event is one log item. DynamoDB caps an item at 400 KB and bills
-// 1 write unit per KB, so a 64 KiB body bounds one commit at ~64 WRU (≈ $0.00008 on-demand) and can
-// never become a poison commit that the store refuses forever (which the client would retry as a
-// transient failure). Classroom state (slide index, hands, mute) is bytes, not kilobytes; 64 KiB is
-// generous. Ephemerals are fanned to every subscriber (Redis + cross-AZ bytes multiply by audience
-// size), so they get a tighter 16 KiB. The frame cap (maxFrameBytes) bounds per-connection read
-// memory: 128 KiB × 10k sockets ≈ 1.25 GiB worst case, versus ≈ 10 GiB at a 1 MiB cap.
+// Frame sizing (and memory). maxFrameBytes (server.go) is 320 KiB: a Commit carrying a body at
+// protocol.MaxEventBodyBytes (256 KiB) plus its envelope fits with room to spare, so an oversized
+// BODY in a well-formed frame gets a permanent Nack, and only a frame far beyond any valid message is
+// cut with close 1009. The read limit is a cap, not a buffer: a socket holds at most one frame of
+// it, and only while a client is actually sending one.
 const (
-	maxRoomIDBytes        = 128
-	maxSessionNonceBytes  = 128
-	maxCommitBodyBytes    = 64 << 10
-	maxBroadcastBodyBytes = 16 << 10
+	maxRoomIDBytes       = maxRoomClaimBytes
+	maxSessionNonceBytes = 128
 )
 
 // admit checks a decoded room frame's shape and size. A rejected frame is answered here — Join:
 // Error{INVALID}; Commit: Nack{INVALID, client_seq}; Broadcast: Nack{INVALID, client_seq 0} — and
-// admit returns false; nothing is forwarded. A body with only unknown fields (a newer client's event
-// type) has a non-zero size and is admitted, so forward compatibility is kept; an absent or empty
-// body is meaningless as a durable event and is refused.
+// admit returns false; nothing is forwarded. INVALID is permanent: the SDK fails the write instead
+// of resending it. Bodies must pass protocol.ValidateEventBody / ValidateEphemeralBody (size, ids,
+// keys, names, reserved names, finite cursors). A body with only unknown fields (a newer client's
+// event type) has a non-zero size and is admitted, so forward compatibility is kept; an absent or
+// empty body is meaningless and is refused.
 func (c *conn) admit(m *aetherv1.ClientMessage) bool {
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ClientMessage_Join:
@@ -38,13 +37,13 @@ func (c *conn) admit(m *aetherv1.ClientMessage) bool {
 		}
 	case *aetherv1.ClientMessage_Commit:
 		cm := b.Commit
-		if size := proto.Size(cm.GetBody()); !validRoomID(cm.GetRoomId()) || size == 0 || size > maxCommitBodyBytes {
+		if !validRoomID(cm.GetRoomId()) || protocol.ValidateEventBody(cm.GetBody()) != nil {
 			c.send(nackFrame(echoRoomID(cm.GetRoomId()), cm.GetClientSeq(), aetherv1.NackReason_NACK_REASON_INVALID))
 			return false
 		}
 	case *aetherv1.ClientMessage_Broadcast:
 		bc := b.Broadcast
-		if size := proto.Size(bc.GetBody()); !validRoomID(bc.GetRoomId()) || size == 0 || size > maxBroadcastBodyBytes {
+		if !validRoomID(bc.GetRoomId()) || protocol.ValidateEphemeralBody(bc.GetBody()) != nil {
 			c.send(nackFrame(echoRoomID(bc.GetRoomId()), 0, aetherv1.NackReason_NACK_REASON_INVALID))
 			return false
 		}
@@ -52,18 +51,11 @@ func (c *conn) admit(m *aetherv1.ClientMessage) bool {
 	return true
 }
 
-// validRoomID: 1..maxRoomIDBytes bytes, not the AllRooms wildcard, no control characters (room ids
-// become store keys and Redis channel names). Proto3 already guarantees valid UTF-8.
+// validRoomID: not empty, not the AllRooms wildcard, and shaped like a room id by the same rule as a
+// token's rooms claim (validRoomClaim: ≤ 128 bytes, no whitespace, control characters or U+FFFD).
+// Room ids become store keys and Redis channel names.
 func validRoomID(id string) bool {
-	if id == "" || id == AllRooms || len(id) > maxRoomIDBytes {
-		return false
-	}
-	for i := 0; i < len(id); i++ {
-		if id[i] < 0x20 || id[i] == 0x7f {
-			return false
-		}
-	}
-	return true
+	return id != "" && id != AllRooms && validRoomClaim(id)
 }
 
 // echoRoomID is the room_id a rejection Nack carries: the client's own id when it is plausibly one,

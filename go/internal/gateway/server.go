@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	maxFrameBytes     = 128 << 10 // per-frame read cap; larger closes the socket 1009 (sizing: limits.go)
+	maxFrameBytes     = 320 << 10 // per-frame read cap; larger closes the socket 1009 (sizing: limits.go)
 	writeTimeout      = 10 * time.Second
 	outQueue          = 64                     // buffered outbound frames per connection
 	opsQueue          = 64                     // buffered inbound room frames awaiting the ops worker
@@ -560,6 +560,12 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 		Body:      commit.GetBody(),
 	}))
 	if err != nil {
+		if connect.CodeOf(err) == connect.CodeInvalidArgument {
+			// The owner can never apply this body (e.g. its store refuses the item): a permanent
+			// Nack, so the client stops resending it. The owner itself is fine; keep it.
+			c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_INVALID))
+			return
+		}
 		c.srv.locator.Invalidate(addr) // stale/dead owner — re-resolve on the next attempt
 		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_UNAVAILABLE))
 		return

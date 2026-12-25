@@ -16,8 +16,8 @@ import (
 
 // Contract sizes (limits.go). Pinned here so a silent change to a limit fails a test.
 const (
-	wantFrameCap     = 128 << 10
-	wantCommitCap    = 64 << 10
+	wantFrameCap     = 320 << 10
+	wantCommitCap    = 256 << 10 // the SDK's MAX_BODY_BYTES
 	wantBroadcastCap = 16 << 10
 	wantRoomIDCap    = 128
 )
@@ -36,6 +36,22 @@ func marshal(t *testing.T, m *aetherv1.ClientMessage) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func commitBody(room string, seq uint64, b *aetherv1.EventBody) *aetherv1.ClientMessage {
+	return &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{RoomId: room, ClientSeq: seq, Body: b}}}
+}
+
+func broadcastBody(room string, b *aetherv1.EphemeralBody) *aetherv1.ClientMessage {
+	return &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{RoomId: room, Body: b}}}
+}
+
+func handBody(id string) *aetherv1.EventBody {
+	return &aetherv1.EventBody{Kind: &aetherv1.EventBody_HandRaise{HandRaise: &aetherv1.HandRaise{ParticipantId: id, Raised: true}}}
+}
+
+func muteBody(id string) *aetherv1.EventBody {
+	return &aetherv1.EventBody{Kind: &aetherv1.EventBody_MuteSet{MuteSet: &aetherv1.MuteSet{ParticipantId: id, Muted: true}}}
 }
 
 func pingMsg(id string) *aetherv1.ClientMessage {
@@ -99,18 +115,20 @@ func TestMalformedFramesRejectedEndToEnd(t *testing.T) {
 		typ  websocket.MessageType
 		data []byte
 	}{
-		"text frame":          {websocket.MessageText, []byte(`{"join":{"room_id":"class-a"}}`)},
-		"garbage bytes":       {websocket.MessageBinary, []byte{0xff, 0xff, 0xff, 0xff}},
-		"truncated commit":    {websocket.MessageBinary, valid[:len(valid)-3]},
-		"empty frame":         {websocket.MessageBinary, nil},
-		"invalid UTF-8 room":  {websocket.MessageBinary, invalidUTF8Room},
-		"unknown frame field": {websocket.MessageBinary, unknownField},
-		"length overflow":     {websocket.MessageBinary, []byte{0x12, 0xff, 0xff, 0xff, 0xff, 0x0f}},
-		"join empty room":     {websocket.MessageBinary, marshal(t, joinMsg("", "n"))},
-		"join wildcard room":  {websocket.MessageBinary, marshal(t, joinMsg("*", "n"))},
-		"join control char":   {websocket.MessageBinary, marshal(t, joinMsg("class-\x01a", "n"))},
-		"join long room":      {websocket.MessageBinary, marshal(t, joinMsg(strings.Repeat("r", wantRoomIDCap+1), "n"))},
-		"join long nonce":     {websocket.MessageBinary, marshal(t, joinMsg("class-a", strings.Repeat("n", 129)))},
+		"text frame":           {websocket.MessageText, []byte(`{"join":{"room_id":"class-a"}}`)},
+		"garbage bytes":        {websocket.MessageBinary, []byte{0xff, 0xff, 0xff, 0xff}},
+		"truncated commit":     {websocket.MessageBinary, valid[:len(valid)-3]},
+		"empty frame":          {websocket.MessageBinary, nil},
+		"invalid UTF-8 room":   {websocket.MessageBinary, invalidUTF8Room},
+		"unknown frame field":  {websocket.MessageBinary, unknownField},
+		"length overflow":      {websocket.MessageBinary, []byte{0x12, 0xff, 0xff, 0xff, 0xff, 0x0f}},
+		"join empty room":      {websocket.MessageBinary, marshal(t, joinMsg("", "n"))},
+		"join wildcard room":   {websocket.MessageBinary, marshal(t, joinMsg("*", "n"))},
+		"join control char":    {websocket.MessageBinary, marshal(t, joinMsg("class-\x01a", "n"))},
+		"join long room":       {websocket.MessageBinary, marshal(t, joinMsg(strings.Repeat("r", wantRoomIDCap+1), "n"))},
+		"join room with space": {websocket.MessageBinary, marshal(t, joinMsg("class a", "n"))},
+		"join room with NBSP":  {websocket.MessageBinary, marshal(t, joinMsg("class\u00a0a", "n"))},
+		"join room U+FFFD":     {websocket.MessageBinary, marshal(t, joinMsg("class\ufffda", "n"))},
 	}
 	for name, tc := range errorCases {
 		rawFrame(ctx, t, ws, tc.typ, tc.data)
@@ -133,7 +151,16 @@ func TestMalformedFramesRejectedEndToEnd(t *testing.T) {
 		{"commit empty room", commitMsg("", 4, "x"), "", 4},
 		{"commit wildcard room", commitMsg("*", 5, "x"), "*", 5},
 		{"commit long room", commitMsg(strings.Repeat("r", 4096), 6, "x"), "", 6}, // never echoed back
+		{"commit room with space", commitMsg("class a", 7, "x"), "class a", 7},
 		{"broadcast empty body", &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{RoomId: "class-a"}}}, "class-a", 0},
+		// Body rules (protocol.ValidateEventBody / ValidateEphemeralBody): permanent Nacks.
+		{"hand raise __proto__", commitBody("class-a", 8, handBody("__proto__")), "class-a", 8},
+		{"mute constructor", commitBody("class-a", 9, muteBody("constructor")), "class-a", 9},
+		{"kv key prototype", commitBody("class-a", 10, kvBody("prototype", "x")), "class-a", 10},
+		{"hand raise id over 128 bytes", commitBody("class-a", 11, handBody(strings.Repeat("p", 129))), "class-a", 11},
+		{"kv key over 256 bytes", commitBody("class-a", 12, kvBody(strings.Repeat("k", 257), "x")), "class-a", 12},
+		{"cursor __proto__", broadcastBody("class-a", &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Cursor{Cursor: &aetherv1.Cursor{ParticipantId: "__proto__"}}}), "class-a", 0},
+		{"presence name over 256 bytes", broadcastBody("class-a", &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{Presence: &aetherv1.Presence{ParticipantId: "s", DisplayName: strings.Repeat("n", 257)}}}), "class-a", 0},
 	}
 	for _, tc := range nackCases {
 		writeFrame(ctx, t, ws, tc.m)
@@ -144,6 +171,19 @@ func TestMalformedFramesRejectedEndToEnd(t *testing.T) {
 	}
 	if got := f.head("class-a"); got != headA {
 		t.Fatalf("class-a head moved %d → %d: a malformed frame reached the log", headA, got)
+	}
+
+	// A Join's session nonce is capped at 128 bytes. Checked on fresh sockets: on one that already
+	// joined, a different nonce is refused anyway (the client_id is pinned), which would hide the cap.
+	long := f.dial(f.token("student-2", "student", []string{"class-a"}, time.Hour))
+	writeFrame(ctx, t, long, joinMsg("class-a", strings.Repeat("n", 129)))
+	if m := readUntil(ctx, t, long, func(m *aetherv1.ServerMessage) bool { return m.GetError() != nil || m.GetJoined() != nil }); m.GetError().GetCode() != "INVALID" {
+		t.Fatalf("join with a 129-byte nonce: %v, want Error{INVALID}", m)
+	}
+	atCap := f.dial(f.token("student-3", "student", []string{"class-a"}, time.Hour))
+	writeFrame(ctx, t, atCap, joinMsg("class-a", strings.Repeat("n", 128)))
+	if m := readUntil(ctx, t, atCap, func(m *aetherv1.ServerMessage) bool { return m.GetError() != nil || m.GetJoined() != nil }); m.GetJoined() == nil {
+		t.Fatalf("join with a 128-byte nonce: %v, want Joined", m)
 	}
 
 	// The socket is still served: Ping answers, and a valid commit is applied exactly once — even
@@ -164,17 +204,32 @@ func TestMalformedFramesRejectedEndToEnd(t *testing.T) {
 		t.Fatalf("class-a head = %d after a replayed commit, want %d (applied once)", got, headA+1)
 	}
 
-	// A second client's fresh view: exactly the seed + the one valid write.
+	// The valid neighbours of the refused bodies are applied: a hand raise by a 128-byte id, and by
+	// "_proto__" (not reserved).
+	writeFrame(ctx, t, ws, commitBody("class-a", 13, handBody(strings.Repeat("p", 128))))
+	writeFrame(ctx, t, ws, commitBody("class-a", 14, handBody("_proto__")))
+	for _, seq := range []uint64{13, 14} {
+		if ev := readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetEvent() != nil || m.GetNack() != nil }).GetEvent(); ev.GetOriginClientSeq() != seq {
+			t.Fatalf("valid hand raise %d not applied: %v", seq, ev)
+		}
+	}
+	headA += 2
+
+	// A second client's fresh view: exactly the seed + the one valid write (and the two hands).
 	tutor := f.dial(f.token("tutor-1", "tutor", []string{"class-a"}, time.Hour))
 	writeFrame(ctx, t, tutor, joinMsg("class-a", "t"))
 	j := readFrame(ctx, t, tutor).GetJoined()
 	if j.GetCurrentSeq() != headA+1 || string(j.GetSnapshot().GetState().GetEntries()["slide"]) != "v" {
 		t.Fatalf("second client joined at %d with slide %q, want %d / v", j.GetCurrentSeq(), j.GetSnapshot().GetState().GetEntries()["slide"], headA+1)
 	}
+	if hands := j.GetSnapshot().GetState().GetRaisedHands(); len(hands) != 2 || hands[0] != strings.Repeat("p", 128) || hands[1] != "_proto__" {
+		t.Fatalf("raised hands %q, want only the two valid ones", hands)
+	}
 }
 
-// W27 — oversized messages: a commit body over 64 KiB, or a broadcast body over 16 KiB, is Nacked
-// INVALID and never forwarded (exactly at the cap is accepted); a frame over 128 KiB closes that
+// W27 — oversized messages: a commit body over 256 KiB (the SDK's MAX_BODY_BYTES), or a broadcast
+// body over 16 KiB, is Nacked INVALID — permanent — and never forwarded (exactly at the cap is
+// accepted); a frame over 320 KiB closes that
 // socket 1009 without disturbing anyone else, and the client reconnects with the same token and
 // resumes from its cursor with nothing lost.
 func TestOversizedFramesEndToEnd(t *testing.T) {
