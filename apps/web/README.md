@@ -23,8 +23,8 @@ yarn e2e --repeat-each=5                        # look for flaky ones
 
 Each test runs a class in real browsers against a real server. Every person has a network connection
 of their own (`e2e/faultProxy.ts`) that can go silent, slow down or be cut. At the end
-`Class.verify()` compares every page with the room's log, which it reads without the SDK: nothing
-lost, repeated or out of order, the same state everywhere, and no page reloaded.
+`Class.verify()` reads the room's log without the SDK. Nothing in it is lost, repeated or out of order,
+every write was confirmed, every page shows exactly the state the log gives, and none was reloaded.
 
 | File | Cases |
 |---|---|

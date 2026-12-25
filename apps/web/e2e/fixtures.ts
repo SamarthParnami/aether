@@ -76,11 +76,15 @@ export class Client {
     return () =>
       this.page.evaluate(() => (window as unknown as { longestStop: number }).longestStop);
   }
-  results = () => this.page.evaluate(() => (window as unknown as E2EWindow).results);
+  results = (): Promise<string[] | undefined> =>
+    this.page.evaluate(() => (window as unknown as E2EWindow).results);
+  /** Why writes failed that this page has made. */
+  failed = async (): Promise<string[]> =>
+    ((await this.results()) ?? []).filter((r) => r !== 'ok' && r !== 'pending');
   /** How many of the scheduled writes have no outcome yet. */
   async unsettled(): Promise<number> {
     if (this.scheduled === 0) return 0;
-    return this.scheduled - (await this.results()).filter((r) => r !== 'pending').length;
+    return this.scheduled - ((await this.results()) ?? []).filter((r) => r !== 'pending').length;
   }
 }
 export const COUNT_LOADS = `if (location.protocol === 'http:')
@@ -164,6 +168,9 @@ export class Class {
       });
     for (const c of this.clients)
       await expect.poll(() => c.unsettled(), { message: `${c.name}'s writes`, timeout }).toBe(0);
+    if (!opts.refused)
+      for (const c of this.clients)
+        expect(await c.failed(), `${c.name}'s writes were all confirmed`).toEqual([]);
     for (const c of this.clients)
       await expect(c.page.getByTestId('saving'), `${c.name} has saved everything`).toHaveCount(0, {
         timeout,
@@ -269,7 +276,7 @@ export const test = base.extend<
       });
       await use({ server, web });
       await site.close();
-      await server.kill();
+      await server.remove();
     },
     { scope: 'worker' },
   ],
