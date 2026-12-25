@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"maps"
@@ -10,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -24,6 +27,7 @@ import (
 type client struct {
 	cfg                         *Config
 	room, principal, nonce, key string
+	ledger                      *ledger    // shared by the room's clients
 	rng                         *rand.Rand // used by one goroutine at a time: dial, then drive
 
 	mu      sync.Mutex
@@ -121,20 +125,83 @@ func (c *client) read(ctx context.Context, l *link) {
 	}
 }
 
+// settle acks the sent commits a snapshot already holds (they get no Event): those at or below the
+// dedup mark. The snapshot must then hold this client's key at the value of the highest of them.
+func (c *client) settle(snap *aetherv1.Snapshot, mark uint64) {
+	var top uint64
+	for s := range c.pending {
+		if s <= mark && s > top {
+			top = s
+		}
+	}
+	if top == 0 {
+		return
+	}
+	if top == mark && !bytes.Equal(snap.GetState().GetEntries()[c.key], c.pending[top].GetKvSet().GetValue()) {
+		c.n["bad_settle"]++ // the mark says this commit is in, the state says otherwise: settle none
+		return
+	}
+	for s := range c.pending {
+		if s <= mark {
+			delete(c.pending, s)
+			c.n["acked"]++
+			c.n["acked_by_snapshot"]++
+		}
+	}
+}
+
+// ledger is a room's agreed history, shared by its clients: room_seq → which commit, and commit →
+// room_seq. A second room_seq for one commit is a double apply; a second commit at one room_seq is
+// a divergence between clients.
+type ledger struct {
+	mu     sync.Mutex
+	bySeq  map[uint64]ledgerEntry
+	byOrig map[[2]string]uint64
+}
+
+type ledgerEntry struct {
+	origin [2]string // origin_client_id, origin_client_seq
+	body   [32]byte  // sha256 of the marshalled body
+}
+
+func newLedger() *ledger {
+	return &ledger{bySeq: map[uint64]ledgerEntry{}, byOrig: map[[2]string]uint64{}}
+}
+
+// record checks ev against the room's history and returns "double_applied", "divergent" or "".
+func (lg *ledger) record(ev *aetherv1.Event) string {
+	if lg == nil {
+		return ""
+	}
+	body, _ := proto.MarshalOptions{Deterministic: true}.Marshal(ev.GetBody())
+	e := ledgerEntry{[2]string{ev.GetOriginClientId(), strconv.FormatUint(ev.GetOriginClientSeq(), 10)}, sha256.Sum256(body)}
+	lg.mu.Lock()
+	defer lg.mu.Unlock()
+	if old, ok := lg.bySeq[ev.GetRoomSeq()]; ok {
+		if old != e {
+			return "divergent"
+		}
+		return "" // the same event seen by another client, or redelivered (seqCheck counts that)
+	}
+	lg.bySeq[ev.GetRoomSeq()] = e
+	if seq, ok := lg.byOrig[e.origin]; ok && seq != ev.GetRoomSeq() {
+		return "double_applied"
+	}
+	lg.byOrig[e.origin] = ev.GetRoomSeq()
+	return ""
+}
+
 // handle applies one server frame. Caller holds c.mu.
 func (c *client) handle(m *aetherv1.ServerMessage, now int64, l *link) {
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ServerMessage_Joined:
 		c.id = b.Joined.GetClientId()
-		if b.Joined.GetSnapshot() != nil { // a fresh join: the snapshot covers everything up to current_seq
-			c.check.last = b.Joined.GetCurrentSeq()
-			for s := range c.pending { // sent, and folded into the snapshot: the dedup mark is the ack
-				if s <= b.Joined.GetLastClientSeq() {
-					delete(c.pending, s)
-					c.n["acked"]++
-					c.n["acked_by_snapshot"]++
-				}
+		if snap := b.Joined.GetSnapshot(); snap != nil { // the relay streams everything after snap.room_seq
+			if snap.GetRoomSeq() < c.check.last {
+				c.n["snapshot_rollback"]++ // the room went back past events this client already saw
 			}
+			c.check.last = snap.GetRoomSeq()
+			c.settle(snap, b.Joined.GetLastClientSeq())
 		}
 		select {
 		case <-l.joined:
@@ -145,6 +212,12 @@ func (c *client) handle(m *aetherv1.ServerMessage, now int64, l *link) {
 		ev := b.Event
 		c.n["events"]++
 		c.check.observe(ev.GetRoomSeq())
+		if c.ledger == nil {
+			c.ledger = newLedger() // a lone client still catches its own double apply
+		}
+		if v := c.ledger.record(ev); v != "" {
+			c.n[v]++
+		}
 		sent, ok := decodeValue(ev.GetBody().GetKvSet().GetValue())
 		switch _, mine := c.pending[ev.GetOriginClientSeq()]; {
 		case ev.GetOriginClientId() == c.id && mine:

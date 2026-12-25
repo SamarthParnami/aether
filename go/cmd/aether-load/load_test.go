@@ -58,10 +58,11 @@ func startStack(t *testing.T, rooms ...string) string {
 // faultProxy relays WebSockets to the gateway and breaks the server→client stream of one client
 // (principal load-1) once, at the Event with room_seq == at: it drops it, sends it twice, holds it
 // back until after at+1 (reorder), or cuts the connection right after it. snapcut instead swallows
-// every Event before the client's own and cuts the connection there.
+// every Event before the client's own and cuts the connection there; owncut swallows the client's
+// own Event for client_seq 2 and cuts, so it resumes from its cursor and resends an applied commit.
 type faultProxy struct {
 	upstream string
-	mode     string // "", drop, dup, reorder, cut, snapcut
+	mode     string // "", drop, dup, reorder, cut, snapcut, owncut
 	at       uint64
 	fired    atomic.Bool
 }
@@ -132,6 +133,10 @@ func (p *faultProxy) apply(b []byte, st *proxyConn) (out [][]byte, cut bool) {
 	}
 	if m.GetEvent() == nil {
 		return [][]byte{b}, false
+	}
+	if own := m.GetEvent().GetOriginClientId() == st.self; p.mode == "owncut" && own && m.GetEvent().GetOriginClientSeq() == 2 &&
+		p.fired.CompareAndSwap(false, true) {
+		return nil, true
 	}
 	if p.mode == "snapcut" && !p.fired.Load() {
 		// Swallow every Event up to the client's own, then cut: having seen none, it re-joins
@@ -243,18 +248,23 @@ func TestRunDetectsBrokenDelivery(t *testing.T) {
 		})
 	}
 	// A cut after an Event resumes from the cursor; a cut before the client has seen any Event
-	// re-joins from a snapshot that already holds its commit, which only last_client_seq can ack.
+	// re-joins from a snapshot that already holds its commit, which only last_client_seq can ack. A
+	// cut that hides the client's own Event makes it resend a commit the room already applied: with
+	// dedup off in roomcore (go test -overlay), the ledger fails that run as double_applied.
 	for _, tc := range []struct {
 		mode     string
 		at       uint64
 		snapAcks int
-	}{{mode: "cut", at: 3}, {mode: "snapcut", snapAcks: 1}} {
+		window   time.Duration
+	}{{mode: "cut", at: 3}, {mode: "snapcut", snapAcks: 1}, {mode: "owncut", window: 2 * time.Second}} {
 		t.Run(fmt.Sprintf("%s@%d", tc.mode, tc.at), func(t *testing.T) {
 			cfg := burst
 			cfg.Drain = settleDrain
+			cfg.Duration = max(cfg.Duration, tc.window)
+			commits := 6 * int(cfg.Duration/time.Second)
 			r := runVia(t, tc.mode, tc.at, cfg)
-			if c := r.Counts; !r.GapCheckOK || r.Behind != 0 || c["reconnects"] == 0 || c["acked"] != 6 || c["unacked"] != 0 ||
-				c["acked_by_snapshot"] != tc.snapAcks {
+			if c := r.Counts; !r.GapCheckOK || r.Behind != 0 || c["reconnects"] == 0 || c["acked"] != commits || c["unacked"] != 0 ||
+				c["acked_by_snapshot"] != tc.snapAcks || (tc.snapAcks == 0 && c["events"] != 6*commits) {
 				t.Fatalf("gap check %v, behind %d, counts %v: a re-joined connection must recover every event and ack",
 					r.GapCheckOK, r.Behind, c)
 			}

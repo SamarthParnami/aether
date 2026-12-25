@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-node capacity check (docs/10-capacity.md). Each step starts a FRESH dev aether-node (memory
+# One-node capacity check. Each step starts a FRESH dev aether-node (memory
 # store, dev auth, loopback, random ports), drives it with aether-load, samples it, and stops it.
 # A steady series stops at its first step that breaks a limit; a failed gap check stops everything.
 #
@@ -33,7 +33,9 @@ order='steady-100 steady-500 steady-1000 steady-2000 busy-300 burst-100 burst-50
 	idle-1000 idle-2000'
 
 pid=
-trap '[[ -n $pid ]] && kill -TERM "$pid" 2>/dev/null || true' EXIT
+cleanup() { if [[ -n $pid ]]; then kill -TERM "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT TERM
 {
 	echo "nproc $(nproc); $(go version); $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)"
 	echo "load average before: $(cut -d' ' -f1-3 /proc/loadavg)"

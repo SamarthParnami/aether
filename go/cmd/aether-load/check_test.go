@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+)
 
 // The gap check classifies every way a room_seq stream can go wrong: a skipped seq that never
 // comes (gap), a repeated seq (duplicate), a skipped seq that comes late (reorder), and a tail the
@@ -75,5 +79,68 @@ func TestValueCarriesSendTime(t *testing.T) {
 	}
 	if _, ok := decodeValue([]byte("short")); ok {
 		t.Fatal("decoded a value too short to carry a send time")
+	}
+}
+
+func ev(seq uint64, origin string, ocs uint64, val string) *aetherv1.ServerMessage {
+	return &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: &aetherv1.Event{
+		RoomSeq: seq, OriginClientId: origin, OriginClientSeq: ocs,
+		Body: &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k", Value: []byte(val)}}},
+	}}}
+}
+
+func joined(snapSeq, current, mark uint64, entries map[string][]byte) *aetherv1.ServerMessage {
+	return &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: &aetherv1.Joined{
+		ClientId: "me", CurrentSeq: current, LastClientSeq: mark,
+		Snapshot: &aetherv1.Snapshot{RoomSeq: snapSeq, State: &aetherv1.RoomState{Entries: entries}},
+	}}}
+}
+
+func testClient(lg *ledger) (*client, *link) {
+	return &client{key: "k", ledger: lg, pending: map[uint64]*aetherv1.EventBody{}, n: map[string]int{}, lat: map[string][]int64{}},
+		&link{joined: make(chan struct{}), done: make(chan struct{})}
+}
+
+// The room ledger catches what one client's seq view cannot: a commit applied twice, and two
+// clients told different things at one room_seq.
+func TestLedger(t *testing.T) {
+	lg := newLedger()
+	a, la := testClient(lg)
+	b, lb := testClient(lg)
+	a.handle(ev(1, "x", 1, "v1"), 0, la)
+	b.handle(ev(1, "x", 1, "v1"), 0, lb) // the same event, another client: fine
+	a.handle(ev(2, "x", 1, "v1"), 0, la) // (x, 1) again at a new seq: applied twice
+	b.handle(ev(3, "y", 1, "v1"), 0, lb)
+	a.handle(ev(3, "y", 1, "OTHER"), 0, la) // seq 3 with another body: divergent
+	if a.n["double_applied"] != 1 || a.n["divergent"] != 1 || b.n["double_applied"]+b.n["divergent"] != 0 {
+		t.Fatalf("a %v, b %v; want one double_applied and one divergent on a", a.n, b.n)
+	}
+}
+
+func TestSnapshotJoin(t *testing.T) {
+	c, l := testClient(nil)
+	c.handle(joined(3, 5, 0, nil), 0, l) // the relay streams after snapshot.room_seq, not current_seq
+	c.handle(ev(6, "x", 1, "v"), 0, l)
+	if c.check.gaps() != 2 {
+		t.Fatalf("gaps = %d; events 4 and 5 were never delivered", c.check.gaps())
+	}
+	c.handle(joined(2, 2, 0, nil), 0, l) // back past seq 6, which this client saw
+	if c.n["snapshot_rollback"] != 1 {
+		t.Fatalf("counts %v; want a snapshot_rollback", c.n)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		state []byte
+		bad   int
+	}{{"state holds the commit", []byte("v2"), 0}, {"state does not", []byte("v1"), 1}} {
+		c, l := testClient(nil)
+		c.pending[1] = &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k", Value: []byte("v1")}}}
+		c.pending[2] = &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k", Value: []byte("v2")}}}
+		c.pending[3] = &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k", Value: []byte("v3")}}}
+		c.handle(joined(4, 4, 2, map[string][]byte{"k": tc.state}), 0, l)
+		if c.n["acked_by_snapshot"] != 2*(1-tc.bad) || len(c.pending) != 1+2*tc.bad || c.n["bad_settle"] != tc.bad {
+			t.Fatalf("%s: counts %v, pending %d; want bad_settle %d, and nothing settled on a bad one", tc.name, c.n, len(c.pending), tc.bad)
+		}
 	}
 }

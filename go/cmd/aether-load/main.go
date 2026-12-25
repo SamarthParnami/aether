@@ -6,7 +6,13 @@
 // With -pid and -metrics it also samples the node. A failed gap check exits 1, a breached limit 2.
 //
 // A burst is a short window at one commit per window: -commits-per-min 60 -duration 1s makes every
-// client commit exactly once within the same second. docs/10-capacity.md has the method.
+// client commit exactly once within the same second.
+//
+// The load is open-loop: a client commits on its schedule whatever is still in flight, and a Nack
+// settles that commit (it is counted, never retried). The SDK is closed-loop: one commit in flight,
+// and it retries UNAVAILABLE and NOT_JOINED. So under overload this tool queues more than real
+// clients would, and its Nack count is what a client would have had to retry. It refuses a
+// non-loopback -url unless -allow-remote is given.
 package main
 
 import (
@@ -16,7 +22,9 @@ import (
 	"flag"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -58,12 +66,19 @@ func main() {
 	flag.IntVar(&c.PID, "pid", 0, "node pid: sample RSS and CPU from /proc (0 = off)")
 	flag.StringVar(&c.MetricsURL, "metrics", "", "node /metrics URL: sample goroutines, fds, sockets")
 	flag.DurationVar(&c.MaxP99, "max-p99", time.Second, "limit: p99 commit→ack")
-	flag.Float64Var(&c.MaxErrorRate, "max-error-rate", 0.01, "limit: (nacked + unacked) / commits")
+	flag.Float64Var(&c.MaxErrorRate, "max-error-rate", 0.01, "limit: nacked / commits (any unacked commit is a breach)")
 	flag.Float64Var(&c.MaxMemMiB, "max-mem-mib", 2048, "limit: node peak RSS + swap")
+	allowRemote := flag.Bool("allow-remote", false, "allow a -url or -metrics host that is not loopback")
 	flag.Parse()
 	if c.URL == "" || c.Clients <= 0 || c.Duration <= 0 {
 		flag.Usage()
 		os.Exit(64)
+	}
+	for _, raw := range []string{c.URL, c.MetricsURL} {
+		if u, err := url.Parse(raw); raw != "" && !*allowRemote && (err != nil || !isLoopback(u.Hostname())) {
+			fmt.Fprintf(os.Stderr, "aether-load: %q is not a loopback address; pass -allow-remote to load it\n", raw)
+			os.Exit(64)
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	r := run(ctx, c)
@@ -91,9 +106,10 @@ type Report struct {
 	Counts                      map[string]int
 	Latency                     map[string]summary // commit_ack, delivery, join (dial to Joined)
 	Rates                       map[string]float64
-	ErrorRate                   float64            // (nacked + unacked) / commits
+	ErrorRate                   float64            // nacked / commits; an unacked commit is its own breach
 	Gaps, Duplicates, Reordered int                // holes, repeats and late arrivals, summed over clients
-	GapCheckOK                  bool               // all three are zero
+	Corrupt                     int                // double_applied + divergent + snapshot_rollback + bad_settle
+	GapCheckOK                  bool               // all four are zero
 	Behind                      int                // seqs clients had not reached when the drain ended: a breach
 	Node                        map[string]float64 `json:",omitempty"` // filled at the end of run
 	Breaches                    []string
@@ -123,11 +139,16 @@ func run(ctx context.Context, cfg Config) *Report {
 
 	// Connect everyone first, so the load window measures steady state rather than the join storm.
 	clients, links := make([]*client, cfg.Clients), make([]*link, cfg.Clients)
+	ledgers := map[string]*ledger{}
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 64)
 	for i := range clients {
+		room := fmt.Sprintf("%s-%d", cfg.RoomPrefix, i%cfg.Rooms)
+		if ledgers[room] == nil {
+			ledgers[room] = newLedger()
+		}
 		c := &client{
-			cfg: &cfg, room: fmt.Sprintf("%s-%d", cfg.RoomPrefix, i%cfg.Rooms), principal: fmt.Sprintf("load-%d", i),
+			cfg: &cfg, room: room, ledger: ledgers[room], principal: fmt.Sprintf("load-%d", i),
 			nonce: fmt.Sprintf("%s-%d", cfg.RoomPrefix, i), key: fmt.Sprintf("c%d", i), rng: rand.New(rand.NewPCG(cfg.Seed, uint64(i))),
 			pending: map[uint64]*aetherv1.EventBody{}, n: map[string]int{}, lat: map[string][]int64{},
 		}
@@ -209,6 +230,11 @@ drain:
 	return r
 }
 
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
 func sleepUntil(ctx context.Context, t time.Time) {
 	timer := time.NewTimer(time.Until(t))
 	defer timer.Stop()
@@ -269,20 +295,22 @@ func report(cfg Config, clients []*client, links []*link, loadWall, active time.
 		"events_per_s":       float64(r.Counts["events"]) / active.Seconds(),
 		"eph_received_per_s": float64(r.Counts["eph_received"]) / active.Seconds(),
 	}
-	failed := r.Counts["unacked"]
+	failed := 0
 	for k, v := range r.Counts {
 		if strings.HasPrefix(k, "nack:") {
 			failed += v
 		}
 	}
 	r.ErrorRate = float64(failed) / float64(max(r.Counts["commits"], 1))
-	r.GapCheckOK = r.Gaps+r.Duplicates+r.Reordered == 0
+	r.Corrupt = r.Counts["double_applied"] + r.Counts["divergent"] + r.Counts["snapshot_rollback"] + r.Counts["bad_settle"]
+	r.GapCheckOK = r.Gaps+r.Duplicates+r.Reordered+r.Corrupt == 0
 	breach := func(ok bool, format string, a ...any) {
 		if !ok {
 			r.Breaches = append(r.Breaches, fmt.Sprintf(format, a...))
 		}
 	}
-	breach(r.ErrorRate <= cfg.MaxErrorRate, "error rate %.2f%% > %.2f%%", 100*r.ErrorRate, 100*cfg.MaxErrorRate)
+	breach(r.ErrorRate <= cfg.MaxErrorRate, "Nack rate %.2f%% > %.2f%%", 100*r.ErrorRate, 100*cfg.MaxErrorRate)
+	breach(r.Counts["unacked"] == 0, "%d commits neither acked nor Nacked by the end of the drain (lost or late)", r.Counts["unacked"])
 	p99 := r.Latency["commit_ack"].P99
 	breach(p99 <= float64(cfg.MaxP99)/1e6, "p99 commit→ack %.0f ms > %v", p99, cfg.MaxP99)
 	breach(r.Counts["join_failures"] == 0, "%d clients never joined", r.Counts["join_failures"])
@@ -305,8 +333,8 @@ func (r *Report) String() string {
 	fmt.Fprintf(w, "rates       %.1f commits/s, %.1f events delivered/s, %.1f ephemerals received/s\n",
 		r.Rates["commits_per_s"], r.Rates["events_per_s"], r.Rates["eph_received_per_s"])
 	fmt.Fprintf(w, "counts      %v\nerror rate  %.2f%%\n", r.Counts, 100*r.ErrorRate)
-	fmt.Fprintf(w, "gap check   %s (gaps %d, duplicates %d, reordered %d); behind at the end %d\n",
-		map[bool]string{true: "PASS", false: "FAIL"}[r.GapCheckOK], r.Gaps, r.Duplicates, r.Reordered, r.Behind)
+	fmt.Fprintf(w, "gap check   %s (gaps %d, duplicates %d, reordered %d, double-applied/divergent/rollback/bad settle %d); behind at the end %d\n",
+		map[bool]string{true: "PASS", false: "FAIL"}[r.GapCheckOK], r.Gaps, r.Duplicates, r.Reordered, r.Corrupt, r.Behind)
 	if n != nil {
 		fmt.Fprintf(w, "node        RSS+swap %.0f MiB idle, %.0f joined (%.1f KiB/conn; Go runtime %.1f KiB/conn), peak RSS %.0f + swap %.0f MiB\n",
 			n["mem_base_mib"], n["mem_joined_mib"], n["kib_per_conn"], n["go_sys_kib_per_conn"], n["rss_mib"], n["swap_mib"])
