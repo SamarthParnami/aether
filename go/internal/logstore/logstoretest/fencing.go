@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
@@ -30,6 +32,7 @@ func fencingCases() []suiteCase {
 		{"AppendIsAnImplicitFence", plain(testAppendIsAnImplicitFence)},
 		{"RejectedAppendDoesNotRaiseEpoch", plain(testRejectedAppendDoesNotRaiseEpoch)},
 		{"InvalidEventOutranksFence", plain(testInvalidEventOutranksFence)},
+		{"ExactRepeatIsRefused", plain(testExactRepeatIsRefused)},
 		{"SnapshotIsFenced", plain(testSnapshotIsFenced)},
 		{"MaxEpoch", plain(testMaxEpoch)},
 		{"EpochsRecordedPerEvent", plain(testEpochsRecordedPerEvent)},
@@ -114,6 +117,9 @@ func testFenceRaisesAndRejectsLower(t *testing.T, s logstore.LogStore) {
 	mustFence(t, s, "r", 5)
 	mustFence(t, s, "r", 5) // idempotent at an equal epoch
 	wantFenced(t, s.Fence(ctx, "r", 4), "Fence(4) after Fence(5)")
+	// A refused Fence changes nothing: epoch 4 is still fenced, for a Fence and for an Append.
+	wantFenced(t, s.Fence(ctx, "r", 4), "Fence(4) again after a refused Fence(4)")
+	wantFenced(t, appendAt(ctx, s, "r", 1, 4, Event("r", 1, "w")), "Append(epoch 4) after a refused Fence(4)")
 	wantFenced(t, s.Fence(ctx, "r", 0), "Fence(0) after Fence(5)")
 	mustFence(t, s, "r", 6)
 	wantFenced(t, s.Fence(ctx, "r", 5), "Fence(5) after Fence(6)")
@@ -215,6 +221,29 @@ func testInvalidEventOutranksFence(t *testing.T, s logstore.LogStore) {
 	b := mustAppendAt(t, s, "r", 2, 5) // epoch 5 is still current: the epoch-9 attempt raised nothing
 	assertLog(t, s, "r", []*aetherv1.Event{a, b})
 	mustEpochs(t, s, "r", 5, 5)
+}
+
+// An Append that repeats, exactly and at the same epoch, the event already stored at its seq is
+// refused like any other write to a taken seq: ErrConflict, or ErrFenced once a newer owner has
+// fenced the room. A stale owner whose memory lags the log re-derives exactly the stored event when
+// it re-applies a client's retried commit; the refusal is what makes it rebuild from the log, where
+// dedup answers the retry as a duplicate instead of reporting it applied a second time.
+func testExactRepeatIsRefused(t *testing.T, s logstore.LogStore) {
+	ctx := ctxT(t)
+	a := mustAppendAt(t, s, "r", 1, 3)
+	b := mustAppendAt(t, s, "r", 2, 3)
+
+	wantConflict(t, appendAt(ctx, s, "r", 1, 3, proto.Clone(a).(*aetherv1.Event)), "exact repeat of seq 1 at epoch 3")
+	wantConflict(t, appendAt(ctx, s, "r", 2, 3, proto.Clone(b).(*aetherv1.Event)), "exact repeat of the head at epoch 3")
+	wantConflict(t, appendAt(ctx, s, "r", 1, 4, proto.Clone(a).(*aetherv1.Event)), "repeat of seq 1 at epoch 4")
+
+	mustFence(t, s, "r", 9)
+	wantFenced(t, appendAt(ctx, s, "r", 2, 3, proto.Clone(b).(*aetherv1.Event)), "exact repeat of seq 2 at epoch 3 after Fence(9)")
+	wantFenced(t, appendAt(ctx, s, "r", 3, 3, Event("r", 3, "next")), "seq 3 at epoch 3 after Fence(9)")
+
+	c := mustAppendAt(t, s, "r", 3, 9) // the refused repeats wrote nothing and raised nothing
+	assertLog(t, s, "r", []*aetherv1.Event{a, b, c})
+	mustEpochs(t, s, "r", 3, 3, 9)
 }
 
 func testSnapshotIsFenced(t *testing.T, s logstore.LogStore) {
@@ -346,7 +375,7 @@ func testConcurrentFenceAndAppend(t *testing.T, s logstore.LogStore) {
 	}
 	mustAppendAt(t, s, "r", head+1, newEpoch)
 	got := assertEpochsNonDecreasing(t, s, "r")
-	if len(got) != int(head)+1 {
+	if uint64(len(got)) != head+1 {
 		t.Fatalf("log has %d events, want %d", len(got), head+1)
 	}
 	for i, e := range got {
@@ -395,7 +424,9 @@ func testRacingOwnersDistinctEpochs(t *testing.T, s logstore.LogStore) {
 			errs  = make([]error, writers)
 		)
 		for w := range writers {
-			epoch := seq*writers - uint64(w) // a different interleaving of epochs each round
+			// Distinct per writer within a round, and every one above the previous round's, so
+			// whichever writer wins, the epochs along the log rise.
+			epoch := seq*writers - uint64(w)
 			wg.Add(1)
 			go func() {
 				defer wg.Done()

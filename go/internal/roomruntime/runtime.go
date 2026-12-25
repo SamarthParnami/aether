@@ -51,7 +51,16 @@ import (
 //
 // It must stay comfortably above the renewal interval plus the worst inter-node clock skew and pause:
 // a lease survives two missed renewals with 2s of absolute slack left, and skew and GC pauses consume
-// absolute time, not a fraction of the TTL. Raise it before tolerating more skew than about a second.
+// absolute time, not a fraction of the TTL.
+//
+// CLOCK-SKEW SLO: every node's wall clock within 250ms of its time source, so any two nodes within
+// 500ms of each other. Two bounds set it (07-design-placement.md §11.3, point 11): the soft guard
+// holds only while skew < TTL/2 (3s; past that a deposed owner can serve from acquire's fast path
+// until the log refuses it), and a single missed renewal costs no failover only while skew plus the
+// coord call bound < TTL/3 (2s). Alert on the node's NTP offset (node_exporter
+// node_timex_offset_seconds, or chrony's): warn above 100ms, page above 250ms or when unsynchronised,
+// and drain the node rather than keep it serving. The bounds scale with the TTL; raise it before
+// tolerating more skew.
 //
 // COST AND FAILOVER pull opposite ways. Each read-held room costs one conditional coord write per
 // renewal interval whether or not anyone writes — at 6s, 0.5 writes/s, ≈$0.0011 per class-hour at
@@ -96,6 +105,12 @@ var ErrNotOwner = errors.New("roomruntime: not the room owner")
 // available at the coord interface, and without a sentinel it is lost again one layer up, leaving
 // every store brownout reported to clients as an internal error.
 var ErrCoordUnavailable = errors.New("roomruntime: coordinator unavailable")
+
+// ErrZeroToken is returned when the coordinator grants a lease at token 0. The token is the log's
+// fencing epoch, and 0 is the epoch of a log nobody has fenced: a term at 0 would fence nothing.
+// Tokens start at 1 (coord.Lease), so this is a broken coordinator adapter — a bug, reported as
+// such (INTERNAL), and nothing is served under that grant.
+var ErrZeroToken = errors.New("roomruntime: coordinator granted token 0")
 
 // ErrDraining and ErrAtCapacity are REFUSALS, not ownership verdicts: this node could serve the
 // room and is choosing not to. They are distinct from ErrNotOwner because the caller must do
@@ -181,22 +196,28 @@ type Runtime struct {
 	// than one at a time) would refuse everything afterwards, holding zero live leases. Lapsed
 	// records are dropped by every renewal pass (RenewOwned) and on the capped admission path.
 	owned map[string]*leaseRecord
-	// active counts the live Tail/TailEphemeral streams per room. It is what a renewal pass renews
+	// active holds the live Tail/TailEphemeral streams per room (see streamSet). It is what a renewal pass renews
 	// for: a room with a reader is being served even if nobody writes, and a room with neither
 	// readers nor writers is a class that has ended. Kept apart from owned because a stream can
 	// outlive ownership (a placement loser keeps reading the shared log correctly).
-	active map[string]int
+	active map[string]*streamSet
 
 	newTicker        func(time.Duration) Ticker
 	leaseParallelism int
 	logger           *slog.Logger
 
 	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
-	// manualRenewal says the caller drives RenewOwned itself (WithManualRenewal), and
+	// manualRenewal says the caller drives RenewOwned itself (the test-only WithManualRenewal), and
 	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
 	loopRunning     atomic.Bool
 	manualRenewal   bool
 	renewalReported bool
+	renewTotals     RenewCounters // every pass's RenewStats, summed (guarded by mu)
+
+	// passMu makes renewal passes take turns (RenewOwned). Two passes in flight at once could land
+	// their Renews in one order and apply the answers in the other, which defeats the cap on belief.
+	// Taken before mu, never while holding it.
+	passMu sync.Mutex
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
@@ -297,7 +318,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		rooms:    map[string]*roomcore.Room{},
 		rebuilds: map[string]*rebuild{},
 		owned:    map[string]*leaseRecord{},
-		active:   map[string]int{},
+		active:   map[string]*streamSet{},
 
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
@@ -382,7 +403,9 @@ func (r *Runtime) commitLocked(
 // quiet (unowned) room can briefly bounce ownership — each re-claims, the loser gets
 // ErrNotOwner and retries. Acceptable for Phase 1; the gateway's owner-routing makes it a
 // non-issue in practice.
-func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, error) {
+//
+// With ForClient, the result also carries that client's dedup mark (Joined.LastClientSeq).
+func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (*aetherv1.Joined, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -394,12 +417,32 @@ func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, er
 	// Commit's fold would race (fatal concurrent map read/write) a caller still reading it, and
 	// the snapshot wouldn't actually be pinned at CurrentSeq.
 	snap := room.Snapshot()
-	return &aetherv1.Joined{
+	joined := &aetherv1.Joined{
 		RoomId:     roomID,
 		CurrentSeq: snap.RoomSeq,
 		Snapshot:   &aetherv1.Snapshot{RoomSeq: snap.RoomSeq, State: snap.State},
-	}, nil
+	}
+	var jo joinOptions
+	for _, opt := range opts {
+		opt(&jo)
+	}
+	if jo.clientID != "" {
+		// Read from the SAME snapshot as the state, under r.mu (held across Apply+Append), so the
+		// mark counts exactly the commits folded into snap.RoomSeq.
+		joined.LastClientSeq = snap.Dedup[jo.clientID]
+	}
+	return joined, nil
 }
+
+// JoinOption configures a single Join.
+type JoinOption func(*joinOptions)
+
+type joinOptions struct{ clientID string }
+
+// ForClient makes Join report clientID's dedup high-water mark as of the snapshot. The caller must
+// pass an id it derived itself (the gateway's HMAC id), never one a client supplied: the mark tells
+// the client which of its commits are already durable. An empty id reports 0.
+func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.clientID = clientID } }
 
 // SetDraining marks this node as accepting no NEW rooms (or clears that). Rooms already owned are
 // unaffected and keep being served until Released, so a drain is a handover rather than a cut.
@@ -410,16 +453,20 @@ func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, er
 //
 // The preStop ORDER is load-bearing and silently wrong if reversed:
 //
-//	stop the heartbeat loop → Deregister → wait 2× view refresh → SetDraining(true) →
-//	  Release each room → exit
+//	cancel and wait for any in-flight Register → stop the heartbeat loop → Deregister →
+//	  wait 2× view refresh → SetDraining(true) → Release each room → exit
 //
-// Stopping the heartbeat loop FIRST is not obvious and is easy to omit. membership.Memory revives
-// a deregistered node on its next heartbeat — deliberately, so an aborted drain needs no operator
-// intervention — and it cannot tell that case apart from a heartbeat loop that simply has not been
-// stopped. Since Deregister is mandated to run while the node is still serving, such a heartbeat is
-// in flight by construction, and the drain silently un-drains: Deregister returns nil, one View
-// shows the node gone, and moments later it is back taking placements while it exits. See
-// membership.Registry.Deregister — the structural fix belongs there, not here.
+// A heartbeat can no longer undo the drain: membership.Registry.Heartbeat only extends a live,
+// undrained epoch, so one that lands after Deregister — and one is in flight by construction,
+// because Deregister is mandated to run while the node still serves — is refused by the store.
+// Reviving a node is Register's job alone, which is why an in-flight Register must be cancelled
+// AND waited for before Deregister: one that lands afterwards publishes the node again. Stopping
+// the heartbeat loop before Deregister is still the order, so the loop does not report the drain
+// it is about to see (ErrNotRegistered) as a lost registration. If Deregister itself returns
+// membership.ErrSuperseded, look at the registration it carries: at this node's own address, a
+// Register the lifecycle gave up on still landed, so deregister the epoch it names; at any other
+// address, another process holds the id and the drain must touch nothing. Never "Register again
+// to learn the epoch" — that would overwrite another process's row. See membership.Registry.
 //
 // Deregistering first is what makes the drain converge. Because a node is gateway + owner in one
 // binary, a gateway holding a slightly stale fleet view can still rank this pod first — and if the
@@ -448,6 +495,7 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.rooms, roomID) // stop serving it whatever the store says
+	r.endStreamsLocked(roomID)
 	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
 		if rec := r.owned[roomID]; rec != nil {
 			rec.releasing = true
@@ -476,23 +524,13 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 // when the RPC server's context is cancelled (http.Server.Shutdown), which is the binary's job and
 // lands with cmd/.
 //
-// UNRESOLVED, and P9 must settle it rather than inherit it. The note here used to say the two are
-// sequenced "stop the RPC server, then Shutdown the runtime", on the grounds that a stream
-// outliving the release keeps reading from a node that no longer owns the room. That justification
-// now contradicts the one Tail's renewal relies on: a reader may outlive the release and stay
-// correct, because reads come from the shared log rather than from ownership
-// (TestTailPollSurvivesReHome). Both orderings have a cost:
+// STREAMS: every stream on the node ends here with ErrNotOwner, and Release ends a room's streams
+// as it hands the room over. So a drain that releases rooms one at a time (preStop) moves each room's
+// readers to its new owner as it goes — staggered reconnects, onto a live owner — rather than every
+// reader on the node disconnecting at once when the process exits. Shutdown ends whatever is left.
+// (The RPC server's own shutdown still has to cancel the stream contexts; ending them here only
+// makes each Tail return.)
 //
-//   - server first: leases are still held when the server stops, so every disconnected gateway
-//     re-resolves onto a directory still naming this pod, dials a dead address and backs off until
-//     Release lands or the TTL lapses — a reconnect storm aimed at a node that is already gone;
-//   - release first: gateways that re-resolve land on a live new owner, and existing readers keep
-//     working off the shared log until the pod actually dies.
-//
-// Either way nothing ends reader streams DURING the drain, so they all disconnect at once when the
-// process exits — a synchronised reconnect for every reader on the node, which is the shape of
-// event a drain exists to avoid. Staggering it needs something to cancel per-room stream contexts
-// once ownership has moved, which Runtime does not track today.
 // Every room is attempted even if one release fails; the failures are joined and returned, so a
 // single unreachable-store room cannot strand the rest of the node's leases. A room whose release
 // failed stays recorded, so calling Shutdown again RETRIES it — a nil from a retry means the leases
@@ -516,6 +554,9 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	r.closed = true
+	for _, roomID := range sortedKeys(r.active) {
+		r.endStreamsLocked(roomID)
+	}
 	r.mu.Unlock()
 
 	// After closed (so the loop cannot be restarted) and before any release (so it cannot renew a
@@ -637,9 +678,11 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
 		// only writers is extended by the first request past the halfway mark, at most one Claim per
 		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
-		// the log's fence is the backstop if that belief is wrong. The fence step itself still runs:
-		// it is a no-op once this term has fenced, and the only thing that serves a term whose fence
-		// did not land is nothing.
+		// the log's fence is the backstop if that belief is wrong. This is what puts the clock-skew
+		// SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead than that could take
+		// the room while this one is still inside this branch, and the log's fence is then what
+		// refuses this node's writes. The fence step itself still runs: it is a no-op once this term
+		// has fenced, and the only thing that serves a term whose fence did not land is nothing.
 		return r.fenceLocked(ctx, roomID)
 	}
 	if !held {
@@ -669,6 +712,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	if !ok {
 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
 		delete(r.owned, roomID)
+		r.endStreamsLocked(roomID)
 		return ErrNotOwner
 	}
 	rec := r.recordLocked(roomID)
@@ -690,6 +734,13 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 // record. Caller must hold r.mu.
 func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 	rec := r.owned[roomID]
+	if rec.token == 0 {
+		// 0 is the log's epoch before any fence, and "never fenced" here: a term at token 0 would
+		// count as fenced without a Fence, and write at an epoch every older writer still passes.
+		// The coordinator contract starts tokens at 1 (coord/dynamo refuses to hand out a 0), so
+		// this is a broken adapter. Serve nothing, and say so.
+		return fmt.Errorf("%w: room %q granted at token 0, which cannot fence the log", ErrZeroToken, roomID)
+	}
 	if rec.fenced == rec.token {
 		return nil
 	}
@@ -702,10 +753,26 @@ func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 		}
 		// Unknown outcome. The lease is ours, but nothing is served until a fence lands; the next
 		// request retries it (Fence is idempotent at an equal epoch).
-		return fmt.Errorf("fence %q at epoch %d: %w", roomID, rec.token, err)
+		return fenceErr(ctx, roomID, rec.token, err)
 	}
 	rec.fenced = rec.token
 	return nil
+}
+
+// fenceErr wraps a Fence whose outcome is unknown. It reads as the log being unavailable
+// (logstore.ErrUnavailable, so UNAVAILABLE on the wire: retry), whatever the adapter returned, unless
+// the caller's own context is done, which reads as that. A plain store error would otherwise fall
+// through to INTERNAL, which says "bug" about what is a store that did not answer, and which
+// clients do not retry.
+func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, ctx.Err(), err)
+	case errors.Is(err, logstore.ErrUnavailable):
+		return fmt.Errorf("fence %q at epoch %d: %w", roomID, epoch, err)
+	default:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, logstore.ErrUnavailable, err)
+	}
 }
 
 // deposedLocked ends this node's term on a room the log has fenced it out of: a newer owner has
@@ -719,6 +786,7 @@ func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 // write did not land) and the store's cause. Caller must hold r.mu.
 func (r *Runtime) deposedLocked(ctx context.Context, roomID string, cause error) error {
 	delete(r.rooms, roomID)
+	r.endStreamsLocked(roomID)
 	rec := r.owned[roomID]
 	if rec == nil {
 		return fmt.Errorf("%w: %w", ErrNotOwner, cause)

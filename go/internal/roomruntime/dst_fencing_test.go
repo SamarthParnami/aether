@@ -33,7 +33,12 @@ import (
 //   - no write lands from a term older than one that has already served: once any node has been
 //     acknowledged a Join or a Commit under epoch e, nothing below e ever lands — checked on every
 //     Append the store accepts, which is exactly what a missing Fence would violate even while the
-//     new owner has not written yet;
+//     new owner has not written yet. The epoch a node served under is the token the COORDINATOR
+//     granted it (its latest Claim), not anything the runtime reports about itself: a runtime that
+//     skipped or mis-numbered its fence would report that wrong number too;
+//   - one writer per epoch: every Append the store accepts at epoch e, in a room, comes from the one
+//     node that was granted token e. A node that wrote at an epoch of its own making (a local
+//     counter, a bump past the fencer on ErrFenced) shares an epoch with another node's term;
 //   - after the run (everyone woken, every write retried to completion): the log's room_seqs are
 //     contiguous, every acknowledged write is in it exactly once, nothing unacknowledged is, and
 //     the epochs along it never decrease.
@@ -130,6 +135,23 @@ func (l *fzLog) Append(ctx context.Context, roomID string, seq, epoch uint64, ev
 	return err
 }
 
+// fzGrantCoord is one node's view of the shared coordinator. It reports every lease it grants to
+// that node, so the scenario knows each node's term from the coordinator itself.
+type fzGrantCoord struct {
+	coord.Coordinator
+	granted func(room string, token uint64)
+}
+
+func (c *fzGrantCoord) Claim(
+	ctx context.Context, roomID, owner, addr string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	l, ok, err := c.Coordinator.Claim(ctx, roomID, owner, addr, now, ttl)
+	if ok && err == nil {
+		c.granted(roomID, l.Token)
+	}
+	return l, ok, err
+}
+
 type fzNode struct {
 	id     string
 	rt     *roomruntime.Runtime
@@ -163,6 +185,8 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 	}
 	violation := ""                 // the first broken invariant, found on whichever goroutine ran the Append
 	served := map[string]uint64{}   // highest epoch any node was acknowledged a Join/Commit under
+	grants := map[string]map[string]uint64{}   // node -> room -> token of its latest grant
+	writerAt := map[string]map[uint64]string{} // room -> epoch -> the node whose Append landed at it
 	byClient := map[string]*fzOp{}  // what each write's client knows
 	landedBy := map[string]uint64{} // client -> room_seq it landed at
 
@@ -189,12 +213,22 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 					"already acknowledged under epoch %d — a deposed term wrote after its successor served",
 					seed, s.Now(), n.id, room, seq, epoch, served[room])
 			}
+			if writerAt[room] == nil {
+				writerAt[room] = map[uint64]string{}
+			}
+			if w := writerAt[room][epoch]; w != "" && w != n.id && violation == "" {
+				violation = fmt.Sprintf("seed %d at %v: %s landed %s seq %d at epoch %d, which %s already "+
+					"wrote at — two nodes under one epoch", seed, s.Now(), n.id, room, seq, epoch, w)
+			}
+			writerAt[room][epoch] = n.id
 			note("landed %s %s %d@%d", n.id, room, seq, epoch)
 		}
+		grants[n.id] = map[string]uint64{}
+		co := &fzGrantCoord{Coordinator: truth, granted: func(room string, token uint64) { grants[n.id][room] = token }}
 		n.rt = roomruntime.New(n.log, fanout.NewMemory(),
 			roomruntime.WithNodeID(n.id),
 			roomruntime.WithAddr(n.id+":7001"),
-			roomruntime.WithCoordinator(truth),
+			roomruntime.WithCoordinator(co),
 			roomruntime.WithClock(func() time.Time { return s.Now().Add(n.skew) }),
 			roomruntime.WithLeaseTTL(fzTTL),
 		)
@@ -257,7 +291,7 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 	// write moments later — the window in which a skewed old owner still believes it owns the room.
 	lastServer := map[string]*fzNode{}
 	markServed := func(n *fzNode, room string) {
-		if e := n.rt.FencedEpoch(room); e > served[room] {
+		if e := grants[n.id][room]; e > served[room] {
 			served[room] = e
 		}
 		prev := lastServer[room]

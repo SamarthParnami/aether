@@ -7,6 +7,8 @@
 //     logstore.ErrConflict (matched with errors.Is), and a rejected Append changes nothing. This is
 //     the split-brain guard: of several writers racing for the same room_seq exactly one wins.
 //   - An event whose room_seq is not expectedSeq is logstore.ErrInvalidEvent and writes nothing.
+//   - An event (and, for now, a snapshot blob) up to logstore.MaxEventBytes is stored; one byte
+//     more is logstore.ErrTooLarge, an ErrInvalidEvent checked before the fence, and writes nothing.
 //   - Read(from) returns exactly the events with room_seq > from, ascending, equal to what was
 //     appended, isolated from later mutation by the caller — across any page boundary a backing
 //     store has (by item count or by bytes).
@@ -19,7 +21,8 @@
 //     particular, once a new owner's Fence returns the old owner cannot write even head+1.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
-//     that wraps the context's error, is never a lost-ownership error, and writes nothing — even
+//     that wraps the context's error, is never a lost-ownership error nor ErrUnavailable (the
+//     caller gave up; the store did not fail), and writes nothing — even
 //     when the write would also have failed (precedence: context, then the event's validity, then
 //     the fence, then the sequence).
 package logstoretest
@@ -30,6 +33,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"testing"
@@ -101,6 +105,7 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 		{"ConcurrentRoomsDoNotInterfere", plain(testConcurrentRooms)},
 	}
 	cases = append(cases, fencingCases()...)
+	cases = append(cases, sizeCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -364,12 +369,23 @@ func testLargeEventRoundTrips(t *testing.T, s logstore.LogStore) {
 // item count — reads back whole from every starting point, on both sides of the page boundary. An
 // adapter that ignored the continuation key would rebuild such a room truncated, its next Append
 // would conflict forever, and the room would be dead.
+// incompressible returns n deterministic pseudo-random bytes for seed: a store or transport that
+// compresses must still carry the full size, so the page boundary by bytes is really crossed.
+func incompressible(seed uint64, n int) []byte {
+	r := rand.New(rand.NewPCG(seed, 0x1f1b))
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(r.Uint32())
+	}
+	return b
+}
+
 func testLogOverOneMiB(t *testing.T, s logstore.LogStore) {
 	const n, size = 14, 100 << 10 // 14 × 100 KiB ≈ 1.4 MiB
 	want := make([]*aetherv1.Event, 0, n)
 	for seq := uint64(1); seq <= n; seq++ {
 		ev := Event("r", seq, "w")
-		ev.GetBody().GetKvSet().Value = bytes.Repeat([]byte{byte('a' + seq)}, size)
+		ev.GetBody().GetKvSet().Value = incompressible(seq, size)
 		mustAppend(t, s, "r", seq, ev)
 		want = append(want, ev)
 	}
@@ -387,7 +403,11 @@ func testManyEvents(t *testing.T, s logstore.LogStore) {
 		t.Fatalf("Read(r, 299) = %v, want just room_seq 300", got)
 	}
 	if got := mustRead(t, s, "r", 37); len(got) != 263 || got[0].GetRoomSeq() != 38 {
-		t.Fatalf("Read(r, 37) = %d events from %d, want 263 from 38", len(got), got[0].GetRoomSeq())
+		first := "none"
+		if len(got) > 0 {
+			first = fmt.Sprint(got[0].GetRoomSeq())
+		}
+		t.Fatalf("Read(r, 37) = %d events from %s, want 263 from 38", len(got), first)
 	}
 }
 
@@ -535,6 +555,9 @@ func checkCtxErr(t *testing.T, err, want error, what string) {
 	}
 	if isLostOwnership(err) {
 		t.Fatalf("%s: a context error must not read as lost ownership: %v", what, err)
+	}
+	if errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("%s: the caller giving up must not read as the store being unavailable: %v", what, err)
 	}
 }
 

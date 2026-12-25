@@ -159,11 +159,13 @@ func TestNothingIsServedUntilTheTermsFenceLands(t *testing.T) {
 
 	log.failing.Store(true)
 	for i := range 3 { // the claim lands; the lease is fresh; still nothing is served
-		if _, err := a.Join(ctx, "room"); !errors.Is(err, errLogStore) {
-			t.Fatalf("join %d with the fence failing = %v, want the store error", i, err)
+		// The fence's outcome is unknown, so it reads as the log being unavailable (UNAVAILABLE on the
+		// wire: retry), whatever the adapter returned, and still carries the store's own error.
+		if _, err := a.Join(ctx, "room"); !errors.Is(err, errLogStore) || !errors.Is(err, logstore.ErrUnavailable) {
+			t.Fatalf("join %d with the fence failing = %v, want the store error as ErrUnavailable", i, err)
 		}
-		if err := a.Broadcast(ctx, "room", "x", cursor(1)); !errors.Is(err, errLogStore) {
-			t.Fatalf("broadcast %d with the fence failing = %v, want the store error", i, err)
+		if err := a.Broadcast(ctx, "room", "x", cursor(1)); !errors.Is(err, errLogStore) || !errors.Is(err, logstore.ErrUnavailable) {
+			t.Fatalf("broadcast %d with the fence failing = %v, want the store error as ErrUnavailable", i, err)
 		}
 	}
 	if !a.HoldsLease("room") {
@@ -209,10 +211,12 @@ func TestALeaseBelowTheLogsEpochIsNeverServed(t *testing.T) {
 	}
 }
 
-// Clocks that disagree: A runs 4s slow, so when B (on time) finds A's lease expired and takes the
-// room — with a Join, writing nothing — A still sees more than half its lease left and answers from
-// memory without asking the coordinator. Both believe they own the room. A's write must be refused
-// by the log, not by the lease.
+// Clocks that disagree BEYOND the skew SLO (defaultLeaseTTL: safety on the lease alone holds only
+// while skew < TTL/2, here 3s): A runs 4s slow, so when B (on time) finds A's lease expired and takes
+// the room — with a Join, writing nothing — A still sees more than half its lease left and answers
+// from memory without asking the coordinator. Both believe they own the room. A's write must be
+// refused by the log, not by the lease. (Within the SLO, roomruntime's
+// TestClockSkewBelowHalfTheLeaseStillReachesTheStore shows the lease alone is enough.)
 func TestASlowClockedBelieverIsFenced(t *testing.T) {
 	ctx := context.Background()
 	mem := logstore.NewMemory()
@@ -234,6 +238,7 @@ func TestASlowClockedBelieverIsFenced(t *testing.T) {
 	if !a.HoldsLease("room") || !b.HoldsLease("room") {
 		t.Fatalf("want both to believe they own the room: A=%v B=%v", a.HoldsLease("room"), b.HoldsLease("room"))
 	}
+	events := startReader(ctx, t, a, "room") // a reader the stale believer is still serving
 
 	_, _, err := a.Commit(ctx, "room", "x", 2, kvBody("k", "v2"))
 	if !errors.Is(err, logstore.ErrFenced) || !errors.Is(err, roomruntime.ErrNotOwner) {
@@ -245,6 +250,7 @@ func TestASlowClockedBelieverIsFenced(t *testing.T) {
 	if a.HoldsLease("room") {
 		t.Fatal("A still believes it owns the room after the log refused it")
 	}
+	endsWithNotOwner(t, events, "the log refusing A's term") // handed back to re-home at B
 }
 
 // A term the log refused stays refused even when handing its lease back fails: the lease is still

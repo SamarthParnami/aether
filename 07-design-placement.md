@@ -314,7 +314,7 @@ NTP-synced nodes at <100ms is two orders of margin.
 **What placement genuinely worsens: exposure, not the hole.** Pre-placement an unowned-looking room
 received no traffic, so nobody was there to race. Post-placement a divergent view actively
 manufactures a second claimant, so takeovers go from rare to routine — and every takeover bumps the
-fencing token (`memory.go:33`). The log store enforces it: `Append` and `WriteSnapshot` carry an
+fencing token (`coord/memory.go:51`). The log store enforces it: `Append` and `WriteSnapshot` carry an
 epoch and refuse a write below the stored one with `logstore.ErrFenced`, and `Fence` raises it.
 `Runtime` keeps the granted lease per room, `Fence`s the log with its token before serving a new
 term, and passes the token as the epoch on every write, so a zombie owner can write neither an
@@ -519,7 +519,7 @@ neither: the room id arrives in the `Join` frame, and the target is *computed*.
 | Lease (already planned) | `room#<roomID>` | `lease` | `owner (S)`, `addr (S)`, `expiry_ms (N)`, `token (N)`, `gc_ttl (N)` *[§11.11: no `gc_ttl` on leases.]* |
 | Membership (new) | `node` | `<nodeID>` | `addr (S)`, `expiry_ms (N)`, `draining (BOOL)`, `gc_ttl (N)` |
 
-**`Claim` cannot be one `UpdateItem`.** `memory.go:33` bumps the token on the takeover branch and
+**`Claim` cannot be one `UpdateItem`.** `coord/memory.go:51` bumps the token on the takeover branch and
 `:38` preserves it on a re-claim; a condition expression cannot make `ADD #token :one` conditional on
 *which disjunct matched*, and that semantic is asserted by `coord/memory_test.go:29` and `:47`. Two
 conditional updates, **re-claim first** because claim-on-serve makes re-claims the common case:
@@ -828,6 +828,45 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
 9. **Order.** Coalescing is a hard prerequisite for P10 (§9), and the loop must also land before P10,
    because a hot key at about 10 writes/s per class is not something to discover with DynamoDB
    attached. [#53] The two can ship together. The loop is not a numbered item; it travels with P2.
+10. **A slow `Renew` must not leave the node believing past the store.** [code: #101, review B1] A
+    `Renew` asks the store for *its* now+ttl on whichever grant of ours it lands on. One that stalls
+    (the network, an SDK retry) can land after a later request-path `Claim`, or after the lease
+    lapsed and the node re-took it under a new token, and on a store that lets the last write win it
+    moves the stored expiry back below what that `Claim` told the node. The fast path then serves a
+    room another node may already have taken. Two guards, each tested on its own:
+    - **the store**: a `Renew` or re-claim never shortens the stored lease (`coord.go`, requirement 3;
+      #100, both `coord.Memory` and `coord/dynamo`). This is the guard that also covers a write that
+      lands only after the node was told it failed — the node cannot know about it. The renewal DST
+      injects such late writes;
+    - **the node**: every `Renew` that answered, or may have landed, caps the confirmed expiry at the
+      pass's now+ttl, before the token check, so it covers a re-granted record too. It costs at most
+      one extra `Claim` when the cap was not needed. Passes take turns, because the cap is only sound
+      if one pass's answers are applied before the next pass's `Renew`s go out.
+    Tests: `TestALateRenewNeverLeavesTheNodeBelievingPastTheStore`,
+    `TestALostAnswerRenewNeverLeavesTheNodeBelievingPastTheStore` and
+    `TestALateRenewOnARetakenRoomNeverLeavesTheNodeBelievingPastTheStore`, each on `coord.Memory`,
+    `coord/dynamo` (DynamoDB Local) and a last-write-wins store, where only the node's cap is left.
+11. **The clock-skew SLO.** [decided: #101, review S4] Every node's wall clock within **250 ms** of
+    its time source, so any two nodes within **500 ms** of each other. Two bounds set it, both from
+    the 6s TTL renewed every 2s:
+    - *Safety of the soft guard.* A node serves from memory while more than TTL/2 (3s) of its lease
+      is left by its own clock. A node whose clock runs s ahead sees the lease end s early. For
+      s < TTL/2 it can only take the room once the owner is past its halfway mark, so every request
+      the deposed owner makes in that window goes to the store and is refused
+      (`TestClockSkewBelowHalfTheLeaseStillReachesTheStore`). Above TTL/2 the deposed owner can serve
+      from memory, and only the log stops its writes: the room_seq condition, and the epoch fence
+      from #118.
+    - *No spurious failover.* With one missed renewal, the next one lands with TTL/3 (2s) left by the
+      owner's clock, minus the coord call bound (§11.4, rule 1; 1s for `coord/dynamo`). So
+      s + call bound must stay under 2s, or one throttled `Renew` costs a healthy room a failover.
+    500 ms leaves 2× margin under the second bound and 6× under the first. Chrony against the cloud
+    provider's time service (on EC2, Amazon Time Sync) normally holds offsets well under 1 ms, so
+    the SLO costs nothing to meet: no extra service, and the alert rides on node_exporter.
+    **Alert** on `node_timex_offset_seconds` (node_exporter's timex collector; or chrony's reported
+    offset): warn at |offset| > 100 ms for 5 min, page at > 250 ms or at
+    `node_timex_sync_status == 0` for 5 min. A node in breach is drained (its leases released), not
+    left serving. The bounds scale with `AETHER_LEASE_TTL`: safety s < TTL/2, liveness
+    s < TTL/3 − call bound.
 
 ### 11.4 Durable coord adapters: three rules, and the `Shutdown` context trap
 
@@ -1132,8 +1171,8 @@ Not numbered:
 
 - The per-room renewal loop on `coord.Renew` (§11.3). It travels with P2 and must land before P10.
 - [#61](https://github.com/SamarthParnami/aether/pull/61), epoch fencing on every log write. It designates the lease token as the log's fencing
-  epoch, which is why §11.11 forbids deleting lease rows. Until the runtime is wired to it, the
-  runtime still writes at epoch 0.
+  epoch, which is why §11.11 forbids deleting lease rows. The runtime fences the log with its
+  lease token before it serves a term, and writes at that token.
 
 #53 was stacked on #51 because both rewrite `acquire`, even though §8 gives P4 no dependency. [#53]
 
@@ -1150,8 +1189,8 @@ what was decided; the other tags mean what they mean above.
   attribute. This section does not choose between the two layouts. [decision; the layout note is
   inferred] #62 already does this: `aether-leases` has deletion protection on, no PITR and no TTL,
   and a Terraform test asserts that snapshots and leases never have a TTL. [#62]
-- **Why.** #61 designates the lease token as the log's fencing epoch; the runtime still writes at
-  epoch 0 until it is wired to it. `logstore` refuses a write whose
+- **Why.** #61 designates the lease token as the log's fencing epoch, and the runtime writes at
+  it. `logstore` refuses a write whose
   epoch is below the one it has stored, with `ErrFenced`. The token must therefore rise forever. A
   reaped row restarts it: with §9's `ADD #token :one` a recreated row starts again at 1, every later
   owner's epoch sits below the log's stored epoch, and the room is bricked behind `ErrFenced`.
@@ -1182,6 +1221,16 @@ what was decided; the other tags mean what they mean above.
   backwards is fenced behind `ErrFenced`. The backstop covers only rows that are missing. This is why
   #62 gives `aether-leases` no PITR ("restoring old leases would rewind tokens"). Never deleting and
   never restoring are the guarantee. [#62; the rest is inferred]
+  - Such a room is not lost for good. Each refused term releases its lease, and the next claim takes
+    token+1, so the token climbs one step per refused request until it equals the log's epoch E.
+    `Fence` is idempotent at an equal epoch, so that term serves at E. While it does, it shares E with
+    the last term that fenced the log, and only the `room_seq` condition separates their writes.
+    That older writer stops at its next renewal, which meets the rewound row.
+    `TestATokenRegressionClimbsBackToTheLogsEpoch` pins this.
+    [decision, #118]: accepted. A strict new-term fence would need the log to record which term
+    fenced it, so that an idempotent retry is not mistaken for a second term. That is a change to
+    logstore's contract and to the DynamoDB item. Without that record, every lost `Fence` answer
+    would cost a term (see `coord.go`).
 - **Consequences.** [inferred, apart from the tagged items]
   - Tokens from the DynamoDB adapter start near the first claim's wall-clock milliseconds, not at 1,
     because a first claim and a recreated row look the same to the condition expression. They stay

@@ -9,8 +9,25 @@
 // the log's fencing epoch (logstore.ErrFenced), a second hard guard: roomruntime fences the
 // log with it before serving a new term and writes at it. So a Token must never go back
 // down: an implementation must not reset or expire a room's lease record (a DynamoDB TTL on
-// the lease item would), or the next owner gets a token the log is already past and the
-// room is refused for good.
+// the lease item would, and so would restoring the table from a backup).
+//
+// What a token regression does (roomruntime, TestATokenRegressionClimbsBackToTheLogsEpoch): the
+// next owner gets a token t the log is already past (epoch E > t), so its Fence is refused and it
+// serves nothing. It hands the lease back, and the next request's Claim of the now-free row takes
+// t+1. The token climbs by one per refused request until it EQUALS E; Fence is idempotent at an
+// equal epoch, so that term serves, at epoch E. The room recovers without an operator, after
+// E−t refused requests (a Claim, a Fence and a Release each), but it then shares epoch E with
+// the last term that fenced the log at E. Against that term's writer only the log's room_seq
+// condition still holds, which is the hard guard that predates fencing. That writer stops
+// within one renewal interval, when its Renew meets the rewound row.
+//
+// That is accepted on purpose. A strict fence for a new term (equal refused, only a higher
+// epoch accepted) would close the window. But the log could then not tell a retry of a term's
+// own Fence, whose answer was lost, from a second term at the same epoch, unless it recorded
+// which term fenced it. That is a change to logstore's contract, to the DynamoDB log's item and
+// to the conformance suite, and without it every lost Fence answer would cost a whole term.
+// A regression needs this contract broken in the first place. The fix for it is to keep the
+// token rising, not to make the log stricter.
 //
 // Owner ids must be unique per PROCESS START, not per pod. A holder's re-claim keeps the
 // token, so a process that restarts under its predecessor's id inside the TTL re-claims the
@@ -30,8 +47,8 @@
 // clock but evaluated by a survivor's on failover. Failover *timing* therefore assumes
 // TTL >> max inter-node clock skew. This is not a safety hole — the hard backstop above
 // (the room_seq conditional write and the fencing token) still prevents a double-owner
-// write; skew can only widen the failover-detection window. Lease *renewal scheduling* should read a monotonic
-// clock; only the expiry comparisons here use these wall-clock instants.
+// write; skew can only widen the failover-detection window. Lease *renewal scheduling* should
+// read a monotonic clock; only the expiry comparisons here use these wall-clock instants.
 package coord
 
 import (
@@ -44,7 +61,7 @@ type Lease struct {
 	Owner  string    // node id currently holding the room
 	Addr   string    // owner's dialable RPC address, published atomically with the claim
 	Expiry time.Time // instant at which the lease lapses
-	Token  uint64    // fencing token; increments on every ownership takeover
+	Token  uint64    // fencing token; increments on every ownership takeover, and is never 0 (the log's unfenced epoch)
 }
 
 // Coordinator manages room ownership and answers the directory lookup.
@@ -62,7 +79,7 @@ type Lease struct {
 // unanswered directory read must not be rendered as "unowned", because that reads as permission to
 // place) is this layer's own conclusion, not something §6.4 states.
 //
-// # Three requirements on any durable implementation
+// # Four requirements on any durable implementation
 //
 // 1. BOUND EVERY CALL, well under the lease TTL. Not a suggestion: roomruntime.acquire calls Claim
 // as the first thing inside the Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and
@@ -72,14 +89,19 @@ type Lease struct {
 // store brownout into a full node stall, and this layer's whole thesis is that ambiguity should
 // freeze rather than storm — which assumes the node can still answer in order to say "frozen".
 // Convoyed behind one mutex it cannot. The timeout belongs to the implementation; the requirement
-// belongs here, where the interface is set. (Renew is called OUTSIDE that lock — the runtime's
-// renewal pass copies its work list under the lock and renews without it — but the bound still
-// matters there: an unbounded Renew delays every other room's renewal in the same pass.)
+// belongs here, where the interface is set. coordtest.Run cannot check it (it cannot stall a
+// store), so each durable adapter needs its own stalled-endpoint test. (Renew is called OUTSIDE
+// that lock — the runtime's renewal pass copies its work list under the lock and renews without
+// it — but the bound still matters there: an unbounded Renew delays every other room's renewal in
+// the same pass.)
 //
 // 2. HONOUR ctx. A cancelled context must produce an error, never a silent success. Memory checks
 // ctx for this reason even though an in-memory map cannot block: a cancelled context means the
 // caller has given up however fast the answer would have been, and a fake that ignored it would
-// leave the suite blind to callers passing an already-dead context.
+// leave the suite blind to callers passing an already-dead context. A call whose ctx is ALREADY
+// done when it is made must also not take effect: check ctx before touching the store. A ctx that
+// ends while the call is in flight is different. The write may have landed, which is why that
+// error means "outcome unknown".
 //
 // 3. The Expiry that CLAIM AND RENEW return is the caller's clock plus the requested ttl — never a
 // server-side timestamp. A claimant compares it against its own now to decide whether it still
@@ -87,12 +109,31 @@ type Lease struct {
 // inter-node offset. Computing it server-side is the more natural thing to write in a DynamoDB
 // adapter, and Memory's now.Add(ttl) makes the coupling invisible until then.
 //
+// A RENEW OR RE-CLAIM NEVER SHORTENS THE STORED LEASE. The holder's own calls can land out of
+// order: a request that stalled on the network, an SDK retry of it, a clock that stepped back.
+// When such a call carries a now+ttl short of the expiry already stored, it is granted (the caller
+// does hold the room, and its returned Expiry is still its own now+ttl, so it never believes it
+// holds longer than it asked for), but the store keeps the further expiry and the addr that went
+// with it. Were it to write the earlier expiry, a stale call would end the holder's term early and
+// let another node take a room whose owner is alive and serving. A background renewal loop relies
+// on this: it renews well before expiry and may have two renewals in flight.
+//
 // CURRENT is different, and the distinction matters: it returns the STORED lease, whose Expiry was
 // minted by whichever node claimed the room, from that node's clock. It is not comparable against
 // the reader's clock beyond the liveness check Current has already applied — "how long until this
 // lease lapses" is a natural question for a gateway to ask and is only answerable to within the
 // full inter-node skew. That is safe as a liveness test (see the package doc: skew widens the
 // failover window, it does not break the hard guard) and unsafe as arithmetic.
+//
+// 4. EACH STORE WRITE IS ONE ATOMIC CHECK-AND-SET. Every write that Claim, Renew and Release make
+// is decided by the store on the lease it holds at the moment that write lands (in DynamoDB, a
+// ConditionExpression on the holder and the expiry), never on a lease the adapter read a moment
+// earlier. A call may make more than one write (a Claim whose re-claim is refused, then a
+// takeover); each one is conditional on its own. A get-then-put lets
+// a holder that froze just before its lease lapsed wake up, read its own still-live lease, and
+// write it back after a survivor has taken the room over. Both nodes are then granted the room,
+// and the directory's token goes down. A get-then-update Release wipes the survivor's new lease
+// the same way.
 type Coordinator interface {
 	// Claim attempts to acquire roomID for owner, publishing owner's dialable RPC address (addr)
 	// atomically with the claim — so the directory never names an owner the gateway can't reach

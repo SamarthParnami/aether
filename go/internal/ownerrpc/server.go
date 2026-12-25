@@ -46,13 +46,14 @@ func routingError(err error) *connect.Error {
 	case errors.Is(err, roomruntime.ErrDraining), errors.Is(err, roomruntime.ErrAtCapacity):
 		// Right node, refused. The directory would just send the caller back here.
 		return connect.NewError(connect.CodeResourceExhausted, err)
-	case errors.Is(err, roomruntime.ErrCoordUnavailable):
-		// The store did not answer, so ownership is unknown. UNAVAILABLE (transient, retryable),
-		// never INTERNAL — clients and gRPC retry policy treat those differently, and INTERNAL
-		// asserts "this is a bug" about what is usually a brownout that clears itself.
+	case errors.Is(err, roomruntime.ErrCoordUnavailable), errors.Is(err, logstore.ErrUnavailable):
+		// A store did not answer: the coordinator (so ownership is unknown) or the log (so a write's
+		// outcome is unknown until the log is re-read). UNAVAILABLE (transient, retryable), never
+		// INTERNAL — clients and gRPC retry policy treat those differently, and INTERNAL asserts
+		// "this is a bug" about what is usually a brownout that clears itself.
 		return connect.NewError(connect.CodeUnavailable, err)
 	case errors.Is(err, context.Canceled):
-		// The caller gave up. Checked AFTER ErrCoordUnavailable on purpose: an adapter's own
+		// The caller gave up. Checked AFTER the unavailability cases on purpose: an adapter's own
 		// timeout is wrapped as unavailability and must stay UNAVAILABLE.
 		return connect.NewError(connect.CodeCanceled, err)
 	case errors.Is(err, context.DeadlineExceeded):
@@ -61,8 +62,8 @@ func routingError(err error) *connect.Error {
 	return nil
 }
 
-// Commit maps RoomService.Commit onto Runtime.Commit's three outcomes: committed, duplicate, or a
-// not-owner failure the gateway re-resolves on.
+// Commit maps RoomService.Commit onto Runtime.Commit's outcomes: committed, duplicate, a not-owner
+// failure the gateway re-resolves on, or a Nack INVALID for an event the log refuses as it is.
 func (s *Server) Commit(
 	ctx context.Context, req *connect.Request[aetherv1.CommitRequest],
 ) (*connect.Response[aetherv1.CommitResponse], error) {
@@ -76,6 +77,16 @@ func (s *Server) Commit(
 		// Lost the conditional append, or the log says a newer owner has taken over (ErrFenced,
 		// the same fact as a lost lease): re-resolve and retry.
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
+	case errors.Is(err, logstore.ErrInvalidEvent):
+		// The log refused this event as it is (ErrTooLarge among these): definite, nothing was
+		// written, and the same commit will always be refused. Nack it INVALID, which the gateway
+		// relays and the SDK treats as final. An RPC error here would reach the client as a
+		// transient UNAVAILABLE Nack, and the SDK would resubmit it for ever.
+		return connect.NewResponse(&aetherv1.CommitResponse{
+			Outcome: &aetherv1.CommitResponse_Nack{Nack: &aetherv1.Nack{
+				RoomId: m.GetRoomId(), ClientSeq: m.GetClientSeq(), Reason: aetherv1.NackReason_NACK_REASON_INVALID,
+			}},
+		}), nil
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)
 	case applied:
@@ -91,11 +102,12 @@ func (s *Server) Commit(
 	}
 }
 
-// GetSnapshot returns the room's current materialized state (for a fresh / deep-resume join).
+// GetSnapshot returns the room's current materialized state (for a fresh / deep-resume join), plus
+// the requesting client's dedup mark taken from the same snapshot (see Runtime.Join / ForClient).
 func (s *Server) GetSnapshot(
 	ctx context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
-	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId())
+	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId(), roomruntime.ForClient(req.Msg.GetClientId()))
 	if ce := routingError(err); ce != nil {
 		return nil, ce
 	}
@@ -104,20 +116,34 @@ func (s *Server) GetSnapshot(
 	}
 	snap := joined.GetSnapshot()
 	return connect.NewResponse(&aetherv1.GetSnapshotResponse{
-		RoomSeq: snap.GetRoomSeq(),
-		State:   snap.GetState(),
+		RoomSeq:       snap.GetRoomSeq(),
+		State:         snap.GetState(),
+		LastClientSeq: joined.GetLastClientSeq(),
 	}), nil
 }
 
 // Subscribe streams a room's events (catch-up then live) by piping Runtime.Tail to the stream.
+//
+// With want_ready it first sends one SubscribeResponse{ready: true}, from inside Tail once the room
+// is held, subscribed, and read from from_seq — never on a refusal or a failed first read. That
+// first send also flushes the response headers, so the caller's Subscribe returns, and learns the
+// subscription is real, even for a quiet room.
+// Without want_ready (an older gateway) no marker is ever sent: such a gateway would forward its
+// nil Event to the client and take room_seq 0 as its cursor.
 func (s *Server) Subscribe(
 	ctx context.Context, req *connect.Request[aetherv1.SubscribeRequest],
 	stream *connect.ServerStream[aetherv1.SubscribeResponse],
 ) error {
 	m := req.Msg
+	var opts []roomruntime.TailOption
+	if m.GetWantReady() {
+		opts = append(opts, roomruntime.WithTailReady(func() error {
+			return stream.Send(&aetherv1.SubscribeResponse{Ready: true})
+		}))
+	}
 	err := s.rt.Tail(ctx, m.GetRoomId(), m.GetFromSeq(), func(ev *aetherv1.Event) error {
 		return stream.Send(&aetherv1.SubscribeResponse{Event: ev})
-	})
+	}, opts...)
 
 	// A cancelled context means the client (or the server) is gone — a clean end, regardless of
 	// whether the cancel surfaced from Tail's own select or as a stream.Send failure mid-disconnect.

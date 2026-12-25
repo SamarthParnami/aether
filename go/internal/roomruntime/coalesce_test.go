@@ -48,10 +48,11 @@ func TestHotPathsSkipTheStoreWhileTheLeaseIsFresh(t *testing.T) {
 				t.Fatalf("join: %v", err)
 			}
 		}
-		if err := a.OpenStream(ctx, "room"); err != nil {
+		_, closeStream, err := a.OpenStream(ctx, "room")
+		if err != nil {
 			t.Fatalf("open stream: %v", err)
 		}
-		a.CloseStream("room")
+		closeStream()
 	}
 
 	seq := uint64(1)
