@@ -98,12 +98,11 @@ func serveOwnerHandler(n *dstNet, addr string, h aetherv1connect.RoomServiceHand
 	ln := newMemListener()
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(h))
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	stop := serveMem(ln, mux)
 	n.mu.Lock()
 	n.listeners[addr] = ln
 	n.mu.Unlock()
-	return func() { _ = srv.Close(); _ = ln.Close() }
+	return stop
 }
 
 // serveBlackHole registers addr on the in-mem network as an owner that accepts connections and then
@@ -136,9 +135,10 @@ func ephemeral(key, val string) *aetherv1.EphemeralBody {
 	}
 }
 
-func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string) *roomruntime.Runtime {
-	return roomruntime.New(log, fanout.NewMemory(),
-		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co))
+func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string, opts ...roomruntime.Option) *roomruntime.Runtime {
+	return roomruntime.New(log, fanout.NewMemory(), append([]roomruntime.Option{
+		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co),
+	}, opts...)...)
 }
 
 // dialGateway runs a gateway connection for principal over a frame pipe and returns the client end
