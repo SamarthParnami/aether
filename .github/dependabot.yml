@@ -1,10 +1,12 @@
 # Dependabot version updates: weekly, grouped, Conventional-Commit titles (CI lints PR titles).
-# Security updates come in on their own, outside this schedule, whenever an advisory matches.
+# Dependabot security updates (PRs outside this schedule when an advisory matches) are a repo
+# setting, off here today; until an owner turns them on, govulncheck and npm audit in
+# security.yml are what catch a new advisory.
 #
-# Codegen pins: buf.gen.yaml pins the protobuf/connect generators to the runtime versions in
-# go/go.mod and package.json. A newer runtime with older generated code is supported (minor and
-# patch bumps are safe alone); a MAJOR runtime bump needs the generator pin moved with it, which
-# Dependabot cannot do, so majors of those three are ignored here and bumped by hand.
+# Codegen pins: buf.gen.yaml pins each protobuf/connect generator to its runtime version (in
+# go/go.mod and package.json) and says to move a pin and its runtime together, never alone.
+# Dependabot can only move the runtime, so those three runtimes get no updates from it at all;
+# bump each by hand, in one PR with its buf.gen.yaml pin.
 #
 # When test/chaos becomes its own Go module, add "/test/chaos" to the gomod directories.
 version: 2
@@ -23,10 +25,8 @@ updates:
       go-minor-patch:
         update-types: [minor, patch]
     ignore:
-      - dependency-name: connectrpc.com/connect
-        update-types: ['version-update:semver-major']
-      - dependency-name: google.golang.org/protobuf
-        update-types: ['version-update:semver-major']
+      - dependency-name: connectrpc.com/connect # with its buf.gen.yaml pin, by hand
+      - dependency-name: google.golang.org/protobuf # with its buf.gen.yaml pin, by hand
 
   - package-ecosystem: npm # Yarn 4 (Berry) lockfile at the root covers every workspace
     directory: '/'
@@ -46,8 +46,7 @@ updates:
         dependency-type: production
         update-types: [minor, patch]
     ignore:
-      - dependency-name: '@bufbuild/protobuf'
-        update-types: ['version-update:semver-major']
+      - dependency-name: '@bufbuild/protobuf' # with its buf.gen.yaml pin, by hand
 
   - package-ecosystem: terraform # infra/: validate-only, nothing is applied from this repo
     directories: ['/infra/terraform', '/infra/terraform/modules/*']

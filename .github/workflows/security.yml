@@ -6,7 +6,8 @@ name: security
 #   govulncheck        known-vulnerable Go code that is actually reachable, every Go module
 #   npm audit          yarn npm audit, high and critical advisories, every workspace
 #   dependency-review  PRs only: a PR may not ADD a dependency with a high/critical advisory
-#   gitleaks           secrets in the PR's commits (full history on main and weekly)
+#   gitleaks           secrets in the PR's commits, merge commits included (full history on main
+#                      and weekly)
 #   codeql             static analysis: go, javascript-typescript, and the workflows themselves
 on:
   pull_request:
@@ -18,7 +19,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # never cut short a main or weekly scan
 
 permissions:
   contents: read
@@ -33,7 +34,7 @@ jobs:
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
-      - uses: bufbuild/buf-setup-action@v1
+      - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Generate protobuf code
@@ -64,9 +65,11 @@ jobs:
       #   --exclude tar    only reached via node-gyp ← fsevents, a macOS-only optional dependency
       #                    that ships a prebuilt binary, so node-gyp never runs; every fix needs
       #                    tar 8, outside node-gyp 13's ^7 range. Drop when node-gyp moves to tar 8.
+      #                    The whole package, not advisory IDs: 21 high tar 7 advisories on
+      #                    2026-12-25 and more each week, every one through this same path.
       #   --ignore 1241260 1241261   tinypool 1.x prototype-pollution gadgets (GHSA-5gmw-xhrv-c9v3,
       #                    GHSA-85c8-ppgw-ccpr), reachable only through options vitest itself
-      #                    passes; fixed in tinypool 2, i.e. vitest 4. Drop with the vitest 4 bump.
+      #                    passes; fixed in tinypool >= 2.1.2, i.e. vitest 4. Drop with that bump.
       - run: yarn npm audit --all --recursive --severity high --exclude tar --ignore 1241260 --ignore 1241261
 
   dependency-review:
@@ -77,6 +80,9 @@ jobs:
       # The action needs the repository's dependency graph (a repo setting, off here today). When
       # it is off, say so and pass, rather than fail every PR; once an owner turns it on (Settings
       # -> Advanced Security -> Dependency graph), this job checks PRs with no change here.
+      # Only that exact answer passes: a 403 whose body is the bare "Forbidden" of the compare
+      # endpoint, with rate limit left and no Retry-After. A rate limit ("API rate limit
+      # exceeded", "secondary rate limit") or any other error fails the job.
       - id: graph
         name: Is the dependency graph on?
         env:
@@ -85,13 +91,15 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          if gh api "repos/$REPO/dependency-graph/compare/$BASE...$HEAD" --silent 2>err.txt; then
+          if gh api -i "repos/$REPO/dependency-graph/compare/$BASE...$HEAD" >resp.txt 2>err.txt; then
             echo "on=true" >> "$GITHUB_OUTPUT"
-          elif grep -q 'HTTP 403' err.txt; then
+          elif grep -qE '^HTTP/[0-9.]+ 403 ' resp.txt &&
+            grep -qF '{"message":"Forbidden","documentation_url":"https://docs.github.com/rest/dependency-graph/dependency-review' resp.txt &&
+            ! grep -qiE '^(x-ratelimit-remaining: 0|retry-after:)' resp.txt; then
             echo "::warning title=dependency-review not run::The dependency graph is off for this repository (HTTP 403). An owner can turn it on: Settings -> Advanced Security -> Dependency graph."
             echo "on=false" >> "$GITHUB_OUTPUT"
           else
-            cat err.txt >&2
+            cat resp.txt err.txt >&2
             exit 1
           fi
       - if: steps.graph.outputs.on == 'true'
@@ -122,10 +130,13 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          # --remerge-diff: plain `git log -p` shows no diff for a merge commit, so a secret added
+          # while resolving a merge (every PR here merges main) would never be scanned. With it, a
+          # merge shows what it changed beyond a clean re-merge of its parents.
           if [ "${{ github.event_name }}" = pull_request ]; then
-            ./gitleaks git --redact --verbose --log-opts="${BASE}..${HEAD}" .   # the PR's commits
+            ./gitleaks git --redact --verbose --log-opts="--remerge-diff ${BASE}..${HEAD}" .     # the PR's commits
           else
-            ./gitleaks git --redact --verbose .                                 # all history
+            ./gitleaks git --redact --verbose --log-opts="--remerge-diff --full-history --all" . # all history
           fi
 
   codeql:
@@ -155,7 +166,7 @@ jobs:
           go-version-file: go/go.mod
           cache: false
       - if: matrix.language == 'go'
-        uses: bufbuild/buf-setup-action@v1
+        uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0 (pinned: this job can write security events)
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - if: matrix.language == 'go'
