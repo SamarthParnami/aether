@@ -1092,7 +1092,7 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 		r.Header.Set("Connection", "Upgrade")
 		r.Header.Set("Upgrade", "websocket")
 		r.Header.Set("Sec-WebSocket-Version", "13")
-		r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+		r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==") // RFC 6455 §1.3 sample nonce, not a secret. gitleaks:allow
 		rec := httptest.NewRecorder()
 		jwtSrv.ServeHTTP(rec, r)
 		if rec.Code != http.StatusUnauthorized || rec.Header().Get("Upgrade") != "" {
