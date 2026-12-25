@@ -44,6 +44,11 @@ type FrameFaults struct {
 	MinDelay, MaxDelay time.Duration
 	// ReorderWindow bounds how long a frame held for reordering waits for a successor. Default 20ms.
 	ReorderWindow time.Duration
+	// DropCuts makes a dropped frame also end its session abruptly, as on a real network: TCP never
+	// loses one frame and keeps the stream going, so a WebSocket loses messages only together with
+	// the connection (everything in flight is gone, both sides see an abnormal close). Without it,
+	// Drop removes single frames from a live session — a broken relay, not a network.
+	DropCuts bool
 }
 
 func (f FrameFaults) any() bool { return f.Drop > 0 || f.Duplicate > 0 || f.Delay > 0 || f.Reorder > 0 }
@@ -549,6 +554,10 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 		}
 		if rng.Chance(ff.Drop) {
 			cnt.dropped.Add(1)
+			if ff.DropCuts {
+				s.p.nCut.Add(1)
+				s.abort() // the next Read fails and ends this pump
+			}
 			continue
 		}
 		copies := 1
