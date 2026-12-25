@@ -18,17 +18,21 @@
 //     yet: it writes at epoch 0, so only the room_seq condition is in force. Passing the lease
 //     token as the epoch is a separate change.
 //
-// Lease renewal here is "claim-on-serve": each Commit/Join renews the lease, so a busy room
-// stays owned and a quiet one's lease lapses (acceptable — the log is the truth; whoever next
-// touches the room re-homes it). A background renewal loop (keeping quiet rooms pinned, reading
-// a monotonic clock per the coord package note) is layered on later.
+// Lease renewal has two halves. Every Commit/Join/Broadcast/stream open claims-or-renews the lease
+// on the request path ("claim-on-serve"), and a per-ROOM background loop (Start, or RenewOwned
+// driven by a simulator) extends the lease of every held room that has a live stream on it, via
+// coord.Renew — which cannot take a room. So a room is pinned while anyone is reading it, and a room
+// nobody reads or writes lets its lease lapse (the log is the truth; whoever next touches the room
+// re-homes it): rooms are classes, and classes end.
 package roomruntime
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -38,17 +42,38 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
-// defaultLeaseTTL is the lease lifetime used when WithLeaseTTL is not supplied. It must be
-// comfortably larger than the renewal interval (defaultTailPollInterval, which is what renews a
-// read-held room) and the max inter-node clock skew.
+// defaultLeaseTTL is the lease lifetime used when WithLeaseTTL is not supplied: 6s, renewed every
+// TTL/3 = 2s by the background loop (Start). That is 01-design-backbone.md §6.4's "renew ~2s, expire
+// ~6s", and the node binary's AETHER_LEASE_TTL default, so a runtime built without options agrees
+// with the one the binary builds.
 //
-// 01-design-backbone.md §6.4 specifies "renew ~2s, expire ~6s"; these are 3s/10s. The trade is a
-// slower failover floor bought for DOUBLE THE ABSOLUTE SLACK after a missed renewal — TTL minus two
-// renewal intervals is 4s here against §6.4's 2s — which is what matters, because GC pauses and
-// clock skew consume absolute time, not a fraction of the TTL. (The renew-to-expiry ratio is
-// incidentally slightly lower, 0.30 against 0.33; it is not the quantity doing the work.) Noted
-// because §6.4's numbers are the ones a reader will check this constraint against.
-const defaultLeaseTTL = 10 * time.Second
+// It must stay comfortably above the renewal interval plus the worst inter-node clock skew and pause:
+// a lease survives two missed renewals with 2s of absolute slack left, and skew and GC pauses consume
+// absolute time, not a fraction of the TTL.
+//
+// CLOCK-SKEW SLO: every node's wall clock within 250ms of its time source, so any two nodes within
+// 500ms of each other. Two bounds set it (07-design-placement.md §11.3, point 11): the soft guard
+// holds only while skew < TTL/2 (3s; past that a deposed owner can serve from acquire's fast path
+// until the log refuses it), and a single missed renewal costs no failover only while skew plus the
+// coord call bound < TTL/3 (2s). Alert on the node's NTP offset (node_exporter
+// node_timex_offset_seconds, or chrony's): warn above 100ms, page above 250ms or when unsynchronised,
+// and drain the node rather than keep it serving. The bounds scale with the TTL; raise it before
+// tolerating more skew.
+//
+// COST AND FAILOVER pull opposite ways. Each read-held room costs one conditional coord write per
+// renewal interval whether or not anyone writes — at 6s, 0.5 writes/s, ≈$0.0011 per class-hour at
+// DynamoDB on-demand's ≈$0.625 per million writes (list price, to verify per region) — and a crashed
+// owner's rooms stay unroutable for up to one TTL. docs/09-cost.md (#70) prices the choice at its
+// 1,000-class load: 6s ≈$230/month, 10s ≈$138, 4s ≈$345. $92/month for 4s less freeze on every crash
+// is the cheap side of that trade, so 6s it is.
+//
+// The renewal is per ROOM, which is what keeps that line small. The per-subscriber Tail tick it
+// replaced claimed once per READER per 3s poll: 500 rooms × 30 watchers is 15,000 Claims every 3s,
+// ≈$8.1k/month around the clock, against ≈$400 for this loop on the same 500 rooms (≈$270 at a 3s
+// interval). And a request on a held room skips the store while more than TTL/2 is left (acquire), so
+// the hot paths — a cursor Broadcast above all — cost no lease writes. A per-NODE lease would make the
+// cost O(nodes) rather than O(rooms); not taken here, since it needs a way to hand ONE room over.
+const defaultLeaseTTL = 6 * time.Second
 
 // defaultTailPollInterval is the coarse backstop at which Tail re-reads the durable log even with
 // no fan-out wake. It is the correctness FLOOR beneath the wake buses (the local in-memory bus now;
@@ -56,7 +81,15 @@ const defaultLeaseTTL = 10 * time.Second
 // reader correct, with bounded staleness, whenever wakes don't arrive: a re-home (the new owner's
 // commits fire ITS bus), a cross-node subscriber, a dropped pub/sub message, or a full Redis
 // outage. The wake is the fast path; the poll only governs the degraded case, so it is deliberately
-// coarse — cheap per stream at watcher scale.
+// coarse.
+//
+// COST: it is still per stream. Every poll and every commit wake is one strongly consistent log Query
+// PER SUBSCRIBER, and docs/09-cost.md (#70) puts that at ≈$1,213/month at its 1,000-class load. One
+// shared reader per (node, room), handing events to every local stream, reads once per wake or tick
+// instead — ≈$39/month, same events, same order. That is the next change to Tail.
+//
+// It is kept below the lease TTL (New caps it at TTL/3): after a re-home this poll is how a reader on
+// the old node learns of the new owner's writes, and it should never be the slowest step of recovery.
 const defaultTailPollInterval = 3 * time.Second
 
 // ErrNotOwner is returned by Commit/Join when this node does not hold the room's ownership
@@ -91,6 +124,30 @@ var (
 	ErrAtCapacity = errors.New("roomruntime: node is at room capacity")
 )
 
+// defaultLeaseParallelism bounds how many coord calls a renewal pass or Shutdown keeps in flight at
+// once. Serial is too slow at node scale (500 rooms at 5ms is 2.5s — most of a renewal interval, and
+// all of a drain budget); unbounded would aim a burst of one request per room at a store that may
+// be the thing struggling.
+const defaultLeaseParallelism = 16
+
+// leaseRecord is what this node knows about its lease on one room. Two instants rather than one,
+// because an unanswered coord call leaves the truth between them:
+//
+//   - held: CONFIRMED — the store granted (Claim/Renew returned true) a lease to this node that runs
+//     until here. Only this makes the node act as owner (holdsLocked) and count toward the cap.
+//   - maybe: the lease MIGHT run until here (>= held), because a Claim or Renew that did not answer
+//     may still have landed. Shutdown releases every record with now < maybe — a no-op at the store
+//     if we never got it, and the only way to hand it back at once if we did — and the record is
+//     dropped once now passes maybe, since then no lease of ours can be left.
+type leaseRecord struct {
+	token uint64    // fencing token of the last confirmed grant; 0 if never confirmed
+	held  time.Time // confirmed expiry; zero if never confirmed
+	maybe time.Time // latest instant a lease of ours could still be live
+	// releasing: a Release did not answer. The node has stopped serving the room, so it is never
+	// treated as held or renewed again, and Shutdown retries the release.
+	releasing bool
+}
+
 // Runtime owns a set of rooms on this node. Ownership is enforced per room via the coord
 // lease; a Runtime serves only rooms whose lease it currently holds.
 type Runtime struct {
@@ -111,17 +168,45 @@ type Runtime struct {
 	mu    sync.Mutex
 	rooms map[string]*roomcore.Room
 
-	// owned maps a room to the EXPIRY of the lease this node holds on it. It is NOT the same as
-	// rooms: a conflicted append drops the in-memory room while the lease may still be held, so
-	// tracking ownership separately is what lets Shutdown release everything it actually owns.
+	// owned maps a room to what this node knows about its lease on it. It is NOT the same as rooms:
+	// a conflicted append drops the in-memory room while the lease may still be held, so tracking
+	// ownership separately is what lets Shutdown release everything it actually owns. Invariant:
+	// every key of rooms is a key of owned, so pruning owned bounds rooms too.
 	//
-	// The expiry, rather than a bare set, is what makes it mean "currently owns". Entries are only
-	// removed by an explicit Release or a lost Claim, so a lease that simply LAPSES from inactivity
-	// leaves its entry behind — harmless while the map was only a release list, and wrong the
-	// moment WithMaxRooms counts it. Rooms are classes and classes end, so on a lifetime counter a
-	// node serving 500 rooms one after another (never more than one at a time) would refuse
-	// everything afterwards, permanently, holding zero live leases.
-	owned map[string]time.Time
+	// The expiries, rather than a bare set, are what make it mean "currently owns". A lease that
+	// simply LAPSES from inactivity must stop counting, or WithMaxRooms becomes a lifetime counter:
+	// rooms are classes and classes end, so a node serving 500 rooms one after another (never more
+	// than one at a time) would refuse everything afterwards, holding zero live leases. Lapsed
+	// records are dropped by every renewal pass (RenewOwned) and on the capped admission path.
+	owned map[string]*leaseRecord
+	// active counts the live Tail/TailEphemeral streams per room. It is what a renewal pass renews
+	// for: a room with a reader is being served even if nobody writes, and a room with neither
+	// readers nor writers is a class that has ended. Kept apart from owned because a stream can
+	// outlive ownership (a placement loser keeps reading the shared log correctly).
+	active map[string]int
+
+	newTicker        func(time.Duration) Ticker
+	leaseParallelism int
+	logger           *slog.Logger
+
+	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
+	// manualRenewal says the caller drives RenewOwned itself (the test-only WithManualRenewal), and
+	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
+	loopRunning     atomic.Bool
+	manualRenewal   bool
+	renewalReported bool
+	renewTotals     RenewCounters // every pass's RenewStats, summed (guarded by mu)
+
+	// passMu makes renewal passes take turns (RenewOwned). Two passes in flight at once could land
+	// their Renews in one order and apply the answers in the other, which defeats the cap on belief.
+	// Taken before mu, never while holding it.
+	passMu sync.Mutex
+
+	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
+	// the loop, and the loop's pass takes mu.
+	loopMu   sync.Mutex
+	loopStop context.CancelFunc
+	loopDone chan struct{}
 	// closed is set by Shutdown. It makes acquire refuse, which is load-bearing: acquire CLAIMS,
 	// so without it any request still in flight would instantly re-take a room we just released.
 	closed bool
@@ -164,8 +249,15 @@ func WithEphemeralFanout(ef fanout.EphemeralFanout) Option {
 // virtual clock so failover timing is deterministic.
 func WithClock(now func() time.Time) Option { return func(r *Runtime) { r.now = now } }
 
-// WithLeaseTTL sets the lease lifetime acquired on each claim/renew.
-func WithLeaseTTL(ttl time.Duration) Option { return func(r *Runtime) { r.ttl = ttl } }
+// WithLeaseTTL sets the lease lifetime acquired on each claim/renew. A non-positive ttl is IGNORED:
+// every lease would be born expired, and the renewal loop's TTL/3 ticker would panic.
+func WithLeaseTTL(ttl time.Duration) Option {
+	return func(r *Runtime) {
+		if ttl > 0 {
+			r.ttl = ttl
+		}
+	}
+}
 
 // WithMaxRooms caps the number of rooms this node will own at once; beyond it, acquiring a NEW room
 // returns ErrAtCapacity while rooms already owned keep being served. Zero (the default) is
@@ -182,7 +274,8 @@ func WithMaxRooms(n int) Option { return func(r *Runtime) { r.maxRooms = n } }
 // WithTailPollInterval sets how often Tail re-reads the log absent a fan-out wakeup — the bound on
 // read staleness when the room is served by a node that isn't being woken (e.g. after a re-home).
 // Defaults to defaultTailPollInterval. A non-positive d is IGNORED: the poll is the correctness
-// floor and must not be disabled, and time.NewTicker would panic on it.
+// floor and must not be disabled, and time.NewTicker would panic on it. A d at or above the lease
+// TTL is capped at TTL/3 (see defaultTailPollInterval) — the default too, under a short TTL.
 func WithTailPollInterval(d time.Duration) Option {
 	return func(r *Runtime) {
 		if d > 0 {
@@ -204,10 +297,18 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		ttl:      defaultLeaseTTL,
 		tailPoll: defaultTailPollInterval,
 		rooms:    map[string]*roomcore.Room{},
-		owned:    map[string]time.Time{},
+		owned:    map[string]*leaseRecord{},
+		active:   map[string]int{},
+
+		newTicker:        newRealTicker,
+		leaseParallelism: defaultLeaseParallelism,
+		logger:           slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(r)
+	}
+	if r.tailPoll >= r.ttl {
+		r.tailPoll = max(r.ttl/3, 1)
 	}
 	r.initPresence()
 	return r
@@ -364,11 +465,25 @@ func (r *Runtime) SetDraining(draining bool) {
 //
 // A non-nil error means the lease may still be held: the room stays unroutable until the TTL
 // lapses rather than re-homing at once. Worth logging at the call site — silently discarding it
-// is how a rolling deploy quietly turns into a TTL of dead rooms.
+// is how a rolling deploy quietly turns into a TTL of dead rooms. The node stops serving the room
+// either way, keeps it out of renewal, and a later Shutdown retries the release.
+//
+// Unlike Shutdown this holds the node-wide lock across the one coord call: with the node still open,
+// releasing outside it would let a concurrent request re-claim the room between our decision and the
+// store's, leaving us believing we own a lease the store has just handed back. Shutdown avoids the
+// race by closing the node first, which is why it alone releases outside the lock.
 func (r *Runtime) Release(ctx context.Context, roomID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.releaseLocked(ctx, roomID)
+	delete(r.rooms, roomID) // stop serving it whatever the store says
+	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
+		if rec := r.owned[roomID]; rec != nil {
+			rec.releasing = true
+		}
+		return coordErr(ctx, "release", roomID, err)
+	}
+	delete(r.owned, roomID)
+	return nil
 }
 
 // Shutdown relinquishes EVERY room this node owns and permanently stops it taking on more. It is
@@ -407,7 +522,15 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 // event a drain exists to avoid. Staggering it needs something to cancel per-room stream contexts
 // once ownership has moved, which Runtime does not track today.
 // Every room is attempted even if one release fails; the failures are joined and returned, so a
-// single unreachable-store room cannot strand the rest of the node's leases.
+// single unreachable-store room cannot strand the rest of the node's leases. A room whose release
+// failed stays recorded, so calling Shutdown again RETRIES it — a nil from a retry means the leases
+// really were handed back, not that the first attempt forgot them.
+//
+// The releases run OUTSIDE the node-wide lock, up to WithLeaseParallelism at a time: holding the
+// lock across one store round-trip per room serially would stall every other call on the node for
+// the whole drain, and spend the drain budget on latency rather than on rooms. It is safe because
+// closed is set first under the lock, so nothing can re-claim a room while its release is in flight.
+// The background renewal loop is stopped (and waited for) before any release goes out.
 //
 // PASS A FRESH, BOUNDED CONTEXT — never the signal context. The canonical wiring is a trap:
 //
@@ -420,37 +543,46 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 // with. Use context.WithTimeout(context.Background(), …) sized under the lease TTL instead.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	r.closed = true
 	r.stopPresenceLocked()
-	// Drop lapsed entries first: Release on a lease we no longer hold is a no-op, but against a
-	// durable coordinator it is still a round-trip, and the shutdown path is where the timeout is
-	// tightest.
-	r.pruneOwnedLocked(r.now())
-	var errs []error
-	for roomID := range r.owned {
-		if err := r.releaseLocked(ctx, roomID); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
-}
+	r.mu.Unlock()
 
-// releaseLocked gives up one room's lease and drops its in-memory state. Caller must hold r.mu.
-// coord.Release is a no-op unless this node is the current holder, so releasing a room whose lease
-// we already lost cannot revoke the new owner's claim.
-// The in-memory state is dropped even when the release fails: this node has stopped serving the
-// room either way, and a failed release only means the survivor waits out the TTL instead of
-// taking over immediately — the slow path, not an incorrect one.
-func (r *Runtime) releaseLocked(ctx context.Context, roomID string) error {
-	err := r.coord.Release(ctx, roomID, r.nodeID)
-	delete(r.rooms, roomID)
-	delete(r.owned, roomID)
-	if err != nil {
-		return coordErr(ctx, "release", roomID, err)
+	// After closed (so the loop cannot be restarted) and before any release (so it cannot renew a
+	// lease we are handing back — harmless, since Renew cannot take a room, but wasted round-trips).
+	r.Stop()
+
+	r.mu.Lock()
+	// Drop records no lease of ours can still be behind: Release on them is a no-op, but against a
+	// durable coordinator it is still a round-trip, and the shutdown path is where the timeout is
+	// tightest. pruneLocked drops their materialized rooms too.
+	r.pruneLocked(r.now())
+	rooms := sortedKeys(r.owned)
+	for _, roomID := range rooms {
+		delete(r.rooms, roomID) // closed: nothing is served any more, whatever the releases say
 	}
-	return nil
+	r.mu.Unlock()
+
+	// coord.Release is a no-op unless this node is the current holder, so releasing a room whose
+	// lease we already lost (or never got — an unanswered Claim) cannot revoke anyone else's claim.
+	errs := make([]error, len(rooms))
+	r.forEachBounded(len(rooms), func(i int) {
+		errs[i] = r.coord.Release(ctx, rooms[i], r.nodeID)
+	})
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var failed []error
+	for i, roomID := range rooms {
+		if errs[i] == nil {
+			delete(r.owned, roomID)
+			continue
+		}
+		if rec := r.owned[roomID]; rec != nil {
+			rec.releasing = true // keep it: the next Shutdown retries it
+		}
+		failed = append(failed, coordErr(ctx, "release", roomID, errs[i]))
+	}
+	return errors.Join(failed...)
 }
 
 // coordErr labels a failed coord call. If the CALLER's context is done, the failure is the
@@ -468,42 +600,57 @@ func coordErr(ctx context.Context, op, roomID string, err error) error {
 	return fmt.Errorf("%w: %s %q: %w", ErrCoordUnavailable, op, roomID, err)
 }
 
-// holdsLocked reports whether this node holds a LIVE lease on the room. A lapsed entry is not
-// ownership: the room is free for anyone, including a draining node that must not take it back.
+// holdsLocked reports whether this node holds a LIVE, CONFIRMED lease on the room. A lapsed record
+// is not ownership — the room is free for anyone, including a draining node that must not take it
+// back — and neither is one whose claim went unanswered or whose release is pending.
 // Caller must hold r.mu.
 func (r *Runtime) holdsLocked(roomID string, now time.Time) bool {
-	expiry, ok := r.owned[roomID]
-	return ok && now.Before(expiry)
+	rec, ok := r.owned[roomID]
+	return ok && !rec.releasing && now.Before(rec.held)
 }
 
-// pruneOwnedLocked drops rooms whose lease has lapsed and returns how many remain — the count of
-// rooms this node ACTUALLY owns right now, which is what a capacity cap has to be measured against.
-//
-// Pruning here rather than on a timer is deliberate: it runs only on the admission path, and only
-// when a cap is configured, so a node without WithMaxRooms pays nothing. A lapsed lease needs no
-// Release either, so dropping the entry loses nothing Shutdown would have done.
-// Caller must hold r.mu.
-func (r *Runtime) pruneOwnedLocked(now time.Time) int {
-	for roomID, expiry := range r.owned {
-		if !now.Before(expiry) {
+// pruneLocked drops every record no lease of ours can still be behind (now >= maybe), together with
+// its materialized room, and returns how many it dropped. A lapsed lease needs no Release, so
+// dropping the record loses nothing Shutdown would have done; and a materialized copy of a room we
+// no longer own is one a later takeover would have to distrust anyway. Caller must hold r.mu.
+func (r *Runtime) pruneLocked(now time.Time) int {
+	n := 0
+	for roomID, rec := range r.owned {
+		if !now.Before(rec.maybe) {
 			delete(r.owned, roomID)
+			delete(r.rooms, roomID)
+			n++
 		}
 	}
-	return len(r.owned)
+	return n
+}
+
+// heldCountLocked is the number of rooms this node ACTUALLY owns right now — what a capacity cap has
+// to be measured against. Caller must hold r.mu.
+func (r *Runtime) heldCountLocked(now time.Time) int {
+	n := 0
+	for roomID := range r.owned {
+		if r.holdsLocked(roomID, now) {
+			n++
+		}
+	}
+	return n
 }
 
 // acquire confirms this node holds the room's ownership lease, claiming it if the room is free
-// or expired and renewing it if already held. On failure another node is the live owner: the
+// or expired and renewing it if already held with TTL/2 or less left (more than that, and the
+// confirmed lease is used as it is — no store call). On failure another node is the live owner: the
 // stale in-memory room is dropped and ErrNotOwner returned. Caller must hold r.mu.
 //
-// The granted Lease's EXPIRY is recorded in owned (a capacity cap has to count live leases, not
-// rooms ever touched). Its fencing Token is discarded for now, and every write goes to the log at
-// epoch 0. So today the only guard the log enforces against a deposed owner is the room_seq
-// condition on Append. logstore already offers epoch fencing (Fence, and the epoch on Append and
-// WriteSnapshot, refused with logstore.ErrFenced); wiring the Token in as that epoch, with a Fence
-// on every claim, follows in a separate roomruntime change. Until then a zombie owner whose
-// room_seq happens to be current can still append (and once the runtime writes snapshots,
-// nothing would stop it writing one).
+// The granted lease is recorded in owned: its expiry (a capacity cap has to count live leases, not
+// rooms ever touched) and its fencing token, which a renewal pass uses to tell "the record I renewed"
+// from "a newer grant that replaced it while the Renew was in flight". The token is not yet used to
+// fence writes: every write goes to the log at epoch 0, so the room_seq condition on Append is the
+// only guard the log enforces against a deposed owner. logstore already offers epoch fencing (Fence,
+// and the epoch on Append and WriteSnapshot, refused with logstore.ErrFenced); wiring the token in as
+// that epoch, with a Fence on every new term, follows in a separate roomruntime change. Until then a
+// zombie owner whose room_seq happens to be current can still append (and once the runtime writes
+// snapshots, nothing would stop it writing one).
 func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.
@@ -515,15 +662,31 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// session the moment preStop fired), and a capacity cap declines new work rather than evicting
 	// existing work.
 	now := r.now()
-	if !r.holdsLocked(roomID, now) {
+	held := r.holdsLocked(roomID, now)
+	if held && r.owned[roomID].held.Sub(now) > r.ttl/2 {
+		// Fresh enough to serve from what the store already told us, without asking it again. This
+		// is what keeps the hot paths free of lease writes — Broadcast carries every cursor move and
+		// presence ping, and a Claim is one conditional write each. The background loop renews a room
+		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
+		// only writers is extended by the first request past the halfway mark, at most one Claim per
+		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
+		// the log's conditional append is still the backstop if that belief is wrong. This is what
+		// puts the clock-skew SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead
+		// than that could take the room while this one is still inside this branch.
+		return nil
+	}
+	if !held {
 		// A new ownership term starts with an empty presence table: one kept from an earlier term
 		// missed every beat sent to the owner in between and would declare those people gone.
 		r.dropPresenceLocked(roomID)
 		if r.draining {
 			return ErrDraining
 		}
-		if r.maxRooms > 0 && r.pruneOwnedLocked(now) >= r.maxRooms {
-			return ErrAtCapacity
+		if r.maxRooms > 0 {
+			r.pruneLocked(now)
+			if r.heldCountLocked(now) >= r.maxRooms {
+				return ErrAtCapacity
+			}
 		}
 	}
 	lease, ok, err := r.coord.Claim(ctx, roomID, r.nodeID, r.addr, now, r.ttl)
@@ -532,6 +695,11 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// and surface the failure as itself: returning ErrNotOwner here would tell the gateway to
 		// go find the "real" owner, turning a coord brownout into a re-home storm aimed at the
 		// store that is already failing. Ambiguity freezes.
+		//
+		// We do not know we WON it either — the write may have landed and only the answer been
+		// lost. So the room is recorded as possibly ours until now+ttl (not held: nothing is served
+		// on it), which is what makes Shutdown release it rather than strand it for a full TTL.
+		r.recordLocked(roomID).extendMaybe(now.Add(r.ttl))
 		return coordErr(ctx, "claim", roomID, err)
 	}
 	if !ok {
@@ -539,8 +707,27 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		delete(r.owned, roomID)
 		return ErrNotOwner
 	}
-	r.owned[roomID] = lease.Expiry
+	rec := r.recordLocked(roomID)
+	rec.token, rec.held, rec.releasing = lease.Token, lease.Expiry, false
+	rec.extendMaybe(lease.Expiry)
 	return nil
+}
+
+// recordLocked returns the room's lease record, creating an empty one. Caller must hold r.mu.
+func (r *Runtime) recordLocked(roomID string) *leaseRecord {
+	rec := r.owned[roomID]
+	if rec == nil {
+		rec = &leaseRecord{}
+		r.owned[roomID] = rec
+	}
+	return rec
+}
+
+// extendMaybe moves the record's "possibly held until" instant later, never earlier.
+func (l *leaseRecord) extendMaybe(t time.Time) {
+	if t.After(l.maybe) {
+		l.maybe = t
+	}
 }
 
 // ensureRoom returns the in-memory room, rebuilding it from the durable log on first access.

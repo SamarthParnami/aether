@@ -754,10 +754,12 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
 
 - **P2's coalescing** answers "does *this serve* need a coord write?" `acquire` skips the `Claim`
   while `now` is before `owned[room] − claimSkew`. That caps serve-driven writes at one per room per
-  (TTL − skew), however many Commits, Joins or ticks arrive.
+  (TTL − skew), however many Commits, Joins or ticks arrive. [code: #101 fixes `claimSkew` at TTL/2:
+  a held lease with more than TTL/2 left is served from memory, with no option to tune it.]
 - **The renewal loop** answers "does a room that nobody writes to stay owned?" One loop per runtime,
-  not one per stream, walks the rooms that have a live stream and calls `coord.Renew` on each room
-  whose recorded expiry falls within `claimSkew` of now.
+  not one per stream, walks the rooms that have a live stream and calls `coord.Renew` on each, every
+  TTL/3 (2s at the 6s TTL). *Decided: every pass renews every such room, not only rooms whose expiry
+  is within `claimSkew` of now. The reason is in point 5.* [code: #101]
 
 **How they fit.** [inferred, apart from the tagged items]
 
@@ -801,10 +803,15 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
    released row: the release-undo that #53's "RENEW, never TAKE" guard exists to stop. The renewal
    loop being built already does this: its `renewal.go` skips a room whose record is gone or carries
    a different token (`rec == nil || rec.token != j.token` → `continue`). [code: unmerged]
-5. **The timing constraint.** For a renewal to land before the lease lapses on *any* node's clock,
-   `claimSkew` must exceed the loop period plus the maximum inter-node clock skew plus the coord call
-   bound (§11.4, rule 1). The loop period can be short, because a tick with nothing due makes no coord
-   call. The write rate is set by `claimSkew`, not by the period.
+5. **The timing constraint, and the cadence chosen.** For a renewal to land before the lease lapses
+   on *any* node's clock, it must arrive before expiry minus the maximum inter-node clock skew and
+   the coord call bound (§11.4, rule 1). *Decided: renew every read-held room on every pass, every
+   TTL/3 (2s at 6s).* Renewing only when the expiry is within `claimSkew` works out to every 4s at a
+   6s TTL with a 2s skew, which would save about $115/mo at 1,000 classes (about 3% of 09's
+   recommended total). But it leaves one retry before the lease lapses, where TTL/3 leaves two, so a
+   single throttled or unanswered `Renew` would cost the room a failover. A little more money buys a
+   lot more reliability, so TTL/3. The write rate is then set by the period: one `Renew` per
+   read-held room per TTL/3, $230/mo at 1,000 classes (09 §3.1). [decided; code: #101]
 6. **What it renews.** Rooms with at least one live `Tail` or `TailEphemeral` stream. A room with no
    streams and no serves lapses, as §10 intended, and should then leave `r.rooms` as well (§11.8,
    item 6). `Renew` preserves the token and the addr, so watched rooms keep their token. That answers
@@ -823,6 +830,45 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
 9. **Order.** Coalescing is a hard prerequisite for P10 (§9), and the loop must also land before P10,
    because a hot key at about 10 writes/s per class is not something to discover with DynamoDB
    attached. [#53] The two can ship together. The loop is not a numbered item; it travels with P2.
+10. **A slow `Renew` must not leave the node believing past the store.** [code: #101, review B1] A
+    `Renew` asks the store for *its* now+ttl on whichever grant of ours it lands on. One that stalls
+    (the network, an SDK retry) can land after a later request-path `Claim`, or after the lease
+    lapsed and the node re-took it under a new token, and on a store that lets the last write win it
+    moves the stored expiry back below what that `Claim` told the node. The fast path then serves a
+    room another node may already have taken. Two guards, each tested on its own:
+    - **the store**: a `Renew` or re-claim never shortens the stored lease (`coord.go`, requirement 3;
+      #100, both `coord.Memory` and `coord/dynamo`). This is the guard that also covers a write that
+      lands only after the node was told it failed — the node cannot know about it. The renewal DST
+      injects such late writes;
+    - **the node**: every `Renew` that answered, or may have landed, caps the confirmed expiry at the
+      pass's now+ttl, before the token check, so it covers a re-granted record too. It costs at most
+      one extra `Claim` when the cap was not needed. Passes take turns, because the cap is only sound
+      if one pass's answers are applied before the next pass's `Renew`s go out.
+    Tests: `TestALateRenewNeverLeavesTheNodeBelievingPastTheStore`,
+    `TestALostAnswerRenewNeverLeavesTheNodeBelievingPastTheStore` and
+    `TestALateRenewOnARetakenRoomNeverLeavesTheNodeBelievingPastTheStore`, each on `coord.Memory`,
+    `coord/dynamo` (DynamoDB Local) and a last-write-wins store, where only the node's cap is left.
+11. **The clock-skew SLO.** [decided: #101, review S4] Every node's wall clock within **250 ms** of
+    its time source, so any two nodes within **500 ms** of each other. Two bounds set it, both from
+    the 6s TTL renewed every 2s:
+    - *Safety of the soft guard.* A node serves from memory while more than TTL/2 (3s) of its lease
+      is left by its own clock. A node whose clock runs s ahead sees the lease end s early. For
+      s < TTL/2 it can only take the room once the owner is past its halfway mark, so every request
+      the deposed owner makes in that window goes to the store and is refused
+      (`TestClockSkewBelowHalfTheLeaseStillReachesTheStore`). Above TTL/2 the deposed owner can serve
+      from memory, and only the log stops its writes: the room_seq condition, and the epoch fence
+      from #118.
+    - *No spurious failover.* With one missed renewal, the next one lands with TTL/3 (2s) left by the
+      owner's clock, minus the coord call bound (§11.4, rule 1; 1s for `coord/dynamo`). So
+      s + call bound must stay under 2s, or one throttled `Renew` costs a healthy room a failover.
+    500 ms leaves 2× margin under the second bound and 6× under the first. Chrony against the cloud
+    provider's time service (on EC2, Amazon Time Sync) normally holds offsets well under 1 ms, so
+    the SLO costs nothing to meet: no extra service, and the alert rides on node_exporter.
+    **Alert** on `node_timex_offset_seconds` (node_exporter's timex collector; or chrony's reported
+    offset): warn at |offset| > 100 ms for 5 min, page at > 250 ms or at
+    `node_timex_sync_status == 0` for 5 min. A node in breach is drained (its leases released), not
+    left serving. The bounds scale with `AETHER_LEASE_TTL`: safety s < TTL/2, liveness
+    s < TTL/3 − call bound.
 
 ### 11.4 Durable coord adapters: three rules, and the `Shutdown` context trap
 
