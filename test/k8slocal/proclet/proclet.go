@@ -244,11 +244,11 @@ func (a *ipam) release(h int) {
 
 func (p *Proclet) nodeObject(n NodeSpec) *corev1.Node {
 	labels := map[string]string{
-		"kubernetes.io/hostname":        n.Name,
-		"kubernetes.io/os":              "linux",
-		"kubernetes.io/arch":            "amd64",
-		"topology.kubernetes.io/zone":   n.Zone,
-		"topology.kubernetes.io/region": "local",
+		"kubernetes.io/hostname":           n.Name,
+		"kubernetes.io/os":                 "linux",
+		"kubernetes.io/arch":               "amd64",
+		"topology.kubernetes.io/zone":      n.Zone,
+		"topology.kubernetes.io/region":    "local",
 		"node.kubernetes.io/instance-type": "proclet",
 	}
 	for k, v := range n.Labels {

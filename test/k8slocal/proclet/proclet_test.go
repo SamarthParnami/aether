@@ -14,7 +14,7 @@ func TestExpandFollowsTheKubeletRules(t *testing.T) {
 	for in, want := range map[string]string{
 		"$(POD_IP):8080":        "127.244.1.2:8080",
 		"http://$(POD_IP):9090": "http://127.244.1.2:9090",
-		"$(UNSET)":              "$(UNSET)", // undefined so far: left as written
+		"$(UNSET)":              "$(UNSET)",  // undefined so far: left as written
 		"$$(POD_IP)":            "$(POD_IP)", // $$ escapes
 		"$(EMPTY)x":             "x",
 		"a$b":                   "a$b",
