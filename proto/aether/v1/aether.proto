@@ -83,17 +83,24 @@ message Joined {
   // Set only when snapshot is present. 0 means none or unknown (no commits yet, or an older
   // server), and the client behaves as before. It exists because the relay streams only events
   // after snapshot.room_seq: a commit the snapshot already holds never gets its Event (the ack),
-  // and a resend of it is a silent dedup no-op. A client uses it in two steps:
-  //   1. On a Room's FIRST snapshot Joined, raise its client_seq counter to at least
-  //      last_client_seq and renumber any queued, not-yet-sent commits above it (nothing has been
-  //      sent, so renumbering is safe). A reused session_nonce yields the same client_id, whose
-  //      mark can be ahead of a counter that restarted at 0; without this step those commits
-  //      would be deduped away, or settled without ever being applied.
-  //   2. Settle as durable only commits this Room has actually SENT with client_seq <=
-  //      last_client_seq. Never settle an unsent commit against the mark.
+  // and a resend of it is a silent dedup no-op. A client
+  // settles as durable only commits it has actually SENT with client_seq <= last_client_seq, never
+  // an unsent one. The mark does not say which of two Rooms a commit came from, so a session_nonce
+  // must never be reused by another Room: the owner would take one's commits for the other's.
   // Only the client's own mark is ever reported: the gateway looks it up by the client_id it
   // derived, never by an id the client supplied.
   uint64 last_client_seq = 5;
+  // presence_interval_seconds is the server's default Presence beat interval (30 s unless the
+  // operator configured another). A client beats at this interval unless it is configured with its
+  // own value inside the server's bounds; either way each beat states the interval it uses
+  // (Presence.interval_seconds). A non-zero value is always inside the server's accepted range
+  // (the server validates min <= default <= max at startup), so a client that beats at it is
+  // never refused.
+  //
+  // 0 means an older server that does not say: beat every 30 s and leave Presence.interval_seconds
+  // 0, because an older gateway refuses the unknown field (PERMISSION_DENIED). Decide again on
+  // every Joined, fresh or resume: a reconnect can land on an older gateway.
+  uint32 presence_interval_seconds = 6;
 }
 
 message Event {
@@ -113,7 +120,7 @@ message Ephemeral {
 
 message Nack {
   string room_id = 1;
-  uint64 client_seq = 2; // which Commit was rejected
+  uint64 client_seq = 2; // which Commit was rejected; 0 = a refused Broadcast (it has no client_seq)
   NackReason reason = 3;
 }
 

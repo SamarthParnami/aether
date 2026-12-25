@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,6 +101,39 @@ func TestNewURL(t *testing.T) {
 	} {
 		if _, err := NewURL(bad); err == nil {
 			t.Errorf("NewURL(%q) accepted a URL it cannot honour", bad)
+		}
+	}
+}
+
+// NewURL's errors never carry the password (#83 day-2 review). The URL holds the AUTH token, and
+// the parsers quote it: url.Parse prints the whole URL, and both parsers quote the fragment they
+// reject, which is a piece of the password whenever it holds an unescaped reserved character.
+// Each case below is a URL that fails for a different reason, with the secret where that failure
+// would print it. The check ignores case: url.Parse lowercases a scheme, so a token that lands in
+// the scheme position comes back lowercased, which is still a leak.
+func TestNewURLErrorsNeverShowThePassword(t *testing.T) {
+	const secret = "s3cr3tT0ken"
+	for _, tc := range []struct{ why, url string }{
+		{"bad port", "redis://:" + secret + "@host:notaport/0"},
+		{"bad escape in the password", "rediss://user:" + secret + "%zz@host:6379"},
+		{"space in the password", "redis://user:" + secret + " x@host:6379"},
+		{"unclosed IPv6 host", "redis://:" + secret + "@[::1:6379"},
+		{"'/' in the password: the rest becomes a database path", "redis://u:6379/" + secret + "@host"},
+		{"'/' in the password: the part before it becomes a bad port", "redis://:pw/" + secret + "@host"},
+		{"unsupported scheme", "http://:" + secret + "@host:6379"},
+		{"no scheme: the user becomes one", secret + ":pw@host:6379"},
+		{"query parameters", "redis://:" + secret + "@host:6379/0?password=" + secret},
+		{"query without a value", "redis://host:6379/0?" + secret},
+		{"bad database number", "redis://:" + secret + "@host:6379/notadb"},
+	} {
+		c, err := NewURL(tc.url)
+		if err == nil {
+			_ = c.Close()
+			t.Errorf("%s: NewURL accepted %q", tc.why, tc.url)
+			continue
+		}
+		if msg := err.Error(); strings.Contains(strings.ToLower(msg), strings.ToLower(secret)) || !strings.HasPrefix(msg, "redisfanout: ") {
+			t.Errorf("%s: error %q shows the password or lost its prefix", tc.why, msg)
 		}
 	}
 }

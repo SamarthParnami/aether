@@ -43,11 +43,16 @@
 //   - NOT supported: cluster mode, including ElastiCache Serverless (which is cluster-mode). The
 //     Client has no cluster slot routing; cluster mode would need one subscription connection per
 //     shard.
+//   - ACL: the user needs pub/sub on aether:* (e.g. "&aether:*"), not only aether:{*. The breaker's
+//     probe and the capability probe publish to aether:probe; a user that may not publish there
+//     keeps the breaker open after the first outage, and cross-node delivery never resumes.
 //
 // Only standalone Redis 7 and 8 have been tested (locally and in CI); no ElastiCache endpoint has.
-// Cost of turning it on (estimates from the cost model): none $0; a cache.t4g.small primary+replica
-// ~$48/mo. (Serverless Valkey, ~$9/mo, is not usable by this Client.) What it buys over direct push
-// alone is only latency for streams left on a node that lost the room (TestDefaultPathWithoutRedis).
+// Cost of turning it on (docs/09-cost.md §3.2): none $0; when enabled, #63's cache.m7g.large Valkey
+// pair with cluster mode off, ~$192/mo in Mumbai (a cache.t4g.small pair, ~$48/mo, is for dev and
+// staging only: its CPU credits drain under sustained pub/sub). Serverless Valkey (~$5–29/mo) needs
+// a cluster-aware client, which this one is not. What it buys over direct push alone is only
+// latency for streams left on a node that lost the room (TestDefaultPathWithoutRedis).
 //
 // Wire format. Every message is a frame: a 9-byte header — byte 0 the frame version (1), bytes 1–8
 // the publishing Client's origin id (big-endian uint64, what lets a Client drop its own echoes) —
@@ -346,20 +351,28 @@ func New(addr string, opts ...Option) *Client {
 // password, database and TLS; anything else is refused rather than silently ignored — other
 // schemes (unix://) and query parameters (timeouts and pool settings are this package's own).
 // Options apply after the URL, so WithRedisOptions can still adjust what it set.
+//
+// An error never quotes the URL or any part of it, because the URL carries the AUTH password. The
+// parsers' own errors are not safe to wrap: url.Parse's prints the whole URL, and theirs quote
+// whatever fragment they choke on, which is part of the password whenever the password holds an
+// unescaped reserved character (a '/' makes the rest of it a "database path", a ':' a "port").
+// A typo in the node's AETHER_REDIS_ADDR would otherwise put the token in the startup log.
 func NewURL(rawURL string, opts ...Option) (*Client, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("redisfanout: %w", err)
+		return nil, errors.New("redisfanout: malformed Redis URL (not shown: it may hold the AUTH password; " +
+			"check the host and port, and percent-encode reserved characters in the user and password)")
 	}
 	if u.Scheme != "redis" && u.Scheme != "rediss" {
-		return nil, fmt.Errorf("redisfanout: unsupported URL scheme %q (want redis:// or rediss://)", u.Scheme)
+		return nil, errors.New("redisfanout: unsupported Redis URL scheme (want redis:// or rediss://)")
 	}
-	if u.RawQuery != "" {
-		return nil, fmt.Errorf("redisfanout: URL query parameters are not supported (%q)", u.RawQuery)
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, errors.New("redisfanout: Redis URL query parameters are not supported (set timeouts and pools with Options)")
 	}
 	o, err := redis.ParseURL(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("redisfanout: %w", err)
+		return nil, errors.New("redisfanout: Redis URL rejected: its host, port or database number is invalid " +
+			"(not shown: it may hold the AUTH password; percent-encode reserved characters in the password)")
 	}
 	fromURL := WithRedisOptions(func(r *redis.Options) {
 		r.Username, r.Password, r.DB, r.TLSConfig = o.Username, o.Password, o.DB, o.TLSConfig

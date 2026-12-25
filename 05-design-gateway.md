@@ -131,11 +131,9 @@ events because the durable log + recovery fills any gap.
      last_client_seq}`, then `Subscribe(room, S)` and relay `Event`s `S+1…`. The snapshot may already
      hold commits whose ack Event was lost (owner died after the append); the relay never re-sends
      events ≤ S, so `last_client_seq` is how the client learns those commits are durable. Client
-     rule: on a Room's **first** snapshot `Joined`, raise its `client_seq` counter to at least
-     `last_client_seq` and renumber queued, not-yet-sent commits above it (a reused
-     `session_nonce` means the same `client_id`, whose mark can be ahead of a counter that
-     restarted); then settle as durable only commits this Room has actually **sent** with
-     `client_seq <= last_client_seq`.
+     rule: settle as durable only commits this Room has actually **sent** with
+     `client_seq <= last_client_seq`. The mark does not say which Room a commit came from, so every
+     Room makes a `session_nonce` of its own and never reuses one.
    - *shallow resume* (`from_seq>0`, still above the log floor): send `Joined{client_id,
      current_seq}` (snapshot omitted), `Subscribe(room, from_seq)` → owner replays `from_seq+1…head`
      then goes live. No snapshot, no reload — pure cursor catch-up.

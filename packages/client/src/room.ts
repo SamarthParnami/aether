@@ -70,12 +70,6 @@ export interface RoomOptions {
   dial: Dialer;
   /** The room to join. */
   roomId: string;
-  /**
-   * A stable per-session value the SDK persists across reconnects; the gateway derives a stable
-   * client_id from it, so recovery re-attaches to the same identity. Generated once if omitted.
-   * Only one open Room at a time may use a nonce: with two, one's write can be taken for the other's.
-   */
-  sessionNonce?: string;
   /** Invoked on a server Error frame, or when a room_seq gap is detected (code `seq_gap`). */
   onError?: (code: string, message: string) => void;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
@@ -187,8 +181,8 @@ interface Outstanding extends Waiter {
  * A commit a live server ignored {@link RoomOptions.commitMaxAttempts} times without ever acking it.
  *
  * Usually the owner has already deduped the commit, so it never fans the event out, and no
- * `Joined.last_client_seq` says that the commit is in (a server that does not send it, or a second
- * Room with the same nonce). The SDK then cannot tell "already durable" from "never applied".
+ * `Joined.last_client_seq` says that the commit is in (a server that does not send it). The SDK
+ * then cannot tell "already durable" from "never applied".
  * The write is in an UNKNOWN state — the app must reconcile against room state, not retry blindly.
  */
 export class CommitUnconfirmedError extends Error {
@@ -224,7 +218,11 @@ type TimerName =
 export class Room {
   private readonly dial: Dialer;
   private readonly roomId: string;
-  private readonly nonce: string;
+  /**
+   * The gateway derives our client_id from this, so it lasts as long as the Room and is never shared:
+   * the owner counts writes per client_id, and would take one Room's write for the other's.
+   */
+  private readonly nonce = crypto.randomUUID();
   private readonly onError: ((code: string, message: string) => void) | undefined;
   private readonly onEphemeral: ((originClientId: string, body: EphemeralBody) => void) | undefined;
   private readonly onStatus: ((live: boolean) => void) | undefined;
@@ -243,6 +241,7 @@ export class Room {
   private clientIdValue: string | undefined;
   private clientSeq = 0n; // last assigned per-client commit sequence
   private liveValue = false;
+  private presenceIntervalValue = 0;
 
   private closedByUser = false;
   private joinPending = false; // a Join is on the wire and no Joined has come back yet
@@ -271,13 +270,13 @@ export class Room {
   private readonly listeners = new Listeners<[]>();
   private readonly connectionListeners = new Listeners<[]>();
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
+  private readonly refusalListeners = new Listeners<[reason: NackReason]>();
   private notifiedStatus: ConnectionStatus = 'idle';
   private closeErrorValue: Error | undefined;
 
   constructor(opts: RoomOptions) {
     this.dial = opts.dial;
     this.roomId = opts.roomId;
-    this.nonce = opts.sessionNonce ?? crypto.randomUUID();
     this.onError = opts.onError;
     this.onEphemeral = opts.onEphemeral;
     this.onStatus = opts.onStatus;
@@ -326,6 +325,11 @@ export class Room {
     return this.clientIdValue;
   }
 
+  /** Seconds between presence announcements that the server asks for; 0 if it has not said. */
+  presenceIntervalSeconds(): number {
+    return this.presenceIntervalValue;
+  }
+
   /** The highest room_seq applied — the resume cursor. */
   currentSeq(): bigint {
     return this.cursor;
@@ -372,6 +376,11 @@ export class Room {
   /** Subscribe to received broadcasts, alongside any `onEphemeral`; returns an unsubscribe. */
   subscribeEphemeral(fn: EphemeralListener): () => void {
     return this.ephemeralListeners.add(fn);
+  }
+
+  /** The server refused one of our broadcasts. It does not say which; nothing is sent again. */
+  subscribeBroadcastRefused(fn: (reason: NackReason) => void): () => void {
+    return this.refusalListeners.add(fn);
   }
 
   /**
@@ -716,8 +725,8 @@ export class Room {
   }
 
   private onJoined(j: Joined): void {
-    if (this.clientIdValue === undefined) this.countOnFrom(j.lastClientSeq); // before anything is sent
     this.clientIdValue = j.clientId;
+    this.presenceIntervalValue = j.presenceIntervalSeconds;
     this.joinPending = false;
     this.joined = true;
     this.clearTimer('handshakeTimer');
@@ -783,6 +792,7 @@ export class Room {
 
   private onNack(n: Nack): void {
     if (n.roomId !== this.roomId) return;
+    if (n.clientSeq === 0n) return this.refusalListeners.emit(n.reason); // writes count from 1
     const o = this.outstanding.get(n.clientSeq);
     if (!o) return;
     this.probeStreak = 0;
@@ -818,18 +828,6 @@ export class Room {
   }
 
   /**
-   * An app that sets its own `sessionNonce` can open a new Room as a client the server already knows.
-   * Our numbers must then go on where that client's stopped, or the owner takes new writes for old.
-   */
-  private countOnFrom(mark: bigint): void {
-    if (mark === 0n) return;
-    const queued = [...this.outstanding];
-    this.outstanding.clear();
-    for (const [seq, o] of queued) this.outstanding.set(seq + mark, o);
-    this.clientSeq += mark;
-  }
-
-  /**
    * Commits that a snapshot already contains: their events come before it, so no replay will ever ack
    * them. `mark` is our highest client_seq in the snapshot. 0 is "none, or a server that does not
    * say"; then they are resent, and fail with {@link CommitUnconfirmedError} in the end.
@@ -837,8 +835,7 @@ export class Room {
   private settleUpTo(mark: bigint): void {
     let settled = false;
     for (const [seq, o] of this.outstanding) {
-      // In commit order. One never sent is not ours in there: another Room has the same nonce.
-      if (seq > mark || !o.sent) break;
+      if (seq > mark || !o.sent) break; // in commit order; one never sent cannot be in there
       this.outstanding.delete(seq);
       o.resolve();
       settled = true;
