@@ -161,9 +161,14 @@ type Runtime struct {
 	// A single Runtime-wide mutex serializes all rooms, and is held across the durable append
 	// — a deliberate single-node Phase-1 simplification. Per-room serialization (a per-room
 	// lock or owner-actor goroutine) replaces it when this is sharded/scaled. Fan-out already
-	// happens outside the lock (see Commit) so subscribers can't stall or deadlock it.
+	// happens outside the lock (see Commit) so subscribers can't stall or deadlock it, and so does
+	// the full Read that rebuilds a room (see roomLocked), the slowest call a request can make.
 	mu    sync.Mutex
 	rooms map[string]*roomcore.Room
+	// rebuilds holds the one in-flight rebuild per room (see roomLocked), and rebuildTimeout the
+	// owner's own bound on it.
+	rebuilds       map[string]*rebuild
+	rebuildTimeout time.Duration
 
 	// owned maps a room to what this node knows about its lease on it. It is NOT the same as rooms:
 	// a conflicted append drops the in-memory room while the lease may still be held, so tracking
@@ -290,11 +295,13 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		ttl:      defaultLeaseTTL,
 		tailPoll: defaultTailPollInterval,
 		rooms:    map[string]*roomcore.Room{},
+		rebuilds: map[string]*rebuild{},
 		owned:    map[string]*leaseRecord{},
 		active:   map[string]int{},
 
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
+		rebuildTimeout:   defaultRebuildTimeout,
 		logger:           slog.Default(),
 	}
 	for _, opt := range opts {
@@ -335,10 +342,7 @@ func (r *Runtime) commitLocked(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if err := r.acquire(ctx, roomID); err != nil {
-		return nil, false, err
-	}
-	room, err := r.ensureRoom(ctx, roomID)
+	room, err := r.roomLocked(ctx, roomID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -382,10 +386,7 @@ func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, er
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if err := r.acquire(ctx, roomID); err != nil {
-		return nil, err
-	}
-	room, err := r.ensureRoom(ctx, roomID)
+	room, err := r.roomLocked(ctx, roomID)
 	if err != nil {
 		return nil, err
 	}
@@ -684,7 +685,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 
 // fenceLocked makes sure the log has been fenced at this node's current token before anything is
 // served under it. From the moment the fence lands every older term's write is refused, so the Read
-// that rebuilds the room (ensureRoom, after this) sees everything a predecessor will ever write.
+// that rebuilds the room (roomLocked, after this) sees everything a predecessor will ever write.
 // Once per term — one store write per takeover, not per request. The room must have a confirmed
 // record. Caller must hold r.mu.
 func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
@@ -747,19 +748,4 @@ func (l *leaseRecord) extendMaybe(t time.Time) {
 	if t.After(l.maybe) {
 		l.maybe = t
 	}
-}
-
-// ensureRoom returns the in-memory room, rebuilding it from the durable log on first access.
-// Caller must hold r.mu.
-func (r *Runtime) ensureRoom(ctx context.Context, roomID string) (*roomcore.Room, error) {
-	if room := r.rooms[roomID]; room != nil {
-		return room, nil
-	}
-	events, err := r.log.Read(ctx, roomID, 0) // full log; snapshots are an optimization added later
-	if err != nil {
-		return nil, err
-	}
-	room := roomcore.RestoreAndReplay(roomcore.Snapshot{}, events)
-	r.rooms[roomID] = room
-	return room, nil
 }

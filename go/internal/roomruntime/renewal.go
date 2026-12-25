@@ -149,8 +149,10 @@ func (r *Runtime) Stop() {
 }
 
 // RenewOwned runs one renewal pass, synchronously: it extends, via coord.Renew, the lease of every
-// room this node holds that has a live stream on it, and drops every record no lease of ours can
-// still be behind. The background loop calls it every TTL/3; a single-threaded simulator calls it
+// room this node holds that has a live stream on it or a rebuild in flight, and drops every record
+// no lease of ours can still be behind. (A rebuild counts because a full read can outlast the lease:
+// if the lease lapsed under it, the next request would re-claim under a new token and throw the
+// read away.) The background loop calls it every TTL/3; a single-threaded simulator calls it
 // directly on its own clock, which is why it is exported.
 //
 // Renew rather than Claim, because Renew CANNOT TAKE a room: it extends a lease this node holds and
@@ -190,7 +192,7 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 	}
 	var jobs []job
 	for _, roomID := range sortedKeys(r.owned) {
-		if r.active[roomID] > 0 && r.holdsLocked(roomID, now) {
+		if (r.active[roomID] > 0 || r.rebuilds[roomID] != nil) && r.holdsLocked(roomID, now) {
 			jobs = append(jobs, job{roomID, r.owned[roomID].token})
 		}
 	}
