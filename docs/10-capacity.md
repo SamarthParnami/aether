@@ -19,9 +19,10 @@
 
 ## 0. Headline
 
-- **Correctness held under every overload.** Every client in every run saw its room's `room_seq`
-  gap-free, with no duplicate and no reordering, including the runs where the node fell 30 s
-  behind, Nacked commits, and cut slow clients (they resumed and caught up).
+- **Delivery stayed gap-free and in order under every overload.** Every client in every run saw
+  its room's `room_seq` gap-free, with no duplicate and no reordering, including the runs where the
+  node fell 30 s behind, Nacked commits, and cut slow clients (they resumed and caught up). Whether a
+  commit was lost or applied twice was **not checked** at that tool version (see the status note).
 - **Memory is not the limit.** A joined connection costs **130–150 KiB** and **10 goroutines** at
   500–2,000 connections. 2,000 connections fit in 280 MiB.
 - **CPU is the limit.** The node spent **0.29–0.52 ms of CPU per message delivered** (Event or
@@ -32,6 +33,7 @@
   message; we measured 5–9× that on a starved box. A quiet rerun (§9) settles which is closer.
 - **Compute cost (extrapolation):** at 1,000 classes, **60–108 c7g.large, $778–1,343/mo of
   on-demand instance-hours** in Mumbai at this floor, against 09's $283 of instance-hours (§8).
+  Instance-hours only: EBS adds ≈ $30–60, and per-node reservations raise the node count.
 - **With DynamoDB, today's code caps a node at ≈ 40–65 classes (an estimate)** whatever its
   size: the Runtime's one mutex is held across a `Claim` on every Broadcast (§7). Below that cap,
   size by CPU.
@@ -126,7 +128,8 @@ Other figures from the same runs:
   that waited behind a starved owner. busy-300's 54.6% are commits **not yet acked** when the 10 s
   drain ended (244 of 447, no Nacks); the node was 15–35 s behind.
 - **Reconnects.** busy-burst-300 had 3: 300 events reached each client within about a second,
-  most likely tripping the gateway's cut of a client whose 64-message out queue fills (W19). The 3
+  most likely tripping the gateway's cut of a client whose 64-message out queue fills (worst case
+  W19, a very slow client). The 3
   clients resumed and still got all 300 events exactly once (90,000 deliveries = 300 × 300).
 - **Ephemerals.** steady-500 delivered 58% of its ephemerals (65,459 of ≈ 112,700); the rest were
   dropped under pressure, as designed. steady-100 delivered all of them. The owner sends each
@@ -148,11 +151,14 @@ Other figures from the same runs:
    delivered at most **≈ 2,000–3,200 messages/s on 0.7–1.0 cores**.
 3. **A 300-member room is ≈ 25× a class.** One commit fans out 300 times. busy-300 at this test's
    rates demands ≈ 4,500 deliveries/s (10 commits/s × 300 + 5 ephemerals/s × 300); the node
-   delivered 2,212/s and fell 15–35 s behind; that is the W20 webinar case, and 09 §3.6
+   delivered 2,212/s and fell 15–35 s behind; that is worst case W20 (one very busy room), and 09 §3.6
    already plans a reduced feed for it.
-4. **Overload degrades in the designed order** (W19, W20): ephemerals are dropped first (58% reached
+4. **Overload degrades in the designed order** (worst cases W19 and W20): ephemerals are dropped first (58% reached
    clients at steady-500), commits queue and then Nack `UNAVAILABLE` at the 5 s RPC timeout, slow
-   clients are cut and resume. Nothing was lost or applied twice.
+   clients are cut and resume. No client saw a gap, duplicate or reorder in `room_seq`. Whether a
+   commit was applied twice or lost was not checked at this tool version: busy-300 ended with 244
+   commits unacked and nothing looked for them in the log. One step gives indirect evidence only:
+   busy-burst-300's 90,000 deliveries are exactly 300 × 300.
 5. **A starved node flaps its relays.** In an earlier 500-client run on the older #74 build, all 500
    relays went FROZEN then LIVE once, together, during a multi-second stall. The most likely cause
    is the owner client's HTTP/2 keepalive (ping and write timeouts of 2 s = lease TTL / 3) closing
@@ -167,8 +173,8 @@ Other figures from the same runs:
 | Goroutines per connection | 10 | 1,023 at 100; 20,013 at 2,000 |
 | fds per connection | 1 | 2,014 at 2,000 |
 | CPU per delivered message | **0.29–0.52 ms** (median ≈ 0.37) | the table below |
-| CPU per 1,000 commits/s | **≈ 9.2 cores in rooms of 25** (0.37 ms × 25 deliveries per commit); ≈ 11 cores in classes of 30; 74–99 cores in a room of 300 | burst-100 (no ephemerals) and busy-burst-300 |
-| CPU per 1,000 idle connections | 0.03–0.08 cores | idle-1000/2000 |
+| CPU per 1,000 commits/s | **≈ 9.2 cores in rooms of 25** (0.37 ms × 25 deliveries per commit); ≈ 11 cores in classes of 30; 86–99 cores in a room of 300 (300 × 0.287–0.331 ms) | burst-100 (no ephemerals) and busy-burst-300 |
+| CPU per 1,000 idle connections | 0.03–0.04 cores | idle-1000 (0.04 cores) and idle-2000 (0.06 cores) |
 
 CPU ms per delivered message, by run:
 
@@ -199,7 +205,7 @@ One class of 30 at the 09 rates (r_d = 10 per class-minute, r_e = 5 per class-se
 messages/s**. At 0.29–0.52 ms each, that is **0.045–0.081 cores per class**. 09 sizes nodes at 60%
 CPU.
 
-| Node | CPU budget (60%) | Classes of 30 | Clients | Memory at that count |
+| Node | CPU budget (60%) | Classes of 30 | Clients | Memory at that count (+ the node's base RSS) |
 |---|---:|---:|---:|---:|
 | c7g.large (2 vCPU, 4 GiB) | 1.2 cores | **14–26** | **≈ 420–780** | ≈ 60–110 MiB of 4 GiB |
 | c7g.xlarge (4 vCPU, 8 GiB) | 2.4 cores | 29–53 | ≈ 870–1,590 | ≈ 120–220 MiB of 8 GiB |
@@ -259,8 +265,11 @@ hours get the discount.
 | 09 today, instance-hours only (3 / 6 / 30 c7g.xlarge at 8,000 each) | $212 | $283 | $848 |
 
 At 1,000 classes the EC2 instance-hours move from 09's $283 to **$778–1,343** at this floor: +$495–1,060
-a month, against 09's recommended total of $3,447. Compare like with like: 09's full compute line
-(§3.3: system nodes, EKS fee, EBS) is $438 on a dedicated cluster and $294 on a shared one; this
+a month of instance-hours only, against 09's recommended total of $3,447. Do not add that delta to
+$3,447 as it stands. EBS adds ≈ $32–61 on top (20 GB gp3 at $1.82 per node-month: 21.7–37.5
+node-months ≈ $40–68 against 09's 3.95 ≈ $7). kubelet and DaemonSet reservations also take a larger
+share of a 2-vCPU node than of 09's 4-vCPU node, which raises the node count further. Compare like with like: 09's full compute line
+(§3.3: system nodes, EKS fee, EBS) is $438 on a dedicated cluster and $290 on a shared one; this
 table holds instance-hours only. It is the biggest line this check changes, and the cheapest one to
 re-measure. 09 uses N = 31 (a teacher); at 31 the node counts rise ≈ 3%.
 
