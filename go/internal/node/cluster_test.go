@@ -651,9 +651,10 @@ func TestOwnerKilledMidWriteAndAgainWhileRecovering(t *testing.T) {
 // silent dedup no-op at the owner; Joined.last_client_seq is the commit's only ack. A client that
 // ignores the mark re-drives that commit forever.
 //
-// TestRollingDeployMidClass found it: the first old node's close-clients dropped a client whose
-// commit 1 had just landed and whose relay had not yet delivered a single event. This pins that
-// interleaving deterministically, so the SDK model stays honest about the mark.
+// TestRollingDeployMidClass hit it under -race: a client stuck re-driving client_seq 1 while that
+// commit sat in the log, its cursor at the head, with no violation: its socket had closed (a drain
+// closes them) before it applied any event. This pins that interleaving deterministically, so the
+// SDK model stays honest about the mark.
 func TestCommitHeldBySnapshotOnRejoinIsAckedByMark(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
