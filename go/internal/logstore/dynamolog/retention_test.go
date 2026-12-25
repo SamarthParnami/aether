@@ -795,3 +795,67 @@ func TestRetentionWeeklyClassThatSkipsAWeek(t *testing.T) {
 		t.Fatalf("ReadSnapshot = @%d %v %v", seq, ok, err)
 	}
 }
+
+// ---- an interrupted refresh pass (#149 review B1) ------------------------------------------
+
+// A big room comes back near the end of its life and writes once: a refresh pass starts and stops
+// part way, its oldest events still at their old expiry while META's is raised. The runtime then
+// releases the room with a snapshot, which finishes the pass, so the class finds everything when
+// it comes back 2 days later, and 12 days later. Without that snapshot (the owner crashed or was
+// evicted mid-pass) the room is broken until META expires: never a short read.
+func TestRetentionReleaseSnapshotFinishesAnInterruptedPass(t *testing.T) {
+	t.Parallel()
+	for _, release := range []bool{true, false} {
+		t.Run(fmt.Sprintf("release_snapshot_%v", release), func(t *testing.T) {
+			t.Parallel()
+			r := newRetRig(t)
+			s := r.store(0, dynamolog.WithRefreshChunk(3))
+			const room = "late-pass"
+			appendN(t, s, room, 1, 100, 1)
+			if err := s.WriteSnapshot(bg(t), room, 100, 1, []byte("s100")); err != nil {
+				t.Fatal(err)
+			}
+			r.clock.Advance(14*day - 2*time.Hour) // the oldest expiry is 26 h away: live, not broken, due
+			r.reap(t)
+			appendN(t, s, room, 101, 101, 1) // the pass starts: 12 of the 100 old events re-stamped
+			if _, ok := r.metaItem(t, room)["ref_next"]; !ok {
+				t.Fatal("expected a refresh pass in progress after one Append")
+			}
+			if release {
+				if err := s.WriteSnapshot(bg(t), room, 101, 1, []byte("s101")); err != nil {
+					t.Fatalf("release WriteSnapshot: %v", err)
+				}
+				m := r.metaItem(t, room)
+				if _, ok := m["ref_next"]; ok {
+					t.Fatal("the release snapshot left the refresh pass unfinished")
+				}
+				metaExp, _ := numAttr(t, m, "expires_at")
+				lag := uint64(dynamolog.DefaultRefreshLag / time.Second)
+				for _, tb := range []string{r.tables.Log, r.tables.Snapshots} {
+					for _, it := range r.items(t, tb, room) {
+						if x, _ := numAttr(t, it, "expires_at"); x+lag < metaExp {
+							t.Fatalf("after the release snapshot an item expires at %d, more than the lag before META (%d): %v", x, metaExp, it)
+						}
+					}
+				}
+			}
+			for _, back := range []time.Duration{2 * day, 10 * day} { // T + 2 d, then T + 12 d
+				r.clock.Advance(back)
+				r.reap(t)
+				if release {
+					wantLog(t, s, room, 0, 101)
+					if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != 101 {
+						t.Fatalf("ReadSnapshot = @%d %v %v, want @101", seq, ok, err)
+					}
+				} else {
+					notShort(t, s, room, 0, 101)
+					notShort(t, s, room, 50, 101)
+				}
+			}
+			if release {
+				appendN(t, s, room, 102, 102, 1)
+				wantLog(t, s, room, 0, 102)
+			}
+		})
+	}
+}
