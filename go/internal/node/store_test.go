@@ -9,8 +9,12 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -430,6 +434,33 @@ func TestProcessDynamoDBMissingTablesExitOne(t *testing.T) {
 	if strings.Contains(out, s.members) {
 		t.Errorf("output blames the membership table, which exists:\n%s", out)
 	}
+}
+
+// A store that is slow at first — DynamoDB Local's JVM warming up on a loaded machine, each of its
+// first answers later than an adapter's one-second call bound — is retried within the probe's
+// bound: the node starts instead of exiting 1.
+func TestProcessDynamoDBSlowStoreAtStart(t *testing.T) {
+	s := newDDBStore(t)
+	target, err := url.Parse(s.endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slow atomic.Int32
+	slow.Store(8) // the four probe reads, each slow twice
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Add(-1) >= 0 {
+			time.Sleep(1500 * time.Millisecond)
+		}
+		httputil.NewSingleHostReverseProxy(target).ServeHTTP(w, r)
+	}))
+	defer proxy.Close()
+	start := time.Now()
+	n := spawnDDB(t, s.with(map[string]string{"AETHER_DYNAMODB_ENDPOINT": proxy.URL}), "-dev")
+	if left := slow.Load(); left > 0 {
+		t.Fatalf("the node started after only %d slow answers; the test did not exercise a slow store", 8-left)
+	}
+	t.Logf("started %v after its first store answers came 1.5s late", time.Since(start).Round(100*time.Millisecond))
+	_ = nodeID(t, n)
 }
 
 // An endpoint nobody listens on: exit 1 within the probe's bound. Needs no DynamoDB.
