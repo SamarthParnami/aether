@@ -43,11 +43,16 @@
 //   - NOT supported: cluster mode, including ElastiCache Serverless (which is cluster-mode). The
 //     Client has no cluster slot routing; cluster mode would need one subscription connection per
 //     shard.
+//   - ACL: the user needs pub/sub on aether:* (e.g. "&aether:*"), not only aether:{*. The breaker's
+//     probe and the capability probe publish to aether:probe; a user that may not publish there
+//     keeps the breaker open after the first outage, and cross-node delivery never resumes.
 //
 // Only standalone Redis 7 and 8 have been tested (locally and in CI); no ElastiCache endpoint has.
-// Cost of turning it on (estimates from the cost model): none $0; a cache.t4g.small primary+replica
-// ~$48/mo. (Serverless Valkey, ~$9/mo, is not usable by this Client.) What it buys over direct push
-// alone is only latency for streams left on a node that lost the room (TestDefaultPathWithoutRedis).
+// Cost of turning it on (docs/09-cost.md §3.2): none $0; when enabled, #63's cache.m7g.large Valkey
+// pair with cluster mode off, ~$192/mo in Mumbai (a cache.t4g.small pair, ~$48/mo, is for dev and
+// staging only: its CPU credits drain under sustained pub/sub). Serverless Valkey (~$5–29/mo) needs
+// a cluster-aware client, which this one is not. What it buys over direct push alone is only
+// latency for streams left on a node that lost the room (TestDefaultPathWithoutRedis).
 //
 // Wire format. Every message is a frame: a 9-byte header — byte 0 the frame version (1), bytes 1–8
 // the publishing Client's origin id (big-endian uint64, what lets a Client drop its own echoes) —
