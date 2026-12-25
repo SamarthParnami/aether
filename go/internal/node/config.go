@@ -389,8 +389,9 @@ func (c *Config) validate() []error {
 		}
 	}
 	if c.RedisAddr != "" {
-		if _, _, err := net.SplitHostPort(c.RedisAddr); err != nil {
-			bad("AETHER_REDIS_ADDR", "%q is not host:port: %v", c.RedisAddr, err)
+		host, port, err := net.SplitHostPort(c.RedisAddr)
+		if n, perr := strconv.Atoi(port); err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
+			bad("AETHER_REDIS_ADDR", "%q is not host:port (a port number 1-65535)", c.RedisAddr)
 		}
 	} else {
 		if c.RedisTLS {

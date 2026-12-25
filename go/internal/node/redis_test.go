@@ -362,3 +362,43 @@ func TestProcessRedisFanoutPublishes(t *testing.T) {
 		t.Fatalf("aether_redis_published_total = %q after 3 commits", v)
 	}
 }
+
+// #83 review: neither an error nor a log line may show the Redis password. A mistyped address with
+// a password file exits 2 naming AETHER_REDIS_ADDR; a well-formed address where nothing answers
+// starts and serves (Redis is an accelerator) and logs its dial failures — never the password.
+func TestRedisAddressMistakesNeverShowThePassword(t *testing.T) {
+	pwFile, pw := redisPasswordFile(t)
+	for _, typo := range []string{"127.0.0.1:63791x", "127.0.0.1:99999", ":6379", "redis.internal"} {
+		code, out := runToExit(t, testEnv("redis-typo", map[string]string{
+			"AETHER_REDIS_ADDR": typo, "AETHER_REDIS_PASSWORD_FILE": pwFile,
+		}), "-dev")
+		if code != 2 || !strings.Contains(out, "AETHER_REDIS_ADDR") {
+			t.Errorf("AETHER_REDIS_ADDR=%q: exit %d, want 2 naming it:\n%s", typo, code, out)
+		}
+		if strings.Contains(out, pw) {
+			t.Fatalf("AETHER_REDIS_ADDR=%q: the password reached the output:\n%s", typo, out)
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := ln.Addr().String()
+	_ = ln.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	node := spawn(t, map[string]string{"AETHER_REDIS_ADDR": closed, "AETHER_REDIS_PASSWORD_FILE": pwFile,
+		"AETHER_LOG_LEVEL": "debug"}, "-dev")
+	alice := dialAddr(ctx, t, node.addrs["http"], "alice")
+	alice.join(ctx, "room", "nonce", 0)
+	if m := alice.mustRecv(ctx); m.GetJoined() == nil {
+		t.Fatalf("join: %v", m)
+	}
+	commitAndConfirm(ctx, t, alice, "room", 1, "k", "v")
+	time.Sleep(time.Second) // a few failed dials' worth of logs
+	if v := metric(t, node, "aether_redis_up"); v != "0" {
+		t.Fatalf("aether_redis_up = %q with nothing at %s, want 0", v, closed)
+	}
+	noSecret(t, node, pw)
+}
