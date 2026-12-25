@@ -134,7 +134,7 @@ echo
 status=0
 echo "| mutant | guarantee broken | result | caught by |"
 echo "|---|---|---|---|"
-killpat='violation\(s\)|false LIVE|did not converge|panic:|DATA RACE|goroutines trend up|goroutines grew|live heap grew'
+killpat='violation\(s\)|false LIVE|did not converge|panic:|DATA RACE|goroutines trend up|goroutines are not flat|live heap grew'
 for patch in "${patches[@]}"; do
   name=$(basename "$patch" .patch)
   guarantee=$(header "$patch" guarantee)
