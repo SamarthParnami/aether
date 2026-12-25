@@ -3,7 +3,8 @@
 #   - `stop` never signals a process it did not start, even when its pid files point at one that
 #     names the same service and port (pid reuse on a machine where other DynamoDB Locals /
 #     Redises run), and it does stop the one it did start.
-#   - start/stop are serialised by an exclusive per-user lock that no daemon inherits.
+#   - start/stop are serialised by an exclusive per-user lock that no daemon inherits, at a fixed
+#     path, and a lock file that is a symlink or not a plain file is refused.
 #   - every DynamoDB Local start path turns telemetry off (fake java and fake docker record it).
 # The guard and fake cases need neither DynamoDB nor Redis: the processes are `sleep`s renamed with
 # exec -a, or fake java/docker scripts.
@@ -19,9 +20,19 @@ mkdir -p "$AETHER_DEV_DIR"
 KILL=() # every process this test starts
 # shellcheck disable=SC2317,SC2329 # only ever invoked by the EXIT trap, which shellcheck cannot see
 cleanup() {
+  restore_lock
   AETHER_DEV_REDIS_PORT=0 "$SCRIPT" stop redis >/dev/null 2>&1 || true
   if [[ ${#KILL[@]} -gt 0 ]]; then kill "${KILL[@]}" 2>/dev/null || true; fi
   rm -rf "$WORK"
+}
+LOCKF="/tmp/aether-dev-services-$(id -u).lock" # as dev-services.sh computes it
+LOCK_SAVED="$LOCKF.test-$$"                      # case Q moves the real one here for a while
+# shellcheck disable=SC2317,SC2329 # also run by the EXIT trap
+restore_lock() {
+  if [[ -e "$LOCK_SAVED" ]]; then
+    rm -rf "$LOCKF" 2>/dev/null || sudo -n rm -f "$LOCKF" || true # case Q's root-owned file
+    mv -f "$LOCK_SAVED" "$LOCKF"
+  fi
 }
 trap cleanup EXIT
 
@@ -126,11 +137,9 @@ else ok "ours: state cleared"; fi
 expect_alive "ours (bystanders)" "$R" "$J"
 
 # --- the lock -------------------------------------------------------------------------------
-# One per user, wherever the state dir is (as dev-services.sh computes it).
-LOCKF="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
-LOCKF="${LOCKF%/}/aether-dev-services-$(id -u).lock"
+# One per user, wherever the state dir is and whatever $TMPDIR / $XDG_RUNTIME_DIR say: LOCKF.
 holds_lock() { # holds_lock PID — the process has the lock file open (matched by name: macOS
-  local fd #    lsof prints /private/var/… for $TMPDIR's /var/…)
+  local fd #    lsof prints /private/tmp/… for /tmp/…)
   if [[ -d /proc/$1/fd ]]; then
     for fd in "/proc/$1/fd"/*; do
       if [[ "$(readlink "$fd" 2>/dev/null || true)" == */"${LOCKF##*/}" ]]; then return 0; fi
@@ -146,7 +155,8 @@ expect_no_lock_fd() { # expect_no_lock_fd WHAT PID
 }
 
 # F: stop waits for a held lock instead of running alongside its holder, even from another state
-# dir (another worktree): the lock is per user.
+# dir (another worktree) and with other $TMPDIR / $XDG_RUNTIME_DIR (a terminal and a sandboxed
+# agent): the lock is per user, at a fixed path.
 hold_lock() { # hold_lock SECONDS — hold the lock from a background process
   if command -v flock >/dev/null 2>&1; then
     flock "$LOCKF" sleep "$1" &
@@ -158,10 +168,56 @@ hold_lock() { # hold_lock SECONDS — hold the lock from a background process
   sleep 0.5
 }
 hold_lock 3
+mkdir -p "$WORK/other-xdg" "$WORK/other-tmp"
 t0=$SECONDS
-AETHER_DEV_DIR="$WORK/other-worktree" "$SCRIPT" stop >/dev/null 2>&1
-if ((SECONDS - t0 >= 2)); then ok "lock: a stop from another state dir waited for the holder ($((SECONDS - t0))s)"; else
-  fail "lock: a stop from another state dir did not wait for the holder ($((SECONDS - t0))s)"
+AETHER_DEV_DIR="$WORK/other-worktree" XDG_RUNTIME_DIR="$WORK/other-xdg" TMPDIR="$WORK/other-tmp" \
+  "$SCRIPT" stop >/dev/null 2>&1
+if ((SECONDS - t0 >= 2)); then ok "lock: a stop from another state dir and env waited for the holder ($((SECONDS - t0))s)"; else
+  fail "lock: a stop from another state dir and env did not wait for the holder ($((SECONDS - t0))s)"
+fi
+
+# Q: /tmp is shared by every user, so a lock file that is a symlink, or not a plain file, is
+# refused with the reason on stderr: no file is created through the link and nothing is launched.
+# The real lock file is moved aside for the case (a rename keeps its inode, so anyone holding it
+# keeps the lock) and put back after, also by the EXIT trap.
+mkdir -p "$WORK/fakeredis"
+cat >"$WORK/fakeredis/redis-server" <<FAKE
+#!/usr/bin/env bash
+touch "$WORK/fakeredis/launched"
+exit 1
+FAKE
+chmod +x "$WORK/fakeredis/redis-server"
+refused() { # refused WHAT REASON — start redis must refuse the lock file, saying REASON
+  local out rc=0
+  out="$(AETHER_DEV_RUNTIME=local REDIS_SERVER="$WORK/fakeredis/redis-server" AETHER_DEV_REDIS_PORT=0 \
+    AETHER_DEV_START_TIMEOUT=3 "$SCRIPT" start redis 2>&1)" || rc=$?
+  if [[ $rc == 0 ]]; then fail "lock: $1: start succeeded"; elif [[ "$out" != *"refusing the lock file"*"$2"* ]]; then
+    fail "lock: $1: start failed without saying \"$2\": $out"
+  elif [[ -e "$WORK/fakeredis/launched" ]]; then fail "lock: $1: redis was launched anyway"; else
+    ok "lock: $1 is refused ($2)"
+  fi
+  rm -f "$WORK/fakeredis/launched"
+}
+: >>"$LOCKF"
+mv "$LOCKF" "$LOCK_SAVED"
+ln -s "$WORK/lock-target" "$LOCKF"
+refused "a symlink" "it is a symlink"
+if [[ -e "$WORK/lock-target" ]]; then fail "lock: a symlink: its target was created"; else
+  ok "lock: a symlink is not followed"
+fi
+rm -f "$LOCKF"
+mkdir "$LOCKF"
+refused "a directory" "it is not a regular file"
+rmdir "$LOCKF"
+if sudo -n true 2>/dev/null; then # CI runners; not on a workstation
+  : >"$LOCKF"
+  sudo -n chown 0:0 "$LOCKF"
+  refused "another user's file" "it belongs to another user"
+  sudo -n rm -f "$LOCKF"
+else echo "skip lock: another user's file (needs passwordless sudo to make one)"; fi
+restore_lock
+if [[ -f "$LOCKF" && ! -L "$LOCKF" && -O "$LOCKF" ]]; then ok "lock: the real lock file is back"; else
+  fail "lock: the real lock file was not put back"
 fi
 
 # --- fakes: how each DynamoDB Local start path launches it -------------------------------------
@@ -258,7 +314,7 @@ echo 0123456789abcdef >"$AETHER_DEV_DIR/redis.container"
 echo "$sink" >"$AETHER_DEV_DIR/redis.port"
 t0=$SECONDS
 PATH="$WORK/fakedocker:$PATH" AETHER_DEV_START_TIMEOUT=3 "$SCRIPT" start redis >/dev/null 2>&1 || true
-if ((SECONDS - t0 <= 12)); then ok "start timeout: 3s took $((SECONDS - t0))s with slow probes"; else
+if ((SECONDS - t0 <= 8)); then ok "start timeout: 3s took $((SECONDS - t0))s with slow probes"; else
   fail "start timeout: 3s took $((SECONDS - t0))s with slow probes"
 fi
 rm -f "$WORK/container.up"
