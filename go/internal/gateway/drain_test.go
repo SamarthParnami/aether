@@ -31,11 +31,11 @@ import (
 // expired. The connection now finishes what was already queued, under a context the departed
 // client cannot cancel, for at most drainTimeout.
 
-// gatedOwner is the real ownerrpc server with a gate on Commit and Broadcast. While it is held, a
-// call that reaches the owner waits for release, or for its context to end: a call the gateway
-// cancels is lost, as on a real owner. A test uses it to have one call in flight and the next frame
-// queued behind it at the moment the client hangs up.
-type gatedOwner struct {
+// drainGatedOwner is the real ownerrpc server with a gate on Commit and Broadcast. While it is
+// held, a call that reaches the owner waits for release, or for its context to end: a call the
+// gateway cancels is lost, as on a real owner. A test uses it to have one call in flight and the
+// next frame queued behind it at the moment the client hangs up.
+type drainGatedOwner struct {
 	*ownerrpc.Server
 
 	mu     sync.Mutex
@@ -43,7 +43,7 @@ type gatedOwner struct {
 	parked atomic.Int32  // calls that reached the owner while it was held
 }
 
-func (g *gatedOwner) hold() {
+func (g *drainGatedOwner) hold() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.gate == nil {
@@ -51,7 +51,7 @@ func (g *gatedOwner) hold() {
 	}
 }
 
-func (g *gatedOwner) release() {
+func (g *drainGatedOwner) release() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.gate != nil {
@@ -60,7 +60,7 @@ func (g *gatedOwner) release() {
 	}
 }
 
-func (g *gatedOwner) wait(ctx context.Context) error {
+func (g *drainGatedOwner) wait(ctx context.Context) error {
 	g.mu.Lock()
 	gate := g.gate
 	g.mu.Unlock()
@@ -76,7 +76,7 @@ func (g *gatedOwner) wait(ctx context.Context) error {
 	}
 }
 
-func (g *gatedOwner) Commit(
+func (g *drainGatedOwner) Commit(
 	ctx context.Context, req *connect.Request[aetherv1.CommitRequest],
 ) (*connect.Response[aetherv1.CommitResponse], error) {
 	if err := g.wait(ctx); err != nil {
@@ -85,7 +85,7 @@ func (g *gatedOwner) Commit(
 	return g.Server.Commit(ctx, req)
 }
 
-func (g *gatedOwner) Broadcast(
+func (g *drainGatedOwner) Broadcast(
 	ctx context.Context, req *connect.Request[aetherv1.BroadcastRequest],
 ) (*connect.Response[aetherv1.BroadcastResponse], error) {
 	if err := g.wait(ctx); err != nil {
@@ -239,10 +239,10 @@ func assertLanded(t *testing.T, log logstore.LogStore, watcher *framePipe, leave
 // has the leaver send a goodbye Broadcast and a Commit: the Broadcast is in flight at the owner and
 // the Commit is queued behind it.
 func drainScene(t *testing.T, leaverEnd frameConn, leaver *framePipe) (
-	log logstore.LogStore, owner *gatedOwner, watcher *framePipe, leaverID string, done <-chan struct{}, cleanup func(),
+	log logstore.LogStore, owner *drainGatedOwner, watcher *framePipe, leaverID string, done <-chan struct{}, cleanup func(),
 ) {
 	t.Helper()
-	owner = &gatedOwner{}
+	owner = &drainGatedOwner{}
 	log, srv, stopOwner := newDrainCluster(t, func(s *ownerrpc.Server) aetherv1connect.RoomServiceHandler {
 		owner.Server = s
 		return owner
