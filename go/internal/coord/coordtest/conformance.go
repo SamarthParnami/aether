@@ -125,7 +125,8 @@ var cases = []struct {
 	{"ZombieWakesAfterTakeoverAndCannotDisturbTheNewOwner", zombieCannotDisturb},
 	{"ClockAheadTakeoverFencesTheOldHolder", clockAheadTakeover},
 	{"ClockBehindClaimantWaitsOutTheLeaseByItsOwnClock", clockBehindClaimantWaits},
-	{"HolderClockSteppingBackLearnsItLostAtItsNextCall", holderClockStepsBack},
+	{"HolderClockSteppingBackDoesNotShortenItsLease", holderClockStepsBack},
+	{"DelayedRenewOrReclaimNeverShortensTheLease", delayedCallNeverShortens},
 	{"FrozenHolderWakingAfterItsLeaseLapsedReclaimsUnderANewToken", frozenHolderReclaims},
 	{"RenewExtendsTheHoldersLeaseAndKeepsAddr", renewExtends},
 	{"RenewByANonHolderFails", renewByNonHolderFails},
@@ -416,12 +417,12 @@ func clockBehindClaimantWaits(t *testing.T, c coord.Coordinator) {
 	}
 }
 
-// holderClockStepsBack: the holder's clock steps backwards (an NTP correction) and it renews with
-// the earlier now. The store takes the caller's now as given — the renewal is granted, and the
-// expiry it records is that earlier now plus ttl (requirement 3), which SHORTENS the lease. A node
-// with a correct clock may then take the room over while the holder still believes in it by its
-// own reckoning; that is the skew the package doc accepts, and what must hold is that the takeover
-// is fenced and the holder learns it lost at its very next call.
+// holderClockStepsBack: the holder's clock steps backwards (an NTP correction) and it renews and
+// re-claims with the earlier now. Both are granted, and each returns the caller's own now+ttl
+// (requirement 3), so the holder never believes in its lease for longer than its own clock says.
+// But neither shortens the stored lease: the store keeps the expiry A secured before its clock
+// stepped, and the addr published with it. A node with a correct clock is refused until that
+// expiry; its takeover then is fenced, and A learns it lost at its very next call.
 func holderClockStepsBack(t *testing.T, c coord.Coordinator) {
 	a, _ := mustClaim(t, c, room, ownA, addrA, at(0), ttl)
 
@@ -431,17 +432,90 @@ func holderClockStepsBack(t *testing.T, c coord.Coordinator) {
 	if r.Token != a.Token {
 		t.Fatalf("renew changed the token %d -> %d", a.Token, r.Token)
 	}
+	mustBeCurrent(t, c, room, at(time.Second), a) // the renew did not shorten the lease
 
-	// B's clock is right: by it, the stored expiry (stepped+ttl) is long gone.
-	b, ok := mustClaim(t, c, room, ownB, addrB, at(time.Second), ttl)
-	mustHold(t, "takeover of the shortened lease", b, ok, ownB, addrB, at(time.Second))
+	// A re-claim from the stepped clock is granted too, under the addr the store already holds:
+	// the store keeps the longer lease AND the addr that went with it.
+	rc, ok := mustClaim(t, c, room, ownA, "10.0.0.9:9090", stepped.Add(time.Second), ttl)
+	mustHold(t, "re-claim with a clock that stepped back an hour", rc, ok, ownA, addrA, stepped.Add(time.Second))
+	if rc.Token != a.Token {
+		t.Fatalf("re-claim changed the token %d -> %d", a.Token, rc.Token)
+	}
+	mustBeCurrent(t, c, room, at(time.Second), a)
+
+	// B's clock is right: by it, A holds until the expiry A secured at at(0).
+	for _, d := range []time.Duration{time.Second, ttl - time.Millisecond} {
+		if l, ok := mustClaim(t, c, room, ownB, addrB, at(d), ttl); ok {
+			t.Fatalf("B took over at +%s a lease A holds until +%s: %+v", d, ttl, l)
+		}
+	}
+	b, ok := mustClaim(t, c, room, ownB, addrB, at(ttl), ttl)
+	mustHold(t, "takeover once the lease the store kept lapses", b, ok, ownB, addrB, at(ttl))
 	if b.Token <= a.Token {
 		t.Fatalf("takeover token %d does not fence A's %d", b.Token, a.Token)
 	}
-	if l, ok := mustRenew(t, c, room, ownA, stepped.Add(time.Second)); ok {
+	if l, ok := mustRenew(t, c, room, ownA, stepped.Add(2*time.Second)); ok {
 		t.Fatalf("A renewed after B took over: %+v", l)
 	}
-	mustBeCurrent(t, c, room, at(time.Second), b)
+	mustBeCurrent(t, c, room, at(ttl), b)
+}
+
+// delayedCallNeverShortens: the holder's own calls land out of order. A renew or re-claim stamped
+// with an earlier now reaches the store after one stamped later (a request that stalled on the
+// network, an SDK retry of it, two renewals in flight from a background loop). The late call is
+// granted, with its own now+ttl as Expiry, but the store keeps the further lease and the addr that
+// went with it: a live holder cannot lose its room before the term it last secured.
+func delayedCallNeverShortens(t *testing.T, c coord.Coordinator) {
+	const addrLate = "10.0.0.9:9090"
+	for _, late := range []struct {
+		name string
+		call func(roomID string, now time.Time) (coord.Lease, bool)
+	}{
+		{"Renew", func(roomID string, now time.Time) (coord.Lease, bool) {
+			return mustRenew(t, c, roomID, ownA, now)
+		}},
+		{"Reclaim", func(roomID string, now time.Time) (coord.Lease, bool) {
+			return mustClaim(t, c, roomID, ownA, addrLate, now, ttl)
+		}},
+	} {
+		for _, extend := range []struct {
+			name string
+			call func(roomID string, now time.Time) (coord.Lease, bool)
+		}{
+			{"AfterRenew", func(roomID string, now time.Time) (coord.Lease, bool) {
+				return mustRenew(t, c, roomID, ownA, now)
+			}},
+			{"AfterReclaim", func(roomID string, now time.Time) (coord.Lease, bool) {
+				return mustClaim(t, c, roomID, ownA, addrA, now, ttl)
+			}},
+		} {
+			roomID := room + "-late" + late.name + extend.name
+			a, _ := mustClaim(t, c, roomID, ownA, addrA, at(0), ttl)
+			fresh, ok := extend.call(roomID, at(5*time.Second))
+			mustHold(t, extend.name+" at +5s", fresh, ok, ownA, addrA, at(5*time.Second))
+
+			// The call stamped +2s lands now, after the one stamped +5s.
+			l, ok := late.call(roomID, at(2*time.Second))
+			mustHold(t, late.name+" stamped +2s landing after "+extend.name+" at +5s", l, ok, ownA, addrA, at(2*time.Second))
+			if l.Token != a.Token {
+				t.Fatalf("%s: late %s changed the token %d -> %d", roomID, late.name, a.Token, l.Token)
+			}
+
+			// The store still holds A until +15s. At +12s (where the late call's own lease ends)
+			// and just before +15s, B is refused.
+			mustBeCurrent(t, c, roomID, at(12*time.Second), fresh)
+			for _, d := range []time.Duration{12 * time.Second, 15*time.Second - time.Millisecond} {
+				if got, ok := mustClaim(t, c, roomID, ownB, addrB, at(d), ttl); ok {
+					t.Fatalf("%s: B took over at +%s a lease A holds until +15s, after a late %s: %+v", roomID, d, late.name, got)
+				}
+			}
+			b, ok := mustClaim(t, c, roomID, ownB, addrB, at(15*time.Second), ttl)
+			mustHold(t, roomID+": takeover at +15s", b, ok, ownB, addrB, at(15*time.Second))
+			if b.Token <= a.Token {
+				t.Fatalf("%s: takeover token %d does not fence A's %d", roomID, b.Token, a.Token)
+			}
+		}
+	}
 }
 
 // frozenHolderReclaims is the freeze with NO successor: A pauses past its ttl, nobody else wants
@@ -806,6 +880,7 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 		clock    atomic.Int64 // the writer's now, in ms past base
 		seen     atomic.Int64 // held leases the readers observed
 		alive    atomic.Int32 // readers still polling
+		reads    atomic.Int64 // Current calls the readers completed
 		ready    sync.WaitGroup
 		done     = make(chan struct{})
 		readerWG sync.WaitGroup
@@ -827,6 +902,7 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 				}
 				now := base.Add(time.Duration(clock.Load()) * time.Millisecond)
 				l, ok, err := c.Current(context.Background(), room, now)
+				reads.Add(1)
 				if first {
 					first = false
 					ready.Done()
@@ -865,10 +941,20 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 		}
 		// So the case can never pass by having looked at nothing: at each checkpoint, wait until
 		// a reader has seen a lease since the last one. The lease just granted is live at the
-		// writer's now, so a polling reader sees it. This waits on the readers, not on a clock.
+		// writer's now, so a polling reader sees it. This waits on the readers, not on a clock,
+		// and it is bounded by their reads: if they poll Current 1000 times at the writer's now
+		// and never see the lease just granted, the case FAILS instead of hanging. An adapter that
+		// judges liveness on its own clock, or reads eventually, would otherwise spin here until
+		// the package -timeout, and that panic would hide every other case's result.
 		if (i+1)%checkpoint == 0 {
-			for seen.Load() <= checkpoints && alive.Load() > 0 {
+			const polls = 1000
+			r0 := reads.Load()
+			for seen.Load() <= checkpoints && reads.Load()-r0 < polls && alive.Load() > 0 {
 				runtime.Gosched()
+			}
+			if seen.Load() <= checkpoints && alive.Load() > 0 {
+				writeErr = fmt.Errorf("takeover %d: readers polled Current %d times at the writer's now and never saw the lease just granted", i, polls)
+				break
 			}
 			checkpoints = seen.Load()
 		}
@@ -969,6 +1055,13 @@ func propertyAgainstModel(t *testing.T, c coord.Coordinator) {
 						rt.Fatalf("takeover token %d did not increase past %d", l.Token, mr.token)
 					}
 					*mr = modelRoom{owner: owner, addr: addr, expiry: now.Add(d), token: l.Token}
+				case mr.owner == owner && now.Add(d).Before(mr.expiry): // re-claim that would shorten
+					// Granted, with the caller's own now+d, but the store keeps the lease it had:
+					// the further expiry and the addr published with it.
+					checkGrant(rt, "Claim re-claim short of the stored expiry", l, ok, owner, mr.addr, now.Add(d))
+					if l.Token != mr.token {
+						rt.Fatalf("re-claim changed token %d -> %d", mr.token, l.Token)
+					}
 				case mr.owner == owner: // re-claim
 					checkGrant(rt, "Claim re-claim", l, ok, owner, addr, now.Add(d))
 					if l.Token != mr.token {
@@ -990,7 +1083,9 @@ func propertyAgainstModel(t *testing.T, c coord.Coordinator) {
 					if l.Token != mr.token {
 						rt.Fatalf("renew changed token %d -> %d", mr.token, l.Token)
 					}
-					mr.expiry = now.Add(d)
+					if now.Add(d).After(mr.expiry) { // a renew never shortens the stored lease
+						mr.expiry = now.Add(d)
+					}
 				} else if ok || l != (coord.Lease{}) {
 					rt.Fatalf("Renew by %s granted %+v; model: owner %q until %s", owner, l, mr.owner, mr.expiry.Sub(base))
 				}
