@@ -35,7 +35,7 @@ jobs:
       SHELLCHECK_VERSION: 0.11.0
       SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install shellcheck (pinned, checksum-verified)
         run: |
           curl -sSfL -o sc.tar.xz \
@@ -48,8 +48,8 @@ jobs:
     name: dev-services (local)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
@@ -76,8 +76,8 @@ jobs:
       AETHER_DEV_RUNTIME: docker
       AETHER_DEV_REDIS_PORT: 0 # one fixed port (DynamoDB :8000), one picked at random
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
