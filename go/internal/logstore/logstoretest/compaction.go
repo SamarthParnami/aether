@@ -362,6 +362,11 @@ func testCompactRefusedAboveNewestSnapshot(t *testing.T, s logstore.LogStore) {
 
 	mustCompactAt(t, s, "r", 5, 0)
 	mustCompactAt(t, s, "r", 3, 0) // below the floor: a no-op, not an error
+	if f := mustFloor(t, s, "r"); f != 5 {
+		t.Fatalf("Floor = %d after Compact(3) below floor 5, want 5: the floor never falls", f)
+	}
+	_, err := s.Read(ctx, "r", 3)
+	wantIs(t, err, logstore.ErrTooOld, "Read(r, 3) after a no-op Compact(3) below floor 5")
 	mustCompactAt(t, s, "r", 5, 0) // at the floor: idempotent
 	if f := mustFloor(t, s, "r"); f != 5 {
 		t.Fatalf("Floor = %d, want 5 (it never falls)", f)
@@ -871,6 +876,9 @@ func testCompactionIsAnImplicitFence(t *testing.T, s logstore.LogStore) {
 	wantFenced(t, appendAt(ctx, s, "r", 3, 7, Event("r", 3, "old")), "Append(epoch 7) after a PruneSnapshots at epoch 8")
 
 	mustCompactAt(t, s, "r", 0, 9) // below the floor: changes nothing but the epoch
+	if f := mustFloor(t, s, "r"); f != 1 {
+		t.Fatalf("Floor = %d after Compact(0) below floor 1, want 1: the floor never falls", f)
+	}
 	wantFenced(t, appendAt(ctx, s, "r", 3, 8, Event("r", 3, "old")), "Append(epoch 8) after a no-op Compact at epoch 9")
 	mustAppendAt(t, s, "r", 3, 9)
 	mustEpochsFrom(t, s, "r", 1, 1, 9)
