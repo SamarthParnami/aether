@@ -330,16 +330,20 @@ func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.cli
 //
 // The preStop ORDER is load-bearing and silently wrong if reversed:
 //
-//	stop the heartbeat loop → Deregister → wait 2× view refresh → SetDraining(true) →
-//	  Release each room → exit
+//	cancel and wait for any in-flight Register → stop the heartbeat loop → Deregister →
+//	  wait 2× view refresh → SetDraining(true) → Release each room → exit
 //
-// Stopping the heartbeat loop FIRST is not obvious and is easy to omit. membership.Memory revives
-// a deregistered node on its next heartbeat — deliberately, so an aborted drain needs no operator
-// intervention — and it cannot tell that case apart from a heartbeat loop that simply has not been
-// stopped. Since Deregister is mandated to run while the node is still serving, such a heartbeat is
-// in flight by construction, and the drain silently un-drains: Deregister returns nil, one View
-// shows the node gone, and moments later it is back taking placements while it exits. See
-// membership.Registry.Deregister — the structural fix belongs there, not here.
+// A heartbeat can no longer undo the drain: membership.Registry.Heartbeat only extends a live,
+// undrained epoch, so one that lands after Deregister — and one is in flight by construction,
+// because Deregister is mandated to run while the node still serves — is refused by the store.
+// Reviving a node is Register's job alone, which is why an in-flight Register must be cancelled
+// AND waited for before Deregister: one that lands afterwards publishes the node again. Stopping
+// the heartbeat loop before Deregister is still the order, so the loop does not report the drain
+// it is about to see (ErrNotRegistered) as a lost registration. If Deregister itself returns
+// membership.ErrSuperseded, look at the registration it carries: at this node's own address, a
+// Register the lifecycle gave up on still landed, so deregister the epoch it names; at any other
+// address, another process holds the id and the drain must touch nothing. Never "Register again
+// to learn the epoch" — that would overwrite another process's row. See membership.Registry.
 //
 // Deregistering first is what makes the drain converge. Because a node is gateway + owner in one
 // binary, a gateway holding a slightly stale fleet view can still rank this pod first — and if the
