@@ -226,9 +226,10 @@ func (l *fileLog) apply(ctx context.Context, room string, j *journal, r record) 
 	return kept, nil
 }
 
-// covered reports whether the room's newest snapshot covers floor, as Compact requires.
+// covered reports whether the room's newest snapshot covers floor, as Compact requires. Reads go
+// straight to the embedded Memory: fileLog journals writes only.
 func (l *fileLog) covered(room string, j *journal, floor uint64) bool {
-	_, newest, ok, err := l.Memory.ReadSnapshot(context.Background(), room)
+	_, newest, ok, err := l.ReadSnapshot(context.Background(), room)
 	return err == nil && ok && floor <= newest && floor <= j.head
 }
 

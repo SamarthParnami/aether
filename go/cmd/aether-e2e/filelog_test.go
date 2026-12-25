@@ -149,17 +149,17 @@ func TestFileLogStoresNothingItRefuses(t *testing.T) {
 	cancel()
 	errOf := func(_ []uint64, err error) error { return err }
 	for name, refused := range map[string]error{
-		"a snapshot above the head":   l.WriteSnapshot(ctx, "r", 2, 5, nil),
-		"a prune keeping none":        errOf(l.PruneSnapshots(ctx, "r", 0, 5)),
-		"an old owner's prune":        errOf(l.PruneSnapshots(ctx, "r", 1, 4)),
-		"a compaction with no cover":  l.Compact(ctx, "r", 1, 5),
-		"an old owner's compaction":   l.Compact(ctx, "r", 0, 4),
-		"an event already there": l.Append(ctx, "r", 1, 5, logstoretest.Event("r", 1, "w")),
-		"an event after a gap":   l.Append(ctx, "r", 3, 5, logstoretest.Event("r", 3, "w")),
-		"an old owner's event":   l.Append(ctx, "r", 2, 4, logstoretest.Event("r", 2, "w")),
-		"an old owner's fence":   l.Fence(ctx, "r", 4),
-		"an old snapshot":        l.WriteSnapshot(ctx, "r", 1, 4, nil),
-		"a caller who has left":  l.Append(gone, "r", 2, 5, logstoretest.Event("r", 2, "w")),
+		"a snapshot above the head":  l.WriteSnapshot(ctx, "r", 2, 5, nil),
+		"a prune keeping none":       errOf(l.PruneSnapshots(ctx, "r", 0, 5)),
+		"an old owner's prune":       errOf(l.PruneSnapshots(ctx, "r", 1, 4)),
+		"a compaction with no cover": l.Compact(ctx, "r", 1, 5),
+		"an old owner's compaction":  l.Compact(ctx, "r", 0, 4),
+		"an event already there":     l.Append(ctx, "r", 1, 5, logstoretest.Event("r", 1, "w")),
+		"an event after a gap":       l.Append(ctx, "r", 3, 5, logstoretest.Event("r", 3, "w")),
+		"an old owner's event":       l.Append(ctx, "r", 2, 4, logstoretest.Event("r", 2, "w")),
+		"an old owner's fence":       l.Fence(ctx, "r", 4),
+		"an old snapshot":            l.WriteSnapshot(ctx, "r", 1, 4, nil),
+		"a caller who has left":      l.Append(gone, "r", 2, 5, logstoretest.Event("r", 2, "w")),
 	} {
 		if refused == nil {
 			t.Errorf("%s was accepted", name)
