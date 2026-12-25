@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -92,6 +93,9 @@ type Cluster struct {
 func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 	t.Helper()
 	cfg.Needs.Dynamo = true // a shared store is what makes it a cluster
+	if os.Getenv(envJWTSecret) != "" {
+		cfg.Needs.JWT = true // a JWT key in the environment: sign in as production does
+	}
 	require(t, cfg.Needs)
 	if cfg.Room == "" {
 		cfg.Room = fmt.Sprintf("class-%d", cfg.Seed)
@@ -490,6 +494,15 @@ func (c *Cluster) Verify(opts check.Options) check.Report {
 		logs[fmt.Sprintf("%s@%d", n.Name(), n.Pid())] = []byte(n.Output())
 	}
 	c.mu.Unlock()
+	// Every student must have got into the class (a wrongly refused first Join must not pass), and
+	// every row must be some student's own commit.
+	if opts.ExpectRooms == nil {
+		opts.ExpectRooms = map[string][]string{}
+		for _, s := range c.Students {
+			opts.ExpectRooms[s.History().Name] = []string{c.cfg.Room}
+		}
+	}
+	opts.StrictAttribution = true
 	rep := check.Check(check.Input{Logs: truth, Clients: clients, NodeLogs: logs, Options: opts})
 	c.t.Logf("checker (truth: dynamodb %s): %d violations; %s", c.tables.Log, len(rep.Violations), rep.String())
 	if err := rep.Err(); err != nil {
