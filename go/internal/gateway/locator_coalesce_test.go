@@ -172,3 +172,32 @@ func TestLocatorSharedReadIsBounded(t *testing.T) {
 		}
 	})
 }
+
+// Disabling the owner-call bound does not unbound the shared read: it is detached from every caller,
+// so nothing else would end it, and one hung read would then hold the room's resolves forever.
+// Each caller still stops at its own deadline; the read gives up at DefaultOwnerCallTimeout, and
+// the next resolve reads afresh.
+func TestLocatorSharedReadIsBoundedWithTheOwnerCallBoundOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := newGatedDir(coord.NewMemory()) // the gate never opens: a hung store
+		loc := gateway.NewOwnerLocator(dir, gateway.WithOwnerCallTimeout(0))
+		defer time.Sleep(gateway.DefaultOwnerCallTimeout) // runs last: let the second hung read give up too
+
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if _, _, err := loc.Owner(ctx, "class"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a caller with a 1s deadline got %v, want its own DeadlineExceeded", err)
+		}
+		time.Sleep(gateway.DefaultOwnerCallTimeout) // the hung read has given up by now
+		start := time.Now()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+		defer cancel2()
+		_, _, _ = loc.Owner(ctx2, "class")
+		if got := dir.readsOf("class"); got != 2 {
+			t.Fatalf("reads after the hung read's bound passed = %d, want 2 (a fresh read)", got)
+		}
+		if waited := time.Since(start); waited != time.Second {
+			t.Fatalf("the fresh resolve waited %v, want its own 1s deadline", waited)
+		}
+	})
+}

@@ -98,6 +98,8 @@ func WithLocatorClock(now func() time.Time) LocatorOption {
 // lives for the whole class. Defaults to DefaultOwnerCallTimeout. Zero (or negative) disables the
 // bound, leaving the caller's context as the only limit — which, for the gateway's connection
 // context, means none: a frozen owner then stalls the connection's ops worker indefinitely.
+// Directory reads stay bounded either way (at DefaultOwnerCallTimeout when this is disabled): they
+// are shared and detached from every caller, so no caller's context could end them.
 //
 // The bound is a Connect interceptor, not an HTTP-client timeout, so it composes with any client
 // injected through WithLocatorHTTPClient; when that client carries its own unary deadline, the
@@ -157,17 +159,22 @@ func (l *OwnerLocator) lookup(ctx context.Context, roomID string, now time.Time)
 // current reads roomID's lease, sharing one directory read among every concurrent resolve of that
 // room on this gateway (a per-room singleflight).
 //
-// When an owner dies, every relay watching its rooms loses its stream in the same instant and
-// re-resolves within one retry window: a 200-student class is 200 reads of ONE directory item in
-// about 100 ms per gateway, aimed at the store at the worst moment — close to a single partition's
-// read ceiling, so a throttle (W12) would turn a failover into a freeze. Coalesced, a gateway sends
-// at most one read per room at a time, however many connections are asking (W17).
+// When an owner dies, every connection in its rooms resolves the room again in the same window: the
+// room's relay, each client's in-flight commit, and every client that reconnects and re-Joins. A
+// 200-student class is then ~200 reads of ONE directory item per gateway in about 100 ms, aimed at
+// the store at the worst moment — close to a single partition's read ceiling, so a throttle (W12)
+// would turn a failover into a freeze. Coalesced, a gateway sends at most one read per room at a
+// time, however many connections are asking (W17).
 //
 // The shared read runs detached from the caller that started it: a client that leaves mid-read must
-// not fail everyone else waiting on the same answer. It is bounded by the owner-call timeout instead,
-// so a hung store cannot pin the goroutine. Each caller still stops waiting when its own ctx ends.
-// A caller that arrives after a read was issued shares its answer, which is at most one read's
-// latency old — the same staleness any directory read already has.
+// not fail everyone else waiting on the same answer. It is bounded by readBound instead, so a hung
+// store cannot pin the read, and the room's next resolve starts a fresh one. Each caller still stops
+// waiting when its own ctx ends. A caller that arrives after a read was issued shares its answer,
+// which is at most one read's latency old — the same staleness any directory read already has.
+//
+// COST: at most one GetItem per room per gateway per read latency (~5–10 ms) instead of one per
+// asking connection; on a failover of a 200-student class on 4 gateways that is ~4 reads instead of
+// ~800. In steady state it saves nothing and costs nothing (a map lookup under a mutex).
 func (l *OwnerLocator) current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
 	l.readMu.Lock()
 	r, shared := l.reads[roomID]
@@ -188,16 +195,23 @@ func (l *OwnerLocator) current(ctx context.Context, roomID string, now time.Time
 }
 
 func (l *OwnerLocator) read(ctx context.Context, roomID string, now time.Time, r *dirRead) {
-	if l.callTimeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, l.callTimeout)
-		defer cancel()
-	}
+	ctx, cancel := context.WithTimeout(ctx, l.readBound())
+	defer cancel()
 	r.lease, r.ok, r.err = l.coord.Current(ctx, roomID, now)
 	l.readMu.Lock()
 	delete(l.reads, roomID) // before done closes: a later caller starts a fresh read, never a stale one
 	l.readMu.Unlock()
 	close(r.done)
+}
+
+// readBound bounds one shared directory read: the owner-call timeout, or DefaultOwnerCallTimeout
+// when that bound is disabled. The read is detached from every caller, so nothing else would ever
+// end it.
+func (l *OwnerLocator) readBound() time.Duration {
+	if l.callTimeout > 0 {
+		return l.callTimeout
+	}
+	return DefaultOwnerCallTimeout
 }
 
 // Invalidate drops the pooled client for an owner address — the invalidation half of the pool the
