@@ -53,6 +53,13 @@ func TestLockedOutMemberIsATerminalError(t *testing.T) {
 	if err := Check(Input{Logs: logs, Clients: []history.Client{never.c}}).Err(); err != nil {
 		t.Errorf("a refusal of a room never joined: %v", err)
 	}
+	// Admitted after all (the grant arrived): from its Joined on it is a member like any other and
+	// is judged to the end — here it stopped at 0 of 2.
+	late := newRec("L", "r", logs).dial().join(0).add(history.Record{Kind: history.Error, Code: "PERMISSION_DENIED"}).
+		drop().dial().join(0).joinedSnap("L", 0, 0, nil).final(0, nil)
+	if got, rep := kindsOf(Input{Logs: logs, Clients: []history.Client{late.c}}); !slices.Equal(got, []ViolationKind{NotCaughtUp}) {
+		t.Errorf("a client admitted after a refusal was not judged as a member: %v\n%v", got, rep.Err())
+	}
 }
 
 // A system that refuses every write must not pass because each refusal "resolves" its commit
@@ -195,6 +202,9 @@ func TestTakeoversCountNewOwners(t *testing.T) {
 		{[]uint64{1, 2, 1, 2}, 2, 1, true},
 		{[]uint64{5, 5}, 1, 0, false},
 		{[]uint64{0, 4}, 2, 1, false},
+		// A row of an epoch lower than an earlier one is a regression, never a new owner.
+		{[]uint64{2, 1}, 2, 0, true},
+		{[]uint64{1, 3, 2}, 3, 1, true},
 	} {
 		var log []LogEntry
 		for i, ep := range tc.epochs {
