@@ -114,7 +114,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
-	auth, secret, err := buildAuth(cfg)
+	auth, secret, err := buildAuth(cfg, now)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
@@ -214,10 +214,19 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		gateway.WithLocatorHTTPClient(newOwnerHTTPClient(cfg.LeaseTTL)),
 		gateway.WithOwnerCallTimeout(cfg.RPCTimeout),
 	)
-	gwOpts := []gateway.ServerOption{gateway.WithObserver(gateway.Observer{
-		RoomStatus: n.m.observeRoomStatus,
-		SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
-	})}
+	gwOpts := []gateway.ServerOption{
+		gateway.WithObserver(gateway.Observer{
+			RoomStatus: n.m.observeRoomStatus,
+			SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
+		}),
+		gateway.WithExpiryClock(expiryClock{now: now}),
+	}
+	if len(cfg.AllowedOrigins) > 0 {
+		gwOpts = append(gwOpts, gateway.WithOriginPatterns(cfg.AllowedOrigins...))
+	}
+	if az := authorizerFor(cfg); az != nil {
+		gwOpts = append(gwOpts, gateway.WithAuthorizer(az))
+	}
 	if secret != nil {
 		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
 	}
@@ -249,6 +258,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 
 	log.Info("aether-node serving", "configured_id", configuredID,
 		"version", buildinfo.Version, "dev", cfg.Dev, "zone", cfg.Zone, "store", cfg.Store, "auth", cfg.AuthMode,
+		"jwt_issuer", cfg.JWT.Issuer, "allowed_origins", cfg.AllowedOrigins,
 		"http", n.httpAddr.String(), "rpc", n.rpcAddr.String(), "advertise_rpc", advertise,
 		"metrics", addrString(n.metricsAddr), "admin", addrString(n.adminAddr),
 		"lease_ttl", cfg.LeaseTTL, "drain_timeout", cfg.DrainTimeout, "chaos_build", chaosBuild)
