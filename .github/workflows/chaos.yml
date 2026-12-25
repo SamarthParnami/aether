@@ -61,6 +61,9 @@ jobs:
       AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
       AETHER_TEST_REDIS_ADDR: localhost:6379
       AETHER_REQUIRE_INTEGRATION: "1"
+      # A failing scenario writes its histories and node logs here (scenario/class.go), and the
+      # step after the tests uploads them, so a failed seed can be read without re-running it.
+      AETHER_CHAOS_ARTIFACTS: ${{ github.workspace }}/chaos-artifacts
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,6 +104,14 @@ jobs:
       - name: Test (race)
         working-directory: test/chaos
         run: go test -race -count=1 ./...
+      - name: Upload the failing scenarios' histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-smoke-artifacts
+          path: chaos-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Lint
         working-directory: test/chaos
         run: |
@@ -130,6 +141,9 @@ jobs:
       AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
       AETHER_TEST_REDIS_ADDR: localhost:6379
       AETHER_REQUIRE_INTEGRATION: "1"
+      # A failing scenario writes its histories and node logs here (scenario/class.go), and the
+      # step after the tests uploads them, so a failed seed can be read without re-running it.
+      AETHER_CHAOS_ARTIFACTS: ${{ github.workspace }}/chaos-artifacts
     steps:
       - uses: actions/checkout@v4
         with:
@@ -168,3 +182,11 @@ jobs:
       - name: Test (race, repeated)
         working-directory: test/chaos
         run: go test -race -count=20 -timeout=100m ./...
+      - name: Upload the failing scenarios' histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-nightly-artifacts
+          path: chaos-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
