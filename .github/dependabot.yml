@@ -1,0 +1,78 @@
+# Dependabot version updates: weekly, grouped, Conventional-Commit titles (CI lints PR titles).
+# Security updates come in on their own, outside this schedule, whenever an advisory matches.
+#
+# Codegen pins: buf.gen.yaml pins the protobuf/connect generators to the runtime versions in
+# go/go.mod and package.json. A newer runtime with older generated code is supported (minor and
+# patch bumps are safe alone); a MAJOR runtime bump needs the generator pin moved with it, which
+# Dependabot cannot do, so majors of those three are ignored here and bumped by hand.
+#
+# When test/chaos becomes its own Go module, add "/test/chaos" to the gomod directories.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directories: ['/go']
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:17'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'chore(deps)'
+    groups:
+      go-minor-patch:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: connectrpc.com/connect
+        update-types: ['version-update:semver-major']
+      - dependency-name: google.golang.org/protobuf
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: npm # Yarn 4 (Berry) lockfile at the root covers every workspace
+    directory: '/'
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:17'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'chore(deps)'
+    groups:
+      npm-dev-minor-patch:
+        dependency-type: development
+        update-types: [minor, patch]
+      npm-prod-minor-patch:
+        dependency-type: production
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: '@bufbuild/protobuf'
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: terraform # infra/: validate-only, nothing is applied from this repo
+    directories: ['/infra/terraform', '/infra/terraform/modules/*']
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:17'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'chore(deps)'
+    groups:
+      terraform-providers:
+        patterns: ['*']
+
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:17'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'ci(deps)'
+    groups:
+      actions:
+        patterns: ['*']

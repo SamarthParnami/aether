@@ -1,0 +1,150 @@
+name: security
+
+# Dependency and secret checks. None of these is a required check (the main ruleset requires only
+# proto, go, ts and pr-title), and no job here may be named like one of those.
+#
+#   govulncheck        known-vulnerable Go code that is actually reachable, every Go module
+#   npm audit          yarn npm audit, high and critical advisories, every workspace
+#   dependency-review  PRs only: a PR may not ADD a dependency with a high/critical advisory
+#   gitleaks           secrets in the PR's commits (full history on main and weekly)
+#   codeql             static analysis: go, javascript-typescript, and the workflows themselves
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '41 3 * * 1' # Mondays 03:41 UTC: catches advisories published against unchanged code
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      - run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+      - name: govulncheck every Go module
+        run: |
+          rc=0
+          for mod in go test/chaos; do
+            [ -f "$mod/go.mod" ] || continue
+            echo "::group::$mod"
+            (cd "$mod" && govulncheck ./...) || rc=1
+            echo "::endgroup::"
+          done
+          exit "$rc"
+
+  npm-audit:
+    name: npm audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      # Reads the lockfile; no install needed. Dev dependencies are included on purpose: they run
+      # in CI and on every laptop. Accepted exceptions, each with its way out:
+      #   --exclude tar    only reached via node-gyp ← fsevents, a macOS-only optional dependency
+      #                    that ships a prebuilt binary, so node-gyp never runs; every fix needs
+      #                    tar 8, outside node-gyp 13's ^7 range. Drop when node-gyp moves to tar 8.
+      #   --ignore 1241260 1241261   tinypool 1.x prototype-pollution gadgets (GHSA-5gmw-xhrv-c9v3,
+      #                    GHSA-85c8-ppgw-ccpr), reachable only through options vitest itself
+      #                    passes; fixed in tinypool 2, i.e. vitest 4. Drop with the vitest 4 bump.
+      - run: yarn npm audit --all --recursive --severity high --exclude tar --ignore 1241260 --ignore 1241261
+
+  dependency-review:
+    name: dependency-review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/dependency-review-action@v5.0.1
+        with:
+          fail-on-severity: high
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: |
+          curl -sSfL -o gitleaks.tgz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c -
+          tar -xzf gitleaks.tgz gitleaks && rm gitleaks.tgz
+      - name: Scan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            ./gitleaks git --redact --verbose --log-opts="${BASE}..${HEAD}" .   # the PR's commits
+          else
+            ./gitleaks git --redact --verbose .                                 # all history
+          fi
+
+  codeql:
+    name: codeql (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - language: go
+            build-mode: manual
+          - language: javascript-typescript
+            build-mode: none
+          - language: actions
+            build-mode: none
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      # Go is built by hand: the generated protobuf code is not checked in, so autobuild can't.
+      - if: matrix.language == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - if: matrix.language == 'go'
+        uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - if: matrix.language == 'go'
+        name: Build Go
+        run: |
+          buf generate
+          for mod in go test/chaos; do
+            if [ -f "$mod/go.mod" ]; then (cd "$mod" && go build ./...); fi
+          done
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
