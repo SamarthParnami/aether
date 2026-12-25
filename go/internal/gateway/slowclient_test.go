@@ -4,18 +4,21 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"connectrpc.com/connect"
 	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
@@ -393,5 +396,90 @@ func TestControlFramesPassAWaitingRelay(t *testing.T) {
 		stopAll()
 		_ = client.Close()
 		<-done
+	})
+}
+
+// markerFloodOwner is a real owner whose every Subscribe stream leads with n event-less responses:
+// ready markers, and empty responses like the one TestRelaySkipsAnEventlessNonMarkerResponse sends.
+// The real stream (its own marker, then the events) follows.
+type markerFloodOwner struct {
+	*ownerrpc.Server
+	n int
+}
+
+func (o *markerFloodOwner) Subscribe(
+	ctx context.Context, req *connect.Request[aetherv1.SubscribeRequest],
+	stream *connect.ServerStream[aetherv1.SubscribeResponse],
+) error {
+	for i := range o.n {
+		if err := stream.Send(&aetherv1.SubscribeResponse{Ready: i%2 == 0}); err != nil {
+			return err
+		}
+	}
+	return o.Server.Subscribe(ctx, req, stream)
+}
+
+// An event-less response (the ready marker, or an empty one) is never forwarded, so it never takes a
+// stream slot. The writer gives a slot back only for a frame that carries an Event or an Ephemeral,
+// so a marker forwarded as an empty Event would hold its slot for good; streamOutLimit of them would
+// leave the relay waiting forever for a slot, with every later event stuck behind it. Here every
+// subscription leads with 3×streamOutLimit of them, and the client must still get every event, with
+// no slot held once it has read them.
+func TestRelayEventlessResponsesTakeNoStreamSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		co := coord.NewMemory()
+		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithNodeID("owner"),
+			roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(time.Hour))
+		if _, applied, err := rt.Commit(ctx, "room", "A", 1, eventBody("k", "1")); err != nil || !applied {
+			t.Fatalf("seed commit: applied=%v err=%v", applied, err)
+		}
+		httpClient, stop := serveHandler(&markerFloodOwner{Server: ownerrpc.NewServer(rt), n: 3 * streamOutLimit})
+		defer stop()
+		srv := NewServer(DevAuthenticator{Header: "X"}, NewOwnerLocator(co, WithLocatorHTTPClient(httpClient)))
+
+		client, server := newFramePipe()
+		cn := newConn(srv, devPrincipal(t, "watcher"), server)
+		go cn.run(ctx)
+		writePipe(ctx, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
+			RoomId: "room", SessionNonce: "n",
+		}}})
+		if j := readPipe(ctx, t, client).GetJoined(); j == nil || j.GetCurrentSeq() != 1 {
+			t.Fatalf("joined = %v, want current_seq 1", j)
+		}
+		w := &wire{}
+		go w.read(ctx, client)
+
+		const events = 2 * streamOutLimit
+		for i := 2; i <= events+1; i++ {
+			if _, applied, err := rt.Commit(ctx, "room", "A", uint64(i), eventBody("k", fmt.Sprint(i))); err != nil || !applied {
+				t.Fatalf("commit %d: applied=%v err=%v", i, applied, err)
+			}
+		}
+		// Events only: a room status is not what this test is about.
+		evs := func() []string {
+			var out []string
+			for _, s := range w.seen() {
+				if strings.HasPrefix(s, "ev ") {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+		advanceUntil(t, time.Minute, "the events never all arrived", func() bool {
+			got := evs()
+			return len(got) > 0 && got[len(got)-1] == fmt.Sprintf("ev %d", events+1)
+		})
+		for i, s := range evs() {
+			if want := fmt.Sprintf("ev %d", i+2); s != want {
+				t.Fatalf("event frame %d = %q, want %q (a forwarded marker shows as \"ev 0\"): %q", i, s, want, evs())
+			}
+		}
+		synctest.Wait()
+		if held := len(cn.slots); held != 0 {
+			t.Fatalf("%d stream slots still held after the client read every event: each leaked one stays held", held)
+		}
+		cancel()
 	})
 }
