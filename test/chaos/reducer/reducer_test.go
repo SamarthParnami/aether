@@ -3,12 +3,15 @@ package reducer
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 )
@@ -57,13 +60,13 @@ func TestClassroomGoldenVectors(t *testing.T) {
 				bodies[i] = &aetherv1.EventBody{}
 				parse(raw, bodies[i])
 			}
-			if got := Replay(snapshot, bodies...); !proto.Equal(got, want) {
+			if got := mustReplay(t, snapshot, bodies...); !proto.Equal(got, want) {
 				t.Fatalf("Replay:\n got  %v\n want %v", got, want)
 			}
 			// Folding through an intermediate snapshot (what a resuming client does) must agree.
 			for k := range len(bodies) + 1 {
-				mid := Replay(snapshot, bodies[:k]...)
-				if got := Replay(mid, bodies[k:]...); !proto.Equal(got, want) {
+				mid := mustReplay(t, snapshot, bodies[:k]...)
+				if got := mustReplay(t, mid, bodies[k:]...); !proto.Equal(got, want) {
 					t.Fatalf("via snapshot after %d events:\n got  %v\n want %v", k, got, want)
 				}
 			}
@@ -96,7 +99,9 @@ func TestKeyValueGoldenVectors(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			st := Empty()
 			for _, e := range tc.Events {
-				Fold(st, &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: e.Key, Value: []byte(e.Value)}}})
+				if err := Fold(st, &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: e.Key, Value: []byte(e.Value)}}}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if len(st.Entries) != len(tc.Expected) {
 				t.Fatalf("entries %v, want %v", st.Entries, tc.Expected)
@@ -110,25 +115,102 @@ func TestKeyValueGoldenVectors(t *testing.T) {
 	}
 }
 
-// What the JSON vectors cannot express: nil and unknown bodies change nothing, and the state never
-// aliases an event's bytes.
-func TestFoldIgnoresUnknownAndCopies(t *testing.T) {
+// What the JSON vectors cannot express: nil bodies and unset kinds change nothing, a body this
+// build cannot read is an error (and changes nothing), and the state never aliases an event's bytes.
+func TestFoldIgnoresUnsetAndCopies(t *testing.T) {
+	for name, b := range map[string]*aetherv1.EventBody{
+		"nil": nil, "unset kind": {}, "nil kv": {Kind: &aetherv1.EventBody_KvSet{}},
+		"nil slide": {Kind: &aetherv1.EventBody_SlideSet{}}, "nil override": {Kind: &aetherv1.EventBody_AdminOverride{}},
+		"override without action": {Kind: &aetherv1.EventBody_AdminOverride{AdminOverride: &aetherv1.AdminOverride{}}},
+	} {
+		if got := mustReplay(t, nil, b); !Equal(got, Empty()) {
+			t.Errorf("%s changed the state: %v", name, got)
+		}
+	}
 	unknown := &aetherv1.EventBody{}
 	if err := proto.Unmarshal([]byte{0x9a, 0x06, 0x02, 0x08, 0x01}, unknown); err != nil { // field 99
 		t.Fatal(err)
 	}
-	for name, b := range map[string]*aetherv1.EventBody{
-		"nil": nil, "unknown": unknown, "nil kv": {Kind: &aetherv1.EventBody_KvSet{}},
-		"nil slide": {Kind: &aetherv1.EventBody_SlideSet{}}, "nil override": {Kind: &aetherv1.EventBody_AdminOverride{}},
-	} {
-		if got := Replay(nil, b); !Equal(got, Empty()) {
-			t.Errorf("%s changed the state: %v", name, got)
-		}
+	st := Empty()
+	if err := Fold(st, unknown); err == nil || !Equal(st, Empty()) {
+		t.Errorf("a body with an unknown field: err=%v state=%v, want an error and no change", err, st)
 	}
 	v := []byte("x")
-	st := Replay(nil, &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k", Value: v}}})
+	st = mustReplay(t, nil, &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k", Value: v}}})
 	v[0] = 'y'
 	if string(st.Entries["k"]) != "x" {
 		t.Fatal("state aliases the event's value")
 	}
+}
+
+// Every oneof member of EventBody — and of the oneofs nested inside it (AdminOverride.action,
+// OverrideRelease.target) — must be one the reducer handles. A member added to events.proto
+// without a case here falls into Fold's default and fails this test, instead of being skipped
+// by the checker's fold while roomcore folds it.
+func TestFoldHandlesEveryEventBodyKind(t *testing.T) {
+	bodies := variants((&aetherv1.EventBody{}).ProtoReflect().Descriptor())
+	if len(bodies) < 8 { // 5 kinds today, 3 override actions, 2 release targets
+		t.Fatalf("only %d variants enumerated: the walk is broken", len(bodies))
+	}
+	kinds := map[string]bool{}
+	for _, m := range bodies {
+		body := m.Interface().(*aetherv1.EventBody)
+		kinds[fmt.Sprintf("%T", body.GetKind())] = true
+		if err := Fold(Empty(), body); err != nil {
+			t.Errorf("%v: %v", body, err)
+		}
+	}
+	if n := (&aetherv1.EventBody{}).ProtoReflect().Descriptor().Oneofs().ByName("kind").Fields().Len(); len(kinds) != n {
+		t.Fatalf("walked %d kinds, EventBody has %d", len(kinds), n)
+	}
+}
+
+// variants returns one message of type md per leaf path through its real oneofs: each oneof
+// member set (to an empty message, or a scalar's zero value), recursing into message members.
+// A message without oneofs yields one empty message.
+func variants(md protoreflect.MessageDescriptor) []protoreflect.Message {
+	var out []protoreflect.Message
+	oneofs := md.Oneofs()
+	for i := range oneofs.Len() {
+		o := oneofs.Get(i)
+		if o.IsSynthetic() {
+			continue
+		}
+		for j := range o.Fields().Len() {
+			fd := o.Fields().Get(j)
+			if fd.Message() == nil {
+				m := newOf(md)
+				m.Set(fd, fd.Default())
+				out = append(out, m)
+				continue
+			}
+			for _, sub := range variants(fd.Message()) {
+				m := newOf(md)
+				m.Set(fd, protoreflect.ValueOfMessage(sub))
+				out = append(out, m)
+			}
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, newOf(md))
+	}
+	return out
+}
+
+// newOf returns a new, empty message of the generated Go type for md.
+func newOf(md protoreflect.MessageDescriptor) protoreflect.Message {
+	mt, err := protoregistry.GlobalTypes.FindMessageByName(md.FullName())
+	if err != nil {
+		panic(err)
+	}
+	return mt.New()
+}
+
+func mustReplay(t *testing.T, snapshot *aetherv1.RoomState, bodies ...*aetherv1.EventBody) *aetherv1.RoomState {
+	t.Helper()
+	st, err := Replay(snapshot, bodies...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
 }

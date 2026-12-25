@@ -3,9 +3,11 @@ package faultproxy
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -83,6 +85,12 @@ type DynamoConfig struct {
 //
 // Requests are forwarded with their original Host header, so SigV4 signatures computed for the
 // proxy's address are passed through unchanged (DynamoDB Local does not verify them).
+//
+// Replay: a request draws its decisions from a stream named after its operation, table and
+// partition key (the room_id or node_id it addresses; see [StreamKey]) and how many such requests
+// came before it. One room's appends therefore meet the same faults for a seed however they
+// interleave with other rooms' traffic. Requests with no recognizable key share one stream per
+// operation and table, which replays only if they arrive in the same order.
 type DynamoProxy struct {
 	name   string
 	target *url.URL
@@ -93,10 +101,11 @@ type DynamoProxy struct {
 	hole   *gate
 	done   chan struct{} // closed by Close: ends hung requests
 
-	mu     sync.Mutex
-	cfg    DynamoConfig
-	stats  map[string]*OpStats
-	closed bool
+	mu      sync.Mutex
+	cfg     DynamoConfig
+	stats   map[string]*OpStats
+	keyUses map[string]int // StreamKey → requests seen with it
+	closed  bool
 }
 
 // OpStats counts what happened to one operation's requests.
@@ -122,11 +131,14 @@ func NewDynamo(name, listen, target string, rng *Rand) (*DynamoProxy, error) {
 		name:   name,
 		target: u,
 		ln:     ln,
-		client: &http.Client{Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 64}},
-		rng:    rng.Derive("dynamo/" + name),
-		hole:   newGate(),
-		done:   make(chan struct{}),
-		stats:  map[string]*OpStats{},
+		// DisableCompression: the proxy relays bytes; it must not add an Accept-Encoding the
+		// client never sent, or gunzip a body the client asked to receive compressed.
+		client:  &http.Client{Transport: &http.Transport{Proxy: nil, MaxIdleConnsPerHost: 64, DisableCompression: true}},
+		rng:     rng.Derive("dynamo/" + name),
+		hole:    newGate(),
+		done:    make(chan struct{}),
+		stats:   map[string]*OpStats{},
+		keyUses: map[string]int{},
 	}
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = p.srv.Serve(ln) }()
@@ -229,17 +241,20 @@ func (p *DynamoProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// One locked section draws everything this request needs, so the decision stream depends
 	// only on the order requests arrive in, not on how their handlers interleave afterwards.
+	key := StreamKey(op, body)
 	p.mu.Lock()
 	st := p.statsFor(op)
 	st.Requests++
+	rng := p.rng.Derive(fmt.Sprintf("%s#%d", key, p.keyUses[key]))
+	p.keyUses[key]++
 	delay := p.cfg.Latency
 	if p.cfg.Jitter > 0 {
-		delay += p.rng.Between(0, p.cfg.Jitter)
+		delay += rng.Between(0, p.cfg.Jitter)
 	}
 	var rule *Rule
 	for i := range p.cfg.Rules {
 		ru := &p.cfg.Rules[i]
-		if (len(ru.Ops) == 0 || slices.Contains(ru.Ops, op)) && p.rng.Chance(ru.Prob) {
+		if (len(ru.Ops) == 0 || slices.Contains(ru.Ops, op)) && rng.Chance(ru.Prob) {
 			c := *ru
 			rule = &c
 			break
@@ -392,4 +407,60 @@ func mergeDone(parent context.Context, done <-chan struct{}) (context.Context, c
 		}
 	}()
 	return ctx, cancel
+}
+
+// streamKeyAttrs are the partition-key attributes of the harness's tables, in preference order.
+var streamKeyAttrs = []string{"room_id", "node_id"}
+
+// StreamKey names the decision stream of a DynamoDB request: "<op>/<table>/<partition key>". The
+// partition key is the request's room_id or node_id attribute (in Item, Key, the first item of a
+// TransactWriteItems, or the lowest-named string in ExpressionAttributeValues for a Query), or ""
+// when there is none.
+func StreamKey(op string, body []byte) string {
+	type attrs map[string]map[string]json.RawMessage
+	var req struct {
+		TableName                 string
+		Item, Key                 attrs
+		ExpressionAttributeValues attrs
+		TransactItems             []map[string]struct {
+			TableName string
+			Item, Key attrs
+		}
+	}
+	_ = json.Unmarshal(body, &req) // an unparseable body keys as op/""/""
+	table, a := req.TableName, req.Item
+	if a == nil {
+		a = req.Key
+	}
+	if len(req.TransactItems) > 0 {
+		for _, ti := range req.TransactItems[0] { // one action per item: Put, Update, Delete, ConditionCheck
+			table, a = ti.TableName, ti.Item
+			if a == nil {
+				a = ti.Key
+			}
+		}
+	}
+	str := func(v map[string]json.RawMessage) (string, bool) {
+		var s string
+		if raw, ok := v["S"]; ok && json.Unmarshal(raw, &s) == nil {
+			return s, true
+		}
+		return "", false
+	}
+	pk := ""
+	for _, name := range streamKeyAttrs {
+		if v, ok := str(a[name]); ok {
+			pk = name + "=" + v
+			break
+		}
+	}
+	if pk == "" && a == nil {
+		for _, name := range slices.Sorted(maps.Keys(req.ExpressionAttributeValues)) {
+			if v, ok := str(req.ExpressionAttributeValues[name]); ok {
+				pk = name + "=" + v
+				break
+			}
+		}
+	}
+	return op + "/" + table + "/" + pk
 }

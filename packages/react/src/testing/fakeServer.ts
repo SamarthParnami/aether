@@ -1,4 +1,4 @@
-import type { Transport, TransportHandlers } from '@aether/client';
+import { SignInRefusedError, type Transport, type TransportHandlers } from '@aether/client';
 import {
   type ClassroomState,
   classroomToRoomState,
@@ -38,6 +38,8 @@ export class FakeServer {
   commits = true;
   /** While false, dials fail. */
   up = true;
+  /** While true, every sign-in is refused for good. */
+  refuseSignIn = false;
 
   dial = (): Transport => {
     const s = new FakeSocket(this);
@@ -82,6 +84,7 @@ export class FakeSocket implements Transport {
 
   open(handlers: TransportHandlers): Promise<void> {
     if (!this.server.up) return Promise.reject(new Error('server is down'));
+    if (this.server.refuseSignIn) return Promise.reject(new SignInRefusedError());
     this.handlers = handlers;
     this.isOpen = true;
     return Promise.resolve();
@@ -111,7 +114,6 @@ export class FakeSocket implements Transport {
     this.push({
       case: 'event',
       value: {
-        roomId,
         roomSeq: BigInt(roomSeq),
         originClientId: e.origin,
         originClientSeq: e.originSeq,
@@ -149,7 +151,11 @@ export class FakeSocket implements Transport {
             entries[e.body.kind.value.key] = e.body.kind.value.value;
         }
         const state = { ...classroomToRoomState(classroom), entries };
-        this.push({ case: 'joined', value: { ...base, snapshot: { roomSeq: currentSeq, state } } });
+        const lastClientSeq = log
+          .filter((e) => e.origin === this.clientId)
+          .reduce((max, e) => (e.originSeq > max ? e.originSeq : max), 0n);
+        const snapshot = { roomSeq: currentSeq, state };
+        this.push({ case: 'joined', value: { ...base, snapshot, lastClientSeq } });
         break;
       }
       case 'commit': {

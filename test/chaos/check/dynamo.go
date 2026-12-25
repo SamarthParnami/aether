@@ -60,6 +60,8 @@ func WithCredentials(accessKey, secretKey string) DynamoOption {
 type DynamoReader struct {
 	db    *dynamodb.Client
 	table string
+	// onPage, if set, is called once per Scan/Query page read (tests assert pagination with it).
+	onPage func(op string)
 }
 
 // NewDynamoReader returns a reader for the log table at endpoint (e.g. a DynamoDB Local URL).
@@ -101,6 +103,7 @@ func (r *DynamoReader) Rooms(ctx context.Context) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("check: scan %s: %w", r.table, err)
 		}
+		r.page("scan")
 		for _, it := range page.Items {
 			if s, ok := it[attrRoom].(*types.AttributeValueMemberS); ok {
 				seen[s.Value] = true
@@ -133,6 +136,7 @@ func (r *DynamoReader) Log(ctx context.Context, room string) ([]LogEntry, error)
 		if err != nil {
 			return nil, fmt.Errorf("check: query %s room %q: %w", r.table, room, err)
 		}
+		r.page("query")
 		for _, it := range page.Items {
 			e, err := decodeRow(room, it)
 			if err != nil {
@@ -145,6 +149,12 @@ func (r *DynamoReader) Log(ctx context.Context, room string) ([]LogEntry, error)
 		}
 	}
 	return out, nil
+}
+
+func (r *DynamoReader) page(op string) {
+	if r.onPage != nil {
+		r.onPage(op)
+	}
 }
 
 // All reads every room's log.
