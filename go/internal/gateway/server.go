@@ -71,6 +71,9 @@ type Server struct {
 	// presence is the beat interval policy: the default advertised in Joined, and the range a
 	// Presence broadcast may state (see presence.Intervals).
 	presence presence.Intervals
+	// drainBoundReached, if set, runs in finishOps when the drain bound fires, before the ops
+	// worker's calls are cancelled. Tests only, to make the cancel land last at that instant.
+	drainBoundReached func()
 }
 
 // Observer receives gateway events for metrics. Every field is optional. Hooks run on the
@@ -233,6 +236,10 @@ type conn struct {
 
 	slowOnce   sync.Once // reports a slow-client disconnect to the observer once, not per dropped frame
 	expireOnce sync.Once // the credential-expiry close runs once (authz.go: expire)
+
+	// drainUntil is when the drain after a hang-up ends (see finishOps). run writes it before it
+	// closes readDone, and the ops worker reads it only after it has seen readDone closed.
+	drainUntil time.Time
 }
 
 func (c *conn) run(parent context.Context) {
@@ -258,7 +265,8 @@ func (c *conn) run(parent context.Context) {
 	}
 
 	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled
-	cancel()        // stop the writer, the pinger and every relay: nothing more can reach the client
+	cancel() // stop the writer, the pinger and every relay: nothing more can reach the client
+	c.drainUntil = time.Now().Add(drainTimeout)
 	close(readDone) // no frame will be queued again; the worker serves those that are, then exits
 	c.finishOps(opsDone, cancelOps)
 	c.wg.Wait() // every loop and relay has exited before we close the socket
@@ -278,12 +286,21 @@ const drainTimeout = time.Second
 // in everyone's presence list until their entry expired. Each owner call keeps its own unary bound
 // (WithOwnerCallTimeout) as well. Server shutdown cancels run's parent context, and with it opsCtx,
 // so it ends the drain at once.
+//
+// The bound is a deadline, c.drainUntil, which the worker checks before it starts each frame
+// (drainOver). The cancel below only ends the call in flight. On its own it bounded nothing:
+// when an owner call's own deadline fell due at the same instant as this timer, and its goroutine
+// ran first, the worker returned, found opsCtx still live, and started the next queued frame at the
+// bound.
 func (c *conn) finishOps(opsDone <-chan struct{}, cancelOps context.CancelFunc) {
-	t := time.NewTimer(drainTimeout)
+	t := time.NewTimer(time.Until(c.drainUntil))
 	defer t.Stop()
 	select {
 	case <-opsDone:
 	case <-t.C:
+		if c.srv.drainBoundReached != nil {
+			c.srv.drainBoundReached()
+		}
 	}
 	cancelOps()
 }
@@ -355,15 +372,34 @@ func (c *conn) opsLoop(ctx, live context.Context, readDone <-chan struct{}) {
 		case <-ctx.Done():
 			return
 		case m := <-c.ops:
+			// Checked here too: once readDone is closed, select may still pick this case.
+			if c.drainOver(readDone) {
+				return
+			}
 			c.dispatch(ctx, live, m)
 		case <-readDone:
 			select {
 			case m := <-c.ops:
+				if c.drainOver(readDone) {
+					return // the drain bound has passed: what is still queued is abandoned
+				}
 				c.dispatch(ctx, live, m)
 			default:
 				return // queue empty: everything the client sent has been served
 			}
 		}
+	}
+}
+
+// drainOver reports whether the client has gone and the drain bound (c.drainUntil) has passed, so
+// the worker must start no more frames. Reading drainUntil is safe once readDone is closed: run
+// writes it before the close.
+func (c *conn) drainOver(readDone <-chan struct{}) bool {
+	select {
+	case <-readDone:
+		return !time.Now().Before(c.drainUntil)
+	default:
+		return false
 	}
 }
 

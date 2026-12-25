@@ -377,6 +377,58 @@ func TestDrain_HungOwnerIsBounded(t *testing.T) {
 	})
 }
 
+// Test 3b (W33). The drain bound holds whichever timer runs first. The goodbye Broadcast's own
+// bound (broadcastCallTimeout) and the drain bound fall due at the same instant, and the scheduler
+// picks which of their goroutines runs first. When the Broadcast's deadline ran first, the worker
+// returned, found its context still live, and started the queued Commit at the bound. That is
+// TestDrain_HungOwnerIsBounded's flake. This test forces that order every time: the drain's cancel
+// lands only after every other goroutine has run at that instant, so the Broadcast has returned and
+// the worker has decided what to do with the Commit. The Commit must still be abandoned.
+func TestDrain_BoundHoldsWhenTheCallDeadlineFiresFirst(t *testing.T) {
+	if broadcastCallTimeout != drainTimeout {
+		t.Fatalf("broadcastCallTimeout %v != drainTimeout %v: this test needs the two to fall due together",
+			broadcastCallTimeout, drainTimeout)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		owner := &freezableOwner{}
+		_, srv, stopOwner := newDrainCluster(t, func(s *ownerrpc.Server) aetherv1connect.RoomServiceHandler {
+			owner.Server = s
+			return owner
+		})
+		defer func() { owner.thaw(); stopOwner() }()
+		var reached atomic.Int32
+		srv.drainBoundReached = func() {
+			reached.Add(1)
+			synctest.Wait() // everything else due at this instant runs first: the Broadcast's deadline, then the worker
+		}
+		leaver, server := newFramePipe()
+		stop, done := drainStartConn(t, srv, "user-1", server)
+		defer stop()
+		joinFresh(t, leaver, "room")
+		synctest.Wait()
+
+		owner.freeze()
+		drainSendBroadcast(t, leaver, "room", "bye")
+		sendCommit(t, leaver, "room", 1, "last")
+		synctest.Wait()
+		hungUp := time.Now()
+		_ = leaver.Close()
+		drainWaitDone(t, done, time.Minute)
+		if n := reached.Load(); n != 1 {
+			t.Fatalf("the drain bound fired %d times, want 1: the test never reached the tie it is about", n)
+		}
+		if took := time.Since(hungUp); took != drainTimeout {
+			t.Fatalf("connection ended %v after the hang-up, want exactly the %v drain bound", took, drainTimeout)
+		}
+		if n := drainConnGoroutines(t); n != 0 {
+			t.Fatalf("%d connection goroutines left after the drain, want 0", n)
+		}
+		if got := owner.parked.Load(); got != 1 {
+			t.Fatalf("%d calls reached the frozen owner, want 1: the Commit queued behind the Broadcast was started at the drain bound", got)
+		}
+	})
+}
+
 // Test 4. Server shutdown (the node's SIGTERM drain cancels each connection's request context)
 // ends a drain at once, even with the owner frozen and a frame still queued.
 func TestDrain_ServerShutdownEndsItAtOnce(t *testing.T) {
