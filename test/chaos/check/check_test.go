@@ -944,6 +944,29 @@ func TestEveryDetectionSiteFires(t *testing.T) {
 				add(history.Record{Kind: history.Event, Seq: 1, ClientID: "Z", ClientSeq: 1, Body: enc(kv("k", "1"))})
 			return Input{Logs: logs, Clients: []history.Client{c.c}, Options: abandoned}
 		}, []ViolationKind{LogCorrupt, PhantomEvent}, PhantomEvent, "does not have"},
+		{"a write routed to a room its client never wrote in", func() Input {
+			// A commits (A,1) in r1; the gateway also appends it to r2, where A is a member and
+			// submitted nothing.
+			logs := map[string][]LogEntry{
+				"r1": {entry("r1", 1, 1, "A", 1, kv("k", "1"))},
+				"r2": {entry("r2", 1, 1, "A", 1, kv("k", "1"))},
+			}
+			c := newRec("c", "r1", logs).dial().join(0).joinedSnap("A", 0, 0, nil).
+				commit(1, kv("k", "1")).event(1, true).confirm(1, 1).final(1, st("k", "1")).
+				in("r2").join(0).joinedSnap("A", 0, 0, nil).event(1, true).final(1, st("k", "1"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{UnsubmittedCommit}, UnsubmittedCommit, "never submitted"},
+		{"Joined advertises a head one past the log", func() Input {
+			logs := single(r, ok(1), ok(2))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).event(1, true).drop().
+				dial().join(1).joined("A", 3).event(2, true).final(2, st("k", "2"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{PhantomEvent}, PhantomEvent, "current_seq 3"},
+		{"a duplicate room_seq is one violation, not a divergent fold", func() Input {
+			logs := single(r, entry(r, 1, 1, "X", 1, kv("x", "1")), entry(r, 1, 1, "Y", 1, kv("y", "1")))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("C", 0, 0, nil).event(1, true).final(1, st("x", "1"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{DuplicateSeq}, DuplicateSeq, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
