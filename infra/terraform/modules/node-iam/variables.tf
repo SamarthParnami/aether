@@ -69,6 +69,17 @@ variable "kms_key_arns" {
   default     = []
 }
 
+variable "secret_arns" {
+  description = "Secrets Manager secrets the pods may read (the fan-out cache's AUTH token). Empty when the cache is off."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for a in var.secret_arns : can(regex("^arn:aws[a-z-]*:secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$", a))])
+    error_message = "secret_arns must be exact Secrets Manager secret ARNs (no wildcards)."
+  }
+}
+
 variable "permissions_boundary_arn" {
   description = "Optional permissions boundary for the role."
   type        = string

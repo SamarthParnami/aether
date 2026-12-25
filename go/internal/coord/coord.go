@@ -81,6 +81,15 @@ type Lease struct {
 // inter-node offset. Computing it server-side is the more natural thing to write in a DynamoDB
 // adapter, and Memory's now.Add(ttl) makes the coupling invisible until then.
 //
+// A RENEW OR RE-CLAIM NEVER SHORTENS THE STORED LEASE. The holder's own calls can land out of
+// order: a request that stalled on the network, an SDK retry of it, a clock that stepped back.
+// When such a call carries a now+ttl short of the expiry already stored, it is granted (the caller
+// does hold the room, and its returned Expiry is still its own now+ttl, so it never believes it
+// holds longer than it asked for), but the store keeps the further expiry and the addr that went
+// with it. Were it to write the earlier expiry, a stale call would end the holder's term early and
+// let another node take a room whose owner is alive and serving. A background renewal loop relies
+// on this: it renews well before expiry and may have two renewals in flight.
+//
 // CURRENT is different, and the distinction matters: it returns the STORED lease, whose Expiry was
 // minted by whichever node claimed the room, from that node's clock. It is not comparable against
 // the reader's clock beyond the liveness check Current has already applied — "how long until this
