@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -48,6 +49,8 @@ const (
 	recordFence recordKind = iota + 1
 	recordEvent
 	recordSnapshot
+	recordPrune   // seq holds keep
+	recordCompact // seq holds the floor
 )
 
 // record is one accepted write. On disk: crc32 of the body (4 bytes), length of the body (4), crc32
@@ -164,7 +167,7 @@ func (l *fileLog) load(name string) error {
 		if err != nil {
 			return fmt.Errorf("record at byte %d: %w", good, err)
 		}
-		if err := l.apply(context.Background(), string(room), j, r); err != nil {
+		if _, err := l.apply(context.Background(), string(room), j, r); err != nil {
 			return fmt.Errorf("record at byte %d: %w", good, err)
 		}
 		good += size
@@ -186,9 +189,12 @@ func (l *fileLog) journal(room string) (*journal, error) {
 	return j, nil
 }
 
-// apply takes a record that is safely stored into memory.
-func (l *fileLog) apply(ctx context.Context, room string, j *journal, r record) error {
-	var err error
+// apply takes a record that is safely stored into memory. For a prune it returns the kept seqs.
+func (l *fileLog) apply(ctx context.Context, room string, j *journal, r record) ([]uint64, error) {
+	var (
+		kept []uint64
+		err  error
+	)
 	switch r.kind {
 	case recordFence:
 		err = l.Memory.Fence(ctx, room, r.epoch)
@@ -199,46 +205,65 @@ func (l *fileLog) apply(ctx context.Context, room string, j *journal, r record) 
 		}
 	case recordSnapshot:
 		err = l.Memory.WriteSnapshot(ctx, room, r.seq, r.epoch, r.data)
+	case recordPrune:
+		if r.seq < 1 || r.seq > math.MaxInt32 {
+			return nil, fmt.Errorf("prune record keeps %d snapshots", r.seq)
+		}
+		kept, err = l.Memory.PruneSnapshots(ctx, room, int(r.seq), r.epoch)
+	case recordCompact:
+		err = l.Memory.Compact(ctx, room, r.seq, r.epoch)
 	default:
 		err = fmt.Errorf("unknown record kind %d", r.kind)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if r.kind == recordEvent {
 		j.head = r.seq
 	}
 	j.epoch = r.epoch
 	l.top = max(l.top, r.epoch)
-	return nil
+	return kept, nil
 }
 
-// write checks a record, stores it, and only then lets anyone see it.
-func (l *fileLog) write(ctx context.Context, room string, r record) error {
+// covered reports whether the room's newest snapshot covers floor, as Compact requires.
+func (l *fileLog) covered(room string, j *journal, floor uint64) bool {
+	_, newest, ok, err := l.Memory.ReadSnapshot(context.Background(), room)
+	return err == nil && ok && floor <= newest && floor <= j.head
+}
+
+// write checks a record, stores it, and only then lets anyone see it. Every refusal the store can
+// give is checked here, before the journal: a record that apply then refused would stop the next
+// start. For a prune it returns the kept seqs.
+func (l *fileLog) write(ctx context.Context, room string, r record) ([]uint64, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	j, err := l.journal(room)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	switch {
 	case j.err != nil:
-		return j.err
+		return nil, j.err
 	case r.epoch < j.epoch:
-		return logstore.ErrFenced
+		return nil, logstore.ErrFenced
 	case r.kind == recordEvent && r.seq != j.head+1:
-		return logstore.ErrConflict
+		return nil, logstore.ErrConflict
+	case r.kind == recordSnapshot && r.seq > j.head:
+		return nil, logstore.ErrInvalidArgument // a snapshot of events that do not exist yet
+	case r.kind == recordCompact && !l.covered(room, j, r.seq):
+		return nil, logstore.ErrNotCovered
 	}
 	if _, err := j.f.Write(r.encode()); err != nil {
 		j.err = fmt.Errorf("journal of room %q is broken: %w", room, err)
-		return j.err
+		return nil, j.err
 	}
 	if err := j.f.Sync(); err != nil {
 		j.err = fmt.Errorf("journal of room %q is broken: %w", room, err)
-		return j.err
+		return nil, j.err
 	}
 	// Stored, so it counts, even if the caller gave up while it was being written.
 	return l.apply(context.WithoutCancel(ctx), room, j, r)
@@ -246,7 +271,8 @@ func (l *fileLog) write(ctx context.Context, room string, r record) error {
 
 // Fence implements logstore.LogStore.
 func (l *fileLog) Fence(ctx context.Context, room string, epoch uint64) error {
-	return l.write(ctx, room, record{kind: recordFence, epoch: epoch})
+	_, err := l.write(ctx, room, record{kind: recordFence, epoch: epoch})
+	return err
 }
 
 // Append implements logstore.LogStore.
@@ -254,16 +280,36 @@ func (l *fileLog) Append(ctx context.Context, room string, seq, epoch uint64, e 
 	if e.GetRoomSeq() != seq { // before the fence: a caller bug, not lost ownership
 		return cmp.Or(ctx.Err(), logstore.ErrInvalidEvent)
 	}
+	if n := proto.Size(e); n > logstore.MaxEventBytes { // before the fence too, like Memory
+		return cmp.Or(ctx.Err(), fmt.Errorf("event is %d bytes, over MaxEventBytes (%d): %w",
+			n, logstore.MaxEventBytes, logstore.ErrTooLarge))
+	}
 	data, err := proto.Marshal(e)
 	if err != nil {
 		return err
 	}
-	return l.write(ctx, room, record{kind: recordEvent, epoch: epoch, seq: seq, data: data})
+	_, err = l.write(ctx, room, record{kind: recordEvent, epoch: epoch, seq: seq, data: data})
+	return err
 }
 
-// WriteSnapshot implements logstore.LogStore.
+// WriteSnapshot implements logstore.LogStore. A blob of any size is one record.
 func (l *fileLog) WriteSnapshot(ctx context.Context, room string, seq, epoch uint64, data []byte) error {
-	return l.write(ctx, room, record{kind: recordSnapshot, epoch: epoch, seq: seq, data: data})
+	_, err := l.write(ctx, room, record{kind: recordSnapshot, epoch: epoch, seq: seq, data: data})
+	return err
+}
+
+// PruneSnapshots implements logstore.LogStore.
+func (l *fileLog) PruneSnapshots(ctx context.Context, room string, keep int, epoch uint64) ([]uint64, error) {
+	if keep < 1 { // before the fence: an argument invalid on its own
+		return nil, cmp.Or(ctx.Err(), logstore.ErrInvalidArgument)
+	}
+	return l.write(ctx, room, record{kind: recordPrune, epoch: epoch, seq: uint64(keep)})
+}
+
+// Compact implements logstore.LogStore.
+func (l *fileLog) Compact(ctx context.Context, room string, floor, epoch uint64) error {
+	_, err := l.write(ctx, room, record{kind: recordCompact, epoch: epoch, seq: floor})
+	return err
 }
 
 // TopEpoch is the highest epoch any room was written under.

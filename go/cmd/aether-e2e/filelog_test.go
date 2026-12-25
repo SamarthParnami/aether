@@ -93,6 +93,45 @@ func TestFileLogSurvivesRestart(t *testing.T) {
 	appendT(t, l, "r", 4, 7)
 }
 
+// Prunes and compactions are journaled too: after a restart the floor has not fallen and a pruned
+// snapshot has not come back.
+func TestFileLogKeepsCompactionAcrossRestart(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	l := openT(t, dir)
+	for seq := uint64(1); seq <= 4; seq++ {
+		appendT(t, l, "r", seq, 5)
+	}
+	for _, seq := range []uint64{2, 3} {
+		if err := l.WriteSnapshot(ctx, "r", seq, 5, []byte{byte(seq)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if kept, err := l.PruneSnapshots(ctx, "r", 1, 6); err != nil || len(kept) != 1 || kept[0] != 3 {
+		t.Fatalf("PruneSnapshots(keep 1) = %v, %v; want [3]", kept, err)
+	}
+	if err := l.Compact(ctx, "r", 3, 7); err != nil {
+		t.Fatal(err)
+	}
+
+	killT(t, l)
+	l = openT(t, dir)
+	if floor, err := l.Floor(ctx, "r"); floor != 3 || err != nil {
+		t.Errorf("floor after a restart = %d, %v; want 3", floor, err)
+	}
+	if _, err := l.Read(ctx, "r", 2); !errors.Is(err, logstore.ErrTooOld) {
+		t.Errorf("Read below the floor after a restart: %v, want ErrTooOld", err)
+	}
+	if events, err := l.Read(ctx, "r", 3); err != nil || len(events) != 1 || events[0].GetRoomSeq() != 4 {
+		t.Errorf("Read(3) after a restart = %v, %v; want event 4", events, err)
+	}
+	if _, seq, ok, err := l.ReadSnapshotBefore(ctx, "r", 3); ok || err != nil {
+		t.Errorf("pruned snapshot @%d is back after a restart (%v)", seq, err)
+	}
+	if err := l.Compact(ctx, "r", 3, 6); !errors.Is(err, logstore.ErrFenced) {
+		t.Errorf("Compact below the epoch a compaction stored: %v, want ErrFenced", err)
+	}
+}
+
 // What the log refuses must not reach the journal: replaying it would stop the next start.
 func TestFileLogStoresNothingItRefuses(t *testing.T) {
 	ctx, dir := context.Background(), t.TempDir()
@@ -108,7 +147,13 @@ func TestFileLogStoresNothingItRefuses(t *testing.T) {
 	before := size()
 	gone, cancel := context.WithCancel(ctx)
 	cancel()
+	errOf := func(_ []uint64, err error) error { return err }
 	for name, refused := range map[string]error{
+		"a snapshot above the head":   l.WriteSnapshot(ctx, "r", 2, 5, nil),
+		"a prune keeping none":        errOf(l.PruneSnapshots(ctx, "r", 0, 5)),
+		"an old owner's prune":        errOf(l.PruneSnapshots(ctx, "r", 1, 4)),
+		"a compaction with no cover":  l.Compact(ctx, "r", 1, 5),
+		"an old owner's compaction":   l.Compact(ctx, "r", 0, 4),
 		"an event already there": l.Append(ctx, "r", 1, 5, logstoretest.Event("r", 1, "w")),
 		"an event after a gap":   l.Append(ctx, "r", 3, 5, logstoretest.Event("r", 3, "w")),
 		"an old owner's event":   l.Append(ctx, "r", 2, 4, logstoretest.Event("r", 2, "w")),

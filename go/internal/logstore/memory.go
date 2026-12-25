@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -158,7 +159,11 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
 		return err
 	}
 	if event.GetRoomSeq() != expectedSeq {
-		return ErrInvalidEvent // a caller bug, not lost ownership
+		return fmt.Errorf("logstore: event room_seq %d at expectedSeq %d: %w",
+			event.GetRoomSeq(), expectedSeq, ErrInvalidEvent) // a caller bug, not lost ownership
+	}
+	if n := proto.Size(event); n > MaxEventBytes {
+		return fmt.Errorf("logstore: event is %d bytes, over MaxEventBytes (%d): %w", n, MaxEventBytes, ErrTooLarge)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
