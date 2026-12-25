@@ -844,8 +844,10 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 		time.Sleep(500 * time.Millisecond)
 		converged = cl.allSettled()
 	}
+	settledAt := time.Duration(-1)
 	if converged {
 		// Stay settled for a while: nothing may move once every commit is acked.
+		settledAt = time.Since(cl.healAt)
 		time.Sleep(5 * time.Second)
 		converged = cl.allSettled()
 	}
@@ -853,7 +855,7 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 	// What is unsettled, read while the clients still run (cancelling them ends every session).
 	stuck := ""
 	if !converged {
-		stuck = cl.stuckReport()
+		stuck = cl.stuckReport(settledAt)
 	}
 
 	// Stop the clients, judge, then tear down. The verdict is taken before the teardown so nothing
@@ -905,7 +907,7 @@ const mxRequireEpochs = false
 
 // stuckReport describes every client that has not settled and every node, for a seed that did not
 // converge. It must be read before the clients are cancelled.
-func (cl *mxCluster) stuckReport() string {
+func (cl *mxCluster) stuckReport(settledAt time.Duration) string {
 	heads := cl.heads()
 	var stuck []string
 	for _, c := range cl.clients {
@@ -927,6 +929,12 @@ func (cl *mxCluster) stuckReport() string {
 		nodes = append(nodes, fmt.Sprintf("%s(alive=%v, draining=%v, frozen=%v)", o.node, o.alive, o.draining, o.gate.Frozen()))
 	}
 	cl.mu.Unlock()
+	if settledAt >= 0 {
+		// Every client settled, then one moved again: a flap (a feed going FROZEN on a lease
+		// lapse, say), not a client that never caught up.
+		return fmt.Sprintf("settled %v after the heal, then unsettled again within 5 s: %v; nodes %v",
+			settledAt.Round(time.Millisecond), stuck, nodes)
+	}
 	return fmt.Sprintf("did not converge within %v of healing: %v; nodes %v", cl.cfg.converge, stuck, nodes)
 }
 
