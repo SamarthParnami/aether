@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -642,7 +643,7 @@ func racingClaimers(t *testing.T, c coord.Coordinator) {
 	}
 }
 
-// staleHolderRacesTakeover pins requirement 4 on coord.Coordinator: every write is one atomic
+// staleHolderRacesTakeover pins requirement 4 on coord.Coordinator: each store write is one atomic
 // check-and-set, decided by the store on the lease it holds when the write lands. Holder A froze
 // and wakes 1 ms before its lease lapses by its own clock. It Renews, re-Claims or Releases at the
 // same moment as B, whose clock is 1 ms ahead, so for B the lease has just lapsed and B takes over.
@@ -657,6 +658,11 @@ func racingClaimers(t *testing.T, c coord.Coordinator) {
 // A get-then-put adapter fails this. A reads its own live lease, B takes over, and then A writes
 // its lease back: both are granted, and the directory's token goes DOWN. A get-then-update Release
 // wipes B's new lease the same way.
+//
+// How often the race window is hit depends on the implementation. Against a real store, the gap
+// between a read and a write is a network round trip, so many rounds land in it. Against an
+// in-process fake the gap is a few instructions, and catching a get-then-put relies on goroutine
+// scheduling under -race (#67's mutants K1–K3 also yield inside the gap). Run this suite with -race.
 func staleHolderRacesTakeover(t *testing.T, c coord.Coordinator) {
 	const (
 		rounds   = 300 // per operation
@@ -791,23 +797,27 @@ feed:
 // owner and addr in two steps shows up as a lease naming one node with another's address.
 func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 	const (
-		readers   = 4
-		takeovers = 200
-		step      = 5 * time.Millisecond
+		readers    = 4
+		takeovers  = 200
+		checkpoint = 20 // every this many takeovers, the writer waits for a reader to see a lease
+		step       = 5 * time.Millisecond
 	)
 	var (
 		clock    atomic.Int64 // the writer's now, in ms past base
 		seen     atomic.Int64 // held leases the readers observed
+		alive    atomic.Int32 // readers still polling
 		ready    sync.WaitGroup
 		done     = make(chan struct{})
 		readerWG sync.WaitGroup
 		readErr  = make(chan error, readers)
 	)
 	ready.Add(readers)
+	alive.Store(readers)
 	for range readers {
 		readerWG.Add(1)
 		go func() {
 			defer readerWG.Done()
+			defer alive.Add(-1)
 			first := true
 			for {
 				select {
@@ -837,7 +847,10 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 	}
 	ready.Wait() // every reader is polling before the first takeover
 
-	var writeErr error
+	var (
+		writeErr    error
+		checkpoints int64
+	)
 	for i := range takeovers {
 		owner := fmt.Sprintf("node-%d", i%4)
 		now := base.Add(time.Duration(clock.Add(int64(step/time.Millisecond))) * time.Millisecond)
@@ -850,15 +863,19 @@ func addrPublishedAtomically(t *testing.T, c coord.Coordinator) {
 			writeErr = fmt.Errorf("takeover %d by %s at the previous lease's expiry was refused: %+v", i, owner, l)
 			break
 		}
-	}
-	// The last lease is live at the writer's final now, so readers keep seeing it: wait for at
-	// least one observation, so the case can never pass by having looked at nothing.
-	for deadline := time.Now().Add(30 * time.Second); writeErr == nil && seen.Load() == 0; {
-		if time.Now().After(deadline) {
-			writeErr = errors.New("readers never observed a held lease: the case checked nothing")
-			break
+		// So the case can never pass by having looked at nothing: at each checkpoint, wait until
+		// a reader has seen a lease since the last one. The lease just granted is live at the
+		// writer's now, so a polling reader sees it. This waits on the readers, not on a clock.
+		if (i+1)%checkpoint == 0 {
+			for seen.Load() <= checkpoints && alive.Load() > 0 {
+				runtime.Gosched()
+			}
+			checkpoints = seen.Load()
 		}
-		time.Sleep(time.Millisecond)
+	}
+	if writeErr == nil && alive.Load() > 0 && seen.Load() < takeovers/checkpoint {
+		writeErr = fmt.Errorf("readers saw %d leases during %d takeovers, want at least %d: the case checked too little",
+			seen.Load(), takeovers, takeovers/checkpoint)
 	}
 	close(done)
 	readerWG.Wait()

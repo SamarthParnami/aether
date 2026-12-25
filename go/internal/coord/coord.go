@@ -82,9 +82,11 @@ type Lease struct {
 // full inter-node skew. That is safe as a liveness test (see the package doc: skew widens the
 // failover window, it does not break the hard guard) and unsafe as arithmetic.
 //
-// 4. EVERY WRITE IS ONE ATOMIC CHECK-AND-SET. Claim, Renew and Release are decided by the store on
-// the lease it holds at the moment the write lands (in DynamoDB, a ConditionExpression on the
-// holder and the expiry), never on a lease the adapter read a moment earlier. A get-then-put lets
+// 4. EACH STORE WRITE IS ONE ATOMIC CHECK-AND-SET. Every write that Claim, Renew and Release make
+// is decided by the store on the lease it holds at the moment that write lands (in DynamoDB, a
+// ConditionExpression on the holder and the expiry), never on a lease the adapter read a moment
+// earlier. A call may make more than one write (a Claim whose re-claim is refused, then a
+// takeover); each one is conditional on its own. A get-then-put lets
 // a holder that froze just before its lease lapsed wake up, read its own still-live lease, and
 // write it back after a survivor has taken the room over. Both nodes are then granted the room,
 // and the directory's token goes down. A get-then-update Release wipes the survivor's new lease
