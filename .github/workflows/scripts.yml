@@ -1,0 +1,105 @@
+name: scripts
+
+# Keeps the local tooling honest: shellcheck every script, run dev-services.sh's own test (pid
+# guard, lock, retry) against a real redis-server, and exercise its docker path (the default
+# wherever docker exists) end to end, since nothing else in CI runs them. Not a required check.
+on:
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - 'Taskfile.yml'
+      - 'go/internal/testinfra/**'
+      - '.github/workflows/scripts.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - 'Taskfile.yml'
+      - 'go/internal/testinfra/**'
+      - '.github/workflows/scripts.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    name: shellcheck
+    runs-on: ubuntu-latest
+    env:
+      # Pinned: the runner image's shellcheck moves (0.10 → 0.11 added SC2329), which turned this
+      # check red with no change here. Bump deliberately, with the checksum from the release.
+      SHELLCHECK_VERSION: 0.11.0
+      SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck (pinned, checksum-verified)
+        run: |
+          curl -sSfL -o sc.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz"
+          echo "${SHELLCHECK_SHA256}  sc.tar.xz" | sha256sum -c -
+          tar -xJf sc.tar.xz && mv "shellcheck-v${SHELLCHECK_VERSION}/shellcheck" "$RUNNER_TEMP/" && rm -rf sc.tar.xz shellcheck-v*
+      - run: '"$RUNNER_TEMP/shellcheck" --version && "$RUNNER_TEMP/shellcheck" scripts/*.sh'
+
+  dev-services-local:
+    name: dev-services (local)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      # The apt package also starts a system redis on :6379; everything below uses a random port.
+      - name: Install redis-server
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends redis-server
+      - name: dev-services.test (pid guard, lock, port-0 retry, live redis)
+        run: scripts/dev-services.test.sh
+      - name: a local redis on a random port speaks Redis
+        env:
+          AETHER_DEV_RUNTIME: local
+          AETHER_DEV_REDIS_PORT: 0
+        run: |
+          scripts/dev-services.sh start redis
+          eval "$(scripts/dev-services.sh env redis)"
+          (cd go && AETHER_REQUIRE_INTEGRATION=1 go test -count=1 -v -run 'TestConfiguredServicesSpeakTheirProtocol/redis' ./internal/testinfra)
+          scripts/dev-services.sh stop redis
+          if scripts/dev-services.sh status redis; then echo "still running after stop" >&2; exit 1; fi
+
+  dev-services:
+    name: dev-services (docker)
+    runs-on: ubuntu-latest
+    env:
+      AETHER_DEV_RUNTIME: docker
+      AETHER_DEV_REDIS_PORT: 0 # one fixed port (DynamoDB :8000), one picked at random
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - name: start
+        run: scripts/dev-services.sh start
+      - name: start again (idempotent)
+        run: scripts/dev-services.sh start
+      - name: status
+        run: scripts/dev-services.sh status
+      - name: the services speak DynamoDB and Redis
+        working-directory: go
+        run: |
+          eval "$(../scripts/dev-services.sh env)"
+          AETHER_REQUIRE_INTEGRATION=1 go test -count=1 -v -run TestConfiguredServicesSpeakTheirProtocol ./internal/testinfra
+      - name: stop, then status reports down
+        run: |
+          scripts/dev-services.sh stop
+          if scripts/dev-services.sh status; then echo "still running after stop" >&2; exit 1; fi
+      - name: service logs
+        if: failure()
+        run: |
+          docker ps -a
+          for f in .dev/*.container; do
+            if [ -f "$f" ]; then docker logs "$(cat "$f")" || true; fi
+          done
