@@ -1,0 +1,15 @@
+# Go-only, LOCAL-plugin generation for container builds (go/cmd/aether-node/Dockerfile).
+#
+# The repo's buf.gen.yaml uses remote BSR plugins and also generates TypeScript; an image build needs
+# neither, and must not depend on the BSR being reachable or un-rate-limited. The Dockerfile
+# `go install`s these two plugins at the SAME versions buf.gen.yaml pins (keep them in lockstep with
+# go/go.mod: google.golang.org/protobuf and connectrpc.com/connect).
+version: v2
+clean: true
+plugins:
+  - local: protoc-gen-go # v1.36.11
+    out: go/gen
+    opt: paths=source_relative
+  - local: protoc-gen-connect-go # v1.20.0
+    out: go/gen
+    opt: paths=source_relative
