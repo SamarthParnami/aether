@@ -54,6 +54,27 @@ type OwnerLocator struct {
 
 	mu      sync.Mutex
 	clients map[string]aetherv1connect.RoomServiceClient // owner addr -> pooled client
+
+	readMu  sync.Mutex
+	reads   map[readKey]*dirRead // the directory read in flight per room (and kind), shared by every caller
+	readSeq uint64               // reads started so far; each takes the next number (see readMark)
+}
+
+// readKey is what a directory read is shared by: the room, and whether the read is lookup-only (a
+// Broadcast's, which a directory that places on a miss must not place on; see current).
+type readKey struct {
+	room       string
+	lookupOnly bool
+}
+
+// dirRead is one directory read shared by every concurrent resolve of the same room. Its fields are
+// written once, before done is closed.
+type dirRead struct {
+	seq   uint64 // its place in the locator's read order (readMark)
+	done  chan struct{}
+	lease coord.Lease
+	ok    bool
+	err   error
 }
 
 // LocatorOption configures an OwnerLocator.
@@ -86,6 +107,8 @@ func WithLocatorClock(now func() time.Time) LocatorOption {
 // lives for the whole class. Defaults to DefaultOwnerCallTimeout. Zero (or negative) disables the
 // bound, leaving the caller's context as the only limit — which, for the gateway's connection
 // context, means none: a frozen owner then stalls the connection's ops worker indefinitely.
+// Directory reads stay bounded either way (at DefaultOwnerCallTimeout when this is disabled): they
+// are shared and detached from every caller, so no caller's context could end them.
 //
 // The bound is a Connect interceptor, not an HTTP-client timeout, so it composes with any client
 // injected through WithLocatorHTTPClient; when that client carries its own unary deadline, the
@@ -102,6 +125,7 @@ func NewOwnerLocator(co coord.Coordinator, opts ...LocatorOption) *OwnerLocator 
 		httpClient:  &http.Client{},
 		callTimeout: DefaultOwnerCallTimeout,
 		clients:     map[string]aetherv1connect.RoomServiceClient{},
+		reads:       map[readKey]*dirRead{},
 	}
 	for _, opt := range opts {
 		opt(l)
@@ -134,11 +158,120 @@ func (l *OwnerLocator) Owner(
 // ErrDirectoryUnavailable wrapping the store's error, and then owned is meaningless — the one fact
 // OwnerOrPlace must never mistake for "unowned".
 func (l *OwnerLocator) lookup(ctx context.Context, roomID string, now time.Time) (string, bool, error) {
-	lease, ok, err := l.coord.Current(ctx, roomID, now)
+	lease, ok, err := l.current(ctx, roomID, now)
 	if err != nil {
 		return "", false, fmt.Errorf("%w: %w", ErrDirectoryUnavailable, err)
 	}
 	return lease.Addr, ok, nil
+}
+
+// current reads roomID's lease, sharing one directory read among every concurrent resolve of that
+// room on this gateway (a per-room singleflight).
+//
+// When an owner dies, every connection in its rooms resolves the room again in the same window: each
+// connection's relay, each in-flight commit, and every client that reconnects and re-Joins. A
+// 200-student class is then ~200 reads of ONE directory item per gateway in about 100 ms, aimed at
+// the store at the worst moment — close to a single partition's read ceiling, so a throttle (W12)
+// would turn a failover into a freeze. Coalesced, a gateway sends at most one read per room at a
+// time, however many connections are asking (W17).
+//
+// The shared read runs detached from the caller that started it: a client that leaves mid-read must
+// not fail everyone else waiting on the same answer. It is bounded by readBound instead, so a hung
+// store cannot pin the read, and the room's next resolve starts a fresh one. Each caller still stops
+// waiting when its own ctx ends. A finished read is never reused: the next resolve reads again.
+//
+// STALENESS. A caller that joins a read already in flight gets an answer that can PREDATE its own
+// call, by up to that read's age: one read latency (5–10 ms), up to the coord adapter's own bound
+// on Current (1 s) in a brownout. A plain resolve accepts that — the lease is only a hint of whom
+// to ask, and the owner's claim and the log's conditional append decide. A resolve that follows a
+// refusal or a dropped stream must not: an answer from before the refusal names the node that just
+// refused, and spends the caller's next attempt on it. Such a resolve carries a read mark
+// (withReadsAfter, taken when the refusal arrived) and takes an answer only from a read that
+// started after the mark: if the read in flight is older, it waits that read out and starts or joins
+// the next one. Reads stay one at a time per room, so a failover herd still costs about two reads
+// per read latency, not one per caller.
+//
+// A lookup-only read (LookupOnly: a Broadcast's) is never shared with a placing one (a Join's, the
+// relay's, a Commit's): the key holds both. The shared read runs on its first caller's ctx values, and
+// a directory that places on a miss (aether-node's localPlacement) reads LookupOnly from them, so a
+// shared read would either let a Broadcast place a room by riding a Join's read, or hand a Join a
+// lookup-only "unowned" and freeze it for nothing.
+//
+// COST: at most one GetItem per room per gateway per read latency (~5–10 ms) instead of one per
+// asking connection; on a failover of a 200-student class on 4 gateways that is ~4–8 reads instead
+// of ~800. In steady state it saves nothing and costs nothing (a map lookup under a mutex).
+func (l *OwnerLocator) current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	key := readKey{room: roomID, lookupOnly: LookupOnly(ctx)}
+	after, fresh := readsAfter(ctx)
+	l.readMu.Lock()
+	r, shared := l.reads[key]
+	for shared && fresh && r.seq <= after {
+		// In flight since before the mark: its answer may predate the refusal that sent us here.
+		l.readMu.Unlock()
+		select {
+		case <-r.done:
+		case <-ctx.Done():
+			return coord.Lease{}, false, ctx.Err()
+		}
+		l.readMu.Lock()
+		r, shared = l.reads[key] // anything here now started after r ended, so after the mark
+	}
+	if !shared {
+		l.readSeq++
+		r = &dirRead{seq: l.readSeq, done: make(chan struct{})}
+		l.reads[key] = r
+	}
+	l.readMu.Unlock()
+	if !shared {
+		go l.read(context.WithoutCancel(ctx), key, now, r)
+	}
+	select {
+	case <-r.done:
+		return r.lease, r.ok, r.err
+	case <-ctx.Done():
+		return coord.Lease{}, false, ctx.Err()
+	}
+}
+
+func (l *OwnerLocator) read(ctx context.Context, key readKey, now time.Time, r *dirRead) {
+	ctx, cancel := context.WithTimeout(ctx, l.readBound())
+	defer cancel()
+	r.lease, r.ok, r.err = l.coord.Current(ctx, key.room, now)
+	l.readMu.Lock()
+	delete(l.reads, key) // before done closes: a later caller starts a fresh read, never a stale one
+	l.readMu.Unlock()
+	close(r.done)
+}
+
+// readMark is the locator's read order now: a resolve given it (withReadsAfter) takes its answer only
+// from a directory read that starts after this call.
+func (l *OwnerLocator) readMark() uint64 {
+	l.readMu.Lock()
+	defer l.readMu.Unlock()
+	return l.readSeq
+}
+
+type readsAfterKey struct{}
+
+// withReadsAfter marks a resolve as following an event (a refusal, a dropped stream) the directory
+// answer must postdate: see current, STALENESS.
+func withReadsAfter(ctx context.Context, mark uint64) context.Context {
+	return context.WithValue(ctx, readsAfterKey{}, mark)
+}
+
+func readsAfter(ctx context.Context) (uint64, bool) {
+	mark, ok := ctx.Value(readsAfterKey{}).(uint64)
+	return mark, ok
+}
+
+// readBound bounds one shared directory read: the owner-call timeout, or DefaultOwnerCallTimeout
+// when that bound is disabled. The read is detached from every caller, so nothing else would ever
+// end it. (Every durable coord adapter bounds Current itself, at 1 s; this is the backstop.)
+func (l *OwnerLocator) readBound() time.Duration {
+	if l.callTimeout > 0 {
+		return l.callTimeout
+	}
+	return DefaultOwnerCallTimeout
 }
 
 type lookupOnlyKey struct{}

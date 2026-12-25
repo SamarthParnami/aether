@@ -506,11 +506,12 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 	// resets it, so a quick owner-death→recovery still retries fast — only a SUSTAINED no-owner, or
 	// a node that keeps refusing the room, backs off.
 	backoff := relayRetryBase
+	rctx := ctx // after a stream ends, resolves carry a read mark (see current, STALENESS)
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		owner, addr, err := c.srv.locator.OwnerOrPlace(ctx, roomID)
+		owner, addr, err := c.srv.locator.OwnerOrPlace(rctx, roomID)
 		if err != nil {
 			// Nowhere to go right now — the directory is unreadable, or the room is unowned with no
 			// node to place it on (an unowned room WITH a usable fleet view resolves to the placed
@@ -528,8 +529,10 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
 		}
-		// The stream ended for an owner-side reason: drop the stale owner so the next resolve re-dials.
+		// The stream ended for an owner-side reason: drop the stale owner so the next resolve re-dials,
+		// and take its answer only from a directory read that started after the stream ended.
 		c.srv.locator.Invalidate(addr)
+		rctx = withReadsAfter(ctx, c.srv.locator.readMark())
 		c.freeze(ctx, roomID, &frozen)
 		if confirmed {
 			backoff = relayRetryBase // the owner did serve us — a fresh death retries fast (re-homes are quick)
@@ -693,17 +696,39 @@ func (c *conn) freeze(ctx context.Context, roomID string, frozen *bool) {
 	*frozen = true
 }
 
-// waitRetry sleeps one retry interval, returning false if ctx is cancelled meanwhile (so the relay
-// stops promptly on disconnect instead of waiting out the backoff).
+// waitRetry sleeps one relay retry interval, returning false if ctx is cancelled meanwhile (so the
+// relay stops promptly on disconnect instead of waiting out the backoff).
+//
+// The first retry after a failure (d at relayRetryBase) is fully jittered, within [0, d]. A failover
+// frees every watcher of the room in the same instant, and each of their re-resolves and
+// re-Subscribes (whose Tail starts with a log read on the new owner) then lands anywhere in the
+// window rather than all in its second half: the peak rate halves at no cost in mean delay (100 ms
+// either way at the 200 ms base). Later retries keep half jitter, within [d/2, d], so a sustained
+// outage still backs off at the doubling pace.
 func (c *conn) waitRetry(ctx context.Context, d time.Duration) bool {
-	return sleepJittered(ctx, d, c.srv.rng)
+	lo := d / 2
+	if d <= relayRetryBase {
+		lo = 0
+	}
+	return sleepFor(ctx, lo+time.Duration(c.srv.rng.Int64N(int64(d-lo)+1)))
 }
 
-// sleepJittered is waitRetry with the jitter drawn from r.
+// rideOut waits out a brief placement gap on a Join (see rideOutGap): half jitter around
+// relayRetryBase, so the attempts of one Join span at least relayRetryBase in all.
+func (c *conn) rideOut(ctx context.Context) bool {
+	return sleepJittered(ctx, relayRetryBase, c.srv.rng)
+}
+
+// sleepJittered sleeps within [d/2, d] (half jitter), the jitter drawn from r, returning false if
+// ctx is cancelled first. The ephemeral relay's re-dial and the Join ride-out use it; the event
+// relay's first retry is fully jittered instead (waitRetry).
 func sleepJittered(ctx context.Context, d time.Duration, r jitterRand) bool {
-	// Half jitter: sleep within [d/2, d] so a freed herd of watchers doesn't re-resolve in lockstep.
-	jittered := d/2 + time.Duration(r.Int64N(int64(d/2)+1))
-	t := time.NewTimer(jittered)
+	return sleepFor(ctx, d/2+time.Duration(r.Int64N(int64(d/2)+1)))
+}
+
+// sleepFor waits d, returning false if ctx is cancelled first.
+func sleepFor(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
 	defer t.Stop()
 	select {
 	case <-ctx.Done():
