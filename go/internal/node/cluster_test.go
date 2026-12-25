@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +24,28 @@ import (
 // (packages/client room.ts), and afterwards the log and every client's view are checked against the
 // guarantees: no confirmed event lost, nothing applied twice, one order for everyone, and every client
 // caught up on its own socket(s) without a reload (a snapshot on resume).
+//
+// The tests are bounded by PROGRESS, not by the wall clock: a class fails when neither the log nor
+// any client has moved for stallAfter. Their length is set by timers (the app's pace, the SDK's retry,
+// the runtime's Tail poll, lease TTLs), and a fixed budget measured the machine's load instead of the
+// system: at load ~70 on 8 cores, runs that were still making progress hit a 60s budget. A stall —
+// the failure these tests exist to find — still fails, after stallAfter of silence.
+
+const (
+	// sdkCommitRetry is the SDK's default re-drive interval for an un-acked commit (room.ts
+	// commitRetryMs). The SDK also re-drives at once on every Joined and on each LIVE edge.
+	sdkCommitRetry = 5 * time.Second
+	// classPace is the app's pause between one commit's ack and its next commit, which keeps the
+	// class writing for several seconds, through every drain.
+	classPace = 200 * time.Millisecond
+	// stallAfter fails a class that has made no progress at all for this long. It is well above the
+	// longest legitimate silence: a lease TTL (1–6s here) plus the relay's 5s backoff cap plus one
+	// sdkCommitRetry.
+	stallAfter = 30 * time.Second
+	// classBackstop bounds a class that keeps progressing but never finishes. Progress is bounded
+	// (commits × clients, and the log head), so this only fires on a run slower than any seen.
+	classBackstop = 5 * time.Minute
+)
 
 // pool is the load balancer in front of the gateways: the set of HTTP addresses clients may dial.
 // A node leaves it the moment it is drained or killed (readyz=false / a dead target).
@@ -69,11 +92,12 @@ type cluster struct {
 
 	mu    sync.Mutex
 	nodes []*Node
+	gone  map[*Node]bool // drained or killed
 	next  int
 }
 
 func newCluster(t *testing.T, seed uint64, extra map[string]string) *cluster {
-	return &cluster{t: t, shared: MemoryBackends(), extra: extra, pool: newPool(seed)}
+	return &cluster{t: t, shared: MemoryBackends(), extra: extra, pool: newPool(seed), gone: map[*Node]bool{}}
 }
 
 func (c *cluster) start() *Node {
@@ -92,6 +116,14 @@ func (c *cluster) start() *Node {
 	return n
 }
 
+// retire takes n out of the load balancer before it is drained or killed.
+func (c *cluster) retire(n *Node) {
+	c.pool.remove(n)
+	c.mu.Lock()
+	c.gone[n] = true
+	c.mu.Unlock()
+}
+
 // owner returns the live node that currently holds room's lease, if any.
 func (c *cluster) owner(ctx context.Context, room string) *Node {
 	l, ok, err := c.shared.Coord.Current(ctx, room, time.Now())
@@ -108,22 +140,53 @@ func (c *cluster) owner(ctx context.Context, room string) *Node {
 	return nil
 }
 
+// topology names, for each node still serving, how many owner RPC streams it serves (each client's
+// relay holds a Subscribe and a SubscribeEphemeral), with * on the lease holder. A relay streaming
+// from a node that does not hold the lease is fed by that node's Tail poll, not by commit wake-ups:
+// each node has its own bus here.
+func (c *cluster) topology(ctx context.Context, room string) string {
+	l, ok, err := c.shared.Coord.Current(ctx, room, time.Now())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var b strings.Builder
+	for _, n := range c.nodes {
+		if c.gone[n] {
+			continue
+		}
+		mark := ""
+		if ok && err == nil && l.Owner == n.ID() {
+			mark = "*"
+		}
+		fmt.Fprintf(&b, " %s%s:%d", n.configuredID, mark, n.m.rpcActiveStreams.Load())
+	}
+	if err != nil || !ok {
+		b.WriteString(" (no live lease)")
+	}
+	return b.String()
+}
+
 // classClient is one session (principal + nonce) of the SDK's recovery protocol, surviving any
-// number of sockets: it resumes from its cursor on every reconnect, keeps exactly one commit in
-// flight, re-drives it on a timer whether the room is FROZEN or LIVE, and treats the commit's own
-// event as its ack — or, for a commit that a snapshot rejoin already holds, Joined.last_client_seq
-// (see settleUpTo). It records what it saw, and a trace printed if the class fails; the test judges
-// it afterwards.
+// number of sockets. Like room.ts it keeps exactly one commit on the wire and sends the next one as
+// soon as the app commits it (classPace after the previous ack); it re-drives the head commit on
+// every Joined, on each LIVE edge and every sdkCommitRetry; it resumes from its cursor on every
+// reconnect; and it treats the commit's own event as its ack — or, for a commit that a snapshot
+// rejoin already holds, Joined.last_client_seq (see settleUpTo). It re-drives at least as often as
+// the SDK, which first probes with a Ping before a timer re-send. It records what it saw, and a
+// trace printed if the class fails; the test judges it afterwards.
 type classClient struct {
 	name, room, nonce string
 	pool              *pool
 	commits           uint64        // client_seqs 1..commits
 	retry             time.Duration // re-drive interval for the in-flight commit
-	pace              time.Duration // pause between one ack and the next commit
+	pace              time.Duration // the app's pause between one ack and its next commit
+	t0                time.Time     // the class's start, for the trace
 
 	joined chan struct{} // closed on the first Joined
 	start  chan struct{} // closed by the test: begin committing
 	target func() uint64 // the room_seq to reach before stopping (0 = not known yet)
+
+	// progress rises on every event applied and every commit acked; the class's stall check reads it.
+	progress atomic.Uint64
 
 	// dropBeforeAck, when set, kills the first socket that sends that client_seq as soon as the
 	// commit is durable (durable reports it), before the client reads another frame: a socket
@@ -135,30 +198,33 @@ type classClient struct {
 	// Written only by run's goroutine; read after done is closed.
 	done       chan struct{}
 	clientID   string
-	base       uint64            // room_seq of the adopted snapshot
-	applied    []*aetherv1.Event // every event applied, in order (base+1, base+2, …)
-	acked      map[uint64]uint64 // client_seq → room_seq of its event
-	settled    map[uint64]uint64 // client_seq → room_seq of the snapshot whose last_client_seq covered it
-	sent       uint64            // highest client_seq ever sent, on any socket
-	next       uint64            // next client_seq to commit (commits+1 = all acked)
+	base       uint64                   // room_seq of the adopted snapshot
+	applied    []*aetherv1.Event        // every event applied, in order (base+1, base+2, …)
+	acked      map[uint64]uint64        // client_seq → room_seq of its event
+	settled    map[uint64]uint64        // client_seq → room_seq of the snapshot whose last_client_seq covered it
+	sentAt     map[uint64]time.Time     // client_seq → its first send
+	latency    map[uint64]time.Duration // client_seq → first send to ack (event or mark)
+	sent       uint64                   // highest client_seq ever sent, on any socket
+	next       uint64                   // next client_seq to commit (commits+1 = all acked)
 	sockets    int
 	frozen     int
+	redrives   int
 	violations []string
-	t0         time.Time
 	trace      []string
+}
+
+func newClassClient(name, room string, p *pool, commits uint64, t0 time.Time, start chan struct{}, target func() uint64) *classClient {
+	return &classClient{
+		name: name, room: room, nonce: "nonce-" + name, pool: p, commits: commits,
+		retry: sdkCommitRetry, pace: classPace, t0: t0,
+		joined: make(chan struct{}), start: start, target: target,
+		done: make(chan struct{}), acked: map[uint64]uint64{}, settled: map[uint64]uint64{},
+		sentAt: map[uint64]time.Time{}, latency: map[uint64]time.Duration{}, next: 1,
+	}
 }
 
 func (c *classClient) tracef(format string, args ...any) {
 	c.trace = append(c.trace, fmt.Sprintf("%6dms ", time.Since(c.t0).Milliseconds())+fmt.Sprintf(format, args...))
-}
-
-func newClassClient(name, room string, p *pool, commits uint64, start chan struct{}, target func() uint64) *classClient {
-	return &classClient{
-		name: name, room: room, nonce: "nonce-" + name, pool: p, commits: commits,
-		retry: 200 * time.Millisecond, pace: 5 * time.Millisecond,
-		joined: make(chan struct{}), start: start, target: target,
-		done: make(chan struct{}), acked: map[uint64]uint64{}, settled: map[uint64]uint64{}, next: 1, t0: time.Now(),
-	}
 }
 
 func (c *classClient) violate(format string, args ...any) {
@@ -166,6 +232,16 @@ func (c *classClient) violate(format string, args ...any) {
 }
 
 func (c *classClient) cursor() uint64 { return c.base + uint64(len(c.applied)) }
+
+// ackHead records that the head commit is confirmed, by its event or by a snapshot's mark.
+func (c *classClient) ackHead(how string) {
+	if at, ok := c.sentAt[c.next]; ok {
+		c.latency[c.next] = time.Since(at)
+		c.tracef("client_seq %d acked by %s, %dms after its first send", c.next, how, c.latency[c.next].Milliseconds())
+	}
+	c.next++
+	c.progress.Add(1)
+}
 
 // settleUpTo is the SDK's settleUpTo (packages/client room.ts): a snapshot Joined's last_client_seq
 // is this client's dedup mark as of the snapshot, and a commit the snapshot already holds is never
@@ -177,9 +253,8 @@ func (c *classClient) settleUpTo(mark, snapSeq uint64) {
 		c.violate("snapshot at room_seq %d has last_client_seq %d, but only client_seqs up to %d were sent", snapSeq, mark, c.sent)
 	}
 	for c.next <= mark && c.next <= c.sent {
-		c.tracef("client_seq %d settled by the snapshot at room_seq %d (last_client_seq %d)", c.next, snapSeq, mark)
 		c.settled[c.next] = snapSeq
-		c.next++
+		c.ackHead(fmt.Sprintf("the snapshot at room_seq %d (last_client_seq %d)", snapSeq, mark))
 	}
 }
 
@@ -222,28 +297,23 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 	}}}); err != nil {
 		return false
 	}
-	joined := false
-	started := false
-	redrive := time.NewTicker(c.retry)
-	defer redrive.Stop()
+	joined, started := false, false
+	inFlight := false // the head commit (c.next) has been sent on this socket
+	paced := false    // the app has not committed the head yet: it waits classPace after an ack
+	retry := time.NewTicker(c.retry)
+	defer retry.Stop()
 	poll := time.NewTicker(20 * time.Millisecond) // notices start/target changes
 	defer poll.Stop()
-	var paceUntil time.Time
-	var lastSent, redrives, firstSeq, lastSeq uint64
+	pace := time.NewTimer(time.Hour)
+	pace.Stop()
+	defer pace.Stop()
+	var redrives, firstSeq, lastSeq uint64
 	defer func() {
+		c.redrives += int(redrives)
 		c.tracef("socket %d ended: events %d..%d, %d re-drives", c.sockets, firstSeq, lastSeq, redrives)
 	}()
 
-	send := func() bool { // (re)send the in-flight commit, if any
-		if !joined || !started || c.next > c.commits || time.Now().Before(paceUntil) {
-			return true
-		}
-		if c.next != lastSent {
-			c.tracef("send client_seq %d", c.next)
-			lastSent = c.next
-		} else {
-			redrives++
-		}
+	write := func() bool {
 		c.sent = max(c.sent, c.next)
 		if err := ws.write(sctx, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
 			RoomId: c.room, ClientSeq: c.next,
@@ -265,6 +335,26 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 		}
 		return true
 	}
+	// sendHead sends the head commit unless it is already on this socket's wire (room.ts sendHead).
+	sendHead := func() bool {
+		if !joined || !started || paced || inFlight || c.next > c.commits {
+			return true
+		}
+		c.tracef("send client_seq %d", c.next)
+		if _, ok := c.sentAt[c.next]; !ok {
+			c.sentAt[c.next] = time.Now()
+		}
+		inFlight = true
+		return write()
+	}
+	// redrive re-sends the head commit (room.ts resendOutstanding: the retry timer, the LIVE edge).
+	redrive := func() bool {
+		if !inFlight {
+			return sendHead()
+		}
+		redrives++
+		return write()
+	}
 
 	for {
 		if c.finished() {
@@ -278,14 +368,19 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 				select {
 				case <-c.start:
 					started = true
-					if !send() {
+					if !sendHead() {
 						return false
 					}
 				default:
 				}
 			}
-		case <-redrive.C:
-			if !send() {
+		case <-retry.C:
+			if !redrive() {
+				return false
+			}
+		case <-pace.C:
+			paced = false
+			if !sendHead() {
 				return false
 			}
 		case m, ok := <-frames:
@@ -324,7 +419,7 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 					default:
 						close(c.joined)
 					}
-					if !send() {
+					if !sendHead() { // re-drive on (re)join
 						return false
 					}
 				}
@@ -339,6 +434,7 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 					return false // resume from the cursor, as the SDK does
 				}
 				c.applied = append(c.applied, ev)
+				c.progress.Add(1)
 				if firstSeq == 0 {
 					firstSeq = ev.GetRoomSeq()
 				}
@@ -353,17 +449,21 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 					}
 					c.acked[cs] = ev.GetRoomSeq()
 					if cs == c.next {
-						c.next++
-						paceUntil = time.Now().Add(c.pace)
+						c.ackHead(fmt.Sprintf("its event at room_seq %d", ev.GetRoomSeq()))
+						inFlight = false
+						if c.pace > 0 {
+							paced = true
+							pace.Reset(c.pace)
+						} else if !sendHead() {
+							return false
+						}
 					}
 				}
 			case m.GetNack() != nil:
 				c.tracef("nack client_seq %d: %v", m.GetNack().GetClientSeq(), m.GetNack().GetReason())
 				switch m.GetNack().GetReason() {
-				case aetherv1.NackReason_NACK_REASON_UNAVAILABLE:
-					// transient: the re-drive timer resends it
-				case aetherv1.NackReason_NACK_REASON_NOT_JOINED:
-					return false // this socket's Join failed; rejoin on a fresh one
+				case aetherv1.NackReason_NACK_REASON_UNAVAILABLE, aetherv1.NackReason_NACK_REASON_NOT_JOINED:
+					// Transient, as in room.ts onNack: the commit stays buffered for the re-drive.
 				default:
 					c.violate("commit %d refused: %v", m.GetNack().GetClientSeq(), m.GetNack().GetReason())
 				}
@@ -375,8 +475,13 @@ func (c *classClient) session(ctx context.Context, ws *wsClient) bool {
 				c.violate("error frame: %v", m.GetError())
 			case m.GetRoomStatus() != nil:
 				c.tracef("room status %v", m.GetRoomStatus().GetStatus())
-				if m.GetRoomStatus().GetStatus() == aetherv1.RoomStatus_STATUS_FROZEN {
+				switch m.GetRoomStatus().GetStatus() {
+				case aetherv1.RoomStatus_STATUS_FROZEN:
 					c.frozen++
+				case aetherv1.RoomStatus_STATUS_LIVE:
+					if !redrive() { // room.ts onRoomStatus: re-drive on the LIVE edge
+						return false
+					}
 				}
 			}
 		}
@@ -399,6 +504,7 @@ type class struct {
 	room    string
 	clients []*classClient
 	start   chan struct{}
+	t0      time.Time
 	cancel  context.CancelFunc // stops every client; set by run
 
 	mu     sync.Mutex
@@ -406,9 +512,10 @@ type class struct {
 }
 
 func newClass(t *testing.T, c *cluster, room string, clients int, commits uint64) *class {
-	cl := &class{t: t, c: c, room: room, start: make(chan struct{})}
+	cl := &class{t: t, c: c, room: room, start: make(chan struct{}), t0: time.Now()}
 	for i := range clients {
-		cl.clients = append(cl.clients, newClassClient(fmt.Sprintf("p%d", i), room, c.pool, commits, cl.start, cl.getTarget))
+		cl.clients = append(cl.clients,
+			newClassClient(fmt.Sprintf("p%d", i), room, c.pool, commits, cl.t0, cl.start, cl.getTarget))
 	}
 	return cl
 }
@@ -419,8 +526,51 @@ func (cl *class) getTarget() uint64 {
 	return cl.target
 }
 
+// want is the number of commits the class makes: the log's final length.
+func (cl *class) want() uint64 {
+	var n uint64
+	for _, c := range cl.clients {
+		n += c.commits
+	}
+	return n
+}
+
+// since is the class's clock, as the traces print it.
+func (cl *class) since() time.Duration { return time.Since(cl.t0).Round(time.Millisecond) }
+
+// waitFor polls until cond(log head) holds. It fails the class if nothing at all progresses — the
+// log, or any client's events and acks — for stallAfter (a stall), or at classBackstop.
+func (cl *class) waitFor(ctx context.Context, what string, cond func(head uint64) bool) uint64 {
+	cl.t.Helper()
+	last, since := ^uint64(0), time.Now()
+	for {
+		// Read past ctx's end, so the failure reports how far the log got rather than the read's error.
+		events, err := cl.c.shared.Log.Read(context.WithoutCancel(ctx), cl.room, 0)
+		if err != nil {
+			cl.fail("%s: read log: %v", what, err)
+		}
+		head := uint64(len(events))
+		if cond(head) {
+			return head
+		}
+		p := head
+		for _, c := range cl.clients {
+			p += c.progress.Load()
+		}
+		if p != last {
+			last, since = p, time.Now()
+		}
+		if time.Since(since) > stallAfter {
+			cl.fail("%s: STALLED, no progress for %v (log head %d of %d, at %v)", what, stallAfter, head, cl.want(), cl.since())
+		}
+		if sleepCtx(ctx, 20*time.Millisecond) != nil {
+			cl.fail("%s: not done within the %v backstop, still progressing (log head %d of %d)", what, classBackstop, head, cl.want())
+		}
+	}
+}
+
 // run joins every client, starts the commits, runs disrupt while they flow, then waits for every
-// commit to be acked and every client to reach the log's head.
+// commit to land and every client to reach the log's head.
 func (cl *class) run(ctx context.Context, disrupt func(ctx context.Context)) {
 	cl.t.Helper()
 	cctx, cancel := context.WithCancel(ctx)
@@ -429,49 +579,47 @@ func (cl *class) run(ctx context.Context, disrupt func(ctx context.Context)) {
 	for _, c := range cl.clients {
 		go c.run(cctx)
 	}
-	for _, c := range cl.clients {
-		select {
-		case <-c.joined:
-		case <-ctx.Done():
-			cl.t.Fatalf("%s never joined", c.name)
+	allClosed := func(ch func(*classClient) chan struct{}) func(uint64) bool {
+		return func(uint64) bool {
+			for _, c := range cl.clients {
+				select {
+				case <-ch(c):
+				default:
+					return false
+				}
+			}
+			return true
 		}
 	}
+	cl.waitFor(ctx, "every client joined", allClosed(func(c *classClient) chan struct{} { return c.joined }))
 	close(cl.start)
 	disrupt(ctx)
 
 	// Once every commit has landed the log is final, and its head is what every client must reach.
 	// (A commit can land without its client having seen the ack yet, so wait on the log, not acks.)
-	want := uint64(0)
-	for _, c := range cl.clients {
-		want += c.commits
+	want := cl.want()
+	head := cl.waitFor(ctx, "every commit landed", func(head uint64) bool { return head >= want })
+	cl.mu.Lock()
+	cl.target = head
+	cl.mu.Unlock()
+	cl.waitFor(ctx, "every client caught up", allClosed(func(c *classClient) chan struct{} { return c.done }))
+}
+
+// waitHead waits for the log to reach at, mid-class, and returns the head. It fails if the class
+// has already ended there: a disruption meant to land mid-writes must land mid-writes.
+func (cl *class) waitHead(ctx context.Context, what string, at uint64) uint64 {
+	cl.t.Helper()
+	head := cl.waitFor(ctx, what, func(head uint64) bool { return head >= at })
+	if head >= cl.want() {
+		cl.fail("%s: the class already ended (log head %d of %d), so nothing was in flight", what, head, cl.want())
 	}
-	for {
-		// Read past ctx's end, so a timeout reports how far the log got rather than the read's error.
-		events, err := cl.c.shared.Log.Read(context.WithoutCancel(ctx), cl.room, 0)
-		if err != nil {
-			cl.fail("read log: %v", err)
-		}
-		if uint64(len(events)) >= want {
-			cl.mu.Lock()
-			cl.target = uint64(len(events))
-			cl.mu.Unlock()
-			break
-		}
-		if sleepCtx(ctx, 20*time.Millisecond) != nil {
-			cl.fail("log has %d events, want %d: the commits never all landed", len(events), want)
-		}
-	}
-	for _, c := range cl.clients {
-		select {
-		case <-c.done:
-		case <-ctx.Done():
-			cl.fail("%s did not finish", c.name)
-		}
-	}
+	return head
 }
 
 // fail stops the class (its ctx is the test's, so first wait for every client to exit — their
-// fields are then safe to read) and reports where each client got to.
+// fields are then safe to read), checks every view against the log as far as it got, and reports
+// where each client got to. A wrong ack must not hide behind a stall: the consistency problems are
+// reported here too, not only by verify.
 func (cl *class) fail(format string, args ...any) {
 	cl.t.Helper()
 	cl.cancel()
@@ -479,41 +627,39 @@ func (cl *class) fail(format string, args ...any) {
 		<-c.done
 	}
 	var b strings.Builder
+	log, err := cl.c.shared.Log.Read(context.Background(), cl.room, 0)
+	if err != nil {
+		fmt.Fprintf(&b, "\n  read log: %v", err)
+	} else {
+		for _, p := range cl.problems(log, false) {
+			fmt.Fprintf(&b, "\n  PROBLEM: %s", p)
+		}
+	}
 	for _, c := range cl.clients {
-		fmt.Fprintf(&b, "\n  %s (%s): next client_seq %d of %d, base %d, cursor %d of %d, %d sockets, %d frozen, violations %q",
-			c.name, c.clientID, c.next, c.commits, c.base, c.cursor(), cl.getTarget(), c.sockets, c.frozen, c.violations)
-		if c.next <= c.commits {
+		fmt.Fprintf(&b, "\n  %s (%s): next client_seq %d of %d, base %d, cursor %d of %d, %d sockets, %d frozen, %d re-drives, settled %v, violations %q",
+			c.name, c.clientID, c.next, c.commits, c.base, c.cursor(), cl.getTarget(), c.sockets, c.frozen, c.redrives, c.settled, c.violations)
+		if c.next <= c.commits || len(c.settled) > 0 {
 			for _, line := range c.trace {
 				fmt.Fprintf(&b, "\n      %s", line)
 			}
 		}
 	}
-	if log, err := cl.c.shared.Log.Read(context.Background(), cl.room, 0); err == nil {
-		per := map[string][]uint64{}
-		for _, ev := range log {
-			per[ev.GetOriginClientId()] = append(per[ev.GetOriginClientId()], ev.GetOriginClientSeq())
-		}
-		for id, seqs := range per {
-			fmt.Fprintf(&b, "\n  log: %s committed client_seqs %v", id, seqs)
-		}
-		for _, ev := range log {
-			for _, c := range cl.clients {
-				if ev.GetOriginClientId() == c.clientID && c.next <= c.commits {
-					fmt.Fprintf(&b, "\n  log: %s client_seq %d at room_seq %d", c.name, ev.GetOriginClientSeq(), ev.GetRoomSeq())
-				}
+	for _, ev := range log {
+		for _, c := range cl.clients {
+			if ev.GetOriginClientId() == c.clientID && c.next <= c.commits && ev.GetOriginClientSeq() >= c.next {
+				fmt.Fprintf(&b, "\n  log: %s client_seq %d (not acked) at room_seq %d", c.name, ev.GetOriginClientSeq(), ev.GetRoomSeq())
 			}
 		}
 	}
 	cl.t.Fatalf(format+"%s", append(args, b.String())...)
 }
 
-// verify checks the guarantees against the durable log and every client's view.
-func (cl *class) verify(ctx context.Context) {
-	cl.t.Helper()
-	log, err := cl.c.shared.Log.Read(ctx, cl.room, 0)
-	if err != nil {
-		cl.t.Fatalf("read log: %v", err)
-	}
+// problems checks every client's view against the durable log. Always: the log is gap-free and holds
+// each commit once; no confirmed commit is missing (an acked one at its room_seq, a settled one at or
+// below its snapshot); every client applied exactly the log's events in the log's order; no client
+// saw a violation. With complete, also that the class finished: every commit confirmed, every client
+// at the head, and the log exactly the class's commits.
+func (cl *class) problems(log []*aetherv1.Event, complete bool) []string {
 	var problems []string
 	type key struct {
 		client string
@@ -530,21 +676,9 @@ func (cl *class) verify(ctx context.Context) {
 		}
 		seen[k] = ev.GetRoomSeq()
 	}
-	want := 0
 	for _, c := range cl.clients {
-		want += int(c.commits)
 		for _, v := range c.violations {
 			problems = append(problems, c.name+": "+v)
-		}
-		if uint64(len(c.acked)+len(c.settled)) != c.commits {
-			problems = append(problems, fmt.Sprintf("%s: %d of %d commits acked (%d of them by a snapshot's mark)",
-				c.name, len(c.acked)+len(c.settled), c.commits, len(c.settled)))
-		}
-		for cs, snapSeq := range c.settled { // confirmed by the mark: in the log, at or below that snapshot
-			if got, ok := seen[key{c.clientID, cs}]; !ok || got > snapSeq {
-				problems = append(problems, fmt.Sprintf("%s: client_seq %d settled by the snapshot at room_seq %d, log has it at %d (present=%v)",
-					c.name, cs, snapSeq, got, ok))
-			}
 		}
 		for cs, seq := range c.acked { // no confirmed event lost
 			if got, ok := seen[key{c.clientID, cs}]; !ok || got != seq {
@@ -552,26 +686,52 @@ func (cl *class) verify(ctx context.Context) {
 					c.name, cs, seq, got, ok))
 			}
 		}
-		// One order for everyone, and everyone caught up: the client's view IS the log from its base.
-		if c.base+uint64(len(c.applied)) != uint64(len(log)) {
-			problems = append(problems, fmt.Sprintf("%s: reached room_seq %d, log head is %d",
-				c.name, c.base+uint64(len(c.applied)), len(log)))
-		}
-		for i, ev := range c.applied {
-			l := log[int(c.base)+i]
-			if ev.GetRoomSeq() != l.GetRoomSeq() || ev.GetOriginClientId() != l.GetOriginClientId() ||
-				ev.GetOriginClientSeq() != l.GetOriginClientSeq() {
-				problems = append(problems, fmt.Sprintf("%s: applied #%d = (%d %s/%d), log has (%d %s/%d)", c.name, i,
-					ev.GetRoomSeq(), ev.GetOriginClientId(), ev.GetOriginClientSeq(),
-					l.GetRoomSeq(), l.GetOriginClientId(), l.GetOriginClientSeq()))
-				break
+		for cs, snapSeq := range c.settled { // confirmed by the mark: in the log, at or below that snapshot
+			if got, ok := seen[key{c.clientID, cs}]; !ok || got > snapSeq {
+				problems = append(problems, fmt.Sprintf("%s: client_seq %d settled by the snapshot at room_seq %d, log has it at %d (present=%v)",
+					c.name, cs, snapSeq, got, ok))
 			}
 		}
+		// One order for everyone: the client's view IS the log from its base.
+		if c.cursor() > uint64(len(log)) {
+			problems = append(problems, fmt.Sprintf("%s: applied up to room_seq %d, past the log head %d", c.name, c.cursor(), len(log)))
+		} else {
+			for i, ev := range c.applied {
+				l := log[int(c.base)+i]
+				if ev.GetRoomSeq() != l.GetRoomSeq() || ev.GetOriginClientId() != l.GetOriginClientId() ||
+					ev.GetOriginClientSeq() != l.GetOriginClientSeq() {
+					problems = append(problems, fmt.Sprintf("%s: applied #%d = (%d %s/%d), log has (%d %s/%d)", c.name, i,
+						ev.GetRoomSeq(), ev.GetOriginClientId(), ev.GetOriginClientSeq(),
+						l.GetRoomSeq(), l.GetOriginClientId(), l.GetOriginClientSeq()))
+					break
+				}
+			}
+		}
+		if !complete {
+			continue
+		}
+		if uint64(len(c.acked)+len(c.settled)) != c.commits {
+			problems = append(problems, fmt.Sprintf("%s: %d of %d commits acked (%d of them by a snapshot's mark)",
+				c.name, len(c.acked)+len(c.settled), c.commits, len(c.settled)))
+		}
+		if c.cursor() != uint64(len(log)) { // everyone caught up
+			problems = append(problems, fmt.Sprintf("%s: reached room_seq %d, log head is %d", c.name, c.cursor(), len(log)))
+		}
 	}
-	if len(log) != want {
-		problems = append(problems, fmt.Sprintf("log has %d events, want exactly %d", len(log), want))
+	if complete && uint64(len(log)) != cl.want() {
+		problems = append(problems, fmt.Sprintf("log has %d events, want exactly %d", len(log), cl.want()))
 	}
-	if len(problems) > 0 {
+	return problems
+}
+
+// verify checks the guarantees against the durable log and every client's view, once the class ran.
+func (cl *class) verify(ctx context.Context) {
+	cl.t.Helper()
+	log, err := cl.c.shared.Log.Read(ctx, cl.room, 0)
+	if err != nil {
+		cl.t.Fatalf("read log: %v", err)
+	}
+	if problems := cl.problems(log, true); len(problems) > 0 {
 		if len(problems) > 20 {
 			problems = append(problems[:20], fmt.Sprintf("… and %d more", len(problems)-20))
 		}
@@ -579,35 +739,71 @@ func (cl *class) verify(ctx context.Context) {
 	}
 }
 
+// summary is one line per client: sockets, FROZEN signals, re-drives, and the commit→ack latency
+// (median and worst, with when the worst commit was first sent), then the class's slowest acks.
 func (cl *class) summary() string {
+	type slow struct {
+		client string
+		cs     uint64
+		at, d  time.Duration
+	}
+	var all []slow
 	var b strings.Builder
 	for _, c := range cl.clients {
-		fmt.Fprintf(&b, " %s:%dsockets/%dfrozen", c.name, c.sockets, c.frozen)
+		var ds []time.Duration
+		worst := slow{client: c.name}
+		for cs, d := range c.latency {
+			ds = append(ds, d)
+			s := slow{client: c.name, cs: cs, at: c.sentAt[cs].Sub(cl.t0).Round(time.Millisecond), d: d.Round(time.Millisecond)}
+			all = append(all, s)
+			if s.d > worst.d {
+				worst = s
+			}
+		}
+		slices.Sort(ds)
+		var p50 time.Duration
+		if len(ds) > 0 {
+			p50 = ds[len(ds)/2].Round(time.Millisecond)
+		}
+		fmt.Fprintf(&b, "\n  %s: %d sockets, %d frozen, %d re-drives, ack p50 %v, worst %v (client_seq %d sent at %v)",
+			c.name, c.sockets, c.frozen, c.redrives, p50, worst.d, worst.cs, worst.at)
+	}
+	slices.SortFunc(all, func(a, b slow) int { return int(b.d - a.d) })
+	b.WriteString("\n  slowest acks:")
+	for _, s := range all[:min(8, len(all))] {
+		fmt.Fprintf(&b, " %s/%d sent at %v took %v;", s.client, s.cs, s.at, s.d)
 	}
 	return b.String()
 }
 
 // A rolling deploy mid-class: every original node is replaced, one at a time, by draining it while
-// six clients keep committing through whichever gateways the load balancer gives them.
+// six clients keep committing through whichever gateways the load balancer gives them. Each drain
+// starts at a set point of the class (a sixth, a third and half of the commits landed), so every one
+// of them lands mid-writes whatever the machine's speed, and the second half of the class runs on the
+// new nodes alone.
 func TestRollingDeployMidClass(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), classBackstop)
 	defer cancel()
 	c := newCluster(t, 1, nil)
 	old := []*Node{c.start(), c.start(), c.start()}
 	cl := newClass(t, c, "class", 6, 25)
 
 	cl.run(ctx, func(ctx context.Context) {
-		for _, n := range old {
-			_ = sleepCtx(ctx, 150*time.Millisecond)
+		for i, n := range old {
+			at := uint64(i+1) * cl.want() / uint64(2*len(old))
+			head := cl.waitHead(ctx, fmt.Sprintf("drain %d", i+1), at)
 			c.start() // the replacement comes up first (maxSurge 1, maxUnavailable 0)
-			c.pool.remove(n)
+			c.retire(n)
+			t.Logf("%v drain %s at log head %d; streams:%s", cl.since(), n.configuredID, head, c.topology(ctx, "class"))
 			dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if err := n.Drain(dctx); err != nil {
 				t.Errorf("drain %s: %v", n.ID(), err)
 			}
 			dcancel()
+			t.Logf("%v drained %s; streams:%s", cl.since(), n.configuredID, c.topology(ctx, "class"))
 		}
 	})
+	t.Logf("%v class done; streams:%s", cl.since(), c.topology(ctx, "class"))
 	cl.verify(ctx)
 	t.Logf("rolling deploy:%s", cl.summary())
 }
@@ -616,7 +812,7 @@ func TestRollingDeployMidClass(t *testing.T) {
 // takes the room over is killed again while it is recovering — before its lease has even had one
 // renewal. The room comes back on a third node once each dead lease runs out.
 func TestOwnerKilledMidWriteAndAgainWhileRecovering(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), classBackstop)
 	defer cancel()
 	c := newCluster(t, 2, map[string]string{"AETHER_LEASE_TTL": "1s"})
 	for range 4 {
@@ -625,21 +821,27 @@ func TestOwnerKilledMidWriteAndAgainWhileRecovering(t *testing.T) {
 	cl := newClass(t, c, "class", 5, 25)
 
 	cl.run(ctx, func(ctx context.Context) {
-		_ = sleepCtx(ctx, 200*time.Millisecond)
+		head := cl.waitHead(ctx, "first kill", cl.want()/4)
 		first := c.owner(ctx, "class")
 		if first == nil {
 			cl.fail("no owner mid-class")
 		}
-		c.pool.remove(first)
+		c.retire(first)
 		first.Close() // SIGKILL: the lease is left to expire
-		for ctx.Err() == nil {
-			if n := c.owner(ctx, "class"); n != nil && n != first {
-				c.pool.remove(n)
-				n.Close() // killed again, right after it claimed the room
-				return
+		t.Logf("%v killed owner %s at log head %d", cl.since(), first.configuredID, head)
+		var second *Node
+		cl.waitFor(ctx, "a node takes the room over", func(uint64) bool {
+			n := c.owner(ctx, "class")
+			if n == nil || n == first {
+				return false
 			}
-			_ = sleepCtx(ctx, 5*time.Millisecond)
-		}
+			second = n
+			return true
+		})
+		head = cl.waitHead(ctx, "second kill", 0)
+		c.retire(second)
+		second.Close() // killed again, right after it claimed the room
+		t.Logf("%v killed the take-over owner %s at log head %d", cl.since(), second.configuredID, head)
 	})
 	cl.verify(ctx)
 	t.Logf("owner killed twice:%s", cl.summary())
@@ -656,7 +858,7 @@ func TestOwnerKilledMidWriteAndAgainWhileRecovering(t *testing.T) {
 // closes them) before it applied any event. This pins that interleaving deterministically, so the
 // SDK model stays honest about the mark.
 func TestCommitHeldBySnapshotOnRejoinIsAckedByMark(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), classBackstop)
 	defer cancel()
 	c := newCluster(t, 3, nil)
 	c.start()
