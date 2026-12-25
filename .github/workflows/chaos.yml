@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - "test/chaos/**"
+      - "testdata/**" # the golden vectors pin the checker's reducer copy
       - "go/**"
       - "proto/**"
       - "packages/client/**"
@@ -67,6 +68,12 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
       - name: Wait for DynamoDB Local
         run: |
           for _ in $(seq 1 60); do
@@ -118,6 +125,12 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
       - name: Wait for DynamoDB Local
         run: |
           for _ in $(seq 1 60); do
