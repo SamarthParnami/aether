@@ -24,8 +24,8 @@ storage and egress. There are three columns:
   are costed as designed: the log adapter uses one `TransactWriteItems` per Append, and the coord
   adapter's `Current` is a `ConsistentRead` GetItem. Neither adapter is a PR yet.
 - **Main + loop** adds the per-room renewal loop, which replaces #53's tick renewal. It renews only
-  rooms that have a live stream, and releases or evicts a room once it goes idle. It is not yet a
-  PR.
+  rooms that have a live stream, every TTL/3, and releases or evicts a room once it goes idle. It is
+  #101.
 - **Recommended** means the decisions in §4 and the three fixes in §5, on a **dedicated** EKS
   cluster with its own NATs. On a shared cluster and VPC it is **about $285/mo less** at every scale
   (no EKS fee, no system nodes, no NATs).
@@ -183,16 +183,25 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   `BETWEEN cursor+1 AND head`. After a room id is reused, no stale item above the head is read or
   billed, whatever the reader's clock. A typical Tail read (a few 470 B items) is then 2 RRU instead
   of 1: see the note under §3.1.
-- **The window that remains.** A room is written for the last time at T. META then expires at
-  T + 15 d. Its oldest events may expire up to 2 days earlier, from T + 13 d at the earliest: the
-  refresh lag bounds how far they trail META.
+- **The window that remains.** A room is written for the last time at T, and its last refresh
+  pass has completed. META then expires at T + 15 d. Its oldest events may expire up to 2 days
+  earlier, from T + 13 d at the earliest: the refresh lag bounds how far they trail META once a
+  pass is complete.
+  - A pass is completed by WriteSnapshot, which the runtime writes every 100 events and on
+    release, and by KeepAlive. An Append, Fence, Compact or PruneSnapshots does at most 4 chunks of it.
+  - The exception is an owner that crashes or is evicted in the middle of a pass, after which
+    nobody writes and nobody calls KeepAlive. The pass has already raised META, while the oldest
+    events keep their old expiry, so they can expire up to 15 days before META (#149 review B1,
+    `TestRetentionReleaseSnapshotFinishesAnInterruptedPass`). The room is then broken as below
+    until META expires, and then it starts over.
   - In that window the room is **broken**. `Read` returns `logstore.ErrTooOld`, never a short read.
     An owner restoring the room gets ErrTooOld from Read, and its Append, Fence and WriteSnapshot
     are refused with ErrTooOld, writing nothing.
   - Once META expires, the room is gone. Head is 0, and the next owner write starts a new, empty
     lifetime with that writer's epoch.
-  - A class that comes back before T + 13 d (one hour less, the clock-skew allowance) finds everything,
-    because its first write refreshes the room. A connected room is protected by KeepAlive.
+  - A class that comes back before T + 13 d (one hour less, the clock-skew allowance) finds
+    everything, after a completed pass, because its first write refreshes the room. A connected
+    room is protected by KeepAlive.
   - D-RET's first rule only refreshed once the oldest expiry came within 2 days of now. Under it the
     window was up to 13 days. A weekly class that skipped one week was locked out for about 6 days,
     which is why the trigger is "2 days behind a fresh stamp" instead
@@ -304,7 +313,7 @@ top of the cheaper one.
 |---|---|---|---|---:|---|---|
 | 1 | DynamoDB capacity | Provisioned + autoscaling (≈0.6×) | On-demand | +$238 | It absorbs 2× the previous peak instantly, so no throttle-induced FROZEN at the :00 join storm or the Q11 reconnect storm. No tuning | **On-demand** (#62 hardcodes PAY_PER_REQUEST). A throttle is a visible freeze for a class, the exact failure this product exists to remove, and $238 is 7% of the bill. Revisit when the DynamoDB line passes ~$2k/mo on a measured daily curve: then provision the log table with scheduled scaling at :55 |
 | 2 | Redis | None (direct push + 3 s log poll) | Serverless Valkey $9 · #63's m7g.large Valkey pair, cluster mode off, $192 | +$9…+$192 | Sub-second wake for a reader on a non-owner node (placement loser, mid-re-home), instead of ≤3 s | **No Redis at launch** (`AETHER_REDIS_ADDR=""`, #63 off by default). All Subscribe streams end at the owner, whose in-process bus already wakes them. Add Redis when gateway-side subscriptions replace per-connection owner streams (05 §12). Then use **#63's m7g.large Valkey pair with cluster mode off, not t4g**. t4g.small would save $144/mo, but Redis only turns on at the scale where pub/sub load is sustained through class hours, and that is exactly when T-class CPU credits run out and wakes slow down. Serverless Valkey ($9–29) stays a future option: it needs a cluster-aware client |
-| 3 | Lease TTL / renew interval | 15 s / 5 s ($92) or 10 s / 3.3 s ($138) | 6 s / 2 s ($230) | +$92 (vs 10 s) | The hard-crash and AZ-loss freeze is 6 s instead of 10–15 s for every room on the dead node | **6 s / 2 s** (`AETHER_LEASE_TTL` default). $92/mo is cheap for 4 s less freeze on the core failure. These figures assume the loop renews only rooms with a live stream; renewing every room the node ever held has no bound. `defaultLeaseTTL` in `runtime.go` (10 s) should follow the node default |
+| 3 | Lease TTL / renew interval | 15 s / 5 s ($92) or 10 s / 3.3 s ($138) | 6 s / 2 s ($230) | +$92 (vs 10 s) | The hard-crash and AZ-loss freeze is 6 s instead of 10–15 s for every room on the dead node | **6 s / 2 s** (`AETHER_LEASE_TTL` default). $92/mo is cheap for 4 s less freeze on the core failure. These figures assume the loop renews only rooms with a live stream, every TTL/3; renewing every room the node ever held has no bound. `defaultLeaseTTL` in `runtime.go` follows the node default (6 s) as of #101 |
 | 4 | Tail reads: polling vs push wake | One shared log reader per (node, room), woken by push, 3 s poll floor | Every Subscribe stream reads the log per wake and per tick (main) | +$1,174 | Nothing: same events, same order | **Shared reader per (node, room).** Invariant 5 is kept: events still come from the log, just once per room instead of once per subscriber |
 | 5 | Lease writes on hot paths | Per-room renewal loop only, for rooms with a live stream (idle rooms released or evicted); Claim skips the store while the held lease is fresh, i.e. has more than the claim skew left (07 P2, `WithClaimSkew`) | Claim per Broadcast and Commit, once per join path, plus #53's per-stream tick renewal | +$5,839 (today), +$2,405 (with the loop) | Nothing: the loop already keeps the lease fresh | **Loop only + coalesced Claim.** This is the largest line in today's code |
 | 6 | Snapshot cadence | Every 500 events ($3) | Every 50 ($26) | +$10 (100 vs 500) | Re-home replays ≤100 events (one Query page, ~12 RRU), so rebuild stays sub-second | **Every 100 events + on graceful release.** The cost is noise, so pick by rebuild latency |
@@ -322,7 +331,7 @@ top of the cheaper one.
 
 | # | Risk | $/mo @1,000 (today → fixed) | Controlled by | Fix |
 |---|---|---:|---|---|
-| 1 | **Lease writes on the hot paths.** `acquire` → `coord.Claim` is a conditional `UpdateItem` that costs 1 WRU even when the condition fails. **Broadcast calls it once per ephemeral message.** Commit calls it once per commit. GetSnapshot calls it once per fresh join (resumes skip it), and Subscribe and SubscribeEphemeral once per subscription. On top, #53 renews once **per Subscribe stream** on each idle 3 s tick | **6,069 → 230** (2,635 with the loop; 30,345 at 5,000) | [`roomruntime/ephemeral.go`](../go/internal/roomruntime/ephemeral.go) `Broadcast` (per message) and `TailEphemeral` (per subscription); [`roomruntime/runtime.go`](../go/internal/roomruntime/runtime.go) `acquire` (`Commit`, `Join`); [`roomruntime/tail.go`](../go/internal/roomruntime/tail.go) start and the #53 tick branch; the per-room renewal loop (not yet a PR); `AETHER_LEASE_TTL` | Renew only in the per-room loop at TTL/3, and only rooms with a live stream; release or evict a room once it goes idle. A loop over every room in `r.owned` would renew every room the node ever held, and that cost has no bound. `acquire` returns from memory while the held lease has more than the claim skew left (07 P2 coalescing, `WithClaimSkew`): at most one conditional write per room per (TTL − skew), and none while the loop keeps the lease fresh. Only a takeover or a near-expiry lease reaches DynamoDB |
+| 1 | **Lease writes on the hot paths.** `acquire` → `coord.Claim` is a conditional `UpdateItem` that costs 1 WRU even when the condition fails. **Broadcast calls it once per ephemeral message.** Commit calls it once per commit. GetSnapshot calls it once per fresh join (resumes skip it), and Subscribe and SubscribeEphemeral once per subscription. On top, #53 renews once **per Subscribe stream** on each idle 3 s tick | **6,069 → 230** (2,635 with the loop; 30,345 at 5,000) | [`roomruntime/ephemeral.go`](../go/internal/roomruntime/ephemeral.go) `Broadcast` (per message) and `TailEphemeral` (per subscription); [`roomruntime/runtime.go`](../go/internal/roomruntime/runtime.go) `acquire` (`Commit`, `Join`); [`roomruntime/tail.go`](../go/internal/roomruntime/tail.go) start and the #53 tick branch; the per-room renewal loop (#101); `AETHER_LEASE_TTL` | Renew only in the per-room loop at TTL/3, and only rooms with a live stream; release or evict a room once it goes idle. A loop over every room in `r.owned` would renew every room the node ever held, and that cost has no bound. `acquire` returns from memory while the held lease has more than the claim skew left (07 P2 coalescing, `WithClaimSkew`): at most one conditional write per room per (TTL − skew), and none while the loop keeps the lease fresh. Only a takeover or a near-expiry lease reaches DynamoDB |
 | 2 | **Per-subscriber Tail log reads.** Each client connection holds its own Subscribe stream, so the owner runs one `Tail` per member. Each one issues a strongly consistent Query on every commit wake and every 3 s of silence | **1,213 → 39** (a webinar is 10× a class) | [`roomruntime/tail.go`](../go/internal/roomruntime/tail.go) `r.log.Read` in the loop; `defaultTailPollInterval` (3 s) in [`runtime.go`](../go/internal/roomruntime/runtime.go), settable in code with `WithTailPollInterval` but not exposed as an env var; one relay per connection per room in [`gateway/server.go`](../go/internal/gateway/server.go) `relay`/`streamRoom`; the log adapter's strongly consistent Query (not yet a PR) | One shared reader per (node, room): it reads the log once per wake or tick and hands events to every local stream. Then one Subscribe per (gateway, room) (05 §3), which also cuts risk 3's cross-AZ bytes |
 | 3 | **Fan-out bytes from the ephemeral tier.** 94% of egress is ephemerals; this line includes cross-AZ copies (one per connection) and NLCU bytes | **2,390** (egress 2,000 + cross-AZ 261 + NLCU 129) → **2,191**; capping r_e at 2/s gives ≈1,060 | [`gateway/server.go`](../go/internal/gateway/server.go) `ephemeralRelay` (per connection); [`roomruntime/ephemeral.go`](../go/internal/roomruntime/ephemeral.go); the SDK `room.broadcast` rate in [`packages/client`](../packages/client/src); `Ephemeral` framing in [`aether.proto`](../proto/aether/v1/aether.proto) | §4 #14 cap/coalesce/batch; per-(gateway, room) relay; the webinar reduced feed; later, AZ-affinity routing that sends a room's members to gateways in the owner's AZ. That is the only fix for the remaining $869 cross-AZ at 5,000 |
 

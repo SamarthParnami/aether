@@ -28,9 +28,15 @@ package dynamolog
 // most refreshChunksPerWrite of them per write, so one write is never held up for long; the next
 // write continues the pass), each together with META's progress and, on the last one, the newest
 // live snapshot. Newest first, and each chunk atomic, keeps the expired part a prefix even if a
-// pass stops half way. KeepAlive does the same for a room that has no writes. So live_exp stays
-// within the refresh lag of META's expiry, and every item of a room expires within that lag of
-// META.
+// pass stops half way. WriteSnapshot finishes the whole pass whatever its length, and KeepAlive
+// does the same for a room that has no writes. So once a pass has completed, live_exp is within
+// the refresh lag of META's expiry, and every item of the room expires within that lag of META.
+// While a pass is under way it is not: the pass raised META's expiry first, and its oldest events
+// keep theirs until the pass reaches them. The runtime ends every session with a snapshot (on
+// release, and every 100 events), which completes the pass; only an owner that crashes or is
+// evicted mid-pass, after which nobody writes or calls KeepAlive, leaves a room whose oldest
+// events can expire up to the retention period before META. Such a room is broken (ErrTooOld,
+// never a short read) until META expires, and then it starts over.
 //
 // This deliberately refreshes earlier than "when the oldest expiry is within a 2-day margin of
 // now" (the D-RET text; the contract allows earlier): with that margin META could outlive the
@@ -58,10 +64,12 @@ package dynamolog
 // bound and rely on the skew allowance alone. (An incarnation id copied into every item would not
 // depend on clocks, but then every writer would have to read META before every Append.)
 //
-// A room whose META is live but whose oldest events may have expired — it went quiet for longer
-// than the retention period minus the refresh lag, with no KeepAlive — is broken: a write to it
-// returns logstore.ErrTooOld and writes nothing, and a Read returns ErrTooOld, never a short read.
-// Its META expires, and it becomes reusable, at most the refresh lag later.
+// A room whose META is live but whose oldest events may have expired is broken: it went quiet for
+// longer than the retention period minus the refresh lag with no KeepAlive (after a completed
+// pass), or its owner stopped in the middle of a pass. A write to it returns logstore.ErrTooOld
+// and writes nothing, and a Read returns ErrTooOld, never a short read. Its META expires, and it
+// becomes reusable, at most the refresh lag later after a completed pass, and at most the
+// retention period later after an interrupted one.
 
 import (
 	"context"
@@ -100,7 +108,8 @@ const (
 	// snapshot (its manifest, and its parts when it has any: the last chunk is then smaller).
 	maxRefreshChunk  = 98
 	maxTransactItems = 100
-	// refreshChunksPerWrite bounds the refresh work one owner write does before its own write.
+	// refreshChunksPerWrite bounds the refresh work one Append, Fence, Compact or PruneSnapshots
+	// does before its own write. WriteSnapshot and KeepAlive finish the pass.
 	refreshChunksPerWrite = 4
 	// maxReplans bounds how often one write re-issues itself after learning META's state.
 	maxReplans = 8
@@ -450,6 +459,12 @@ func (s *Store) write(ctx context.Context, w writeReq) error {
 	now := s.nowSec()
 	p := s.optimistic(now)
 	quota := refreshChunksPerWrite
+	if w.op == opSnapshot {
+		// A snapshot (the runtime writes one every 100 events and on release) finishes the whole
+		// pass: a pass left half done keeps its oldest events at their old expiry while META's is
+		// raised, and a room that then goes quiet would be broken long before META expires.
+		quota = math.MaxInt
+	}
 	for attempt := 1; ; attempt++ {
 		old, failed, err := w.try(ctx, p, now)
 		if err != nil || !failed {
