@@ -2,22 +2,23 @@
 # test-all.sh — the ONE local command that runs every check CI runs, against real services.
 #
 #   scripts/test-all.sh                  # everything (also: task test:all)
-#   scripts/test-all.sh --quick          # Go + proto only: no TS, no chaos smoke
+#   scripts/test-all.sh --quick          # Go + proto + scripts only: no TS, no chaos, no infra
 #   scripts/test-all.sh --keep-services  # leave DynamoDB Local + Redis running afterwards
 #   scripts/test-all.sh -v               # stream every step's output (default: logs to files)
 #
-# Steps: start services → buf lint → buf breaking → buf generate → go build → go vet → go test -race -count=1
-# (integration REQUIRED: AETHER_REQUIRE_INTEGRATION=1) → golangci-lint → TS (install, lint,
-# typecheck, test, format:check, dual-build) → chaos smoke → summary table. Every step runs even
-# after a failure, so one run shows everything that is broken; the exit code is non-zero if any
-# step failed.
+# Steps: services → buf lint → buf breaking → buf generate → go build → go vet → go test -race
+# -count=1 (integration REQUIRED: AETHER_REQUIRE_INTEGRATION=1) → golangci-lint → shellcheck →
+# TS (install, lint, typecheck, test, format:check, dual-build) → chaos → infra validate → summary
+# table. Every step runs even after a failure, so one run shows everything that is broken; the
+# exit code is non-zero if any step failed (130/143 if interrupted).
 #
 # Environment (optional):
 #   BUF_GEN_TEMPLATE   buf generate --template <file> (e.g. a local-plugin twin of buf.gen.yaml)
-#   CHAOS_TEST_ARGS    extra args for the chaos smoke (default: -short -timeout 15m)
+#   CHAOS_TEST_ARGS    REPLACES the chaos step's go test flags (default: -timeout 20m, like CI)
 #   AETHER_TEST_DYNAMODB_ENDPOINT / AETHER_TEST_REDIS_ADDR
-#                      already set → use those services and start nothing
-#   AETHER_DEV_*_PORT  see scripts/dev-services.sh (0 = any free port)
+#                      both set → probe and use those services, start nothing
+#   AETHER_TEST_REDIS_SERVER  redis-server binary for tests that run a private one (default: found)
+#   AETHER_DEV_*       see scripts/dev-services.sh (AETHER_DEV_*_PORT=0 = any free port)
 #
 # Portable to macOS's bash 3.2.
 set -uo pipefail
@@ -52,6 +53,34 @@ NAMES=()
 RESULTS=()
 TIMES=()
 FAILED=0
+CURRENT="" # pid (= process group) of the step running now
+
+# --- signals and cleanup --------------------------------------------------------------------
+STARTED=() # services this run started (and so may stop)
+cleanup() {
+  if [[ ${#STARTED[@]} -gt 0 ]]; then
+    if [[ $KEEP == 0 ]]; then
+      scripts/dev-services.sh stop "${STARTED[@]}" >/dev/null 2>&1 || true
+    else
+      echo
+      echo "services left running (--keep-services):"
+      scripts/dev-services.sh status "${STARTED[@]}" | sed 's/^/  /'
+      echo "  use them:  eval \"\$(scripts/dev-services.sh env)\""
+      echo "  stop them: scripts/dev-services.sh stop ${STARTED[*]}"
+    fi
+  fi
+}
+trap cleanup EXIT
+# Each step runs in its own process group (below), so a Ctrl-C reaches only this script: forward
+# it to the whole step, then exit at once instead of after the step finishes.
+on_signal() {
+  [[ -n "$CURRENT" ]] && kill -TERM -- "-$CURRENT" 2>/dev/null
+  echo
+  echo "test-all: interrupted" >&2
+  exit "$1"
+}
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 # step NAME CMD... — run one check, record PASS/FAIL and wall time.
 step() {
@@ -61,13 +90,17 @@ step() {
   printf '▶ %-28s ' "$name"
   [[ $VERBOSE == 1 ]] && echo
   t0=$(date +%s)
+  set -m # job control: the step gets its own process group, which on_signal can kill whole
   if [[ $VERBOSE == 1 ]]; then
-    ("$@") 2>&1 | tee "$log"
-    rc=${PIPESTATUS[0]}
+    ("$@") </dev/null > >(tee "$log") 2>&1 &
   else
-    ("$@") >"$log" 2>&1
-    rc=$?
+    ("$@") </dev/null >"$log" 2>&1 &
   fi
+  CURRENT=$!
+  set +m
+  wait "$CURRENT"
+  rc=$?
+  CURRENT=""
   NAMES+=("$name")
   TIMES+=("$(($(date +%s) - t0))s")
   if [[ $rc == 0 ]]; then
@@ -93,24 +126,37 @@ skip() { # skip NAME WHY
 }
 
 # --- services -------------------------------------------------------------------------------
-STARTED_SERVICES=0
-cleanup() {
-  if [[ $STARTED_SERVICES == 1 && $KEEP == 0 ]]; then
-    scripts/dev-services.sh stop >/dev/null 2>&1 || true
-  fi
+probe() { # probe — the AETHER_TEST_* services given by the caller accept connections
+  local hp rc=0
+  for hp in "${AETHER_TEST_DYNAMODB_ENDPOINT#*://}" "$AETHER_TEST_REDIS_ADDR"; do
+    hp="${hp%%/*}"
+    if (exec 3<>"/dev/tcp/${hp%:*}/${hp##*:}") 2>/dev/null; then echo "$hp: reachable"; else
+      echo "$hp: NOT reachable"
+      rc=1
+    fi
+  done
+  return $rc
 }
-trap cleanup EXIT
-trap 'exit 130' INT TERM
 
 if [[ -n "${AETHER_TEST_DYNAMODB_ENDPOINT:-}" && -n "${AETHER_TEST_REDIS_ADDR:-}" ]]; then
-  skip "services" "using AETHER_TEST_* from the environment"
+  step "services: probe given" probe
 else
-  # Stop afterwards only what this run started; services you started yourself stay up.
-  scripts/dev-services.sh status >/dev/null 2>&1 || STARTED_SERVICES=1
+  # Stop afterwards only the services this run starts; ones already up stay up.
+  for s in dynamodb redis; do
+    scripts/dev-services.sh status "$s" >/dev/null 2>&1 || STARTED+=("$s")
+  done
   step "services: start" scripts/dev-services.sh start
-  eval "$(scripts/dev-services.sh env)"
+  eval "$(scripts/dev-services.sh env 2>/dev/null)"
 fi
 export AETHER_REQUIRE_INTEGRATION=1
+if [[ -z "${AETHER_TEST_REDIS_SERVER:-}" ]]; then
+  for c in "${REDIS_SERVER:-}" "$(command -v redis-server 2>/dev/null || true)" "$HOME/sdk/bin/redis-server"; do
+    if [[ -n "$c" && -x "$c" ]]; then
+      export AETHER_TEST_REDIS_SERVER="$c"
+      break
+    fi
+  done
+fi
 
 # --- proto + Go -----------------------------------------------------------------------------
 gen() {
@@ -120,14 +166,12 @@ gen() {
     buf generate
   fi
 }
-go_mods() { # every Go module in the workspace that exists in this checkout
-  echo go
-  [[ -f test/chaos/go.mod ]] && echo test/chaos
-  return 0
-}
+# Every module go.work uses (`use ./go` or a `use ( … )` block), as a directory.
+GO_MODS="$(awk '/^use[ \t]*\(/ { b = 1; next } b && /\)/ { b = 0 } b || /^use[ \t]/ {
+  sub(/^use[ \t]+/, ""); sub(/\/\/.*/, ""); gsub(/[ \t]/, ""); sub(/^\.\//, ""); if ($0 != "") print }' go.work)"
 in_mods() { # in_mods CMD... — run CMD in each Go module, fail if any fails
   local m rc=0
-  for m in $(go_mods); do
+  for m in $GO_MODS; do
     echo "== $m: $*"
     (cd "$m" && "$@") || rc=1
   done
@@ -154,6 +198,11 @@ step "go: test -race" bash -c 'cd go && go test -race -count=1 ./...'
 # defeating the generated-file exclusion and reporting phantom gofumpt findings in go/gen.
 export GOLANGCI_LINT_CACHE="${GOLANGCI_LINT_CACHE:-${AETHER_DEV_DIR:-$ROOT/.dev}/golangci-lint-cache}"
 step "go: golangci-lint" in_mods golangci-lint run --allow-parallel-runners
+if command -v shellcheck >/dev/null 2>&1; then
+  step "scripts: shellcheck" bash -c 'shellcheck scripts/*.sh'
+else
+  skip "scripts: shellcheck" "shellcheck not installed (CI pins 0.11.0)"
+fi
 
 # --- TypeScript -----------------------------------------------------------------------------
 if [[ $QUICK == 1 ]]; then
@@ -167,14 +216,21 @@ else
   step "ts: dual-build" yarn verify:dual-build
 fi
 
-# --- chaos smoke ----------------------------------------------------------------------------
+# --- chaos + infra --------------------------------------------------------------------------
 if [[ $QUICK == 1 ]]; then
-  skip "chaos: smoke" "--quick"
+  skip "chaos" "--quick"
 elif [[ ! -f test/chaos/go.mod ]]; then
-  skip "chaos: smoke" "test/chaos has no Go module yet"
+  skip "chaos" "test/chaos has no Go module yet"
 else
-  # shellcheck disable=SC2086 # CHAOS_TEST_ARGS is a list of flags
-  step "chaos: smoke" bash -c "cd test/chaos && go test -race -count=1 ${CHAOS_TEST_ARGS:--short -timeout 15m} ./..."
+  # Same as CI's chaos job (go test -race -count=1 ./...), plus a timeout.
+  step "chaos" bash -c "cd test/chaos && go test -race -count=1 ${CHAOS_TEST_ARGS:--timeout 20m} ./..."
+fi
+if [[ $QUICK == 1 ]]; then
+  skip "infra: validate" "--quick"
+elif [[ ! -x infra/validate.sh ]]; then
+  skip "infra: validate" "no infra/validate.sh yet"
+else
+  step "infra: validate" infra/validate.sh
 fi
 
 # --- summary --------------------------------------------------------------------------------
