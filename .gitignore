@@ -34,5 +34,9 @@ packages/*/src/gen/
 .env.*
 !.env.example
 
+# Playwright
+test-results/
+playwright-report/
+
 # Local demo server and its rooms
 .dev/
