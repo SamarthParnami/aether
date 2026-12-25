@@ -29,8 +29,10 @@ const DEFAULT_SECONDS = 30;
 const MIN_SECONDS = 20;
 const MAX_SECONDS = 120; // the server refuses more
 /** How long someone who announces every `seconds` may be silent. The server uses the same rule. */
-const patienceMs = (seconds: number): number => (3 * (seconds || DEFAULT_SECONDS) + 10) * 1000;
+const patienceMs = (seconds: number): number => (3 * seconds + 10) * 1000;
 const SWEEP_MS = 5000;
+/** A hidden tab still sweeps once a minute. A longer gap means that the page was not running. */
+const ASLEEP_MS = 65_000;
 /** Newcomers are answered within this window, once for all of them, so a mass join stays linear. */
 const ANSWER_MS = 3000;
 
@@ -44,7 +46,7 @@ export class PresenceTracker {
   private readonly listeners = new Set<() => void>();
   private snapshot: readonly Participant[];
   private beatTimer: ReturnType<typeof setTimeout> | undefined;
-  private beatAt = 0;
+  private sweptAt = 0;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private answerTimer: ReturnType<typeof setTimeout> | undefined;
   private stops: (() => void)[] = [];
@@ -116,6 +118,7 @@ export class PresenceTracker {
     clearInterval(this.sweepTimer);
     if (!joined) return;
     this.sweepTimer = setInterval(() => this.sweep(), SWEEP_MS);
+    this.sweptAt = Date.now();
     this.forgive();
     this.beat();
   }
@@ -125,19 +128,20 @@ export class PresenceTracker {
     for (const peer of this.peers.values()) peer.seenAt = Date.now();
   }
 
-  /** The app's own choice, else the server's, else 30. */
-  private interval(): number {
-    return this.seconds ?? (this.room.presenceIntervalSeconds() || DEFAULT_SECONDS);
+  /** What counts for whoever does not say. */
+  private usual(): number {
+    return this.room.presenceIntervalSeconds() || DEFAULT_SECONDS;
   }
 
-  /** Our own beat is so late that this page cannot have been running. */
-  private overslept(): boolean {
-    return Date.now() - this.beatAt > patienceMs(this.interval()) - this.interval() * 1000;
+  /** The app's own choice, else the usual. */
+  private interval(): number {
+    return this.seconds ?? this.usual();
   }
 
   /** Drop the silent. */
   private sweep(): void {
-    if (this.overslept()) return; // the beat that is due comes first, and forgives
+    if (Date.now() - this.sweptAt > ASLEEP_MS) this.forgive();
+    this.sweptAt = Date.now();
     for (const [id, peer] of this.peers)
       if (Date.now() - peer.seenAt > peer.patience) this.peers.delete(id);
     this.publish();
@@ -145,8 +149,6 @@ export class PresenceTracker {
 
   /** Announce ourselves, and do it again in a while. */
   private beat(): void {
-    if (this.overslept()) this.forgive();
-    this.beatAt = Date.now();
     clearTimeout(this.beatTimer);
     // Uneven, or everyone who answered the same newcomer would keep announcing at the same moment.
     const wait = this.interval() * 1000 * (0.8 + Math.random() * 0.4);
@@ -162,7 +164,7 @@ export class PresenceTracker {
       this.peers.delete(from);
     } else {
       if (!this.peers.has(from)) this.answer();
-      const patience = patienceMs(intervalSeconds);
+      const patience = patienceMs(intervalSeconds || this.usual());
       this.peers.set(from, { participantId, displayName, role, seenAt: Date.now(), patience });
     }
     this.publish();

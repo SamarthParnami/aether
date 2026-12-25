@@ -5,9 +5,9 @@ import { Classroom } from './Classroom.js';
 import { createDialer, loadSession, saveSession, type Session, wireRole } from './session.js';
 import { SignIn } from './SignIn.js';
 
-/** `?presence=60` announces every 60 seconds, to show what a longer interval does. */
+/** `?presence=60` announces every 60 seconds (20 to 120), to show what a longer interval does. */
 const seconds = Number(new URLSearchParams(location.search).get('presence'));
-const presence = seconds ? { intervalSeconds: seconds } : {};
+const presence = seconds >= 20 && seconds <= 120 ? { intervalSeconds: seconds } : {};
 
 export function App(): ReactNode {
   const [session, setSession] = useState(loadSession);

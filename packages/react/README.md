@@ -66,17 +66,19 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
 `<PresenceProvider me={…} intervalSeconds={60}>`, 20 to 120. Left out, it is what the server says in
 `Joined`, or 30.
 
-| Interval | Class of 30 | 1,000 such classes, a month | Someone vanishes without a goodbye |
+| Interval | Class of 30 | 1,000 such classes at once, 6 hours a day, a month | Someone vanishes without a goodbye |
 |---|---|---|---|
-| **30 s** (default) | 1 message a second, 30 deliveries | about $366 | listed for up to 100 s (measured: 89 to 99) |
-| 60 s | half of that | about $183 | listed for up to 190 s (measured: 159 to 180) |
+| **30 s** (default) | 1 message a second, 30 deliveries | about $366 | listed for up to 105 s (measured: 89 to 99) |
+| 60 s | half of that | about $183 | listed for up to 195 s (measured: 159 to 180) |
 
 - The money is the ephemeral line of [the cost model](../../docs/09-cost.md): about $366 a month for
   one ephemeral message per class-second. It is a model, not a bill.
 - Someone who leaves properly, or closes the tab in Chromium or Safari, is gone at once with either.
   Only a crash, a dead network or a closed tab in Firefox takes the time above: three missed
-  announcements and 10 s.
+  announcements, 10 s, and up to 5 s until the next look.
 - Each announcement carries its interval, so clients with different ones can share a room.
+- Update the gateways before the clients: an older gateway refuses announcements with an interval, and
+  then nobody sees anybody.
 - Less than 20 s is refused: a browser runs a hidden tab's timers once a minute, so its user would
   seem to leave and come back.
 

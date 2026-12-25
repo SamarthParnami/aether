@@ -297,6 +297,54 @@ describe('presence', () => {
     expect(presenceSent()).toBe(before + 1);
   });
 
+  it.each([
+    { ours: 120, theirs: 30, asleep: 110 },
+    { ours: 120, theirs: 30, asleep: 200 },
+    { ours: 20, theirs: 120, asleep: 600 },
+  ])(
+    'waking up after $asleep s forgives, at $ours s for us and $theirs s for them',
+    async ({ ours, theirs, asleep }) => {
+      const a = renderHook(useParticipants, as(person('a'), { intervalSeconds: ours }));
+      await settle();
+      hello('c-b', person('b'), theirs);
+      await settle(theirs * 1000);
+      vi.setSystemTime(Date.now() + asleep * 1000);
+      await settle(theirs * 1000);
+      expect(ids(a.result)).toEqual(['a', 'b']);
+      await settle((theirs * 2 + 20) * 1000); // still silent
+      expect(ids(a.result)).toEqual(['a']);
+    },
+  );
+
+  it('coming back forgives, however long the link was down', async () => {
+    const a = renderHook(useParticipants, as(person('a'), { intervalSeconds: 120 }));
+    await settle();
+    hello('c-b', person('b'), 30);
+    server.up = false;
+    act(() => server.dropAll());
+    await settle(110_000);
+    server.up = true;
+    await settle(20_000);
+    expect(server.open()).toHaveLength(1);
+    expect(ids(a.result)).toEqual(['a', 'b']);
+  });
+
+  it.each([20, 30, 120])(
+    'a hidden tab, with timers at one a minute, still drops who vanished (every %s s)',
+    async (intervalSeconds) => {
+      const a = renderHook(useParticipants, as(person('a'), { intervalSeconds }));
+      await settle();
+      hello('c-gone', person('gone'), intervalSeconds);
+      await settle();
+      expect(ids(a.result)).toContain('gone');
+      for (let minute = 0; minute < 8; minute++) {
+        vi.setSystemTime(Date.now() + 55_000);
+        await settle(5000);
+      }
+      expect(ids(a.result)).toEqual(['a']);
+    },
+  );
+
   it('someone still drops out while others keep joining', async () => {
     const a = renderHook(useParticipants, as(person('a')));
     await settle();
@@ -439,6 +487,17 @@ describe('presence', () => {
     renderHook(useParticipants, as(person('a'), { intervalSeconds: 45 }));
     await settle();
     expect(said().at(-1)).toBe(45);
+  });
+
+  it('whoever does not say is judged by the interval of the server', async () => {
+    server.presenceIntervalSeconds = 60;
+    const a = renderHook(useParticipants, as(person('a'), { intervalSeconds: 30 }));
+    await settle();
+    hello('c-old', person('old'));
+    await settle(180_000);
+    expect(ids(a.result)).toEqual(['a', 'old']);
+    await settle(20_000);
+    expect(ids(a.result)).toEqual(['a']);
   });
 
   it('a new interval takes effect at once', async () => {
