@@ -128,6 +128,10 @@ on them.
 | Membership heartbeat + view, every 2 s per aether-node, over the fleet shape (3.95 node-months at 1,000) | 1 WRU + 1 RRU | — | — | 4 → 4 (≈ $1.1/node-month) |
 | **Total requests** | | 49,993 WRU + 66,058 RRU | 4,304 WRU + 1,624 RRU | **8,088 → 596** (4,654 with the loop) |
 
+With compaction (#123), every Read also reads META first (1 RRU, strongly consistent) for the
+floor, so the Tail-read line doubles. That is +47,272 RRU per class-hour today and +1,525
+recommended, which is +$1,213 → **+$39/mo** at 1,000 classes. The totals above do not include it.
+
 Idle ticks per stream-hour = 600 × q/(1−q), with q = e^(−(r_d/60)·T_poll) = e^(−0.5), which gives
 925. Under Poisson commits the ticker fires about 1.54 times per silent gap, because every wake
 resets it.
@@ -169,16 +173,16 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   |---|---|---|
   | Normal class, 1–2 h, 600–1,200 events | 0. The room never lives 2 days | **$0** |
   | Weekly recurring room, N events per session, before compaction | One pass per session, over everything still in the log: k·N events at session k. A weekly room never expires, so its log only grows | 2·k·N WRU at session k. For N = 600, session 10 = 12,000 WRU ≈ $0.009; a 26-week course ≈ 421k WRU ≈ **$0.30 per room** (≈ $0.05/room-month) |
-  | Same room once compaction lands (#123) | A refresh is WriteSnapshot(head) + Compact(head) (#123 D8). Only META and one snapshot need to stay live | ≈ **13 WRU** per refresh, whatever N |
+  | Same room with compaction (#123), as built | The pass still stamps every event, those below the floor too, and the newest snapshot (its manifest and parts) | as above, plus the snapshot's size in WRU |
+  | Follow-up: a refresh that is WriteSnapshot(head) + Compact(head) (#123 D8) | Only META and one snapshot would need to stay live: the pass would stamp nothing below the floor | ≈ **13 WRU** per refresh, whatever N |
   | A silent room with a live stream, kept by `KeepAlive` about daily | 1 strongly consistent META read per day, plus the pass above every 2 days | 1 RRU/room-day: 6,000 rooms/day ≈ 180k RRU/mo ≈ **$0.03/mo** |
 
-- **Reads cost the same.** A Read's Query now starts AT its cursor. From 0 it brings back META, whose
-  head bounds the read; otherwise it brings back the cursor's own event, which proves the log is
-  whole up to it. Both ride in the same Query, so a typical Tail read (a few 470 B items) stays at
-  1 RRU. The first page is capped at 8 items. A catch-up read of more than 7 events takes one more
-  request, ≤ 1 RRU of rounding. After a room id is reused, a Tail read pays for at most 8 stale items
-  until DynamoDB deletes them, instead of a 1 MB page. Only an unknown room, a cursor past the head,
-  or a room whose events expired costs 1 extra RRU, for a META read.
+- **Reads: +1 RRU, for the floor, not for retention.** A Read first reads META, one strongly
+  consistent GetItem (1 RRU). Compaction (#123) needs it on every Read to refuse a cursor below the
+  floor. The same read gives the live head and tells a gone or broken room, so the Query is bounded
+  `BETWEEN cursor+1 AND head`. After a room id is reused, no stale item above the head is read or
+  billed, whatever the reader's clock. A typical Tail read (a few 470 B items) is then 2 RRU instead
+  of 1: see the note under §3.1.
 - **The window that remains.** A room is written for the last time at T. META then expires at
   T + 15 d. Its oldest events may expire up to 2 days earlier, from T + 13 d at the earliest: the
   refresh lag bounds how far they trail META.
