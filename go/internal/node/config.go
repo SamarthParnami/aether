@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -75,6 +76,14 @@ type Config struct {
 	JWT                JWTConfig
 	ClientIDSecretFile string // cluster HMAC key for client_id derivation
 
+	// AllowedOrigins are the browser origins, besides the node's own, that may open the client
+	// WebSocket (AETHER_ALLOWED_ORIGINS, comma-separated). Each is a coder/websocket OriginPatterns
+	// pattern: path.Match, case-insensitive, on the Origin's host ("class.example.com",
+	// "localhost:*"), or on scheme://host when it holds "://" ("https://class.example.com").
+	// Empty: same-origin only. A handshake with no Origin header (a non-browser client) is not
+	// origin-checked; the token is what authenticates it. Origin checks cost nothing to run.
+	AllowedOrigins []string
+
 	// Timing defaults and what they cost. Prices are DynamoDB on-demand list prices (us-east-1 after
 	// the Nov-2024 cut: $0.625 per million write units, $0.125 per million read units; ap-south-1 is
 	// within ~15%). "Class hours" assumes rooms are live ~8h/day, 30 days.
@@ -124,6 +133,11 @@ type DynamoDBConfig struct {
 }
 
 // JWTConfig is the client sign-in verification setting. Exactly one key source must be set.
+//
+// Verification is local: a key file is read once at Start, and every handshake is one signature
+// check in memory — no call to the issuer, so sign-in adds no running cost and keeps working when
+// the issuer is down. (A JWKS URL would add one fetch per key rotation; it is refused until it is
+// built.)
 type JWTConfig struct {
 	Issuer          string
 	Audience        string
@@ -252,7 +266,10 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 
 	c.AuthMode = strings.ToLower(p.str("AETHER_AUTH_MODE", devOr(AuthDev, AuthJWT)))
 	allowDevAuth := p.boolean("AETHER_ALLOW_DEV_AUTH", false) // parsed even under -dev
-	c.AllowDevAuth = dev || allowDevAuth
+	// -dev allows dev auth on its own only with the memory store. Against a durable store (shared
+	// with other nodes, holding real classes) a forgotten AETHER_DEV=1 would otherwise open every
+	// room to whoever names an identity, so dev auth there needs its own explicit opt-in (#74 S5).
+	c.AllowDevAuth = allowDevAuth || (dev && c.Store == StoreMemory)
 	c.JWT = JWTConfig{
 		Issuer:          p.str("AETHER_JWT_ISSUER", ""),
 		Audience:        p.str("AETHER_JWT_AUDIENCE", ""),
@@ -261,6 +278,7 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 		JWKSURL:         p.str("AETHER_JWT_JWKS_URL", ""),
 	}
 	c.ClientIDSecretFile = p.str("AETHER_CLIENT_ID_SECRET_FILE", "")
+	c.AllowedOrigins = splitList(p.str("AETHER_ALLOWED_ORIGINS", ""))
 
 	c.LeaseTTL = p.duration("AETHER_LEASE_TTL", 6*time.Second)
 	c.DrainTimeout = p.duration("AETHER_DRAIN_TIMEOUT", 25*time.Second)
@@ -369,7 +387,12 @@ func (c *Config) validate() []error {
 	switch c.AuthMode {
 	case AuthDev:
 		if !c.AllowDevAuth {
-			bad("AETHER_AUTH_MODE", "dev auth trusts an unauthenticated header; it refuses to start unless AETHER_ALLOW_DEV_AUTH=1 (or -dev)")
+			if c.Dev {
+				bad("AETHER_AUTH_MODE", "dev auth with AETHER_STORE=%s needs AETHER_ALLOW_DEV_AUTH=1 even under -dev: "+
+					"the store is shared and durable, and dev auth lets any client name any identity in every room", c.Store)
+			} else {
+				bad("AETHER_AUTH_MODE", "dev auth trusts an unauthenticated header; it refuses to start unless AETHER_ALLOW_DEV_AUTH=1 (or -dev)")
+			}
 		}
 	case AuthJWT:
 		if c.JWT.Issuer == "" {
@@ -392,6 +415,11 @@ func (c *Config) validate() []error {
 		}
 	default:
 		bad("AETHER_AUTH_MODE", "%q is not one of %q, %q", c.AuthMode, AuthJWT, AuthDev)
+	}
+	for _, pat := range c.AllowedOrigins {
+		if err := checkOriginPattern(pat, c.Dev); err != nil {
+			bad("AETHER_ALLOWED_ORIGINS", "%v", err)
+		}
 	}
 
 	positive := map[string]time.Duration{
@@ -460,6 +488,63 @@ func (c *Config) minLeaseTTL() time.Duration {
 		return renewTicksPerTTL * minRenewTickDev
 	}
 	return renewTicksPerTTL * minRenewTick
+}
+
+// checkOriginPattern refuses an AETHER_ALLOWED_ORIGINS entry that would fail every handshake or
+// admit every site. coder/websocket compiles a pattern only when a browser presents an Origin, so a
+// malformed one ("[") would 403 every cross-origin page at run time instead of failing here; an
+// origin never has a path, so a pattern with one ("https://class.example.com/app") never matches.
+// A pattern that matches any origin ("*", "*://*") lets any web page a signed-in user visits open
+// sockets with a token it holds, so outside -dev it is refused: list the web app's origins.
+func checkOriginPattern(pat string, dev bool) error {
+	lower := strings.ToLower(pat)
+	if _, err := path.Match(lower, ""); err != nil {
+		return fmt.Errorf("%q is not a valid pattern: %w", pat, err)
+	}
+	host := lower
+	if _, rest, ok := strings.Cut(lower, "://"); ok {
+		host = rest
+	}
+	if host == "" || strings.Contains(host, "/") {
+		return fmt.Errorf("%q: an origin is [scheme://]host[:port], with no path", pat)
+	}
+	if !dev {
+		for _, probe := range []string{"attacker.invalid", "https://attacker.invalid", "http://attacker.invalid:8080"} {
+			if target := originTarget(lower, probe); target != "" {
+				if ok, _ := path.Match(lower, target); ok {
+					return fmt.Errorf("%q matches every origin; list the web app's origins instead (allowed only with -dev)", pat)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// originTarget is what coder/websocket matches pat against for the origin probe ("scheme://host"
+// or "host"), or "" when the probe has no scheme and pat needs one.
+func originTarget(pat, probe string) string {
+	scheme, host, hasScheme := strings.Cut(probe, "://")
+	if !hasScheme {
+		host, scheme = probe, ""
+	}
+	if strings.Contains(pat, "://") {
+		if scheme == "" {
+			return ""
+		}
+		return scheme + "://" + host
+	}
+	return host
+}
+
+// splitList splits a comma-separated variable, trimming spaces and dropping empty entries.
+func splitList(v string) []string {
+	var out []string
+	for item := range strings.SplitSeq(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // checkBindAddr checks a listen address: host:port with a numeric port in range. The host may be

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -54,8 +55,32 @@ func TestLoadProductionDefaults(t *testing.T) {
 		DrainCloseSpread: 5 * time.Second, RPCTimeout: 5 * time.Second, RPCMaxStreams: defaultRPCMaxStreams,
 		LogLevel: "info", LogFormat: "json",
 	}
-	if cfg != want {
+	if !reflect.DeepEqual(cfg, want) { // Config holds a slice (AllowedOrigins): not comparable with !=
 		t.Fatalf("defaults:\n got %+v\nwant %+v", cfg, want)
+	}
+}
+
+// -dev alone allows dev auth only with the memory store (#74 S5): against a shared durable store it
+// needs AETHER_ALLOW_DEV_AUTH=1 too, so a stray AETHER_DEV=1 cannot open every real room.
+func TestDevAuthOnADurableStoreNeedsItsOwnOptIn(t *testing.T) {
+	for _, f := range []Flags{{Dev: true}, {}} {
+		env := map[string]string{"AETHER_NODE_ID": "dev-1", "AETHER_STORE": "dynamodb", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:8000"}
+		if !f.Dev {
+			env["AETHER_DEV"] = "1"
+		}
+		if _, err := Load(f, MapEnv(env)); err == nil || !strings.Contains(err.Error(), "AETHER_ALLOW_DEV_AUTH") {
+			t.Fatalf("dev (%+v) + dynamodb without AETHER_ALLOW_DEV_AUTH: err = %v, want refused naming it", f, err)
+		}
+		env["AETHER_ALLOW_DEV_AUTH"] = "1"
+		if cfg, err := Load(f, MapEnv(env)); err != nil || cfg.AuthMode != AuthDev || !cfg.AllowDevAuth {
+			t.Fatalf("dev (%+v) + dynamodb + AETHER_ALLOW_DEV_AUTH=1: %+v, %v", f, cfg, err)
+		}
+	}
+	// JWT under -dev on a durable store needs no opt-in.
+	if _, err := Load(Flags{Dev: true}, MapEnv(prodEnv(map[string]string{
+		"AETHER_STORE": "dynamodb", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:8000", "AETHER_AUTH_MODE": "jwt",
+	}))); err != nil {
+		t.Fatalf("-dev + dynamodb + jwt: %v", err)
 	}
 }
 
@@ -297,11 +322,12 @@ func TestParseFlags(t *testing.T) {
 // told to use DynamoDB that quietly ran in memory would lose every event on restart.
 func TestUnwiredBackendsFailStartup(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
-		"dynamodb": {"AETHER_STORE": "dynamodb"},
+		"dynamodb": {"AETHER_STORE": "dynamodb", "AETHER_ALLOW_DEV_AUTH": "1"},
 		"redis":    {"AETHER_REDIS_ADDR": "127.0.0.1:6379"},
-		"jwt": {
+		// JWT is wired (signin_test.go); its JWKS key source is not yet.
+		"jwt jwks": {
 			"AETHER_AUTH_MODE": "jwt", "AETHER_JWT_ISSUER": "https://issuer.example.com", "AETHER_JWT_AUDIENCE": "aether",
-			"AETHER_JWT_HS256_SECRET_FILE": "/x", "AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 32),
+			"AETHER_JWT_JWKS_URL": "https://issuer.example.com/jwks", "AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 32),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -418,7 +444,7 @@ func TestMainExitsTwoForConfigProblemsFoundAtStart(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
 		"short secret":   {"AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 16)},
 		"missing secret": {"AETHER_CLIENT_ID_SECRET_FILE": filepath.Join(t.TempDir(), "absent")},
-		"unwired store":  {"AETHER_STORE": "dynamodb"},
+		"unwired store":  {"AETHER_STORE": "dynamodb", "AETHER_ALLOW_DEV_AUTH": "1"},
 		"bad port":       {"AETHER_HTTP_ADDR": "127.0.0.1:99999"},
 	} {
 		t.Run(name, func(t *testing.T) {
