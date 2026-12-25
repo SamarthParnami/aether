@@ -179,16 +179,25 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   request, ≤ 1 RRU of rounding. After a room id is reused, a Tail read pays for at most 8 stale items
   until DynamoDB deletes them, instead of a 1 MB page. Only an unknown room, a cursor past the head,
   or a room whose events expired costs 1 extra RRU, for a META read.
-- **The window that remains.** A room is written for the last time at T. META then expires at
-  T + 15 d. Its oldest events may expire up to 2 days earlier, from T + 13 d at the earliest: the
-  refresh lag bounds how far they trail META.
+- **The window that remains.** A room is written for the last time at T, and its last refresh
+  pass has completed. META then expires at T + 15 d. Its oldest events may expire up to 2 days
+  earlier, from T + 13 d at the earliest: the refresh lag bounds how far they trail META once a
+  pass is complete.
+  - A pass is completed by WriteSnapshot, which the runtime writes every 100 events and on
+    release, and by KeepAlive. An Append or Fence does at most 4 chunks of it.
+  - The exception is an owner that crashes or is evicted in the middle of a pass, after which
+    nobody writes and nobody calls KeepAlive. The pass has already raised META, while the oldest
+    events keep their old expiry, so they can expire up to 15 days before META (#149 review B1,
+    `TestRetentionReleaseSnapshotFinishesAnInterruptedPass`). The room is then broken as below
+    until META expires, and then it starts over.
   - In that window the room is **broken**. `Read` returns `logstore.ErrTooOld`, never a short read.
     An owner restoring the room gets ErrTooOld from Read, and its Append, Fence and WriteSnapshot
     are refused with ErrTooOld, writing nothing.
   - Once META expires, the room is gone. Head is 0, and the next owner write starts a new, empty
     lifetime with that writer's epoch.
-  - A class that comes back before T + 13 d (one hour less, the clock-skew allowance) finds everything,
-    because its first write refreshes the room. A connected room is protected by KeepAlive.
+  - A class that comes back before T + 13 d (one hour less, the clock-skew allowance) finds
+    everything, after a completed pass, because its first write refreshes the room. A connected
+    room is protected by KeepAlive.
   - D-RET's first rule only refreshed once the oldest expiry came within 2 days of now. Under it the
     window was up to 13 days. A weekly class that skipped one week was locked out for about 6 days,
     which is why the trigger is "2 days behind a fresh stamp" instead
