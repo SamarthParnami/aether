@@ -329,7 +329,7 @@ func TestPresenceExplicitLeaveNoDuplicate(t *testing.T) {
 
 // TestPresenceTwoTabsOneSilent: one person in two tabs is two connections. The tab that falls
 // silent is declared gone under its own client id, once; the tab that keeps beating is not, until
-// it too falls silent.
+// it too falls silent. A connection that beats again after its leave is tracked afresh.
 func TestPresenceTwoTabsOneSilent(t *testing.T) {
 	p := newPresenceRoom(t)
 	rt := p.owner("a", longTTL)
@@ -343,6 +343,12 @@ func TestPresenceTwoTabsOneSilent(t *testing.T) {
 	p.wantLeaves(leftConn("tab-1", "alice", 100, "a"))
 	p.until(400)
 	p.wantLeaves(leftConn("tab-1", "alice", 100, "a"), leftConn("tab-2", "alice", 400, "a"))
+
+	p.until(500)
+	p.sendFrom(rt, "tab-1", &aetherv1.Presence{ParticipantId: "alice", IntervalSeconds: 30})
+	p.until(600)
+	p.wantLeaves(leftConn("tab-1", "alice", 100, "a"), leftConn("tab-2", "alice", 400, "a"),
+		leftConn("tab-1", "alice", 600, "a"))
 }
 
 // TestPresenceClientsDropTheSilentConnection holds the owner's leave to the contract the shipped

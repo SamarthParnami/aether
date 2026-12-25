@@ -114,9 +114,11 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`.
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
 - **`presence`** — pure: the beat-interval settings (`Intervals`: default 30 s, accepted 20–120 s, 20 s
-  hard floor) and the owner's per-room leave table (`Tracker`: gone after 3 × interval + 10 s). The
-  gateway range-checks beats and advertises the default in `Joined`; `roomruntime` runs one timer per
-  room on the injected clock and broadcasts the owner's `Presence{leaving}`. Memory only.
+  hard floor) and the owner's per-room leave table (`Tracker`: per connection, keyed by the beat's
+  origin client id as clients key peers; gone after 3 × interval + 10 s). The gateway range-checks
+  beats and advertises the default in `Joined`; `roomruntime` runs one timer per room on the injected
+  clock and broadcasts the owner's `Presence{leaving}` with the silent connection's id as its origin.
+  Memory only.
 - **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
   broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
 
