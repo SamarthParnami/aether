@@ -328,7 +328,7 @@ offline, with AWS credentials stripped from the environment:
 1. `terraform fmt -check -recursive`
 2. `terraform init -backend=false` + `terraform validate` in the root (against the committed lock
    file, read-only) and in each module on its own
-3. `terraform test` — 51 runs in `terraform/tests/` against a **mock provider** (plan only; no
+3. `terraform test` — 53 runs in `terraform/tests/` against a **mock provider** (plan only; no
    credentials, no AWS calls). Module runs assert the table names, keys, billing, PITR and its
    window, deletion protection and TTL; the DynamoDB gateway endpoint; Valkey with cluster mode
    off, Multi-AZ failover, TLS, the write-only AUTH token in Secrets Manager and its rotation,
@@ -337,11 +337,14 @@ offline, with AWS credentials stripped from the environment:
    per-table and per-secret grants and the KMS scoping. Root runs override the ARNs at plan time
    and assert that the root wires every table, the endpoint (created, or an existing one checked),
    the KMS key, the namespace, the service account and the auth mode into the role, and that the
-   cache is off by default and feeds `AETHER_REDIS_ADDR` when on. Bad inputs are rejected: wildcard
-   or missing table or secret ARNs, IRSA without an OIDC provider, Pod Identity without a cluster,
-   an out-of-range PITR window, missing or malformed `allowed_account_ids`, no VPC, no route tables
-   and no existing endpoint, an existing endpoint of the wrong type, service or VPC, fewer than 3
-   subnets, zero replicas, a Redis 7 engine, an unknown shape, Serverless with the current client.
+   cache is off by default and feeds `AETHER_REDIS_ADDR` when on, with the pods able to read
+   exactly its AUTH secret. They pin the costed root defaults (when on, a `cache.m7g.large` primary
+   + 1 replica, AUTH token version 1) and check that the node type, replica count and token version
+   reach the cache. Bad inputs are rejected: wildcard or missing table or secret ARNs, IRSA without
+   an OIDC provider, Pod Identity without a cluster, an out-of-range PITR window, missing or
+   malformed `allowed_account_ids`, no VPC, no route tables and no existing endpoint, an existing
+   endpoint of the wrong type, service or VPC, fewer than 3 subnets, zero replicas, a Redis 7
+   engine, an unknown shape, a fractional token version, Serverless with the current client.
 4. `kubectl kustomize` of `base`, `overlays/dev` and `overlays/prod`, then `kubeconform -strict`
    against Kubernetes 1.33 and 1.35 schemas (cached in `~/.cache/kubeconform`; a schema download
    that fails on the network is retried, a manifest that fails validation never is), and

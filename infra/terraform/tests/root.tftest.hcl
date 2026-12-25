@@ -109,6 +109,61 @@ run "redis_enabled_feeds_the_node_config" {
   }
 }
 
+run "redis_root_defaults_reach_the_cache" {
+  command = plan
+
+  variables {
+    redis_enabled           = true
+    vpc_id                  = "vpc-0123456789abcdef0"
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].node_type == "cache.m7g.large"
+    error_message = "The root default node type must be cache.m7g.large: cache.t4g.small runs out of CPU credits and is for dev/staging only."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].auth_token_version == 1
+    error_message = "The first apply must use AUTH token version 1."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].cache_nodes == 2
+    error_message = "The costed default is one primary + one replica (Multi-AZ failover needs the replica)."
+  }
+}
+
+run "redis_root_overrides_reach_the_cache" {
+  command = plan
+
+  variables {
+    redis_enabled            = true
+    redis_node_type          = "cache.r7g.large"
+    redis_auth_token_version = 2
+    redis_replicas           = 2
+    vpc_id                   = "vpc-0123456789abcdef0"
+    private_subnet_ids       = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids  = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].node_type == "cache.r7g.large"
+    error_message = "redis_node_type must reach the replication group."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].auth_token_version == 2
+    error_message = "redis_auth_token_version must reach the cache, or bumping it never rotates the token."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].cache_nodes == 3
+    error_message = "redis_replicas must reach the replication group (1 primary + 2 replicas)."
+  }
+}
+
 run "redis_auth_secret_reaches_the_node_role" {
   command = plan
 
