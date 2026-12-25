@@ -401,10 +401,10 @@ func TestRefusedWritesWriteNothing(t *testing.T) {
 // ---- Ambiguous outcome: the write landed, the answer was lost ---------------------------------
 
 // With the SDK's retries off, a lost answer surfaces as an error that is neither ErrConflict nor
-// ErrFenced (outcome unknown). The log is the answer: the event is there exactly once. A resend of
-// the very same event is "already written" (nil), even after a new owner has fenced the room; a
-// different event at that seq conflicts; the next seq succeeds (or is fenced, once deposed). No
-// double write, no gap, no lost ack.
+// ErrFenced (outcome unknown). The log is the answer: the event is there exactly once. A separate
+// resend of the very same event is refused like any write to a taken seq — ErrConflict, or
+// ErrFenced once a new owner has fenced the room — and so is a different event; the next seq
+// succeeds (or is fenced, once deposed). No double write, no gap.
 func TestLostAnswerIsAnUnknownOutcome(t *testing.T) {
 	t.Parallel()
 	noRetry := []func(*dynamodb.Options){func(o *dynamodb.Options) { o.Retryer = aws.NopRetryer{} }}
@@ -434,17 +434,17 @@ func TestLostAnswerIsAnUnknownOutcome(t *testing.T) {
 					t.Fatalf("new owner's Fence: %v", err)
 				}
 			}
-			if err := rig.store.Append(ctx, "r", 1, 0, proto.Clone(first).(*aetherv1.Event)); err != nil {
-				t.Fatalf("resend of the landed event = %v, want nil (already written)", err)
-			}
-			err := rig.store.Append(ctx, "r", 1, 0, logstoretest.Event("r", 1, "someone-else"))
-			if want := logstore.ErrConflict; tc.fenceTo > 0 {
+			want := logstore.ErrConflict
+			if tc.fenceTo > 0 {
 				want = logstore.ErrFenced
-				if !errors.Is(err, want) {
-					t.Fatalf("a different event at the landed seq = %v, want %v", err, want)
+			}
+			for what, ev := range map[string]*aetherv1.Event{
+				"a resend of the landed event":      proto.Clone(first).(*aetherv1.Event),
+				"a different event at the same seq": logstoretest.Event("r", 1, "someone-else"),
+			} {
+				if err := rig.store.Append(ctx, "r", 1, 0, ev); !errors.Is(err, want) {
+					t.Fatalf("%s = %v, want %v", what, err, want)
 				}
-			} else if !errors.Is(err, want) {
-				t.Fatalf("a different event at the landed seq = %v, want %v", err, want)
 			}
 			next := rig.store.Append(ctx, "r", 2, 0, logstoretest.Event("r", 2, "w"))
 			if tc.fenceTo > 0 {
@@ -462,10 +462,10 @@ func TestLostAnswerIsAnUnknownOutcome(t *testing.T) {
 	}
 }
 
-// With the SDK's default retries, a lost answer is resent with the same idempotency token. Real
-// DynamoDB answers a repeated token with the first attempt's success; if DynamoDB Local instead
-// runs the resend as a new transaction, the store recognises its own landed event. Either way the
-// caller is told the truth (success) and the event is stored once.
+// With the SDK's default retries, a lost answer is resent with the same idempotency token, and
+// DynamoDB (Local too) answers a repeated token with the first attempt's success: the caller is
+// told the truth and the event is stored once. This pins that the token is honoured — it is what
+// makes a lost answer within one Append a success, since a separate resend is refused.
 func TestLostAnswerRetriedBySDK(t *testing.T) {
 	t.Parallel()
 	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second))
@@ -492,7 +492,6 @@ type replayAPI struct {
 	dynamolog.API
 	before   func()
 	replayed atomic.Bool
-	gets     atomic.Int32
 }
 
 func (r *replayAPI) TransactWriteItems(
@@ -509,37 +508,35 @@ func (r *replayAPI) TransactWriteItems(
 	return r.API.TransactWriteItems(ctx, in, opts...)
 }
 
-func (r *replayAPI) GetItem(
-	ctx context.Context, in *dynamodb.GetItemInput, opts ...func(*dynamodb.Options),
-) (*dynamodb.GetItemOutput, error) {
-	r.gets.Add(1)
-	return r.API.GetItem(ctx, in, opts...)
-}
-
-// A landed write that is run again as a new transaction fails the seq condition on its own event.
-// The store must recognise that event and report success, not a rejection — with or without a new
-// owner's fence in between (the event was written while this writer held the epoch).
-func TestLandedWriteRunAgainIsSuccess(t *testing.T) {
+// A landed write that is run again as a new transaction fails the seq condition on its own event
+// and is refused — ErrConflict, or ErrFenced if a new owner fenced the room in between — never
+// written twice. (The caller's next step is the log, re-read: the event is there once.)
+func TestLandedWriteRunAgainIsRefused(t *testing.T) {
 	t.Parallel()
-	for name, fenceTo := range map[string]uint64{"no fence": 0, "fenced in between": 7} {
+	for name, tc := range map[string]struct {
+		fenceTo uint64
+		want    error
+	}{
+		"no fence":          {0, logstore.ErrConflict},
+		"fenced in between": {7, logstore.ErrFenced},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout))
 			ctx := bg(t)
 			mustOK(t, rig.clean.Append(ctx, "r", 1, 2, logstoretest.Event("r", 1, "w")), "Append(1)")
 			api := &replayAPI{API: rig.raw}
-			if fenceTo > 0 {
-				api.before = func() { mustOK(t, rig.clean.Fence(ctx, "r", fenceTo), "new owner's Fence") }
+			if tc.fenceTo > 0 {
+				api.before = func() { mustOK(t, rig.clean.Fence(ctx, "r", tc.fenceTo), "new owner's Fence") }
 			}
 			store := dynamolog.New(api, rig.tables, dynamolog.WithCallTimeout(suiteTimeout))
 			ev := logstoretest.Event("r", 2, "w")
-			if err := store.Append(ctx, "r", 2, 2, ev); err != nil {
-				t.Fatalf("Append whose landed write was run again = %v, want nil", err)
+			if err := store.Append(ctx, "r", 2, 2, ev); !errors.Is(err, tc.want) {
+				t.Fatalf("Append whose landed write was run again = %v, want %v", err, tc.want)
 			}
 			if !api.replayed.Load() {
 				t.Fatal("the write was not run again")
 			}
-			t.Logf("consistent GetItem calls to recognise the own write: %d", api.gets.Load())
 			rig.assertLog(t, "r", logstoretest.Event("r", 1, "w"), ev)
 		})
 	}
