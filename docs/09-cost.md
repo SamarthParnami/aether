@@ -33,11 +33,11 @@ storage and egress. There are three columns:
 | Peak concurrent classes | 200 | 1,000 | 5,000 |
 |---|---:|---:|---:|
 | Class-hours per month | 36,000 | 180,000 | 900,000 |
-| **Main today** | **$2,704** | **$11,137** | **$52,601** |
-| **Main + renewal loop** | **$2,018** | **$7,703** | **$35,430** |
-| **Recommended** (dedicated cluster) | **$1,161** | **$3,447** | **$14,708** |
+| **Main today** | **$2,703** | **$11,124** | **$52,536** |
+| **Main + renewal loop** | **$2,017** | **$7,690** | **$35,365** |
+| **Recommended** (dedicated cluster) | **$1,160** | **$3,434** | **$14,643** |
 | Recommended, per class-hour | $0.032 | $0.019 | $0.016 |
-| us-east-1, for reference: main today → recommended | $2,539 → $1,177 | $10,104 → $3,315 | $47,154 → $13,772 |
+| us-east-1, for reference: main today → recommended | $2,538 → $1,176 | $10,093 → $3,304 | $47,097 → $13,715 |
 
 At 1,000 classes the recommended design costs about **$0.02 per class-hour**, or **0.06¢ per
 student-hour**. With the fixes in, the bill is mostly **internet egress, and 94% of that egress is
@@ -59,7 +59,7 @@ of the bill, and almost all of that is lease writes and log reads that buy nothi
 | Ephemeral size | s_e | 150 B | — | plus about 50 B of WS/TLS/envelope framing to the client, 30 B on the RPC hop |
 | Snapshot cadence and size | K, s_s | every 100 events + on release, so 7 written per class-hour; 4 KB blob | 2–8 KB | the newest 3 snapshots are kept per room; the runtime prunes the rest (§3.1) |
 | Reconnects per student per class | R | 2 | 1–5 | joins = N(1+R) = 93: 31 fresh (with snapshot) + 62 resumes (no snapshot) |
-| Log retention | — | 30 days | 30 d – forever | §4 #7 |
+| Log retention | — | 15 days (D-RET; `AETHER_LOG_RETENTION` 360h) | 0 (forever) – any | §4 #7, §3.1 |
 | Node capacity (c7g.xlarge) | — | 8,000 connections at ≤60% CPU | — | **assumption**: replace with a load-test number |
 | Fleet shape | — | peak fleet 8 h/day, 3-node floor 16 h/day | — | Karpenter consolidation |
 
@@ -140,15 +140,64 @@ gateway that already holds the entry, so the real figure is lower.
 
 **Storage, PITR, TTL.** Each class-hour adds 600 log items × 450 B to the log table, plus the newest
 3 snapshots × 4 KB kept in the snapshot table. That is **51 GB/month at 1,000 classes** (10 / 254 GB
-at 200 / 5,000). At 30-day retention you pay $0.285 storage (above 25 GB) + $0.228 PITR per GB-month
-≈ **$19/mo**. TTL deletes are free. PITR is priced by table size, so #62's
-`dynamodb_pitr_recovery_period_days` should not change the price (approx, verify).
+at 200 / 5,000). Retention is **15 days** (D-RET), so the tables hold about half a month of that,
+25.5 GB at 1,000. You pay $0.285 storage (above 25 GB) + $0.228 PITR per GB-month ≈ **$6/mo**
+($1 / $58 at 200 / 5,000). DynamoDB deletes expired items lazily, typically within a couple of
+days. Two extra days of storage make it ≈ $7.7/mo at 1,000. That is still well under the 30 days
+costed before ($19) and keeping everything (+$26/mo every month). PITR is priced by table size, so
+#62's `dynamodb_pitr_recovery_period_days` should not change the price (approx, verify).
 
-Two tables keep rows forever in #62:
-- **Snapshots** have no TTL (`ttl = null`): below the log floor the newest snapshot is the only
-  record of the state. Pruning is the runtime's job (the prune line above). The 3 it keeps per room
-  outlive the 30-day log, about 2.2 GB a month at 1,000 classes, so they add **≈ $1.1/mo for each
-  month kept**. The retention decision (§4 #7) covers them too.
+**Retention (D-RET), in the log adapter (#149).** Every item carries `expires_at`: each event, the
+META row, and each snapshot. Terraform enables TTL on it in both tables.
+- **Stamping is free.** The value is written in the Put or Update that writes the item anyway. It
+  adds ≈ 20 B per item (450 → 470 B, still one write unit) and ≈ 40 B per META row.
+- **TTL deletes are free.**
+- **Refresh: what a running class costs.** An owner write (Append, Fence, WriteSnapshot) checks, for
+  free, inside its own condition, whether the room's oldest live expiry has fallen more than 2 days
+  behind a fresh stamp. When it has, the write first re-stamps the room's events, newest first, in
+  transactions of 98 events plus META (and, on the last one, the newest snapshot). Each event costs
+  2 WRU, because a transactional write costs twice a plain one. The transactions are what keep the
+  expired part of a log a prefix if a pass stops half way. One write does at most 4 such
+  transactions (392 events); the next write carries on.
+  - So each live event is re-stamped **at most once per 2 days of room activity**, and only in a room
+    whose life spans more than 2 days.
+  - The worst case for one write is a room whose events are all older than 2 days: 392 events,
+    ≈ 800 WRU, ≈ $0.0006, and the pass finishes on later writes.
+  - The triggering write's first attempt also fails once: a cancelled 2-item transaction, ≈ 4 WRU.
+
+  | Room | Refreshes | Cost |
+  |---|---|---|
+  | Normal class, 1–2 h, 600–1,200 events | 0. The room never lives 2 days | **$0** |
+  | Weekly recurring room, N events per session, before compaction | One pass per session, over everything still in the log: k·N events at session k. A weekly room never expires, so its log only grows | 2·k·N WRU at session k. For N = 600, session 10 = 12,000 WRU ≈ $0.009; a 26-week course ≈ 421k WRU ≈ **$0.30 per room** (≈ $0.05/room-month) |
+  | Same room once compaction lands (#123) | A refresh is WriteSnapshot(head) + Compact(head) (#123 D8). Only META and one snapshot need to stay live | ≈ **13 WRU** per refresh, whatever N |
+  | A silent room with a live stream, kept by `KeepAlive` about daily | 1 strongly consistent META read per day, plus the pass above every 2 days | 1 RRU/room-day: 6,000 rooms/day ≈ 180k RRU/mo ≈ **$0.03/mo** |
+
+- **Reads cost the same.** A Read's Query now starts AT its cursor. From 0 it brings back META, whose
+  head bounds the read; otherwise it brings back the cursor's own event, which proves the log is
+  whole up to it. Both ride in the same Query, so a typical Tail read (a few 470 B items) stays at
+  1 RRU. The first page is capped at 8 items. A catch-up read of more than 7 events takes one more
+  request, ≤ 1 RRU of rounding. After a room id is reused, a Tail read pays for at most 8 stale items
+  until DynamoDB deletes them, instead of a 1 MB page. Only an unknown room, a cursor past the head,
+  or a room whose events expired costs 1 extra RRU, for a META read.
+- **The window that remains.** A room is written for the last time at T. META then expires at
+  T + 15 d. Its oldest events may expire up to 2 days earlier, from T + 13 d at the earliest: the
+  refresh lag bounds how far they trail META.
+  - In that window the room is **broken**. `Read` returns `logstore.ErrTooOld`, never a short read.
+    An owner restoring the room gets ErrTooOld from Read, and its Append, Fence and WriteSnapshot
+    are refused with ErrTooOld, writing nothing.
+  - Once META expires, the room is gone. Head is 0, and the next owner write starts a new, empty
+    lifetime with that writer's epoch.
+  - A class that comes back before T + 13 d (one hour less, the clock-skew allowance) finds everything,
+    because its first write refreshes the room. A connected room is protected by KeepAlive.
+  - D-RET's first rule only refreshed once the oldest expiry came within 2 days of now. Under it the
+    window was up to 13 days. A weekly class that skipped one week was locked out for about 6 days,
+    which is why the trigger is "2 days behind a fresh stamp" instead
+    (`TestRetentionWeeklyClassThatSkipsAWeek`).
+
+Two kinds of rows outlive the log window:
+- **Snapshots** now expire like the rest of the room (TTL on `expires_at`, 15 days after they are
+  written). A running room's refresh keeps its newest snapshot live, and #123's compaction extends
+  that to the manifest and parts. The 3 kept per room add nothing beyond the 15-day window.
 - **Leases** are kept forever by design (the fencing token must never reset): ~100 B per room ever
   leased, which is noise.
 
@@ -212,7 +261,7 @@ with the number of distinct gateways serving the room's members: 6.0 at 1,000, b
 | Line | 200 | 1,000 | 5,000 |
 |---|---:|---:|---:|
 | DynamoDB requests | 1,620 / 933 / 122 | 8,088 / 4,654 / 596 | 40,431 / 23,259 / 2,974 |
-| DynamoDB storage + PITR (30 days) | 2 | 19 | 123 |
+| DynamoDB storage + PITR (15 days) | 1 | 6 | 58 |
 | Compute (EKS + EC2 Graviton, dedicated) + EKS fee | 366 | 438 | 1,018 |
 | NLB | 54 | 157 | 672 |
 | NAT + EIPs | 137 | 137 | 137 |
@@ -220,11 +269,11 @@ with the number of distinct gateways serving the room's members: 6.0 at 1,000, b
 | Internet egress | 442 | 2,000 | 8,850 |
 | Cross-AZ | 52 / 52 / 7 | 261 / 261 / 62 | 1,304 / 1,304 / 869 |
 | Redis | 0 | 0 | 0 |
-| **Total** | **2,704 / 2,018 / 1,161** | **11,137 / 7,703 / 3,447** | **52,601 / 35,430 / 14,708** |
+| **Total** | **2,703 / 2,017 / 1,160** | **11,124 / 7,690 / 3,434** | **52,536 / 35,365 / 14,643** |
 
 These totals are for a dedicated cluster and VPC. On shared infra, take off $148 of compute (the EKS
 fee, the system nodes and their volumes) and the $137 of NAT: **$285 less** at every scale, so
-$876 / $3,162 / $14,423 recommended.
+$875 / $3,149 / $14,358 recommended.
 
 **Sensitivity at 1,000 classes (recommended).** Each extra **1 ephemeral/s per class costs about
 $366/mo**: r_e = 2 gives $2,316, 10 gives $5,278, 20 gives $8,827. The durable rate matters less:
@@ -255,7 +304,7 @@ top of the cheaper one.
 | 4 | Tail reads: polling vs push wake | One shared log reader per (node, room), woken by push, 3 s poll floor | Every Subscribe stream reads the log per wake and per tick (main) | +$1,174 | Nothing: same events, same order | **Shared reader per (node, room).** Invariant 5 is kept: events still come from the log, just once per room instead of once per subscriber |
 | 5 | Lease writes on hot paths | Per-room renewal loop only, for rooms with a live stream (idle rooms released or evicted); Claim skips the store while the held lease is fresh, i.e. has more than the claim skew left (07 P2, `WithClaimSkew`) | Claim per Broadcast and Commit, once per join path, plus #53's per-stream tick renewal | +$5,839 (today), +$2,405 (with the loop) | Nothing: the loop already keeps the lease fresh | **Loop only + coalesced Claim.** This is the largest line in today's code |
 | 6 | Snapshot cadence | Every 500 events ($3) | Every 50 ($26) | +$10 (100 vs 500) | Re-home replays ≤100 events (one Query page, ~12 RRU), so rebuild stays sub-second | **Every 100 events + on graceful release.** The cost is noise, so pick by rebuild latency |
-| 7 | Log retention / compaction | Expire event items 30 days after write; keep META + the newest 3 snapshots ($19) | Keep forever ($306/mo after 1 year, $931 after 3, still growing) | +$287 (month 12) | Event-level replay of old classes | **30 days.** #62 enables an inert TTL on `expires_at`; the log adapter stamps it only when `AETHER_LOG_RETENTION` is set (unset keeps everything). #62's snapshots table has no TTL, so the 3 kept snapshots per room add ≈ $1.1/mo for each month kept. DPDP data minimization for minors points the same way. **Needs a product decision** on the audit period, for events and snapshots both |
+| 7 | Log retention / compaction | Expire the whole room 15 days after its last use (D-RET), every item stamped at write time; refresh the room's events while it runs ($6 storage + PITR, refresh ≈ $0 for normal classes) | 30 days ($19) · keep forever ($306/mo after 1 year, $931 after 3, still growing) | +$13 (30 d), +$300 (forever, month 12) | Event-level replay of classes older than 15 days | **15 days, decided (D-RET).** `AETHER_LOG_RETENTION` (default 360h; 0 keeps everything) feeds `dynamolog.WithRetention`. Stamping and TTL deletes are free. The refresh costs 2 WRU per live event, once per 2 days of a room's life: $0 for a class of hours, ≈ $0.30 per weekly room over a 26-week course until compaction makes it ≈ 13 WRU (§3.1). DPDP data minimization for minors points the same way |
 | 8 | Multi-AZ | Single AZ | 3 AZs + AZ-loss headroom | +$248 | Surviving an AZ loss (Q9, 1–2/year): ~1/3 of rooms freeze briefly instead of a total outage | **3 AZs** (D6). A little money for a lot of reliability |
 | 9 | Load balancer | NLB, TLS listener (ACM), cross-zone off | ALB | +$43 (ALB) | L7 routing, WAF | **NLB.** There is one WebSocket path, LCUs are 25% cheaper, and there are no inter-AZ LB charges with cross-zone off |
 | 10 | Compute platform | Shared EKS + EC2 Graviton ($290 incremental) | Dedicated EKS $438 · ECS-Fargate-Graviton $335 · EKS-Fargate x86 $671 · EC2 x86 $728 | — | Fargate: no nodes to run. ECS: no EKS fee | **EKS + Karpenter + Graviton, on-demand.** It keeps the k8s/Devtron platform (D6) and seconds-fast pod start on warm nodes for re-homing. On a shared cluster it is the cheapest option. If the cluster must be dedicated, ECS-Fargate is $103 cheaper and costs the platform |
@@ -288,7 +337,7 @@ Also watch these:
 | `AETHER_DYNAMODB_*_TABLE` | None (names) |
 | `AETHER_REDIS_ADDR` | `""` is $0 (recommended). Setting it adds §3.2's bill, plus one publish per durable wake and per ephemeral |
 | `AETHER_LEASE_TTL` (6 s) | Renewal WRU = rooms with a live stream × 3 / TTL per second: $230/mo at 1,000 for 6 s, $138 for 10 s, $345 for 4 s. It is also the hard-crash failover floor. Per-stream or per-message claims (risk 1) multiply it until fixed |
-| `AETHER_LOG_RETENTION` (named in #62 for the log adapter; no code reads it yet) | Unset keeps everything: +$26/mo for every month kept at 1,000. 30 days holds the line at $19 |
+| `AETHER_LOG_RETENTION` (Go duration, default 360h = 15 days; read by the node config, fed to `dynamolog.WithRetention`) | 15 days ≈ $6/mo of storage + PITR at 1,000; 30 days $19; 0 keeps everything, +$26/mo for every month kept. A running class never loses events: its first write after 2 days of life re-stamps it (2 WRU per event) |
 | `AETHER_HEARTBEAT_INTERVAL` (2 s), `AETHER_VIEW_REFRESH` (2 s), `AETHER_MEMBERSHIP_TTL` | 1 WRU + 1 RRU per node per interval ≈ **$1.1/node-month**. Never trade drain or placement safety for it |
 | `AETHER_MAX_ROOMS` (0 = unlimited) | A per-node room cap. Set too low, it adds nodes ($72/mo per c7g.xlarge running 24×7) |
 | `AETHER_RPC_MAX_STREAMS` (10,000) | The HTTP/2 concurrent-stream cap **per gateway→owner connection**, not per node. Each member holds 2 streams per room (events + ephemerals), so one connection carries 2 × that gateway's members of rooms on that owner. There is no direct cost; set too low, streams queue. A per-(gateway, room) relay shrinks the count |

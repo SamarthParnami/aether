@@ -3,6 +3,8 @@ package dynamolog_test
 import (
 	"errors"
 	"fmt"
+	"math"
+	"os"
 	"strconv"
 	"sync"
 	"testing"
@@ -22,6 +24,12 @@ import (
 // Retention tests (D-RET), at the STORE layer against DynamoDB Local. DynamoDB Local does not run
 // TTL deletion, so a reaper deletes every item whose expiry has passed, at the moment it passes:
 // the worst case of DynamoDB's own (lazier) deletion.
+//
+// The reaper scans after every write and whenever the clock reaches the earliest expiry it saw
+// (no write can stamp an item earlier than META's expiry, which is at least that, and every write
+// is followed by a scan), which is the same as scanning every hour of fake time, minus the scans
+// that find nothing. AETHER_TEST_LONG=1 scans every hour anyway and runs the long scenarios for
+// longer (120 days instead of 40).
 
 const day = 24 * time.Hour
 
@@ -44,10 +52,13 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
+func long() bool { return os.Getenv("AETHER_TEST_LONG") == "1" }
+
 type retRig struct {
-	db     *dynamodb.Client
-	tables dynamolog.Tables
-	clock  *fakeClock
+	db      *dynamodb.Client
+	tables  dynamolog.Tables
+	clock   *fakeClock
+	nextDue uint64 // the earliest expiry the last scan left in place
 }
 
 func newRetRig(t *testing.T) *retRig {
@@ -65,26 +76,43 @@ func (r *retRig) store(skew time.Duration, opts ...dynamolog.Option) *dynamolog.
 	return dynamolog.New(r.db, r.tables, append(base, opts...)...)
 }
 
+// reapIfDue reaps when an item may have expired since the last scan.
+func (r *retRig) reapIfDue(t *testing.T) int {
+	t.Helper()
+	if !long() && unix(r.clock.Now()) < r.nextDue {
+		return 0
+	}
+	return r.reap(t)
+}
+
 // reap deletes every item of both tables whose expires_at is at or before the true clock.
 func (r *retRig) reap(t *testing.T) int {
 	t.Helper()
 	ctx := bg(t)
-	now := strconv.FormatInt(r.clock.Now().Unix(), 10)
+	now := unix(r.clock.Now())
+	r.nextDue = math.MaxUint64
 	n := 0
 	for _, tb := range []struct{ name, sk string }{{r.tables.Log, "room_seq"}, {r.tables.Snapshots, "snap_seq"}} {
 		in := &dynamodb.ScanInput{
-			TableName:                 aws.String(tb.name),
-			FilterExpression:          aws.String("#x <= :now"),
-			ProjectionExpression:      aws.String("#r, #k"),
-			ExpressionAttributeNames:  map[string]string{"#x": "expires_at", "#r": "room_id", "#k": tb.sk},
-			ExpressionAttributeValues: map[string]types.AttributeValue{":now": &types.AttributeValueMemberN{Value: now}},
+			TableName:                aws.String(tb.name),
+			ProjectionExpression:     aws.String("#r, #k, #x"),
+			ExpressionAttributeNames: map[string]string{"#x": "expires_at", "#r": "room_id", "#k": tb.sk},
 		}
 		for {
 			out, err := r.db.Scan(ctx, in)
 			if err != nil {
 				t.Fatalf("reaper scan: %v", err)
 			}
-			for _, k := range out.Items {
+			for _, it := range out.Items {
+				x, ok := numAttr(t, it, "expires_at")
+				if !ok {
+					continue
+				}
+				if x > now {
+					r.nextDue = min(r.nextDue, x)
+					continue
+				}
+				k := map[string]types.AttributeValue{"room_id": it["room_id"], tb.sk: it[tb.sk]}
 				if _, err := r.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: aws.String(tb.name), Key: k}); err != nil {
 					t.Fatalf("reaper delete: %v", err)
 				}
@@ -217,9 +245,14 @@ func TestRetentionLongRunningClassLosesNothing(t *testing.T) {
 	if err := s.Fence(bg(t), room, 1); err != nil {
 		t.Fatal(err)
 	}
+	days := 40
+	if long() {
+		days = 120
+	}
 	var head, snap uint64
-	for hour := 1; hour <= 40*24; hour++ {
+	for hour := 1; hour <= days*24; hour++ {
 		r.clock.Advance(time.Hour)
+		r.reapIfDue(t) // deletion at the moment of expiry
 		if hour%4 == 0 { // a write every 4 hours
 			head++
 			appendN(t, s, room, head, head, 1)
@@ -229,8 +262,8 @@ func TestRetentionLongRunningClassLosesNothing(t *testing.T) {
 				}
 				snap = head
 			}
+			r.reap(t)
 		}
-		r.reap(t) // deletion at the moment of expiry, every hour
 		if hour%24 == 0 {
 			if n := len(r.items(t, r.tables.Log, room)); uint64(n) != head+1 {
 				t.Fatalf("day %d: %d log items, want %d events + META", hour/24, n, head)
@@ -241,7 +274,7 @@ func TestRetentionLongRunningClassLosesNothing(t *testing.T) {
 			}
 		}
 	}
-	if head != 240 {
+	if head != uint64(days*6) {
 		t.Fatalf("head %d", head)
 	}
 	if h, err := s.Head(bg(t), room); err != nil || h != head {
@@ -268,12 +301,13 @@ func TestRetentionKeepAliveCarriesASilentClass(t *testing.T) {
 	}
 	for hour := 1; hour <= 20*24; hour++ {
 		r.clock.Advance(time.Hour)
+		r.reapIfDue(t)
 		if hour%24 == 0 {
 			if err := s.KeepAlive(bg(t), room); err != nil {
 				t.Fatalf("day %d: KeepAlive: %v", hour/24, err)
 			}
+			r.reap(t)
 		}
-		r.reap(t)
 	}
 	wantLog(t, s, room, 0, 30)
 	if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != 30 {
@@ -599,6 +633,7 @@ func TestRetentionZeroKeepsAStampedRoomAlive(t *testing.T) {
 	appendN(t, s15, room, 1, 3, 1)
 	for d := 1; d <= 30; d++ {
 		r.clock.Advance(day)
+		r.reapIfDue(t)
 		appendN(t, s0, room, uint64(3+d), uint64(3+d), 1)
 		r.reap(t)
 	}
@@ -677,13 +712,75 @@ func TestRetentionDyingRoomNeverReadsShort(t *testing.T) {
 	if _, ok := r.metaItem(t, room)["ref_next"]; !ok {
 		t.Fatal("expected a refresh pass in progress")
 	}
+	// Reads change when the reaper deletes and when the clock passes an expiry less the skew
+	// allowance: read in the hours around each distinct expiry, and after each reap.
+	var exps []uint64
+	for _, it := range r.items(t, r.tables.Log, room) {
+		if x, ok := numAttr(t, it, "expires_at"); ok {
+			exps = append(exps, x)
+		}
+	}
+	near := func() bool {
+		now := unix(r.clock.Now())
+		for _, x := range exps {
+			if now+3*3600 >= x && now <= x+3*3600 {
+				return true
+			}
+		}
+		return false
+	}
 	for hour := 0; hour < 20*24; hour++ {
 		r.clock.Advance(time.Hour)
-		if r.reap(t) == 0 && hour%12 != 0 {
+		if r.reapIfDue(t) == 0 && !near() && !long() {
 			continue
 		}
-		for _, from := range []uint64{0, 1, 50, 77, 78, 79, 99, 100, 101} {
+		for _, from := range []uint64{0, 1, 50, 76, 77, 78, 99, 100, 101, 102} {
 			notShort(t, s, room, from, 102)
 		}
+	}
+}
+
+// ---- the weekly class that skips a week ----------------------------------------------------
+
+// A weekly class that skips one session must still be readable and writable when it comes back
+// 9 days later. Under a "refresh only within 2 days of expiry" rule, session 1's events expire on
+// day 15 while session 2's META lives to day 22, and the room is locked out until then.
+func TestRetentionWeeklyClassThatSkipsAWeek(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	s := r.store(0)
+	const room = "weekly"
+	var head uint64
+	session := func(epoch uint64) {
+		t.Helper()
+		if err := s.Fence(bg(t), room, epoch); err != nil {
+			t.Fatalf("session at epoch %d: Fence: %v", epoch, err)
+		}
+		r.reap(t)
+		wantLog(t, s, room, 0, head)
+		for i := 0; i < 20; i++ {
+			head++
+			appendN(t, s, room, head, head, epoch)
+			r.clock.Advance(3 * time.Minute) // an hour-long class
+		}
+		if err := s.WriteSnapshot(bg(t), room, head, epoch, []byte("release")); err != nil {
+			t.Fatal(err)
+		}
+		r.reap(t)
+	}
+	idle := func(d time.Duration) {
+		for end := r.clock.Now().Add(d); r.clock.Now().Before(end); {
+			r.clock.Advance(time.Hour)
+			r.reapIfDue(t)
+		}
+	}
+	session(1) // day 0
+	idle(7 * day)
+	session(2) // day 7
+	idle(9 * day)
+	session(3) // day 16: the week in between was skipped
+	wantLog(t, s, room, 0, 60)
+	if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != 60 {
+		t.Fatalf("ReadSnapshot = @%d %v %v", seq, ok, err)
 	}
 }

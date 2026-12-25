@@ -34,22 +34,23 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
 
 | table            | PK             | SK              | PITR | deletion protection | TTL attr |
 | ---------------- | -------------- | --------------- | ---- | ------------------- | -------- |
-| aether-log       | `room_id` (S)  | `room_seq` (N)  | on   | on                  | `expires_at` (inert by default) |
-| aether-snapshots | `room_id` (S)  | `snap_seq` (N)  | on   | on                  | —        |
+| aether-log       | `room_id` (S)  | `room_seq` (N)  | on   | on                  | `expires_at` (15 d by default) |
+| aether-snapshots | `room_id` (S)  | `snap_seq` (N)  | on   | on                  | `expires_at` (15 d by default) |
 | aether-leases    | `room_id` (S)  | —               | off  | on                  | — (never deleted) |
 | aether-members   | `node_id` (S)  | —               | off  | off                 | `ttl`    |
 
 - **log + snapshots are the truth** (design D2) — the only rows that cannot be rebuilt. Both get
   PITR (35 days by default) and deletion protection. Snapshots are protected like the log because
   once compaction raises the log floor, the newest snapshot is the only record of the state below it.
-- **Log retention is the owner's call, and it is off.** TTL is enabled on `expires_at`, but nothing
-  is deleted until the logstore adapter writes that attribute. The adapter does so only when
-  `AETHER_LOG_RETENTION` is set, and it is unset by default. Retention is a product decision: the
-  audit period, and DPDP data minimisation for minors. When it is turned on, two rules hold. The
-  META row (`room_seq` 0) is never stamped. No event may expire unless a retained snapshot covers
-  it, or resume and re-home would lose state. Cost (Mumbai, `docs/09-cost.md` §4 #7): keeping
-  everything adds ≈ 51 GB/month at 1,000 classes, so the bill grows by ≈ $26/month every month.
-  30 days of retention holds it at ≈ $19/month.
+- **Log retention: 15 days (D-RET).** TTL is enabled on `expires_at` (epoch seconds) on the log and
+  snapshot tables. The logstore adapter stamps every item it writes (each event, the META row, each
+  snapshot) with the owner's clock + `AETHER_LOG_RETENTION` (default 360h; 0 writes no expiry and
+  keeps everything). META's expiry only moves forward and outlives the room's other items. While a
+  class is running, or kept alive (KeepAlive), its events and newest snapshot are re-stamped, so a
+  room is deleted only after the whole retention period without use. An expired room id can be
+  reused: it starts a new, empty room. Cost (Mumbai, `docs/09-cost.md` §4 #7): ≈ $6/month of
+  storage + PITR at 1,000 classes, against ≈ $19 at 30 days and +$26/month for every month kept
+  forever. TTL deletes are free.
 - **leases are never deleted, so they have no TTL.** A lease row's `token` is the room's fencing
   epoch on the log and must rise forever. If a TTL reaped the row, the next claim would re-seed the
   token, and safety would then rest on the clock instead of on the stored value. Keeping every row
@@ -173,8 +174,8 @@ doc's reference load.
 | choice | default | ≈ monthly cost | what it buys / why this one |
 | --- | --- | --- | --- |
 | DynamoDB billing | `PAY_PER_REQUEST` | $0.71/M WRU, $0.1425/M RRU, $0.285/GB (25 GB free) | No throttle-induced FROZEN at the :00 join storm or a reconnect storm (Q11). Provisioned with autoscaling would save ≈ $238/mo at 1,000 classes, 7% of the bill (09-cost §4 #1); revisit past ~$2k/mo of DynamoDB. |
-| PITR | log + snapshots only | $0.228/GB-month of those tables; storage + PITR ≈ $19/mo at 1,000 classes with 30-day retention | 35-day restore of the only data that can't be rebuilt. The window does not change the price (priced by table size). Members are soft state. On leases a restore would rewind the fencing tokens, so no PITR there. |
-| log retention (`expires_at` TTL) | inert | $0 until set; unbounded growth ≈ +$26/mo each month at 1,000 classes | Retention is a product decision. Deletion must never remove events not covered by a retained snapshot. TTL deletes are free. |
+| PITR | log + snapshots only | $0.228/GB-month of those tables; storage + PITR ≈ $6/mo at 1,000 classes with 15-day retention (D-RET) | 35-day restore of the only data that can't be rebuilt. The window does not change the price (priced by table size). Members are soft state. On leases a restore would rewind the fencing tokens, so no PITR there. |
+| log retention (`expires_at` TTL) | 15 days (D-RET) | ≈ $6/mo storage + PITR at 1,000 classes; 0 (forever) grows ≈ +$26/mo each month | A running class never loses events (re-stamped while in use); an ended one is deleted 15 days after its last write. Stamping and TTL deletes are free. |
 | lease rows kept forever (no TTL) | on | ~100 B per room ever leased: 10M rooms ≈ 1 GB ≈ $0.25 | The fencing token never resets, so safety never depends on clocks. Deletion protection is free. |
 | Valkey on/off | **off** | $0 | The node is correct without it, and every Subscribe stream ends at the owner today. Turn it on when gateway-side subscriptions land (05 §12). |
 | Valkey node type when on | `cache.m7g.large`, cluster mode off | 2 × $0.1312/h ≈ **$192** | Pub/sub needs CPU and network, not RAM; no CPU credits to run out when class-hour load is sustained. Valkey is ≈ $48/mo cheaper than the Redis OSS pair ($239) for the same protocol. |
