@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"time"
 
 	"github.com/SamarthParnami/aether/go/internal/buildinfo"
 )
@@ -36,6 +37,18 @@ func Main(args []string, getenv Getenv, stderr io.Writer) int {
 	}
 	log := newLogger(cfg, stderr)
 	slog.SetDefault(log)
+	if flags.CreateTables {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := CreateTables(ctx, cfg, log); err != nil {
+			_, _ = fmt.Fprintf(stderr, "aether-node: %v\n", err)
+			if errors.Is(err, ErrInvalidConfig) {
+				return 2
+			}
+			return 1
+		}
+		return 0
+	}
 
 	// Subscribe before Start so a SIGTERM that races startup still drains rather than killing the
 	// process with the default disposition.

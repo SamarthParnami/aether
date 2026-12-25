@@ -53,7 +53,8 @@ func TestLoadProductionDefaults(t *testing.T) {
 		LeaseTTL:           6 * time.Second, DrainTimeout: 25 * time.Second,
 		HeartbeatInterval: 2 * time.Second, MembershipTTL: 6 * time.Second, ViewRefresh: 2 * time.Second,
 		DrainCloseSpread: 5 * time.Second, RPCTimeout: 5 * time.Second, RPCMaxStreams: defaultRPCMaxStreams,
-		LogLevel: "info", LogFormat: "json",
+		LogRetention: 360 * time.Hour,
+		LogLevel:     "info", LogFormat: "json",
 	}
 	if !reflect.DeepEqual(cfg, want) { // Config holds a slice (AllowedOrigins): not comparable with !=
 		t.Fatalf("defaults:\n got %+v\nwant %+v", cfg, want)
@@ -314,8 +315,7 @@ func TestParseFlags(t *testing.T) {
 // told to use DynamoDB that quietly ran in memory would lose every event on restart.
 func TestUnwiredBackendsFailStartup(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
-		"dynamodb": {"AETHER_STORE": "dynamodb", "AETHER_ALLOW_DEV_AUTH": "1"},
-		"redis":    {"AETHER_REDIS_ADDR": "127.0.0.1:6379"},
+		"redis": {"AETHER_REDIS_ADDR": "127.0.0.1:6379"},
 		// JWT is wired (signin_test.go); its JWKS key source is not yet.
 		"jwt jwks": {
 			"AETHER_AUTH_MODE": "jwt", "AETHER_JWT_ISSUER": "https://issuer.example.com", "AETHER_JWT_AUDIENCE": "aether",
@@ -436,7 +436,7 @@ func TestMainExitsTwoForConfigProblemsFoundAtStart(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
 		"short secret":   {"AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 16)},
 		"missing secret": {"AETHER_CLIENT_ID_SECRET_FILE": filepath.Join(t.TempDir(), "absent")},
-		"unwired store":  {"AETHER_STORE": "dynamodb", "AETHER_ALLOW_DEV_AUTH": "1"},
+		"unwired redis":  {"AETHER_REDIS_ADDR": "127.0.0.1:6379"},
 		"bad port":       {"AETHER_HTTP_ADDR": "127.0.0.1:99999"},
 	} {
 		t.Run(name, func(t *testing.T) {
