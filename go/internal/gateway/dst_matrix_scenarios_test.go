@@ -43,39 +43,44 @@ func mxSeeds(sc mxScenario) []uint64 {
 }
 
 // mxRegressionSeeds are seeds that once found a bug. They run on every `go test`, forever, whatever
-// AETHER_DST_SEEDS says. Add the scenario, the seed, and what it found.
+// AETHER_DST_SEEDS says. Add the scenario, the seed, what it found, and the counter that proves the
+// seed still drives the fault that found it (a re-derivation of the streams must not quietly turn
+// a regression seed into one that tests something else).
+//
+// A seed fixes the fault mix and the schedule (every actor draws from its own named stream), not the
+// goroutine interleaving (synctest pins time only). A DATA race is still reproducible from a seed:
+// the race detector flags two unsynchronised accesses whenever both happen, in any order, so a seed
+// that makes both happen catches it on every run (proved: re-introducing the race below fails each
+// of these seeds under -race).
 var mxRegressionSeeds = []struct {
 	scenario string
 	seed     uint64
 	found    string
+	requires string // a counter that must be >= 1 in the regression run
 }{
-	// Found by the nightly's first PR run (shard 5, seeds 41..48, -race): the rolling deploy wrote
-	// an owner's draining flag under chaosMu while the placer read it under cl.mu, a data race in
-	// the harness that failed every test of the run. The flag is now read and written under cl.mu.
-	{"storm", 41, "harness data race: rolling deploy vs placer on mxOwner.draining"},
-	{"storm", 42, "same"},
-	{"storm", 43, "same"},
-	{"storm", 44, "same"},
-	{"storm", 45, "same"},
-	{"storm", 46, "same"},
-	{"storm", 47, "same"},
-	{"storm", 48, "same"},
-	{"rolling-deploy-mid-class", 41, "same race, in the scenario that owns the fault"},
-	{"rolling-deploy-mid-class", 42, "same"},
-	{"rolling-deploy-mid-class", 43, "same"},
-	{"rolling-deploy-mid-class", 44, "same"},
-	{"rolling-deploy-mid-class", 45, "same"},
-	{"rolling-deploy-mid-class", 46, "same"},
-	{"rolling-deploy-mid-class", 47, "same"},
-	{"rolling-deploy-mid-class", 48, "same"},
+	// Found by the nightly's first PR run (shards 2, 5 and 13, -race): the rolling deploy wrote an
+	// owner's draining flag under chaosMu while the placer read it under cl.mu — a harness data race
+	// that failed every test running beside it. The flag is now read and written under cl.mu. The
+	// storm seeds are the ones of those shards whose mix includes the deploy family (under the
+	// per-actor streams; the old shared-stream picks were not reproducible from the seed at all).
+	{"storm", 17, "harness data race: rolling deploy vs placer on mxOwner.draining (shard 2)", "storm.family.deploy"},
+	{"storm", 19, "same (shard 2)", "storm.family.deploy"},
+	{"storm", 43, "same (shard 5)", "storm.family.deploy"},
+	{"storm", 45, "same (shard 5)", "storm.family.deploy"},
+	{"storm", 105, "same (shard 13)", "storm.family.deploy"},
+	{"storm", 110, "same (shard 13)", "storm.family.deploy"},
+	{"storm", 112, "same (shard 13)", "storm.family.deploy"},
+	{"rolling-deploy-mid-class", 17, "same race, in the scenario that owns the fault", "deploy.ownerSteps"},
+	{"rolling-deploy-mid-class", 43, "same", "deploy.ownerSteps"},
+	{"rolling-deploy-mid-class", 105, "same", "deploy.ownerSteps"},
 }
 
 // ---- the matrix -----------------------------------------------------------------------------------
 
-func randomRoom(cl *mxCluster) string { return cl.rooms[cl.rng.IntN(len(cl.rooms))] }
+func randomRoom(cl *mxCluster, r *chaostest.Rand) string { return cl.rooms[r.IntN(len(cl.rooms))] }
 
 // presenterGateway returns the gateway a random connected presenter is on.
-func presenterGateway(cl *mxCluster) *mxGateway {
+func presenterGateway(cl *mxCluster, r *chaostest.Rand) *mxGateway {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
 	var gws []*mxGateway
@@ -88,18 +93,32 @@ func presenterGateway(cl *mxCluster) *mxGateway {
 		return nil
 	}
 	sort.Slice(gws, func(i, j int) bool { return gws[i].idx < gws[j].idx })
-	return gws[cl.rng.IntN(len(gws))]
+	return gws[r.IntN(len(gws))]
 }
 
-// Fault families. Each installs its own loops for the chaos phase; scenarios combine them.
+// busyOwner is the owner currently serving a room (the one writing), or, if no room has a live
+// owner right now, a random live owner.
+func busyOwner(cl *mxCluster, r *chaostest.Rand) *mxOwner {
+	if o := cl.ownerOf(randomRoom(cl, r)); o != nil {
+		return o
+	}
+	return cl.randomOwner(r, nil)
+}
+
+// Fault families. Each installs its own loops for the chaos phase; scenarios combine them. Every
+// draw comes from the loop's own stream r (or one forked from it at arm time, for a kill that fires
+// later on another goroutine), and every action is traced.
 
 func faultOwnerKillMidWrite(cl *mxCluster) {
-	cl.loop(3*time.Second, 8*time.Second, func() {
-		o := cl.ownerOf(randomRoom(cl))
+	cl.loop(3*time.Second, 8*time.Second, func(r *chaostest.Rand) {
+		o := cl.ownerOf(randomRoom(cl, r))
 		if o == nil || len(cl.liveOwners(nil)) < 2 {
 			return
 		}
-		o.log.ArmKillAtAppend(0.5, func() { cl.killOwner(o, cl.rng.Between(2*time.Second, 15*time.Second)) })
+		node, _, log, _, _ := cl.ownerParts(o)
+		restart := r.Between(2*time.Second, 15*time.Second)
+		log.ArmKillAtAppend(0.5, func() { cl.killOwner(o, restart) })
+		cl.tracef("arm kill-at-append on %s", node)
 	})
 }
 
@@ -107,13 +126,15 @@ func faultOwnerKillMidWrite(cl *mxCluster) {
 // next node to rebuild it from the log (or to make its first write after taking over) dies too, and
 // so, sometimes, does the restarted first victim on its own rebuild.
 func faultOwnerKillAgain(cl *mxCluster) {
-	cl.loop(4*time.Second, 10*time.Second, func() {
-		o := cl.ownerOf(randomRoom(cl))
+	cl.loop(4*time.Second, 10*time.Second, func(r *chaostest.Rand) {
+		o := cl.ownerOf(randomRoom(cl, r))
 		if o == nil || len(cl.liveOwners(nil)) < 3 {
 			return
 		}
-		o.log.ArmKillAtAppend(0.5, func() {
-			restart := cl.rng.Between(3*time.Second, 12*time.Second)
+		node, _, log, _, _ := cl.ownerParts(o)
+		kr := r.Fork() // the kill fires later, on the runtime's goroutine: its draws are its own
+		log.ArmKillAtAppend(0.5, func() {
+			restart := kr.Between(3*time.Second, 12*time.Second)
 			cl.killOwner(o, restart)
 			// Whoever rebuilds next dies doing it: every other live owner is armed, and the first to
 			// fire disarms the rest. (Arming one random owner left the tooth to chance: that owner
@@ -131,6 +152,7 @@ func faultOwnerKillAgain(cl *mxCluster) {
 			cl.mu.Unlock()
 			var fired sync.Once
 			for i, n := range owners {
+				d := kr.Between(3*time.Second, 12*time.Second)
 				logs[i].ArmKillAtRebuild(func() {
 					fired.Do(func() {
 						for j, l := range logs {
@@ -139,121 +161,158 @@ func faultOwnerKillAgain(cl *mxCluster) {
 							}
 						}
 					})
-					cl.killOwner(n, cl.rng.Between(3*time.Second, 12*time.Second))
+					cl.killOwner(n, d)
 				})
 			}
-			if next := cl.randomOwner(o); next != nil && cl.rng.Chance(0.5) {
-				next.log.ArmKillAtAppend(0.5, func() { cl.killOwner(next, cl.rng.Between(3*time.Second, 12*time.Second)) })
+			if len(owners) > 0 && kr.Chance(0.5) {
+				i := kr.IntN(len(owners))
+				next, d := owners[i], kr.Between(3*time.Second, 12*time.Second)
+				logs[i].ArmKillAtAppend(0.5, func() { cl.killOwner(next, d) })
 			}
 			// The first victim, once restarted, may die rebuilding as well.
+			again, d := kr.Chance(0.4), kr.Between(2*time.Second, 8*time.Second)
 			cl.after(restart+100*time.Millisecond, func() {
 				cl.mu.Lock()
-				alive := o.alive
+				alive, l := o.alive, o.log
 				cl.mu.Unlock()
-				if alive && cl.rng.Chance(0.4) {
-					o.log.ArmKillAtRebuild(func() { cl.killOwner(o, cl.rng.Between(2*time.Second, 8*time.Second)) })
+				if alive && again {
+					l.ArmKillAtRebuild(func() { cl.killOwner(o, d) })
 				}
 			})
 		})
+		cl.tracef("arm kill-again on %s", node)
 	})
 }
 
 func faultGatewayKillMidWrite(cl *mxCluster) {
-	cl.loop(2*time.Second, 6*time.Second, func() {
-		g := presenterGateway(cl)
+	cl.loop(2*time.Second, 6*time.Second, func(r *chaostest.Rand) {
+		g := presenterGateway(cl, r)
 		if g == nil {
 			return
 		}
-		cl.net.ArmKillCaller(g.id, 0.5, func() { cl.killGateway(g, cl.rng.Between(time.Second, 8*time.Second)) })
+		restart := r.Between(time.Second, 8*time.Second)
+		cl.net.ArmKillCaller(g.id, 0.5, func() { cl.killGateway(g, restart) })
+		cl.tracef("arm kill-at-commit on %s", g.id)
 	})
 }
 
 // faultGatewayKillAgain kills a presenter's gateway mid-write, then kills the gateway the presenter
 // recovers through — at its first resent commit, or outright while everyone is reconnecting.
 func faultGatewayKillAgain(cl *mxCluster) {
-	cl.loop(3*time.Second, 8*time.Second, func() {
-		g := presenterGateway(cl)
+	cl.loop(3*time.Second, 8*time.Second, func(r *chaostest.Rand) {
+		g := presenterGateway(cl, r)
 		if g == nil {
 			return
 		}
+		kr := r.Fork()
 		cl.net.ArmKillCaller(g.id, 0.5, func() {
-			cl.killGateway(g, cl.rng.Between(time.Second, 6*time.Second))
-			other := cl.randomGateway()
+			cl.killGateway(g, kr.Between(time.Second, 6*time.Second))
+			other := cl.randomGateway(kr)
 			if other == nil || other == g {
 				return
 			}
-			if cl.rng.Chance(0.5) {
-				cl.net.ArmKillCaller(other.id, 0.5, func() { cl.killGateway(other, cl.rng.Between(time.Second, 6*time.Second)) })
+			d := kr.Between(time.Second, 6*time.Second)
+			if kr.Chance(0.5) {
+				cl.net.ArmKillCaller(other.id, 0.5, func() { cl.killGateway(other, d) })
 			} else {
-				cl.after(cl.rng.Between(100*time.Millisecond, 600*time.Millisecond), func() {
-					cl.killGateway(other, cl.rng.Between(time.Second, 6*time.Second))
-				})
+				cl.after(kr.Between(100*time.Millisecond, 600*time.Millisecond), func() { cl.killGateway(other, d) })
 			}
 		})
+		cl.tracef("arm kill-again on %s", g.id)
 	})
 }
 
+// faultPartitions cuts the network in every way a real one splits: a gateway from an owner, an
+// owner from every gateway, one direction of a gateway→owner link (requests arrive and run, nothing
+// comes back), an owner from the log and the coordinator together, from the log ALONE (its lease
+// still renews but nothing it writes lands), from the coordinator ALONE (it can write but not renew),
+// clients from a gateway, and a gateway from the directory. Owner faults aim at the busy owner — the
+// one currently serving a room — most of the time.
 func faultPartitions(cl *mxCluster) {
 	// Round-robin from a random start, so every kind of split fires in every seed (a random pick per
 	// round leaves one kind out of a seed often enough to make the teeth flaky).
-	next := cl.rng.IntN(5)
-	cl.loop(2*time.Second, 6*time.Second, func() {
-		d := cl.rng.Between(2*time.Second, 14*time.Second)
-		kind := next % 5
+	const kinds = 8
+	next := cl.stream("partitions").IntN(kinds)
+	cl.loop(2*time.Second, 6*time.Second, func(r *chaostest.Rand) {
+		d := r.Between(2*time.Second, 14*time.Second)
+		kind := next % kinds
 		next++
+		target := func() *mxOwner {
+			if r.Chance(0.8) {
+				return busyOwner(cl, r)
+			}
+			return cl.randomOwner(r, nil)
+		}
 		switch kind {
 		case 0: // one gateway↔owner link
-			g, o := cl.randomGateway(), cl.randomOwner(nil)
+			g, o := cl.randomGateway(r), target()
 			if g == nil || o == nil {
 				return
 			}
-			cl.net.Partition(g.id, o.addr)
+			_, addr, _, _, _ := cl.ownerParts(o)
+			cl.net.Partition(g.id, addr)
 			cl.count("partition.gwOwner")
-			cl.after(d, func() { cl.net.Heal(g.id, o.addr) })
+			cl.tracef("partition %s<->%s for %v", g.id, addr, d)
+			cl.after(d, func() { cl.net.Heal(g.id, addr) })
 		case 1: // an owner cut off from every gateway (but not from the store)
-			o := cl.randomOwner(nil)
+			o := target()
 			if o == nil {
 				return
 			}
+			_, addr, _, _, _ := cl.ownerParts(o)
 			for _, g := range cl.gws {
-				cl.net.Partition(g.id, o.addr)
+				cl.net.Partition(g.id, addr)
 			}
 			cl.count("partition.ownerIsolated")
+			cl.tracef("isolate %s from every gateway for %v", addr, d)
 			cl.after(d, func() {
 				for _, g := range cl.gws {
-					cl.net.Heal(g.id, o.addr)
+					cl.net.Heal(g.id, addr)
 				}
 			})
-		case 2: // an owner cut off from the store (log and coordinator) — the one writing, if any
-			o := cl.ownerOf(cl.rooms[cl.rng.IntN(len(cl.rooms))])
-			if o == nil {
-				o = cl.randomOwner(nil)
+		case 2: // one way: a gateway's calls reach the owner and run, its replies never come back
+			g, o := cl.randomGateway(r), target()
+			if g == nil || o == nil {
+				return
 			}
+			_, addr, _, _, _ := cl.ownerParts(o)
+			cl.net.PartitionOneWay(g.id, addr)
+			cl.count("partition.oneWay")
+			cl.tracef("one-way partition: replies %s->%s lost for %v", addr, g.id, d)
+			cl.after(d, func() { cl.net.Heal(g.id, addr) })
+		case 3, 4, 5: // an owner cut off from the log and the coordinator, from the log only, or from the coordinator only
+			o := target()
 			if o == nil {
 				return
 			}
-			o.log.SetCut(true)
-			o.co.SetCut(true)
-			cl.count("partition.ownerStore")
-			cl.after(d, func() { o.log.SetCut(false); o.co.SetCut(false) })
-		case 3: // clients cannot reach a gateway
-			g := cl.randomGateway()
+			node, _, log, co, _ := cl.ownerParts(o)
+			cutLog, cutCoord := kind != 5, kind != 4
+			name := map[int]string{3: "partition.ownerStore", 4: "partition.ownerLogOnly", 5: "partition.ownerCoordOnly"}[kind]
+			log.SetCut(cutLog)
+			co.SetCut(cutCoord)
+			cl.count(name)
+			cl.tracef("%s: %s (log cut %v, coord cut %v) for %v", name, node, cutLog, cutCoord, d)
+			cl.after(d, func() { log.SetCut(false); co.SetCut(false) })
+		case 6: // clients cannot reach a gateway
+			g := cl.randomGateway(r)
 			if g == nil {
 				return
 			}
 			cl.mu.Lock()
 			g.unreachable = true
 			cl.mu.Unlock()
-			cl.cutLinks(1, g.idx)
+			cl.cutLinks(r, 1, g.idx)
 			cl.count("partition.clientGateway")
+			cl.tracef("clients cannot reach %s for %v", g.id, d)
 			cl.after(d, func() { cl.mu.Lock(); g.unreachable = false; cl.mu.Unlock() })
 		default: // a gateway cut off from the directory
-			g := cl.randomGateway()
+			g := cl.randomGateway(r)
 			if g == nil {
 				return
 			}
 			g.co.SetCut(true)
 			cl.count("partition.gwDirectory")
+			cl.tracef("%s cut from the directory for %v", g.id, d)
 			cl.after(d, func() { g.co.SetCut(false) })
 		}
 	})
@@ -265,7 +324,7 @@ func faultDrops(cl *mxCluster) {
 	})
 	cl.prof.UpdateFanout(func(f *chaostest.FanoutFaults) { f.DropProb = 0.3 })
 	// On a WebSocket a lost frame is a lost connection.
-	cl.loop(2*time.Second, 6*time.Second, func() { cl.cutLinks(0.2, -1) })
+	cl.loop(2*time.Second, 6*time.Second, func(r *chaostest.Rand) { cl.cutLinks(r, 0.2, -1) })
 }
 
 func faultDuplicates(cl *mxCluster) {
@@ -290,30 +349,38 @@ func faultReorder(cl *mxCluster) {
 }
 
 func faultRedisWipe(cl *mxCluster) {
-	cl.loop(2*time.Second, 8*time.Second, func() {
+	cl.loop(2*time.Second, 8*time.Second, func(r *chaostest.Rand) {
 		cl.fan.Wipe()
 		cl.efan.Wipe()
-		if cl.rng.Chance(0.4) {
+		cl.tracef("fan-out wiped")
+		if r.Chance(0.4) {
+			d := r.Between(2*time.Second, 10*time.Second)
 			cl.prof.UpdateFanout(func(f *chaostest.FanoutFaults) { f.Down = true })
-			cl.after(cl.rng.Between(2*time.Second, 10*time.Second), func() {
+			cl.tracef("fan-out down for %v", d)
+			cl.after(d, func() {
 				cl.prof.UpdateFanout(func(f *chaostest.FanoutFaults) { f.Down = false })
 			})
 		}
 	})
 }
 
-// faultStoreSlow: the owner's store answers slowly. In this harness latency is injected on the
-// owner's RPC (request and reply), never inside the runtime mutex (see chaostest); the sim owner
-// matrix parks a genuinely slow Append.
 // faultQuietWakeLost: the fan-out loses every subscription once, early, in a room that is quiet
 // apart from a few spaced-out commits, and nothing else goes wrong: no reconnect, no failover, no
 // other traffic that would re-subscribe anyone. Every later commit's wake-up goes nowhere, so the
 // only way a subscriber (the presenter's own ack included) sees it is Tail's poll of the log.
 func faultQuietWakeLost(cl *mxCluster) {
-	cl.after(3*time.Second, func() { cl.fan.Wipe() })
+	cl.after(3*time.Second, func() { cl.fan.Wipe(); cl.tracef("fan-out wiped") })
 }
 
-func faultStoreSlow(cl *mxCluster) {
+// faultOwnerCallsSlow: every gateway↔owner RPC (request and reply) is slow. This is NOT W11 (a slow
+// store): a store call is made inside roomruntime's one mutex, and under testing/synctest a
+// goroutine waiting on a sync.Mutex is not durably blocked, so a Log that slept there would stop
+// the bubble's clock and hang the run instead of failing it (see chaostest's package doc). Store
+// latency is therefore NOT TESTED in this in-memory matrix; it is covered at the STORE layer
+// (DynamoDB Local under the real adapters). What this does test is the same symptom one hop out:
+// every commit, join and subscribe takes up to seconds, concurrent calls reorder, and the gateway's
+// owner-call bound and the SDK's retry must cope.
+func faultOwnerCallsSlow(cl *mxCluster) {
 	cl.prof.UpdateNet(func(f *chaostest.NetFaults) { f.Delay, f.MaxDelay = 0.6, 4*time.Second })
 }
 
@@ -322,19 +389,27 @@ func faultStoreThrottled(cl *mxCluster) {
 	cl.prof.UpdateCoord(func(f *chaostest.CoordFaults) { f.ErrProb = 0.1 })
 }
 
+// faultStoreRefusing: the store refuses writes for a while, again and again; some writes time out
+// AFTER landing and some BEFORE (the writer cannot tell which: the same error); the coordinator goes
+// down, and some Claims and Renews land but report a timeout.
 func faultStoreRefusing(cl *mxCluster) {
-	cl.prof.UpdateLog(func(f *chaostest.LogFaults) { f.AmbiguousProb = 0.15 })
-	cl.loop(3*time.Second, 10*time.Second, func() {
+	cl.prof.UpdateLog(func(f *chaostest.LogFaults) { f.AmbiguousProb, f.AmbiguousLostProb = 0.15, 0.1 })
+	cl.prof.UpdateCoord(func(f *chaostest.CoordFaults) { f.AmbiguousProb = 0.1 })
+	cl.loop(3*time.Second, 10*time.Second, func(r *chaostest.Rand) {
+		d := r.Between(2*time.Second, 12*time.Second)
 		cl.prof.UpdateLog(func(f *chaostest.LogFaults) { f.RefuseWrites = true })
 		cl.count("store.refuseWindows")
-		cl.after(cl.rng.Between(2*time.Second, 12*time.Second), func() {
+		cl.tracef("store refuses writes for %v", d)
+		cl.after(d, func() {
 			cl.prof.UpdateLog(func(f *chaostest.LogFaults) { f.RefuseWrites = false })
 		})
 	})
-	cl.loop(8*time.Second, 20*time.Second, func() {
+	cl.loop(8*time.Second, 20*time.Second, func(r *chaostest.Rand) {
+		d := r.Between(time.Second, 6*time.Second)
 		cl.prof.UpdateCoord(func(f *chaostest.CoordFaults) { f.Down = true })
 		cl.count("store.coordOutages")
-		cl.after(cl.rng.Between(time.Second, 6*time.Second), func() {
+		cl.tracef("coordinator down for %v", d)
+		cl.after(d, func() {
 			cl.prof.UpdateCoord(func(f *chaostest.CoordFaults) { f.Down = false })
 		})
 	})
@@ -345,23 +420,28 @@ func faultStoreRefusing(cl *mxCluster) {
 // owner freezes past its lease so a survivor takes over while the frozen one still believes. Its
 // held requests and stream bytes resume when it wakes — a zombie with a stale view.
 func faultSplitBrain(cl *mxCluster) {
-	cl.loop(6*time.Second, 12*time.Second, func() {
-		o := cl.ownerOf(randomRoom(cl))
+	cl.loop(6*time.Second, 12*time.Second, func(r *chaostest.Rand) {
+		room := randomRoom(cl, r)
+		o := cl.ownerOf(room)
 		if o == nil {
 			return
 		}
-		cl.clocks.Set(o.node, -cl.rng.Between(time.Second, 4*time.Second))
+		node, _, _, _, _ := cl.ownerParts(o)
+		cl.clocks.Set(node, -r.Between(time.Second, 4*time.Second))
 		for _, other := range cl.liveOwners(o) {
-			cl.clocks.Set(other.node, cl.rng.Between(time.Second, 4*time.Second))
+			n, _, _, _, _ := cl.ownerParts(other)
+			cl.clocks.Set(n, r.Between(time.Second, 4*time.Second))
 		}
 		cl.count("clock.skews")
-		cl.freezeOwner(o, mxTTL+cl.rng.Between(time.Second, 15*time.Second))
-		if cl.rng.Chance(0.5) {
+		cl.tracef("split-brain skew around %s", node)
+		cl.freezeOwner(o, mxTTL+r.Between(time.Second, 15*time.Second))
+		if r.Chance(0.5) {
 			// …and the survivor that took over freezes too, so the room can come back to a node holding a
 			// stale copy.
-			cl.after(mxTTL+cl.rng.Between(2*time.Second, 5*time.Second), func() {
-				if n := cl.ownerOf(randomRoom(cl)); n != nil && n != o {
-					cl.freezeOwner(n, mxTTL+cl.rng.Between(time.Second, 8*time.Second))
+			d := mxTTL + r.Between(time.Second, 8*time.Second)
+			cl.after(mxTTL+r.Between(2*time.Second, 5*time.Second), func() {
+				if n := cl.ownerOf(room); n != nil && n != o {
+					cl.freezeOwner(n, d)
 				}
 			})
 		}
@@ -372,52 +452,58 @@ func faultClockSkew(cl *mxCluster) {
 	nodes := func() []string {
 		var out []string
 		for _, o := range cl.liveOwners(nil) {
-			out = append(out, o.node)
+			n, _, _, _, _ := cl.ownerParts(o)
+			out = append(out, n)
 		}
 		for _, g := range cl.gws {
 			out = append(out, g.id)
 		}
 		return out
 	}
-	cl.loop(3*time.Second, 10*time.Second, func() {
+	cl.loop(3*time.Second, 10*time.Second, func(r *chaostest.Rand) {
 		ns := nodes()
-		n := ns[cl.rng.IntN(len(ns))]
+		n := ns[r.IntN(len(ns))]
 		bound := mxTTL * 4 / 10
-		d := cl.rng.Between(-bound, bound)
-		if cl.rng.Chance(0.2) {
+		d := r.Between(-bound, bound)
+		if r.Chance(0.2) {
 			// A clock far outside any NTP bound, for a while.
-			d = cl.rng.Between(-mxTTL*3/2, mxTTL*3/2)
+			d = r.Between(-mxTTL*3/2, mxTTL*3/2)
 			cl.count("clock.extremeSkews")
-			cl.after(cl.rng.Between(5*time.Second, 10*time.Second), func() { cl.clocks.Set(n, 0) })
+			cl.after(r.Between(5*time.Second, 10*time.Second), func() { cl.clocks.Set(n, 0) })
 		}
 		cl.clocks.Set(n, d)
 		cl.count("clock.skews")
+		cl.tracef("clock %s skewed %v", n, d)
 	})
 }
 
 func faultFreeze(cl *mxCluster) {
-	cl.loop(3*time.Second, 10*time.Second, func() {
-		o := cl.ownerOf(randomRoom(cl))
-		if o == nil || cl.rng.Chance(0.4) {
-			o = cl.randomOwner(nil)
+	cl.loop(3*time.Second, 10*time.Second, func(r *chaostest.Rand) {
+		o := cl.ownerOf(randomRoom(cl, r))
+		if o == nil || r.Chance(0.4) {
+			o = cl.randomOwner(r, nil)
 		}
-		if o == nil || o.gate.Frozen() {
+		if o == nil {
 			return
 		}
-		cl.freezeOwner(o, cl.rng.Between(500*time.Millisecond, 25*time.Second))
+		if _, _, _, _, gate := cl.ownerParts(o); gate.Frozen() {
+			return
+		}
+		cl.freezeOwner(o, r.Between(500*time.Millisecond, 25*time.Second))
 	})
 }
 
 // faultReconnectStorm drops every client at once and has them all come back on the same beat (no
 // jitter — the SDK's backoff has none), by killing every gateway together.
 func faultReconnectStorm(cl *mxCluster) {
-	cl.loop(8*time.Second, 15*time.Second, func() {
+	cl.loop(8*time.Second, 15*time.Second, func(r *chaostest.Rand) {
 		cl.stormSync.Store(true)
 		cl.count("storm.events")
 		cl.mu.Lock()
 		gws := append([]*mxGateway(nil), cl.gws...)
 		cl.mu.Unlock()
-		restart := cl.rng.Dur(500 * time.Millisecond)
+		restart := r.Dur(500 * time.Millisecond)
+		cl.tracef("reconnect storm")
 		for _, g := range gws {
 			cl.killGateway(g, restart)
 		}
@@ -426,7 +512,7 @@ func faultReconnectStorm(cl *mxCluster) {
 }
 
 func faultLinkCuts(cl *mxCluster) {
-	cl.loop(2*time.Second, 8*time.Second, func() { cl.cutLinks(0.15, -1) })
+	cl.loop(2*time.Second, 8*time.Second, func(r *chaostest.Rand) { cl.cutLinks(r, 0.15, -1) })
 }
 
 // faultRollingDeploy replaces every owner, then every gateway, one at a time, mid-class: drain (no
@@ -434,10 +520,11 @@ func faultLinkCuts(cl *mxCluster) {
 // version under a new identity and address; then restart each gateway, whose clients resume
 // elsewhere. Owners are always replaced while another serves.
 func faultRollingDeploy(cl *mxCluster) {
+	r := cl.stream("deploy")
 	cl.wg.Add(1)
 	go func() {
 		defer cl.wg.Done()
-		if !sleepCtx(cl.ctx, cl.rng.Between(5*time.Second, 12*time.Second)) {
+		if !sleepCtx(cl.ctx, r.Between(5*time.Second, 12*time.Second)) {
 			return
 		}
 		for i := range cl.owners {
@@ -453,38 +540,44 @@ func faultRollingDeploy(cl *mxCluster) {
 				cl.mu.Unlock()
 				if alive {
 					rt.SetDraining(true)
+					cl.tracef("deploy: drain owner slot %d", o.slot)
 				}
 			}) {
 				return
 			}
-			if !sleepCtx(cl.ctx, cl.rng.Between(500*time.Millisecond, 2*time.Second)) {
+			if !sleepCtx(cl.ctx, r.Between(500*time.Millisecond, 2*time.Second)) {
 				return
 			}
 			if !cl.do(func() {
+				cl.mu.Lock()
+				rt := o.rt
+				cl.mu.Unlock()
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_ = o.rt.Shutdown(ctx)
+				_ = rt.Shutdown(ctx)
 				cancel()
 				cl.mu.Lock()
-				cl.killOwnerLocked(o)
+				cl.killOwnerLocked(o, "chaos")
 				o.version++
 				cl.startOwner(o)
 				cl.counters["deploy.ownerSteps"]++
 				cl.mu.Unlock()
+				cl.tracef("deploy: replaced owner slot %d", o.slot)
 			}) {
 				return
 			}
-			if !sleepCtx(cl.ctx, cl.rng.Between(2*time.Second, 5*time.Second)) {
+			if !sleepCtx(cl.ctx, r.Between(2*time.Second, 5*time.Second)) {
 				return
 			}
 		}
 		for _, g := range cl.gws {
+			d := r.Dur(time.Second)
 			if !cl.do(func() {
-				cl.killGateway(g, cl.rng.Dur(time.Second))
+				cl.killGateway(g, d)
 				cl.count("deploy.gatewaySteps")
 			}) {
 				return
 			}
-			if !sleepCtx(cl.ctx, cl.rng.Between(2*time.Second, 4*time.Second)) {
+			if !sleepCtx(cl.ctx, r.Between(2*time.Second, 4*time.Second)) {
 				return
 			}
 		}
@@ -503,7 +596,7 @@ var mxFamilies = map[string]func(*mxCluster){
 	"delays":        faultDelays,
 	"reorder":       faultReorder,
 	"redis-wipe":    faultRedisWipe,
-	"store-slow":    faultStoreSlow,
+	"calls-slow":    faultOwnerCallsSlow,
 	"throttle":      faultStoreThrottled,
 	"refuse":        faultStoreRefusing,
 	"split-brain":   faultSplitBrain,
@@ -548,7 +641,11 @@ func mxScenarios() []mxScenario {
 		},
 		{
 			name: "network-split", rows: "W5", chaos: faultPartitions, cfg: mxConfig{gateways: 3},
-			teeth: []string{"net.partitioned", "partition.ownerStore", "log.cut", "coord.nodeErrors", "partition.clientGateway", "client.frozen"},
+			teeth: []string{
+				"net.partitioned", "partition.gwOwner", "partition.ownerIsolated", "partition.oneWay", "net.oneWayLost",
+				"partition.ownerStore", "partition.ownerLogOnly", "partition.ownerCoordOnly", "log.cut", "coord.nodeErrors",
+				"partition.clientGateway", "partition.gwDirectory", "client.frozen",
+			},
 		},
 		{
 			name: "dropped-messages", rows: "W6", chaos: faultDrops,
@@ -576,7 +673,8 @@ func mxScenarios() []mxScenario {
 			teeth: []string{"fanout.wipes", "fanout.lostToWipe", "fanout.lostDown"},
 		},
 		{
-			name: "store-slow", rows: "W11", chaos: faultStoreSlow,
+			// W11 itself (a slow STORE) is not testable in this matrix; see faultOwnerCallsSlow.
+			name: "owner-calls-slow", rows: "W11-partial", chaos: faultOwnerCallsSlow,
 			teeth: []string{"net.delayed"},
 		},
 		{
@@ -585,7 +683,10 @@ func mxScenarios() []mxScenario {
 		},
 		{
 			name: "store-refusing-writes", rows: "W13", chaos: faultStoreRefusing,
-			teeth: []string{"log.refused", "log.ambiguous", "store.refuseWindows", "store.coordOutages", "net.duplicateReplies"},
+			teeth: []string{
+				"log.refused", "log.ambiguous", "log.ambiguousLost", "coord.ambiguous", "store.refuseWindows",
+				"store.coordOutages", "net.duplicateReplies",
+			},
 		},
 		{
 			name: "two-owners-believe", rows: "W14", chaos: faultSplitBrain, cfg: mxConfig{chaos: 60 * time.Second},
@@ -608,23 +709,27 @@ func mxScenarios() []mxScenario {
 			name: "very-long-class", rows: "W18", seeds: 1,
 			chaos: combine(
 				func(cl *mxCluster) {
-					cl.loop(5*time.Minute, 15*time.Minute, func() {
-						switch cl.rng.IntN(5) {
+					cl.loop(5*time.Minute, 15*time.Minute, func(r *chaostest.Rand) {
+						switch r.IntN(5) {
 						case 0:
-							if o := cl.ownerOf(randomRoom(cl)); o != nil {
-								o.log.ArmKillAtAppend(0.5, func() { cl.killOwner(o, cl.rng.Between(5*time.Second, 30*time.Second)) })
+							if o := cl.ownerOf(randomRoom(cl, r)); o != nil {
+								_, _, log, _, _ := cl.ownerParts(o)
+								d := r.Between(5*time.Second, 30*time.Second)
+								log.ArmKillAtAppend(0.5, func() { cl.killOwner(o, d) })
+								cl.tracef("arm kill-at-append")
 							}
 						case 1:
-							if g := cl.randomGateway(); g != nil {
-								cl.killGateway(g, cl.rng.Between(time.Second, 10*time.Second))
+							if g := cl.randomGateway(r); g != nil {
+								cl.killGateway(g, r.Between(time.Second, 10*time.Second))
 							}
 						case 2:
 							cl.fan.Wipe()
+							cl.tracef("fan-out wiped")
 						case 3:
-							cl.cutLinks(0.5, -1)
+							cl.cutLinks(r, 0.5, -1)
 						default:
-							if o := cl.randomOwner(nil); o != nil {
-								cl.freezeOwner(o, cl.rng.Between(time.Second, 20*time.Second))
+							if o := cl.randomOwner(r, nil); o != nil {
+								cl.freezeOwner(o, r.Between(time.Second, 20*time.Second))
 							}
 						}
 					})
@@ -634,19 +739,20 @@ func mxScenarios() []mxScenario {
 		},
 		{
 			name: "very-slow-client", rows: "W19",
+			// The slow readers fall far enough behind to overflow the gateway's queue and a small
+			// socket buffer, so the server cuts them and they re-read from their cursor: the teeth
+			// prove that path ran, and I5 that they still converge without a reload.
 			cfg: mxConfig{
 				presenters: 2, watchers: 4, slowWatchers: 2, slowDelay: 100 * time.Millisecond,
-				quota: 200, mintMin: 30 * time.Millisecond, mintMax: 120 * time.Millisecond,
-				chaos: 20 * time.Second, converge: 8 * time.Minute,
+				quota: 200, sockBuf: 16, chaos: 20 * time.Second, converge: 8 * time.Minute,
 			},
 			chaos: faultLinkCuts,
-			teeth: []string{"client.slowLagAtHeal>=100"},
+			teeth: []string{"client.slowLagAtHeal>=100", "client.slowServerDrops", "client.slowRereads"},
 		},
 		{
 			name: "one-very-busy-room", rows: "W20",
 			cfg: mxConfig{
-				gateways: 3, presenters: 6, watchers: 36,
-				quota: 40, mintMin: 50 * time.Millisecond, mintMax: 400 * time.Millisecond, chaos: 30 * time.Second,
+				gateways: 3, presenters: 6, watchers: 36, quota: 80, chaos: 30 * time.Second,
 			},
 			chaos: combine(faultOwnerKillMidWrite, faultLinkCuts),
 			teeth: []string{"clients>=42", "log.maxHead>=200", "log.killedMidWrite"},
@@ -685,10 +791,12 @@ func mxStorm(cl *mxCluster) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	picked := 4 + cl.rng.IntN(5)
+	r := cl.stream("storm")
+	picked := 4 + r.IntN(5)
 	for i := 0; i < picked && len(names) > 0; i++ {
-		j := cl.rng.IntN(len(names))
+		j := r.IntN(len(names))
 		cl.count("storm.family." + names[j])
+		cl.tracef("storm family %s", names[j])
 		mxFamilies[names[j]](cl)
 		names = append(names[:j], names[j+1:]...)
 	}
@@ -718,17 +826,68 @@ func TestDST_MatrixRegressions(t *testing.T) {
 		}
 		t.Run(fmt.Sprintf("%s/seed=%d", r.scenario, r.seed), func(t *testing.T) {
 			t.Parallel()
-			if res := runMX(t, sc, r.seed); len(res.violations) > 0 {
+			res := runMX(t, sc, r.seed)
+			if len(res.violations) > 0 {
 				t.Fatalf("regression (%s) is back:\n  %s", r.found, strings.Join(res.violations, "\n  "))
+			}
+			if res.counters[r.requires] < 1 {
+				t.Fatalf("regression seed no longer drives its fault: %s = 0 (%s)", r.requires, r.found)
 			}
 		})
 	}
+}
+
+// TestDST_MatrixTraceIsDeterministic runs one seed of every scenario twice and compares the fault
+// traces: what was done, to whom, and when. The SCHEDULE (each fault loop's intervals and draws) is
+// a pure function of the seed. What a fault picks as its target can depend on cluster state (who
+// owns a room right now), and synctest does not pin the goroutine interleaving that state comes
+// from; so the test requires the two traces to be identical, and when they are not it prints where
+// they part.
+func TestDST_MatrixTraceIsDeterministic(t *testing.T) {
+	for _, sc := range mxScenarios() {
+		if sc.cfg.chaos > 10*time.Minute {
+			continue // the 2-hour class: its trace is checked by the soak in the nightly
+		}
+		t.Run(sc.name, func(t *testing.T) {
+			t.Parallel()
+			a, b := runMX(t, sc, 1), runMX(t, sc, 1)
+			if d := firstDiff(a.trace, b.trace); d >= 0 {
+				t.Errorf("%s seed 1: the fault trace differs between two runs at line %d of %d/%d:\n  run 1: %s\n  run 2: %s",
+					sc.name, d+1, len(a.trace), len(b.trace), lineAt(a.trace, d), lineAt(b.trace, d))
+			}
+			if len(a.trace) == 0 && sc.chaos != nil {
+				t.Errorf("%s: empty fault trace", sc.name)
+			}
+		})
+	}
+}
+
+func firstDiff(a, b []string) int {
+	for i := 0; i < len(a) || i < len(b); i++ {
+		if lineAt(a, i) != lineAt(b, i) {
+			return i
+		}
+	}
+	return -1
+}
+
+func lineAt(s []string, i int) string {
+	if i < 0 || i >= len(s) {
+		return "(none)"
+	}
+	return s[i]
+}
+
+// mxMaxCounters are per-seed maxima: a sweep takes their max, not their sum.
+var mxMaxCounters = map[string]bool{
+	"client.maxAttempts": true, "client.maxSends": true, "log.maxHead": true, "client.slowLagAtHeal": true,
 }
 
 func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 	var mu sync.Mutex
 	total := map[string]int{}
 	var failed []uint64
+	var lastMin, lastMax time.Duration = -1, -1
 	t.Run("seeds", func(t *testing.T) {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
@@ -736,7 +895,17 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 				res := runMX(t, sc, seed)
 				mu.Lock()
 				for k, v := range res.counters {
-					total[k] += v
+					if mxMaxCounters[k] {
+						total[k] = max(total[k], v)
+					} else {
+						total[k] += v
+					}
+				}
+				if d := res.lastBeforeHeal; d >= 0 {
+					if lastMin < 0 || d < lastMin {
+						lastMin = d
+					}
+					lastMax = max(lastMax, d)
 				}
 				if len(res.violations) > 0 {
 					failed = append(failed, seed)
@@ -771,7 +940,10 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 			fmt.Fprintf(&b, " %s=%d", k, total[k])
 		}
 	}
-	t.Logf("%s (%s) over %d seeds:%s", sc.name, sc.rows, len(seeds), b.String())
+	// Always shown, zero or not: how busy the log was when the faults stopped, and the I4 evidence.
+	t.Logf("%s (%s) over %d seeds: last commit before heal %v..%v; log.appendsAfterHeal=%d log.zombieWrites=%d log.unfencedWrites=%d;%s",
+		sc.name, sc.rows, len(seeds), lastMin, lastMax, total["log.appendsAfterHeal"], total["log.zombieWrites"],
+		total["log.unfencedWrites"], b.String())
 }
 
 // toothHolds evaluates "a", "a>=N" or "a+b+c>=N" against the sweep's counters.

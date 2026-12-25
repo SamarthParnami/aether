@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
@@ -40,9 +41,9 @@ const mxTTL = 10 * time.Second // roomruntime's default lease TTL; scenarios rea
 
 type mxConfig struct {
 	owners, gateways, rooms int
-	presenters, watchers    int // per room
-	quota                   int // commits per presenter during chaos
-	mintMin, mintMax        time.Duration
+	presenters, watchers    int           // per room
+	quota                   int           // commits per presenter during chaos
+	mintMin, mintMax        time.Duration // explicit spacing; 0 = quota spread over the chaos window
 	chaos                   time.Duration
 	converge                time.Duration
 	emptyRooms              bool // no bootstrap commit: clients first join an EMPTY room (cursor 0)
@@ -65,9 +66,9 @@ func (c mxConfig) withDefaults() mxConfig {
 	def(&c.watchers, 3)
 	def(&c.quota, 10)
 	def(&c.sockBuf, 256)
-	if c.mintMin == 0 {
-		c.mintMin, c.mintMax = 300*time.Millisecond, 3*time.Second
-	}
+	// mintMin 0 (the default) spreads each presenter's quota over the whole chaos window, one commit
+	// in each of quota equal slices, so the log is busy until the faults stop (a quota spent in the
+	// first seconds would let every fault hit a quiet log).
 	if c.chaos == 0 {
 		c.chaos = 45 * time.Second
 	}
@@ -84,6 +85,7 @@ type mxLinkFaults struct {
 
 type mxOwner struct {
 	slot, version int
+	inc           int // incarnations started, for its rng streams
 	node, addr    string
 	rt            *roomruntime.Runtime
 	log           *chaostest.Log
@@ -107,9 +109,13 @@ type mxGateway struct {
 }
 
 type mxCluster struct {
-	seed   uint64
-	cfg    mxConfig
-	rng    *chaostest.Rand
+	seed uint64
+	cfg  mxConfig
+	// root is the seed's root stream. Nothing draws from it directly: every independent actor (a
+	// client, a fault loop, a node incarnation, the placer, a network endpoint, a fan-out room) draws
+	// from its own named stream (root.Derive), so what one goroutine draws never depends on what
+	// another drew first. synctest pins time, not interleaving; see TestDST_MatrixTraceIsDeterministic.
+	root   *chaostest.Rand
 	prof   *chaostest.Profile
 	clocks *chaostest.Clocks
 	mem    *logstore.Memory
@@ -127,6 +133,18 @@ type mxCluster struct {
 	cwg    sync.WaitGroup // clients
 
 	stormSync atomic.Bool
+	// chaosOn is true only while the chaos phase runs: a kill counts toward a scenario's teeth only
+	// then (never the heal's replacements or the teardown's).
+	chaosOn atomic.Bool
+	loops   int // fault loops registered, naming their rng streams (setup is sequential)
+
+	start     time.Time         // fake time the cluster was built
+	healAt    time.Time         // fake time of the heal
+	healHeads map[string]uint64 // each room's log head at the heal
+	healRecs  int               // appends recorded before the heal (the book is in landing order)
+
+	traceMu sync.Mutex
+	trace   []string // every fault action, in order, with its fake time
 
 	// chaosMu makes a fault action and Heal mutually exclusive, so nothing scheduled during the chaos
 	// phase (a delayed restart, a thaw) can fire into the convergence phase.
@@ -135,6 +153,7 @@ type mxCluster struct {
 	chaosEnd time.Time
 
 	mu       sync.Mutex
+	down     bool // tearing down: nothing restarts any more
 	owners   []*mxOwner
 	gws      []*mxGateway
 	taps     []*mxTap
@@ -145,11 +164,11 @@ type mxCluster struct {
 }
 
 func newMXCluster(seed uint64, cfg mxConfig) *mxCluster {
-	rng := chaostest.NewRand(seed)
+	root := chaostest.NewRand(seed)
 	prof := chaostest.NewProfile()
 	clocks := chaostest.NewClocks(time.Now)
 	cl := &mxCluster{
-		seed: seed, cfg: cfg, rng: rng, prof: prof, clocks: clocks,
+		seed: seed, cfg: cfg, root: root, prof: prof, clocks: clocks, start: time.Now(),
 		mem:      logstore.NewMemory(),
 		book:     chaostest.NewAppendBook(),
 		secret:   []byte(fmt.Sprintf("dst-cluster-secret-%d", seed)),
@@ -157,9 +176,9 @@ func newMXCluster(seed uint64, cfg mxConfig) *mxCluster {
 		links:    map[*mxClient]*mxLink{},
 	}
 	cl.co = chaostest.NewCheckedCoord(coord.NewMemory(), clocks)
-	cl.fan = chaostest.NewFanout(rng.Fork(), prof)
-	cl.efan = chaostest.NewEphemeralFanout(rng.Fork(), prof)
-	cl.net = chaostest.NewNet(rng.Fork(), prof)
+	cl.fan = chaostest.NewFanout(root.Derive("fanout"), prof)
+	cl.efan = chaostest.NewEphemeralFanout(root.Derive("efanout"), prof)
+	cl.net = chaostest.NewNet(root.Derive("net"), prof)
 	cl.ctx, cl.cancel = context.WithCancel(context.Background())
 	for i := 0; i < cfg.rooms; i++ {
 		cl.rooms = append(cl.rooms, fmt.Sprintf("room-%d", i))
@@ -176,6 +195,22 @@ func newMXCluster(seed uint64, cfg mxConfig) *mxCluster {
 }
 
 func (cl *mxCluster) count(name string) { cl.add(name, 1) }
+
+// tracef records one fault action with its fake time since the cluster started. Fault actions are
+// what a seed is supposed to pin; see TestDST_MatrixTraceIsDeterministic.
+func (cl *mxCluster) tracef(format string, args ...any) {
+	at := time.Since(cl.start)
+	line := fmt.Sprintf("%9.3fs ", at.Seconds()) + fmt.Sprintf(format, args...)
+	cl.traceMu.Lock()
+	cl.trace = append(cl.trace, line)
+	cl.traceMu.Unlock()
+}
+
+func (cl *mxCluster) traceLines() []string {
+	cl.traceMu.Lock()
+	defer cl.traceMu.Unlock()
+	return append([]string(nil), cl.trace...)
+}
 
 func (cl *mxCluster) add(name string, n int) {
 	cl.mu.Lock()
@@ -199,8 +234,10 @@ func (cl *mxCluster) startOwner(o *mxOwner) {
 		o.node = fmt.Sprintf("owner-%d.v%d", o.slot, o.version)
 	}
 	o.addr = o.node
-	o.log = chaostest.NewLog(cl.mem, o.node, cl.co, cl.clocks, cl.book, cl.rng.Fork(), cl.prof)
-	o.co = chaostest.NewCoord(cl.co, cl.rng.Fork(), cl.prof)
+	o.inc++
+	stream := fmt.Sprintf("owner/%d/%d", o.slot, o.inc)
+	o.log = chaostest.NewLog(cl.mem, o.node, cl.co, cl.clocks, cl.book, cl.root.Derive(stream+"/log"), cl.prof)
+	o.co = chaostest.NewCoord(cl.co, cl.root.Derive(stream+"/coord"), cl.prof)
 	o.gate = chaostest.NewGate()
 	o.rt = roomruntime.New(o.log, cl.fan,
 		roomruntime.WithNodeID(o.node), roomruntime.WithAddr(o.addr),
@@ -212,9 +249,10 @@ func (cl *mxCluster) startOwner(o *mxOwner) {
 	o.alive, o.draining = true, false
 }
 
-// killOwner is a hard crash: nothing the process does afterwards reaches the store or the
-// coordinator, its calls are reset, and its lease is left to lapse.
-func (cl *mxCluster) killOwnerLocked(o *mxOwner) {
+// killOwnerLocked is a hard crash: nothing the process does afterwards reaches the store or the
+// coordinator, its calls are reset, and its lease is left to lapse. Only a kill made while the chaos
+// phase runs counts as owner.kills (the teeth); the heal's replacements and the teardown do not.
+func (cl *mxCluster) killOwnerLocked(o *mxOwner, why string) {
 	if !o.alive {
 		return
 	}
@@ -222,14 +260,54 @@ func (cl *mxCluster) killOwnerLocked(o *mxOwner) {
 	o.log.Kill()
 	o.co.Kill()
 	o.stop()
-	cl.counters["owner.kills"]++
+	switch why {
+	case "chaos":
+		cl.counters["owner.kills"]++
+	case "late":
+		cl.counters["owner.lateKills"]++
+	}
 }
 
+// killOwner kills o from a fault (a loop, a timer, or an armed kill firing inside the runtime) and
+// restarts it after restartAfter. An armed kill can fire just after the heal (it was taken from
+// the arm a moment before the heal disarmed it); the heal promised every node back, so such a late
+// kill restarts the node at once. It never blocks: an armed kill runs under the runtime's mutex.
 func (cl *mxCluster) killOwner(o *mxOwner, restartAfter time.Duration) {
 	cl.mu.Lock()
-	cl.killOwnerLocked(o)
+	late := !cl.chaosOn.Load()
+	why := "chaos"
+	if late {
+		why = "late"
+	}
+	node := o.node
+	cl.killOwnerLocked(o, why)
 	cl.mu.Unlock()
+	cl.tracef("kill owner %s (%s), restart in %v", node, why, restartAfter)
+	if late {
+		cl.reviveLate(func() {
+			if !o.alive {
+				cl.startOwner(o)
+			}
+		})
+		return
+	}
 	cl.restartOwnerAfter(o, restartAfter)
+}
+
+// reviveLate runs fn under chaosMu and cl.mu (the lock order every restart uses) on its own
+// goroutine, unless the cluster is being torn down.
+func (cl *mxCluster) reviveLate(fn func()) {
+	cl.wg.Add(1)
+	go func() {
+		defer cl.wg.Done()
+		cl.chaosMu.Lock()
+		defer cl.chaosMu.Unlock()
+		cl.mu.Lock()
+		defer cl.mu.Unlock()
+		if !cl.down {
+			fn()
+		}
+	}()
 }
 
 func (cl *mxCluster) restartOwnerAfter(o *mxOwner, d time.Duration) {
@@ -271,28 +349,37 @@ func (cl *mxCluster) liveOwners(except *mxOwner) []*mxOwner {
 	return out
 }
 
-func (cl *mxCluster) randomOwner(except *mxOwner) *mxOwner {
+func (cl *mxCluster) randomOwner(r *chaostest.Rand, except *mxOwner) *mxOwner {
 	live := cl.liveOwners(except)
 	if len(live) == 0 {
 		return nil
 	}
-	return live[cl.rng.IntN(len(live))]
+	return live[r.IntN(len(live))]
+}
+
+// ownerParts reads the fields a restart replaces, under cl.mu.
+func (cl *mxCluster) ownerParts(o *mxOwner) (node, addr string, log *chaostest.Log, co *chaostest.Coord, gate *chaostest.Gate) {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return o.node, o.addr, o.log, o.co, o.gate
 }
 
 func (cl *mxCluster) freezeOwner(o *mxOwner, d time.Duration) {
-	o.co.SetFrozen(true)
-	o.gate.Freeze()
+	node, _, _, co, gate := cl.ownerParts(o)
+	co.SetFrozen(true)
+	gate.Freeze()
 	cl.count("owner.freezes")
-	cl.after(d, func() {
-		o.co.SetFrozen(false)
-		o.gate.Thaw()
+	cl.tracef("freeze owner %s for %v", node, d)
+	cl.after(d, func() { // thaw exactly what was frozen, even if o restarted meanwhile
+		co.SetFrozen(false)
+		gate.Thaw()
 	})
 }
 
 // ---- gateways -------------------------------------------------------------------------------------
 
 func (cl *mxCluster) startGateway(g *mxGateway) {
-	g.co = chaostest.NewCoord(cl.co, cl.rng.Fork(), cl.prof)
+	g.co = chaostest.NewCoord(cl.co, cl.root.Derive(fmt.Sprintf("gw/%d/%d/coord", g.idx, g.gen)), cl.prof)
 	g.srv = NewServer(DevAuthenticator{Header: "X-Aether-Principal"},
 		NewOwnerLocator(g.co,
 			WithLocatorHTTPClient(cl.net.Client(g.id)),
@@ -304,7 +391,9 @@ func (cl *mxCluster) startGateway(g *mxGateway) {
 	g.gen++
 }
 
-func (cl *mxCluster) killGatewayLocked(g *mxGateway) {
+// killGatewayLocked kills a gateway process: every connection and call it had dies. Only a kill
+// made while the chaos phase runs counts as gateway.kills.
+func (cl *mxCluster) killGatewayLocked(g *mxGateway, why string) {
 	if !g.alive {
 		return
 	}
@@ -312,13 +401,32 @@ func (cl *mxCluster) killGatewayLocked(g *mxGateway) {
 	g.gen++
 	g.cancel()
 	cl.net.CutFrom(g.id)
-	cl.counters["gateway.kills"]++
+	switch why {
+	case "chaos":
+		cl.counters["gateway.kills"]++
+	case "late":
+		cl.counters["gateway.lateKills"]++
+	}
 }
 
 func (cl *mxCluster) killGateway(g *mxGateway, restartAfter time.Duration) {
 	cl.mu.Lock()
-	cl.killGatewayLocked(g)
+	late := !cl.chaosOn.Load()
+	why := "chaos"
+	if late {
+		why = "late"
+	}
+	cl.killGatewayLocked(g, why)
 	cl.mu.Unlock()
+	cl.tracef("kill gateway %s (%s), restart in %v", g.id, why, restartAfter)
+	if late {
+		cl.reviveLate(func() {
+			if !g.alive {
+				cl.startGateway(g)
+			}
+		})
+		return
+	}
 	cl.after(restartAfter, func() {
 		cl.mu.Lock()
 		defer cl.mu.Unlock()
@@ -336,7 +444,7 @@ func (cl *mxCluster) gatewayKilled(l *mxLink) bool {
 	return g.gen != l.gen
 }
 
-func (cl *mxCluster) randomGateway() *mxGateway {
+func (cl *mxCluster) randomGateway(r *chaostest.Rand) *mxGateway {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
 	var live []*mxGateway
@@ -348,7 +456,7 @@ func (cl *mxCluster) randomGateway() *mxGateway {
 	if len(live) == 0 {
 		return nil
 	}
-	return live[cl.rng.IntN(len(live))]
+	return live[r.IntN(len(live))]
 }
 
 var errNoGateway = errors.New("dst: no reachable gateway")
@@ -366,12 +474,12 @@ func (cl *mxCluster) dial(_ context.Context, c *mxClient) (*mxLink, func(), erro
 		cl.mu.Unlock()
 		return nil, nil, errNoGateway
 	}
-	g := live[cl.rng.IntN(len(live))]
+	g := live[c.rng.IntN(len(live))]
 	srv, gctx, gen := g.srv, g.ctx, g.gen
 	client, server := newFramePipe()
-	tap := &mxTap{frameConn: newMXSock(server, cl.cfg.sockBuf), gw: g.id}
+	tap := &mxTap{frameConn: newMXSock(server, cl.cfg.sockBuf), gw: g.id, client: c.name, slow: c.slow > 0}
 	cl.taps = append(cl.taps, tap)
-	link := &mxLink{pipe: client, gw: g.idx, gen: gen, cl: cl}
+	link := &mxLink{pipe: client, gw: g.idx, gen: gen, cl: cl, rng: c.linkRng}
 	cl.links[c] = link
 	cl.mu.Unlock()
 
@@ -393,12 +501,18 @@ func (cl *mxCluster) dial(_ context.Context, c *mxClient) (*mxLink, func(), erro
 	}, nil
 }
 
-// cutLinks cuts a fraction of the live client connections (wifi blips, a NAT rebind).
-func (cl *mxCluster) cutLinks(frac float64, onlyGW int) int {
+// cutLinks cuts a fraction of the live client connections (wifi blips, a NAT rebind). Links are
+// visited in client-name order, so the draws do not follow Go's random map order.
+func (cl *mxCluster) cutLinks(r *chaostest.Rand, frac float64, onlyGW int) int {
 	cl.mu.Lock()
+	clients := make([]*mxClient, 0, len(cl.links))
+	for c := range cl.links {
+		clients = append(clients, c)
+	}
+	sort.Slice(clients, func(i, j int) bool { return clients[i].name < clients[j].name })
 	var cut []*mxLink
-	for _, l := range cl.links {
-		if (onlyGW < 0 || l.gw == onlyGW) && cl.rng.Chance(frac) {
+	for _, c := range clients {
+		if l := cl.links[c]; (onlyGW < 0 || l.gw == onlyGW) && r.Chance(frac) {
 			cut = append(cut, l)
 		}
 	}
@@ -406,6 +520,9 @@ func (cl *mxCluster) cutLinks(frac float64, onlyGW int) int {
 	cl.mu.Unlock()
 	for _, l := range cut {
 		l.Cut()
+	}
+	if len(cut) > 0 {
+		cl.tracef("cut %d client link(s), gateway %d", len(cut), onlyGW)
 	}
 	return len(cut)
 }
@@ -419,25 +536,27 @@ func (cl *mxCluster) placer() {
 	defer cl.wg.Done()
 	cl.net.Exempt("placer")
 	ep := cl.net.Client("placer")
+	r := cl.root.Derive("placer")
 	for sleepCtx(cl.ctx, 250*time.Millisecond) {
 		for _, room := range cl.rooms {
 			if _, ok, _ := cl.co.Current(cl.ctx, room, cl.clocks.True()); ok {
 				continue
 			}
+			// Every field a restart replaces is read under cl.mu, the address included.
 			cl.mu.Lock()
-			var cands []*mxOwner
+			var cands []string
 			for _, o := range cl.owners {
 				if o.alive && !o.draining && !o.gate.Frozen() {
-					cands = append(cands, o)
+					cands = append(cands, o.addr)
 				}
 			}
 			cl.mu.Unlock()
 			if len(cands) == 0 {
 				continue
 			}
-			o := cands[cl.rng.IntN(len(cands))]
+			addr := cands[r.IntN(len(cands))]
 			ctx, cancel := context.WithTimeout(cl.ctx, 2*time.Second)
-			_, err := aetherv1connect.NewRoomServiceClient(ep, "http://"+o.addr).GetSnapshot(ctx,
+			_, err := aetherv1connect.NewRoomServiceClient(ep, "http://"+addr).GetSnapshot(ctx,
 				connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: room}))
 			cancel()
 			if err == nil {
@@ -475,13 +594,22 @@ func (cl *mxCluster) do(fn func()) bool {
 	return true
 }
 
-// loop runs fn at random intervals in [lo,hi] until the chaos phase ends.
-func (cl *mxCluster) loop(lo, hi time.Duration, fn func()) {
+// stream returns a new named rng stream for a fault family's one-off draws (setup is sequential, so
+// the n-th stream of a run is always the same one).
+func (cl *mxCluster) stream(kind string) *chaostest.Rand {
+	cl.loops++
+	return cl.root.Derive(fmt.Sprintf("fault/%d/%s", cl.loops, kind))
+}
+
+// loop runs fn at random intervals in [lo,hi] until the chaos phase ends. Each loop draws from its
+// own stream — its intervals and fn's choices — so another goroutine's draws never shift it.
+func (cl *mxCluster) loop(lo, hi time.Duration, fn func(r *chaostest.Rand)) {
+	r := cl.stream("loop")
 	cl.wg.Add(1)
 	go func() {
 		defer cl.wg.Done()
 		for {
-			if !sleepCtx(cl.ctx, cl.rng.Between(lo, hi)) {
+			if !sleepCtx(cl.ctx, r.Between(lo, hi)) {
 				return
 			}
 			cl.chaosMu.Lock()
@@ -489,7 +617,7 @@ func (cl *mxCluster) loop(lo, hi time.Duration, fn func()) {
 				cl.chaosMu.Unlock()
 				return
 			}
-			fn()
+			fn(r)
 			cl.chaosMu.Unlock()
 		}
 	}()
@@ -500,7 +628,10 @@ func (cl *mxCluster) loop(lo, hi time.Duration, fn func()) {
 func (cl *mxCluster) heal() {
 	cl.chaosMu.Lock()
 	defer cl.chaosMu.Unlock()
+	cl.chaosOn.Store(false)
 	cl.healed = true
+	cl.healAt = time.Now()
+	cl.tracef("heal")
 	cl.prof.Heal()
 	cl.net.HealAll()
 	cl.net.DisarmAll()
@@ -518,7 +649,7 @@ func (cl *mxCluster) heal() {
 		o.gate.Thaw()
 		if o.draining && o.alive {
 			// A rolling deploy cut short: finish replacing this owner.
-			cl.killOwnerLocked(o)
+			cl.killOwnerLocked(o, "heal")
 			o.version++
 		}
 		if !o.alive {
@@ -532,10 +663,19 @@ func (cl *mxCluster) heal() {
 			cl.startGateway(g)
 		}
 	}
+	cl.healHeads = cl.heads()
+	// synctest time does not move while goroutines run, so a post-heal append can carry the heal's
+	// own timestamp: "after the heal" is judged by landing order, not by the clock.
+	cl.healRecs = len(cl.book.Records())
 	for _, c := range cl.clients {
 		c.mu.Lock()
 		c.stopMint = true
 		c.mu.Unlock()
+		if c.presenter {
+			// One commit after the heal from every presenter: the converge phase must deliver it to
+			// every client, so the system is proven live again, not just caught up on old writes.
+			c.mintOne(true)
+		}
 	}
 }
 
@@ -546,6 +686,10 @@ type mxResult struct {
 	counters   map[string]int
 	heads      []uint64
 	wall       time.Duration
+	// lastBeforeHeal is how long before the heal the last pre-heal append landed (fake time): small
+	// means the faults hit a busy log. -1 if nothing landed before the heal.
+	lastBeforeHeal time.Duration
+	trace          []string
 }
 
 type mxScenario struct {
@@ -575,8 +719,9 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 	// Bootstrap: each room gets one commit on a random owner, so a client's first join lands on a
 	// non-empty room and its cursor is never 0 afterwards (from_seq 0 means "fresh join").
 	if !cfg.emptyRooms {
+		boot := cl.root.Derive("bootstrap")
 		for _, room := range cl.rooms {
-			o := cl.owners[cl.rng.IntN(len(cl.owners))]
+			o := cl.owners[boot.IntN(len(cl.owners))]
 			if _, applied, err := o.rt.Commit(bg, room, "bootstrap", 1, &aetherv1.EventBody{
 				Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "boot", Value: []byte("boot")}},
 			}); err != nil || !applied {
@@ -608,18 +753,27 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 		}
 	}
 	cctx, ccancel := context.WithCancel(cl.ctx)
+	chaosStart := time.Now()
+	cl.chaosEnd = chaosStart.Add(cfg.chaos)
 	for _, c := range cl.clients {
 		cl.cwg.Add(1)
 		go func(c *mxClient) {
 			defer cl.cwg.Done()
-			if sleepCtx(cctx, cl.rng.Dur(2*time.Second)) {
+			if sleepCtx(cctx, c.rng.Dur(2*time.Second)) {
 				c.run(cctx)
 			}
 		}(c)
+		if c.presenter {
+			cl.cwg.Add(1)
+			go func(c *mxClient) {
+				defer cl.cwg.Done()
+				c.mintLoop(cctx, chaosStart, cl.chaosEnd)
+			}(c)
+		}
 	}
 
 	// CHAOS.
-	cl.chaosEnd = time.Now().Add(cfg.chaos)
+	cl.chaosOn.Store(true)
 	if sc.chaos != nil {
 		sc.chaos(cl)
 	}
@@ -654,21 +808,24 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 		converged = cl.allSettled()
 	}
 
-	// Tear down. Every goroutine in the bubble must exit; synctest fails the test on a leak.
+	// Stop the clients, judge, then tear down. The verdict is taken before the teardown so nothing
+	// the teardown does (it kills every node) is counted. Every goroutine in the bubble must exit;
+	// synctest fails the test on a leak.
 	ccancel()
 	cl.cwg.Wait()
+	res := cl.verdict(converged)
 	cl.cancel()
 	cl.mu.Lock()
+	cl.down = true
 	for _, g := range cl.gws {
-		cl.killGatewayLocked(g)
+		cl.killGatewayLocked(g, "teardown")
 	}
 	for _, o := range cl.owners {
-		cl.killOwnerLocked(o)
+		cl.killOwnerLocked(o, "teardown")
 	}
 	cl.mu.Unlock()
 	cl.wg.Wait()
-
-	return cl.verdict(converged)
+	return res
 }
 
 func (cl *mxCluster) heads() map[string]uint64 {
@@ -690,17 +847,25 @@ func (cl *mxCluster) allSettled() bool {
 	return true
 }
 
+// mxRequireEpochs makes every append carry its writer's lease token (CheckInput.RequireEpochs).
+// main's roomruntime still writes every append at epoch 0 (the log's fencing is in place, the
+// runtime does not use it yet: PR #118 threads the lease token through as the epoch and fences on
+// every new term). Until that lands, an unfenced write's term is its writer's latest grant, and
+// RequireFencing judges zombie writes by grants (AppendRecord.Superseded). Set this to true in the
+// change that makes the runtime fence: the matrix then refuses any unfenced write outright.
+const mxRequireEpochs = false
+
 func (cl *mxCluster) verdict(converged bool) mxResult {
-	res := mxResult{counters: map[string]int{}}
+	res := mxResult{counters: map[string]int{}, lastBeforeHeal: -1, trace: cl.traceLines()}
 	bg := context.Background()
 	heads := cl.heads()
 	if !converged {
 		var stuck []string
 		for _, c := range cl.clients {
 			c.mu.Lock()
-			if !c.joinedOnce || len(c.queue) != 0 || c.cursor != heads[c.room] {
-				stuck = append(stuck, fmt.Sprintf("%s(cursor %d/%d, %d un-acked, joined=%v)",
-					c.name, c.cursor, heads[c.room], len(c.queue), c.joinedOnce))
+			if !c.joinedOnce || !c.connected || !c.live || len(c.queue) != 0 || c.cursor != heads[c.room] {
+				stuck = append(stuck, fmt.Sprintf("%s(cursor %d/%d, %d un-acked, joined=%v, connected=%v, live=%v)",
+					c.name, c.cursor, heads[c.room], len(c.queue), c.joinedOnce, c.connected, c.live))
 			}
 			c.mu.Unlock()
 		}
@@ -710,21 +875,40 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 
 	appends := cl.book.Records()
 	committed := cl.net.CommittedReplies()
+	if n := min(cl.healRecs, len(appends)); n > 0 {
+		res.lastBeforeHeal = cl.healAt.Sub(appends[n-1].TrueNow)
+	}
 	for _, room := range cl.rooms {
-		events, err := cl.mem.Read(bg, room, 0)
+		stored, err := cl.mem.ReadWithEpochs(bg, room, 0)
 		if err != nil {
 			res.violations = append(res.violations, err.Error())
 			continue
 		}
+		events := make([]*aetherv1.Event, len(stored))
+		epochs := make([]uint64, len(stored))
+		for i, e := range stored {
+			events[i], epochs[i] = e.Event, e.Epoch
+		}
 		res.heads = append(res.heads, uint64(len(events)))
-		in := chaostest.CheckInput{Room: room, Log: events, TagOf: tagOf}
-		for _, a := range appends {
+		in := chaostest.CheckInput{
+			Room: room, Log: events, TagOf: tagOf, Epochs: epochs, Grants: cl.co.Grants(room),
+			RequireFencing: true, RequireEpochs: mxRequireEpochs,
+		}
+		after := 0
+		for i, a := range appends {
 			if a.Room == room {
 				in.Appends = append(in.Appends, a)
-				if a.Superseded {
-					res.counters["log.zombieWrites"]++
+				if i >= cl.healRecs {
+					after++
 				}
 			}
+		}
+		res.counters["log.appendsAfterHeal"] += after
+		if after == 0 || uint64(len(events)) <= cl.healHeads[room] {
+			// Every presenter commits once after the heal; if none of it landed, the converge phase
+			// proved nothing about a working system (and convergence above already failed).
+			res.violations = append(res.violations, fmt.Sprintf(
+				"room %s: nothing was appended after the heal (head %d at heal, %d now)", room, cl.healHeads[room], len(events)))
 		}
 		for _, c := range committed {
 			if c.RoomID == room {
@@ -738,8 +922,17 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 		}
 		res.violations = append(res.violations, chaostest.CheckRoom(in)...)
 
-		// Convergence from the log alone: a brand-new node rebuilds to the same head and state.
-		obs := roomruntime.New(cl.mem, fanout.NewMemory(), roomruntime.WithNodeID("observer"),
+		// Convergence from the log alone: a brand-new node rebuilds to the same head and state. It
+		// rebuilds from a COPY of the log, so it neither claims the room in the cluster's coordinator
+		// nor fences the cluster's log.
+		cp := logstore.NewMemory()
+		for i, ev := range events {
+			if err := cp.Append(bg, room, uint64(i+1), 0, ev); err != nil {
+				res.violations = append(res.violations, fmt.Sprintf("room %s: copying the log: %v", room, err))
+				break
+			}
+		}
+		obs := roomruntime.New(cp, fanout.NewMemory(), roomruntime.WithNodeID("observer"),
 			roomruntime.WithCoordinator(coord.NewMemory()))
 		j, err := obs.Join(bg, room)
 		switch {
@@ -748,9 +941,12 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 		case j.GetCurrentSeq() != uint64(len(events)):
 			res.violations = append(res.violations, fmt.Sprintf("room %s: observer rebuilt to %d, log head %d",
 				room, j.GetCurrentSeq(), len(events)))
+		case !proto.Equal(j.GetSnapshot().GetState(), chaostest.Fold(nil, events)):
+			res.violations = append(res.violations, fmt.Sprintf("room %s: observer rebuilt a different state", room))
 		}
 	}
 	lives := map[[2]string]int{}
+	slowWrites := map[string]int{} // events the gateways wrote to each slow client, over all its connections
 	for _, tap := range cl.taps {
 		if v := tap.violation(); v != "" {
 			res.violations = append(res.violations, "gateway delivery out of order on one connection: "+v)
@@ -759,6 +955,9 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 		lives[[2]string{tap.gw, tap.room}] += tap.lives
 		res.counters["gateway.liveFrames"] += tap.lives
 		res.counters["gateway.frozenFrames"] += tap.frozens
+		if tap.slow {
+			slowWrites[tap.client] += tap.events
+		}
 		tap.mu.Unlock()
 	}
 	// I5 (no false LIVE): a relay may report a room LIVE only after an owner actually served its
@@ -776,20 +975,33 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 		c.mu.Lock()
 		res.violations = append(res.violations, c.protoErrs...)
 		s := c.st
+		if c.slow > 0 {
+			// Re-reads: events the gateways sent this slow client beyond the ones it needed once.
+			need := int(heads[c.room]) - int(c.baseSeq)
+			res.counters["client.slowRereads"] += max(0, slowWrites[c.name]-need)
+			res.counters["client.slowEventsNeeded"] += need
+		}
 		c.mu.Unlock()
+		if s.sdkWouldGiveUp > 0 {
+			// The real SDK rejects a commit with CommitUnconfirmedError after commitMaxAttempts
+			// unanswered sends to a LIVE server (counted as it counts them; see mxClient). A write the
+			// system still delivers is then reported to the app as maybe-lost: a liveness defect.
+			res.violations = append(res.violations, fmt.Sprintf(
+				"client %s: the SDK would have rejected %d commit(s) as unconfirmed after %d attempts",
+				c.name, s.sdkWouldGiveUp, sdkCommitMaxAttempts))
+		}
 		for k, v := range map[string]int{
 			"client.reconnects": s.reconnects, "client.resends": s.resends, "client.nacks": s.nacks,
 			"client.dupDeliveries": s.dupDeliveries, "client.frozen": s.frozen, "client.live": s.live,
 			"client.serverDrops": s.serverDrops, "client.cutByLink": s.cutByLink,
 			"client.ephemerals": s.ephemerals, "client.malformedSent": s.malformedSent,
 			"client.invalidSeen": s.invalidSeen, "client.sdkWouldGiveUp": s.sdkWouldGiveUp,
-			"client.dialFails": s.dialFails,
+			"client.dialFails": s.dialFails, "client.overCapSent": s.overCapSent, "client.overCapRefused": s.overCapRefused,
 		} {
 			res.counters[k] += v
 		}
-		if s.maxAttempts > res.counters["client.maxAttempts"] {
-			res.counters["client.maxAttempts"] = s.maxAttempts
-		}
+		res.counters["client.maxAttempts"] = max(res.counters["client.maxAttempts"], s.maxAttempts)
+		res.counters["client.maxSends"] = max(res.counters["client.maxSends"], s.maxSends)
 		if c.slow > 0 {
 			res.counters["client.slowServerDrops"] += s.serverDrops
 		}
@@ -809,11 +1021,14 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 		"net.droppedResp": ns.DroppedResp, "net.duplicated": ns.Duplicated, "net.delayed": ns.Delayed,
 		"net.streamsCut": ns.StreamsCut, "net.killedCalls": ns.KilledCalls, "net.frozenWaits": ns.FrozenWaits,
 		"net.gwKilledMidWrite": ns.GatewayKilledMidWrite, "net.gwKillLanded": ns.GatewayKillLanded,
-		"log.appends": ls.Appends, "log.conflicts": ls.Conflicts, "log.throttled": ls.Throttled,
-		"log.refused": ls.Refused, "log.ambiguous": ls.Ambiguous, "log.readErrs": ls.ReadErrs, "log.cut": ls.Cut,
+		"net.oneWayLost": ns.OneWayLost,
+		"log.appends":    ls.Appends, "log.conflicts": ls.Conflicts, "log.throttled": ls.Throttled,
+		"log.refused": ls.Refused, "log.ambiguous": ls.Ambiguous, "log.ambiguousLost": ls.AmbiguousLost,
+		"log.readErrs": ls.ReadErrs, "log.cut": ls.Cut,
 		"log.killedMidWrite": ls.KilledMidWrite, "log.killedLanded": ls.KilledLanded,
-		"log.killedInRebuild": ls.KilledInRebuild,
-		"fanout.dropped":      fs.Dropped + es.Dropped, "fanout.duplicated": fs.Duplicated + es.Duplicated,
+		"log.killedInRebuild": ls.KilledInRebuild, "log.fences": ls.Fences, "log.fencedOut": ls.Fenced,
+		"log.unfencedWrites": ls.Unfenced, "log.zombieWrites": ls.Zombie,
+		"fanout.dropped": fs.Dropped + es.Dropped, "fanout.duplicated": fs.Duplicated + es.Duplicated,
 		"fanout.delayed": fs.Delayed + es.Delayed, "fanout.lostDown": fs.LostDown + es.LostDown,
 		"fanout.wipes": fs.Wipes, "fanout.lostToWipe": fs.LostToWipe + es.LostToWipe,
 		"coord.dualBeliefs": cl.co.DualBeliefs(), "coord.takeovers": cl.co.Takeovers(),
@@ -821,12 +1036,15 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 	} {
 		res.counters[k] += v
 	}
+	cl.mu.Lock()
 	for _, o := range cl.owners {
 		res.counters["coord.nodeErrors"] += o.co.Errors()
+		res.counters["coord.ambiguous"] += o.co.Ambiguous()
 	}
 	for _, g := range cl.gws {
 		res.counters["coord.gatewayErrors"] += g.co.Errors()
 	}
+	cl.mu.Unlock()
 	res.counters["net.duplicateReplies"] = ns.DuplicateReplies
 	var maxHead uint64
 	for _, h := range res.heads {
