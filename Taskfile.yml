@@ -20,6 +20,21 @@ tasks:
       - task: proto:gen
       - task: go:test
 
+  services:start:
+    desc: Start DynamoDB Local (:8000) + Redis (:6379) for integration tests
+    cmds:
+      - ./scripts/dev-services.sh start
+
+  services:stop:
+    desc: Stop the services started by services:start
+    cmds:
+      - ./scripts/dev-services.sh stop
+
+  services:status:
+    desc: Show whether the dev services are running
+    cmds:
+      - ./scripts/dev-services.sh status
+
   lint:
     desc: Lint everything (Go now; eslint wired in PR-03)
     cmds:
