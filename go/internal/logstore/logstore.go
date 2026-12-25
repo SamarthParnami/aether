@@ -47,7 +47,9 @@ var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expect
 // write that succeeds also raises it to e, so a successful Append, WriteSnapshot, PruneSnapshots
 // or Compact is an implicit Fence. Consequently the epochs recorded along a room's log never
 // decrease. A rejected write changes nothing — not the log, not the snapshots, not the floor, not
-// the fencing epoch.
+// the fencing epoch. All of this holds within one lifetime of a room: a store with retention lets
+// a whole room expire, and the next write under its id starts a new one at epoch 0 (see
+// Compaction, "Retention", for why that reset is safe).
 //
 // Precedence when several checks fail: a dead context first, then ErrInvalidEvent, then
 // ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
@@ -69,11 +71,12 @@ type LogStore interface {
 	// event's own room_seq must equal expectedSeq, or ErrInvalidEvent.
 	Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error
 
-	// Read returns events with room_seq > fromSeq, in ascending order. A fromSeq below the room's
-	// floor (see Compaction) is ErrTooOld: those events are gone.
+	// Read returns events with room_seq > fromSeq, in ascending order, contiguous, up to at least
+	// the head and never above it. A fromSeq below the room's floor (see Compaction) is ErrTooOld:
+	// those events are gone. So is a run with an expired event in it: never a short read.
 	Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error)
 
-	// Head returns the highest room_seq stored for a room (0 if the room is empty).
+	// Head returns the highest room_seq stored for a room (0 if the room is empty, or has expired).
 	Head(ctx context.Context, roomID string) (uint64, error)
 
 	// WriteSnapshot stores an opaque snapshot blob taken at room_seq seq, fenced exactly like
@@ -86,8 +89,9 @@ type LogStore interface {
 	// prefix: a seq above the log's head is ErrInvalidArgument, and a snapshot never moves the head.
 	WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error
 
-	// ReadSnapshot returns the snapshot with the highest room_seq written so far, and that
-	// room_seq. ok is false if the room has no snapshot. An empty blob is a valid snapshot.
+	// ReadSnapshot returns the snapshot with the highest room_seq written so far in the room's
+	// lifetime, and that room_seq; never one of an expired lifetime. ok is false if the room has no
+	// snapshot. An empty blob is a valid snapshot.
 	ReadSnapshot(ctx context.Context, roomID string) (data []byte, seq uint64, ok bool, err error)
 
 	// Compaction: several snapshots per room, the log floor, and compaction below it.

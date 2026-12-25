@@ -5,11 +5,15 @@ import (
 	"errors"
 )
 
-// ErrTooOld is returned by Read (and the ReadWithEpochs debug hook) when fromSeq is below the
-// room's floor: the events just after fromSeq were compacted away, so the log can no longer replay
-// from there. It is definite, it is not a lost-ownership error, and retrying the same cursor can
-// never succeed (the floor only rises). A reader that gets it restarts from a snapshot instead — a
-// deep resume. The owner RPC reports it as OUT_OF_RANGE.
+// ErrTooOld is returned by Read (and the ReadWithEpochs debug hook) when the log can no longer
+// replay from fromSeq: fromSeq is below the room's floor (the events just after it were compacted
+// away), or events above fromSeq have expired under retention (see Compaction, "Retention"). It is
+// never a short read: Read returns ErrTooOld or every event above fromSeq, contiguous. It is
+// definite, it is not a lost-ownership error, and retrying the same cursor can never succeed in
+// the room's lifetime (the floor only rises, and an expired event never comes back). A reader that
+// gets it restarts from a snapshot instead — a deep resume. The owner RPC reports it as
+// OUT_OF_RANGE. A store with retention also returns it for a write to a broken room (one that lost
+// a live event; see "Retention").
 var ErrTooOld = errors.New("logstore: fromSeq is below the log floor")
 
 // ErrNotCovered is returned by Compact when the requested floor is not covered: it is above the
@@ -25,7 +29,7 @@ var ErrNotCovered = errors.New("logstore: compaction floor not covered by a snap
 var ErrInvalidArgument = errors.New("logstore: invalid argument")
 
 // Compaction is the part of LogStore that keeps a room's storage bounded: several snapshots per
-// room, a log floor, and compaction below it. It is declared apart only to keep its contract in one
+// room, a log floor, compaction below it, and retention. It is declared apart only to keep its contract in one
 // place; LogStore embeds it, so every store implements it. It cannot be a separate store: the
 // guard on Compact ("never above the newest snapshot") reads the snapshots and writes the log
 // floor in one atomic step, and every write here is fenced by the same per-room epoch as Append.
@@ -36,7 +40,7 @@ var ErrInvalidArgument = errors.New("logstore: invalid argument")
 // refuses a seq above the head. WriteSnapshot adds one (a later write at the same room_seq replaces
 // it); ReadSnapshot returns the newest; ReadSnapshotBefore walks to older ones, so a reader that
 // finds the newest unreadable falls back to the next (01 §Q15). Snapshots stay until
-// PruneSnapshots removes them; Compact never does.
+// PruneSnapshots removes them or retention expires them; Compact never removes one.
 //
 // A snapshot blob is opaque bytes of ANY size. A room's state can outgrow a store's item limit
 // (DynamoDB caps an item at 400 KB), and the contract does not cap it: such a store splits the blob
@@ -50,31 +54,61 @@ var ErrInvalidArgument = errors.New("logstore: invalid argument")
 //
 // # Floor and compaction
 //
-// Each room has a floor, 0 until the first Compact. Read(fromSeq) with fromSeq < floor fails with
-// ErrTooOld; with fromSeq >= floor it returns every event above fromSeq, as before. Compact raises
-// the floor and lets the store drop the events at or below it; once Compact returns nil, no read
-// below the floor succeeds.
+// Each room has a floor, 0 until the room's first Compact. Read(fromSeq) with fromSeq < floor
+// fails with ErrTooOld; with fromSeq >= floor it returns every event above fromSeq, as before.
+// Compact raises the floor; once Compact returns nil, no read below the floor succeeds.
 //
-// Whether and when the events at or below the floor are physically deleted is the store's choice:
-// Memory frees them at once; a DynamoDB adapter leaves them by default, and can mark them for TTL,
-// which costs one write unit per event, the same as deleting them. Events ABOVE the floor, never:
-// a store may delete only events at or below the floor. An expiry stamped on each event when it is
-// appended (a write-time TTL) breaks that rule — it deletes by age, and the events above the newest
-// snapshot of a room whose owner crashed are as old as any — so a TTL may only be set by Compact,
-// or after it, on events already below the floor. A store that cannot rule out a missing event
-// above the floor must report ErrTooOld rather than return a short Read: it checks that what it
-// returns starts at fromSeq+1 and has no gap.
+// Compact deletes nothing and marks nothing. The events at or below the floor stay until the store
+// frees them (Memory does at once) or retention expires them, and from then on they may go at any
+// time. Events ABOVE the floor go only by retention, and while the room is live, never (see
+// "Retention"). So a Read never returns a short run: a store that cannot rule out a missing event
+// above fromSeq — deleted below the floor between its checks, or expired — returns ErrTooOld. It
+// checks that what it returns starts at fromSeq+1, has no gap, and reaches the head it read, and it
+// returns no event above that head.
 //
 // Compaction never moves the head: Head, and therefore the next Append, are exactly what they would
 // have been, even when every event is below the floor.
 //
-// A room stays recoverable at every instant, whatever crashes in between: some snapshot is at or
-// above the floor (Compact refuses otherwise, and PruneSnapshots always keeps the newest), and every
-// event above the floor is readable. A snapshot below the floor is still returned by ReadSnapshot
-// and ReadSnapshotBefore until PruneSnapshots removes it, but cannot be restored from (the events
-// just above it are gone); callers skip it. The store guarantees one usable snapshot; fallbacks
-// past it are the caller's: the owner compacts only below the OLDEST snapshot it keeps, so that
-// each kept snapshot remains a usable fallback.
+// While a room is live, it is recoverable at every instant, whatever crashes in between: some
+// snapshot is at or above the floor (Compact refuses otherwise, and PruneSnapshots always keeps the
+// newest), and every event above the floor is readable. A snapshot below the floor is still
+// returned by ReadSnapshot and ReadSnapshotBefore until PruneSnapshots removes it, but cannot be
+// restored from (the events just above it are gone); callers skip it. The store guarantees one
+// usable snapshot, the newest. Older kept snapshots are fallbacks that retention may expire (only
+// the newest is refreshed), so the owner compacts only below the OLDEST snapshot it keeps, and
+// treats a fallback that has gone as absent.
+//
+// # Retention
+//
+// A store may expire whole rooms (the class log retention, D-RET: 15 days by default, 0 = never).
+// Every item it writes — each event, META, each snapshot manifest and part — carries an expiry of
+// the writer's clock plus the retention, set in the same write as the item, so it costs nothing:
+//   - META's expiry only moves forward (a writer whose clock is behind never shortens it) and is
+//     never earlier than any other item's.
+//   - While the room is live — an owner write (Append, Fence, WriteSnapshot, PruneSnapshots,
+//     Compact) or a store's keep-alive within the retention — no event above the floor expires, and
+//     neither does the newest snapshot, its manifest and every part. A store refreshes those
+//     expiries no later than when the oldest of them comes within a margin of now (2 days for
+//     dynamolog), on the next owner write; it may refresh earlier.
+//   - Events at or below the floor, and snapshots other than the newest, may expire freely.
+//
+// A room that lost a live event anyway (it stayed quiet past its retention with META kept alive) is
+// broken: its reads and writes return ErrTooOld until it expires.
+//
+// Every "never" and "only rises" in this contract — the head and the floor never fall, the fencing
+// epoch only rises, ReadSnapshot's "highest written so far" — holds within one lifetime of a room.
+// Once META has expired the room is gone (Head 0, Read empty), and the next owner write under the
+// same id starts a new room: head 0, floor 0, epoch the writer's, no snapshots. Items of the old
+// lifetime that the store has not deleted yet (DynamoDB's TTL deletes lag by up to days) are
+// invisible: ReadSnapshot and ReadSnapshotBefore never return one, PruneSnapshots neither counts
+// nor keeps one, Compact's cover ignores them, and Read returns no event above the new head.
+// Otherwise a stale snapshot @500 above a reused room's head 10 would restore a state its log never
+// had, or a prune with keep 1 would keep the stale @500 and delete the live @5.
+//
+// The epoch reset is safe because fencing epochs are coord lease tokens, which are never expired
+// and only rise: every new owner's epoch is above every old owner's. An old owner that writes keeps
+// the room alive, so the room can expire under it only if it was silent for the whole retention;
+// it can then land a write only in the new, empty room, and only before the new owner's Fence.
 //
 // # Fencing
 //
@@ -89,7 +123,7 @@ var ErrInvalidArgument = errors.New("logstore: invalid argument")
 // # Notes for a DynamoDB adapter
 //
 // Each method is a few conditional writes on the room's META item (which already holds the head
-// and the fencing epoch) and no Scan, but four points are easy to get wrong:
+// and the fencing epoch) and no Scan, but these points are easy to get wrong:
 //   - PruneSnapshots must fence and delete in one TransactWriteItems: an Update of META (epoch <=
 //     :e, SET epoch) plus a Delete of each pruned manifest (parts deleted afterwards). A META check
 //     followed by plain DeleteItems lets a deposed owner, past the check, delete after the new
@@ -100,23 +134,42 @@ var ErrInvalidArgument = errors.New("logstore: invalid argument")
 //     floor >= :f failed, a second UpdateItem raises the epoch alone.
 //   - The newest snapshot's seq, Compact's cover, lives in META and is written in the manifest's
 //     transaction, never before the parts are durable; a late lower-seq write must not lower it.
-//   - Read checks the floor and contiguity after its Query (the first event must be fromSeq+1),
-//     not only the floor before it, or a concurrent physical delete can return a gap.
+//     ReadSnapshot reads the snapshots table itself, so the two must agree, and both must ignore
+//     items of an expired lifetime.
+//   - Read checks the floor before its Query, and after it that the run starts at fromSeq+1, has no
+//     gap and reaches the head; otherwise a concurrent physical delete can return a gap.
+//   - The snapshots table's sort key is snap_seq, a number. Parts must not share the manifests'
+//     key range, because a Query bills on every item it reads, not on what it projects: a
+//     ReadSnapshotBefore or a prune listing would pay for every part. dynamolog keys a manifest at
+//     snap_seq = seq (>= 0) and part i of a write at -(wid·10^7 + i), where wid is a random number
+//     drawn per write. Snapshot Queries are then BETWEEN 0 AND seq and never read a part, one
+//     write's parts are one key range in the room's own partition, and an interrupted overwrite
+//     cannot mix parts. A string sort key or a parts table would do the same, but each needs a new
+//     table.
+//   - Retention: expires_at is set on every Put and Update, in the same write. META's "only moves
+//     forward" has Compact's no-max() problem: condition expires_at <= :x, and on a failure re-issue
+//     with the stored value from ALL_OLD, so a skewed clock never shortens it. The refresh trigger
+//     includes PruneSnapshots and Compact (owner writes too). Compact cannot know event floor+1's
+//     expiry without a read, so META's "oldest live expiry" is kept conservative: never later than
+//     the true one. Compact itself stamps nothing on events.
 //
-// Infra follow-ups: PruneSnapshots needs dynamodb:DeleteItem on the snapshots table, and an
-// interrupted overwrite leaves parts no manifest names (write-unique part keys; the next prune
-// sweeps them).
+// Infra follow-ups: PruneSnapshots needs dynamodb:DeleteItem on the snapshots table (#129); TTL on
+// expires_at in the snapshots table (#62 has ttl = null); docs/09-cost.md §3.1 and §4 #7 updated to
+// D-RET; the node's AETHER_LOG_RETENTION, default 360h. An interrupted overwrite leaves parts that no
+// manifest names (write-unique part keys); the next prune that can prove them dead sweeps them.
 type Compaction interface {
 	// ReadSnapshotBefore returns the newest snapshot with room_seq strictly below beforeSeq, and
 	// that room_seq; ok is false if there is none. ReadSnapshot is ReadSnapshotBefore past every
-	// seq; walking ReadSnapshotBefore(previous seq) visits the snapshots newest-first.
+	// seq; walking ReadSnapshotBefore(previous seq) visits the snapshots newest-first. A snapshot of
+	// an expired lifetime of the room is never returned.
 	ReadSnapshotBefore(ctx context.Context, roomID string, beforeSeq uint64) (data []byte, seq uint64, ok bool, err error)
 
 	// PruneSnapshots deletes every snapshot of the room but the keep newest (by room_seq), on
 	// behalf of a writer at epoch, and returns the room_seqs of the snapshots it kept, newest-first
 	// — so the caller learns the oldest kept snapshot without reading any blob. keep < 1 is
-	// ErrInvalidArgument: the newest snapshot is never deleted. Pruning a room with keep or fewer
-	// snapshots deletes nothing (and still raises the epoch).
+	// ErrInvalidArgument: PruneSnapshots never deletes the newest snapshot. Pruning a room with keep
+	// or fewer snapshots deletes nothing (and still raises the epoch). Snapshots of an expired
+	// lifetime are neither counted nor kept.
 	PruneSnapshots(ctx context.Context, roomID string, keep int, epoch uint64) (kept []uint64, err error)
 
 	// Floor returns the room's log floor: the lowest fromSeq Read accepts (0 for a room never
@@ -127,8 +180,9 @@ type Compaction interface {
 	// below floor is ErrTooOld, and the events with room_seq <= floor may be dropped. It fails with
 	// ErrNotCovered if floor is above the room's newest snapshot or above its head, and on a room
 	// with no snapshot even for a floor at or below the current one: no event above every snapshot
-	// is ever removed, and the floor never passes an event not yet appended. The floor never falls:
-	// on a room with a snapshot, a Compact at or below the current floor succeeds and changes
-	// nothing but the fencing epoch. Compact never deletes a snapshot.
+	// is ever removed, and the floor never passes an event not yet appended. The cover ignores
+	// snapshots of an expired lifetime. The floor never falls in the room's lifetime: on a room with
+	// a snapshot, a Compact at or below the current floor succeeds and changes nothing but the
+	// fencing epoch. Compact never deletes a snapshot, and deletes or marks no event.
 	Compact(ctx context.Context, roomID string, floor, epoch uint64) error
 }
