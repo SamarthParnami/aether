@@ -43,9 +43,10 @@
 //   - NOT supported: cluster mode, including ElastiCache Serverless (which is cluster-mode). The
 //     Client has no cluster slot routing; cluster mode would need one subscription connection per
 //     shard.
-//   - ACL: the user needs pub/sub on aether:* (e.g. "&aether:*"), not only aether:{*. The breaker's
-//     probe and the capability probe publish to aether:probe; a user that may not publish there
-//     keeps the breaker open after the first outage, and cross-node delivery never resumes.
+//   - ACL: pub/sub on the room namespace is enough ("&aether:{*"). Every channel the Client uses
+//     sits inside it, the breaker's and the capability probe's aether:{probe} included
+//     (TestRoomNamespaceACLIsEnough). A user that may not publish to aether:{probe} never settles
+//     the shard mode, which drops every publish, and keeps the breaker open after an outage.
 //
 // Only standalone Redis 7 and 8 have been tested (locally and in CI); no ElastiCache endpoint has.
 // Cost of turning it on (docs/09-cost.md §3.2): none $0; when enabled, #63's cache.m7g.large Valkey
