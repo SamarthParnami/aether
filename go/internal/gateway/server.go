@@ -368,26 +368,24 @@ func (c *conn) enqueue(m *aetherv1.ClientMessage) {
 // returns.
 func (c *conn) opsLoop(ctx, live context.Context, readDone <-chan struct{}) {
 	for ctx.Err() == nil {
+		var m *aetherv1.ClientMessage
 		select {
 		case <-ctx.Done():
 			return
-		case m := <-c.ops:
-			// Checked here too: once readDone is closed, select may still pick this case.
-			if c.drainOver(readDone) {
-				return
-			}
-			c.dispatch(ctx, live, m)
+		case m = <-c.ops:
 		case <-readDone:
 			select {
-			case m := <-c.ops:
-				if c.drainOver(readDone) {
-					return // the drain bound has passed: what is still queued is abandoned
-				}
-				c.dispatch(ctx, live, m)
+			case m = <-c.ops:
 			default:
 				return // queue empty: everything the client sent has been served
 			}
 		}
+		// One check, whichever case took the frame: once readDone is closed, select may still pick
+		// the first one.
+		if c.drainOver(readDone) {
+			return // the drain bound has passed: what is still queued is abandoned
+		}
+		c.dispatch(ctx, live, m)
 	}
 }
 
