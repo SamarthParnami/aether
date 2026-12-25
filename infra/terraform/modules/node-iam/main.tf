@@ -94,12 +94,24 @@ locals {
     }
   }
 
-  # Encoded per branch: the alternatives have different HCL types, their JSON strings do not.
-  permissions_json = (length(var.kms_key_arns) > 0
-    ? jsonencode({ Version = "2012-10-17", Statement = concat(local.table_statements, [local.kms_statement]) })
-    : jsonencode({ Version = "2012-10-17", Statement = local.table_statements })
+  # The fan-out cache's AUTH token (modules/redis), read from Secrets Manager by the pod, or by the
+  # Secrets Store CSI driver / External Secrets acting as the pod: exactly the given secrets.
+  secret_statement = {
+    Sid      = "AetherRedisAuthSecret"
+    Effect   = "Allow"
+    Action   = ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"]
+    Resource = var.secret_arns
+  }
+
+  # Each statement is encoded on its own (they have different HCL types) and joined into the same
+  # canonical JSON jsonencode would give: keys sorted, so Statement before Version.
+  statement_jsons = concat(
+    [for st in local.table_statements : jsonencode(st)],
+    length(var.kms_key_arns) > 0 ? [jsonencode(local.kms_statement)] : [],
+    length(var.secret_arns) > 0 ? [jsonencode(local.secret_statement)] : [],
   )
-  trust_json = var.auth_mode == "irsa" ? jsonencode(local.irsa_trust) : jsonencode(local.pod_identity_trust)
+  permissions_json = "{\"Statement\":[${join(",", local.statement_jsons)}],\"Version\":\"2012-10-17\"}"
+  trust_json       = var.auth_mode == "irsa" ? jsonencode(local.irsa_trust) : jsonencode(local.pod_identity_trust)
 }
 
 resource "aws_iam_role" "this" {

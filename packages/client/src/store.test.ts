@@ -51,7 +51,7 @@ function eventMsg(roomSeq: bigint, key: string, value: string): ServerMessage {
 describe('createRoomStore (useSyncExternalStore adapter)', () => {
   it('bumps the snapshot and notifies on state change, and is stable otherwise', async () => {
     const { transport, server } = memoryTransportPair();
-    const room = new Room({ dial: () => transport, roomId: 'r', sessionNonce: 'n' });
+    const room = new Room({ dial: () => transport, roomId: 'r' });
     const store = createRoomStore(room);
 
     const connected = room.connect();

@@ -262,3 +262,49 @@ run "rejects_a_missing_table_role" {
 
   expect_failures = [var.table_arns]
 }
+
+run "secret_grant_is_exact" {
+  command = plan
+
+  module {
+    source = "./modules/node-iam"
+  }
+
+  variables {
+    secret_arns = ["arn:aws:secretsmanager:ap-south-1:123456789012:secret:aether-fanout/valkey-auth-token-AbCdEf"]
+  }
+
+  assert {
+    condition = jsonencode(jsondecode(aws_iam_role_policy.tables.policy).Statement[4]) == jsonencode({
+      Action   = ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"]
+      Effect   = "Allow"
+      Resource = var.secret_arns
+      Sid      = "AetherRedisAuthSecret"
+    })
+    error_message = "The pods may read exactly the given secrets: GetSecretValue + DescribeSecret, nothing else."
+  }
+
+  assert {
+    condition     = length(jsondecode(aws_iam_role_policy.tables.policy).Statement) == 5
+    error_message = "Four table statements plus the secret statement, and nothing more."
+  }
+
+  assert {
+    condition     = jsonencode(jsondecode(aws_iam_role_policy.tables.policy)) == aws_iam_role_policy.tables.policy
+    error_message = "The joined policy must be canonical JSON (what jsonencode gives)."
+  }
+}
+
+run "rejects_wildcard_secret_arns" {
+  command = plan
+
+  module {
+    source = "./modules/node-iam"
+  }
+
+  variables {
+    secret_arns = ["arn:aws:secretsmanager:ap-south-1:123456789012:secret:*"]
+  }
+
+  expect_failures = [var.secret_arns]
+}
