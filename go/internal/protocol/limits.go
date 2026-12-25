@@ -7,9 +7,9 @@ package protocol
 // measures before it sends: its local caps (MAX_BODY_BYTES and MAX_BROADCAST_BYTES in
 // packages/client/src/room.ts) must equal these, so an app is told at once, locally, and never has
 // a commit on the wire that the server will refuse.
-// Over a cap the server answers with a definite refusal (a Nack or Error INVALID) on an open
-// connection, never a code anyone retries: the SDK keeps one commit on the wire and resends it after
-// every reconnect, so a retried refusal would wedge its client for good.
+// Over a cap the server answers with a definite refusal (Nack INVALID for that commit's
+// client_seq) on an open connection, never a code anyone retries: the SDK keeps one commit on the
+// wire and resends it after every reconnect, so a retried refusal would wedge its client for good.
 const (
 	// MaxEventBodyBytes caps one durable commit: the encoded EventBody, app payload included.
 	//
