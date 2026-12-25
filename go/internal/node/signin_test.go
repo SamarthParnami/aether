@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -41,7 +42,7 @@ func jwtNode(t *testing.T, secret []byte, extra map[string]string) map[string]st
 		"AETHER_JWT_ISSUER":            testIssuer,
 		"AETHER_JWT_AUDIENCE":          testAudience,
 		"AETHER_JWT_HS256_SECRET_FILE": writeFile(t, "jwt-secret", append(append([]byte(nil), secret...), '\n')),
-		"AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 32),
+		"AETHER_CLIENT_ID_SECRET_FILE": writeFile(t, "client-id-secret", textSecret(t)),
 	}
 	for k, v := range extra {
 		if v == "<unset>" {
@@ -356,37 +357,95 @@ func TestProcessRefusesBadSignInConfig(t *testing.T) {
 		args  []string
 		names string // the variable the output must name
 	}{
-		"no key source":            {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>"}, names: "AETHER_JWT_"},
-		"two key sources":          {extra: map[string]string{"AETHER_JWT_PUBLIC_KEY_FILE": writeFile(t, "k.pem", pubPEM)}, names: "AETHER_JWT_"},
-		"no issuer":                {extra: map[string]string{"AETHER_JWT_ISSUER": "<unset>"}, names: "AETHER_JWT_ISSUER"},
-		"no audience":              {extra: map[string]string{"AETHER_JWT_AUDIENCE": "<unset>"}, names: "AETHER_JWT_AUDIENCE"},
-		"no client-id secret":      {extra: map[string]string{"AETHER_CLIENT_ID_SECRET_FILE": "<unset>"}, names: "AETHER_CLIENT_ID_SECRET_FILE"},
-		"secret file missing":      {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": filepath.Join(t.TempDir(), "absent")}, names: "AETHER_JWT_HS256_SECRET_FILE"},
-		"secret too short":         {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": writeFile(t, "short", []byte("s3cr3t-too-short\n"))}, names: "AETHER_JWT_HS256_SECRET_FILE"},
-		"secret is a public key":   {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": writeFile(t, "pub-as-secret", pubPEM)}, names: "AETHER_JWT_HS256_SECRET_FILE"},
-		"public key file not PEM":  {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>", "AETHER_JWT_PUBLIC_KEY_FILE": writeFile(t, "k.pem", secret)}, names: "AETHER_JWT_PUBLIC_KEY_FILE"},
-		"public key file missing":  {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>", "AETHER_JWT_PUBLIC_KEY_FILE": filepath.Join(t.TempDir(), "absent.pem")}, names: "AETHER_JWT_PUBLIC_KEY_FILE"},
-		"JWKS not built yet":       {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>", "AETHER_JWT_JWKS_URL": "https://issuer.example.com/jwks"}, names: "AETHER_JWT_JWKS_URL"},
-		"dev auth not allowed":     {extra: map[string]string{"AETHER_AUTH_MODE": "dev"}, names: "AETHER_ALLOW_DEV_AUTH"},
-		"origin matches all":       {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "https://class.example.com,*"}, names: "AETHER_ALLOWED_ORIGINS"},
-		"origin any scheme+host":   {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "*://*"}, names: "AETHER_ALLOWED_ORIGINS"},
-		"origin bad pattern":       {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "class[.example.com"}, names: "AETHER_ALLOWED_ORIGINS"},
-		"origin with a path":       {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "https://class.example.com/app"}, names: "AETHER_ALLOWED_ORIGINS"},
-		"origin with a path, -dev": {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "localhost:5173/"}, args: []string{"-dev"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"no key source":                  {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>"}, names: "AETHER_JWT_"},
+		"two key sources":                {extra: map[string]string{"AETHER_JWT_PUBLIC_KEY_FILE": writeFile(t, "k.pem", pubPEM)}, names: "AETHER_JWT_"},
+		"no issuer":                      {extra: map[string]string{"AETHER_JWT_ISSUER": "<unset>"}, names: "AETHER_JWT_ISSUER"},
+		"no audience":                    {extra: map[string]string{"AETHER_JWT_AUDIENCE": "<unset>"}, names: "AETHER_JWT_AUDIENCE"},
+		"no client-id secret":            {extra: map[string]string{"AETHER_CLIENT_ID_SECRET_FILE": "<unset>"}, names: "AETHER_CLIENT_ID_SECRET_FILE"},
+		"secret file missing":            {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": filepath.Join(t.TempDir(), "absent")}, names: "AETHER_JWT_HS256_SECRET_FILE"},
+		"secret too short":               {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": writeFile(t, "short", []byte("short-"+string(textSecret(t)[:16])+"\n"))}, names: "AETHER_JWT_HS256_SECRET_FILE"},
+		"secret is a public key":         {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": writeFile(t, "pub-as-secret", pubPEM)}, names: "AETHER_JWT_HS256_SECRET_FILE"},
+		"public key file not PEM":        {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>", "AETHER_JWT_PUBLIC_KEY_FILE": writeFile(t, "k.pem", secret)}, names: "AETHER_JWT_PUBLIC_KEY_FILE"},
+		"public key file missing":        {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>", "AETHER_JWT_PUBLIC_KEY_FILE": filepath.Join(t.TempDir(), "absent.pem")}, names: "AETHER_JWT_PUBLIC_KEY_FILE"},
+		"JWKS not built yet":             {extra: map[string]string{"AETHER_JWT_HS256_SECRET_FILE": "<unset>", "AETHER_JWT_JWKS_URL": "https://issuer.example.com/jwks"}, names: "AETHER_JWT_JWKS_URL"},
+		"dev auth not allowed":           {extra: map[string]string{"AETHER_AUTH_MODE": "dev"}, names: "AETHER_ALLOW_DEV_AUTH"},
+		"origin matches all":             {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "https://class.example.com,*"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin any scheme+host":         {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "*://*"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin bad pattern":             {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "class[.example.com"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin a whole TLD":             {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "*.com"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin a whole TLD, any scheme": {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "*://*.com"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin a TLD suffix":            {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "*com"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin a public suffix":         {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "https://*.co.uk"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin an open site":            {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "class.*.net"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin with a path":             {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "https://class.example.com/app"}, names: "AETHER_ALLOWED_ORIGINS"},
+		"origin with a path, -dev":       {extra: map[string]string{"AETHER_ALLOWED_ORIGINS": "localhost:5173/"}, args: []string{"-dev"}, names: "AETHER_ALLOWED_ORIGINS"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			code, out := runToExit(t, testEnv("bad-signin", jwtNode(t, secret, tc.extra)), tc.args...)
+			env := jwtNode(t, secret, tc.extra)
+			code, out := runToExit(t, testEnv("bad-signin", env), tc.args...)
 			if code != 2 {
 				t.Fatalf("exit %d, want 2; output:\n%s", code, out)
 			}
 			if !strings.Contains(out, tc.names) {
 				t.Errorf("output does not name %s:\n%s", tc.names, out)
 			}
-			if strings.Contains(out, string(secret)) {
-				t.Fatal("the JWT secret reached the output")
-			}
+			noFileSecrets(t, out, env)
 		})
 	}
+}
+
+// noFileSecrets fails if any line of any file the env names (the HS256 secret, the client-id
+// secret, a key that was refused) appears in out. It searches for the file's own bytes, so it holds
+// for every case, whatever the case wrote there — not just for one known secret.
+func noFileSecrets(t *testing.T, out string, env map[string]string) {
+	t.Helper()
+	for k, v := range env {
+		raw, err := os.ReadFile(v)
+		if err != nil {
+			continue // not a file, or one that is missing on purpose
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if len(line) < 8 || strings.HasPrefix(line, "-----") { // PEM armour is not secret
+				continue
+			}
+			if strings.Contains(out, line) {
+				t.Fatalf("the contents of %s (%s) reached the output:\n%s", k, v, out)
+			}
+		}
+	}
+}
+
+// A good start prints neither secret: everything the process writes, up to and including the
+// "aether-node serving" line, is searched for the secret files' bytes.
+func TestProcessJWTStartPrintsNoSecret(t *testing.T) {
+	env := testEnv("good-signin", jwtNode(t, textSecret(t), nil))
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0])
+	cmd.Env = append(os.Environ(), execEnv+"=1", "AETHER_LOG_FORMAT=json", "AETHER_LOG_LEVEL=debug")
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	var out strings.Builder
+	sc := bufio.NewScanner(stderr)
+	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
+	for sc.Scan() {
+		out.WriteString(sc.Text() + "\n")
+		if strings.Contains(sc.Text(), "aether-node serving") {
+			noFileSecrets(t, out.String(), env)
+			return
+		}
+	}
+	t.Fatalf("the node never reported serving (%v):\n%s", sc.Err(), out.String())
 }
 
 // A match-all origin is a dev convenience: -dev accepts it.
@@ -400,6 +459,27 @@ func TestDevAllowsAnyOrigin(t *testing.T) {
 	}
 	if got := strings.Join(cfg.AllowedOrigins, "|"); got != "https://a.example.com|b.example.com:*" {
 		t.Fatalf("AllowedOrigins = %q", got)
+	}
+}
+
+// Outside -dev an origin pattern must name a site: patterns for the web app's own hosts pass, and
+// ones that leave the registrable domain open (a whole TLD or public suffix, a wildcard label in
+// the site) are refused.
+func TestOriginPatternsMustNameASite(t *testing.T) {
+	for _, good := range []string{"*.example.com", "https://class.example.com", "localhost:*", "class.example.com:8443",
+		"https://*.example.co.uk", "[::1]:*", "http://localhost:5173"} {
+		if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_ALLOWED_ORIGINS": good}))); err != nil {
+			t.Errorf("%q refused: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"*", "*.*", "*.com", "*com", "*://*.com", "https://*.co.uk", "class.*.net", "10.0.0.*", "*.example.*"} {
+		if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_ALLOWED_ORIGINS": bad}))); err == nil ||
+			!strings.Contains(err.Error(), "AETHER_ALLOWED_ORIGINS") {
+			t.Errorf("%q accepted outside -dev (err %v)", bad, err)
+		}
+		if _, err := Load(Flags{Dev: true}, MapEnv(testEnv("n", map[string]string{"AETHER_ALLOWED_ORIGINS": bad}))); err != nil {
+			t.Errorf("-dev refused %q: %v", bad, err)
+		}
 	}
 }
 

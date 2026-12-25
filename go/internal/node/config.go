@@ -534,15 +534,42 @@ func checkOriginPattern(pat string, dev bool) error {
 		return fmt.Errorf("%q: an origin is [scheme://]host[:port], with no path", pat)
 	}
 	if !dev {
-		for _, probe := range []string{"attacker.invalid", "https://attacker.invalid", "http://attacker.invalid:8080"} {
+		for _, probe := range originProbes {
 			if target := originTarget(lower, probe); target != "" {
 				if ok, _ := path.Match(lower, target); ok {
-					return fmt.Errorf("%q matches every origin; list the web app's origins instead (allowed only with -dev)", pat)
+					return fmt.Errorf("%q matches origins anyone can register (%s); list the web app's origins instead (allowed only with -dev)", pat, probe)
 				}
 			}
 		}
+		if !literalSite(host) {
+			return fmt.Errorf("%q leaves the site open: its last two host labels must be literal (like *.example.com); allowed only with -dev", pat)
+		}
 	}
 	return nil
+}
+
+// originProbes are origins an attacker can register. A pattern outside -dev that matches any of
+// them lets that attacker's page open sockets with its visitors' tokens.
+var originProbes = []string{
+	"attacker.invalid", "https://attacker.invalid", "http://attacker.invalid:8080",
+	"attacker.com", "https://attacker.com", "https://attacker.co.uk", "https://attacker.io",
+}
+
+// literalSite reports whether host's last two labels (its site, roughly: example.com) hold no
+// wildcard, so a pattern like *.com or *com cannot match a domain someone else owns. A one-label
+// host (localhost) and a bracketed IPv6 literal count as literal; the port is not a label.
+func literalSite(host string) bool {
+	if strings.HasPrefix(host, "[") {
+		return !strings.ContainsAny(host[:strings.LastIndex(host, "]")+1], "*?[\\")
+	}
+	h, _, _ := strings.Cut(host, ":")
+	labels := strings.Split(h, ".")
+	for _, l := range labels[max(0, len(labels)-2):] {
+		if l == "" || strings.ContainsAny(l, "*?[\\") {
+			return false
+		}
+	}
+	return true
 }
 
 // originTarget is what coder/websocket matches pat against for the origin probe ("scheme://host"
