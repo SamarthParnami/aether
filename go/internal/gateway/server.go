@@ -129,6 +129,12 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal, err := s.auth.Authenticate(r.Context(), r)
 	if err != nil {
+		if errors.Is(err, ErrWildcardNotAdmin) {
+			// A correctly signed token that its issuer should never have minted: worth an operator's
+			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
+			// sentinel's text is fixed: no token, sub or room reaches the log.
+			log.Printf("gateway: handshake refused: %v", ErrWildcardNotAdmin)
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -280,7 +286,8 @@ func (c *conn) dispatch(ctx context.Context, m *aetherv1.ClientMessage) {
 //     and relay only the gap (events > from_seq) then live — the cheap reconnect path. The owner's
 //     Subscribe replays the gap from the log, so it's correct even across a gateway change or
 //     re-home. (A from_seq below the log floor will deep-resume via snapshot once compaction exists;
-//     no floor today, so every cursor is replayable — see ownerrpc Subscribe's OUT_OF_RANGE TODO.)
+//     no floor today, so every cursor is replayable — see ownerrpc Subscribe's OUT_OF_RANGE TODO.
+//     That snapshot reply must carry Joined.last_client_seq exactly as the fresh path does.)
 //
 // FROZEN/retry on no-owner lands with routing (G10).
 func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
@@ -319,7 +326,11 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 	// resume takes the client's supplied cursor and skips the snapshot entirely.
 	fromSeq := join.GetFromSeq()
 	if fromSeq == 0 {
-		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: room}))
+		// client_id is the HMAC-derived id above, never one from the frame: the mark it returns
+		// tells the client which of its commits are durable, so it may only ever be the caller's own.
+		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{
+			RoomId: room, ClientId: clientID,
+		}))
 		if err != nil {
 			c.send(errorFrame("UNAVAILABLE", "could not fetch room snapshot"))
 			return
@@ -330,6 +341,9 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 			ClientId:   clientID,
 			CurrentSeq: fromSeq,
 			Snapshot:   &aetherv1.Snapshot{RoomSeq: fromSeq, State: resp.Msg.GetState()},
+			// The relay streams only events after the snapshot, so a commit the snapshot already
+			// holds is never acked by an Event; this mark is how the client learns it is durable.
+			LastClientSeq: resp.Msg.GetLastClientSeq(),
 		}}})
 	} else {
 		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor.
@@ -372,8 +386,9 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 	frozen := false
 	// Exponential backoff with jitter on the re-resolve loop. A presenter re-home freezes ALL their
 	// watchers at once; a fixed interval would make them hammer coord in lockstep (a DynamoDB read
-	// each, later) at the worst moment. Backoff + jitter spreads the herd. A successful subscribe
-	// resets it, so a quick owner-death→recovery still retries fast — only a SUSTAINED no-owner backs off.
+	// each, later) at the worst moment. Backoff + jitter spreads the herd. A CONFIRMED subscribe
+	// resets it, so a quick owner-death→recovery still retries fast — only a SUSTAINED no-owner, or
+	// a node that keeps refusing the room, backs off.
 	backoff := relayRetryBase
 	for {
 		if ctx.Err() != nil {
@@ -390,16 +405,16 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 			continue
 		}
 
-		var subscribed bool
-		cursor, subscribed = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+		var confirmed bool
+		cursor, confirmed = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
 		}
 		// The stream ended for an owner-side reason: drop the stale owner so the next resolve re-dials.
 		c.srv.locator.Invalidate(addr)
 		c.freeze(ctx, roomID, &frozen)
-		if subscribed {
-			backoff = relayRetryBase // we did connect — a fresh death retries fast (re-homes are quick)
+		if confirmed {
+			backoff = relayRetryBase // the owner did serve us — a fresh death retries fast (re-homes are quick)
 		}
 		if !c.waitRetry(ctx, backoff) {
 			return
@@ -409,17 +424,20 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 }
 
 // streamRoom subscribes to one owner's event stream and the paired ephemeral stream, forwarding both
-// to the client until the event stream ends or ctx is cancelled. A successful (re)subscribe while
-// frozen emits RoomStatus{LIVE} and clears *frozen. It returns the highest room_seq delivered so the
-// supervisor can re-subscribe without a gap.
+// to the client until the event stream ends or ctx is cancelled. It returns the highest room_seq
+// delivered, so the supervisor can re-subscribe without a gap, and whether the owner CONFIRMED the
+// subscription, so the supervisor resets its backoff only after a node actually served the room.
 //
-// The ephemeral relay is started FIRST, before owner.Subscribe: a Connect server-stream blocks the
-// Subscribe call until the owner's first send, which for a quiet room never comes — so spawning the
-// ephemeral relay after it would stall cursors/presence until the first commit. Starting it first
-// lets ephemerals flow immediately on join.
-// streamRoom returns the highest room_seq delivered AND whether it managed to subscribe (so the
-// supervisor resets its backoff after a real connection, but keeps backing off while no owner is
-// reachable).
+// LIVE waits for that confirmation — the owner's ready marker (requested with want_ready) or, from
+// an owner too old to send one, the first Event — and never for Subscribe merely returning. A Connect
+// server stream reports a refusal (FAILED_PRECONDITION not-owner, RESOURCE_EXHAUSTED draining) or a
+// failed dial on the first Receive, so signalling LIVE on return made every refused attempt of a
+// re-home flap FROZEN→LIVE→FROZEN, and the SDK re-sends its pending commits on each LIVE.
+//
+// The ephemeral relay is started FIRST, before owner.Subscribe: against an owner that sends no ready
+// marker the Subscribe call blocks until the owner's first send, which for a quiet room never
+// comes, so spawning the ephemeral relay after it would stall cursors/presence until the first
+// commit. Starting it first lets ephemerals flow immediately on join.
 func (c *conn) streamRoom(
 	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64, frozen *bool,
 ) (uint64, bool) {
@@ -430,24 +448,31 @@ func (c *conn) streamRoom(
 	go func() { defer c.wg.Done(); c.ephemeralRelay(attemptCtx, roomID, owner) }()
 
 	stream, err := owner.Subscribe(ctx, connect.NewRequest(&aetherv1.SubscribeRequest{
-		RoomId: roomID, FromSeq: cursor,
+		RoomId: roomID, FromSeq: cursor, WantReady: true,
 	}))
 	if err != nil {
 		return cursor, false
 	}
 	defer func() { _ = stream.Close() }()
 
-	if *frozen {
-		c.signalRoomStatus(ctx, roomID, aetherv1.RoomStatus_STATUS_LIVE)
-		*frozen = false
-	}
-
+	confirmed := false
 	for stream.Receive() {
-		ev := stream.Msg().GetEvent()
+		msg := stream.Msg()
+		ev := msg.GetEvent()
+		if !confirmed && (msg.GetReady() || ev != nil) {
+			confirmed = true
+			if *frozen {
+				c.signalRoomStatus(ctx, roomID, aetherv1.RoomStatus_STATUS_LIVE)
+				*frozen = false
+			}
+		}
+		if ev == nil {
+			continue // the ready marker: a confirmation, not an event — forward nothing, keep the cursor
+		}
 		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: ev}})
 		cursor = ev.GetRoomSeq()
 	}
-	return cursor, true
+	return cursor, confirmed
 }
 
 // ephemeralRelay streams a room's live ephemerals from its owner to the client WS until the relay
