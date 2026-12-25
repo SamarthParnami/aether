@@ -510,11 +510,14 @@ func TestBroadcastNeverPlacesARoom(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	b := MemoryBackends()
-	// A 300ms lease (the dev floor) lapses long before the runtime's 3s Tail tick renews it.
+	// A 300ms lease (the dev floor). The relay's stream keeps the room renewed while the renewal loop
+	// runs, so the loop is stopped to let the lease lapse under a joined client — the state this test
+	// is about (a coord brownout reaches it the same way).
 	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_LEASE_TTL": "300ms"}), WithBackends(b))
 	c := dialNode(ctx, t, n, "alice")
 	c.join(ctx, "room-1", "n", 0)
 	c.mustRecv(ctx)
+	n.rt.Stop()
 	eventually(t, 2*time.Second, "the lease to lapse", func() bool {
 		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
 		return err == nil && !held
