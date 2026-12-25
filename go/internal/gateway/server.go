@@ -24,6 +24,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
+	"github.com/SamarthParnami/aether/go/internal/presence"
 )
 
 const (
@@ -67,6 +68,9 @@ type Server struct {
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
 	obs     Observer   // optional metrics hooks
+	// presence is the beat interval policy: the default advertised in Joined, and the range a
+	// Presence broadcast may state (see presence.Intervals).
+	presence presence.Intervals
 
 	wildcardLog sampledLog // the "*"-without-admin refusal line, at most once per refusalLogEvery
 }
@@ -124,6 +128,14 @@ func WithRand(r jitterRand) ServerOption { return func(s *Server) { s.rng = r } 
 // WithObserver installs metrics hooks (see Observer).
 func WithObserver(o Observer) ServerOption { return func(s *Server) { s.obs = o } }
 
+// WithPresenceIntervals sets the Presence beat intervals: the default every Joined advertises
+// (presence_interval_seconds) and the inclusive range a Presence broadcast may state. Default:
+// presence.DefaultIntervals() (30 s, accepting 20–120 s). NewServer panics on intervals that fail
+// presence.Intervals.Validate, so a binary should validate its settings first and fail with an error.
+func WithPresenceIntervals(iv presence.Intervals) ServerOption {
+	return func(s *Server) { s.presence = iv }
+}
+
 // NewServer returns a gateway WebSocket server: it authenticates handshakes with auth and routes
 // room traffic to owners via locator.
 func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) *Server {
@@ -139,6 +151,12 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 	}
 	if s.clock == nil {
 		s.clock = realClock{}
+	}
+	if s.presence == (presence.Intervals{}) {
+		s.presence = presence.DefaultIntervals()
+	}
+	if err := s.presence.Validate(); err != nil {
+		panic("gateway: " + err.Error())
 	}
 	if s.secret == nil {
 		// Fail loud, not silent: a prod gateway that forgot WithClientIDSecret would otherwise
@@ -449,14 +467,16 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			Snapshot:   &aetherv1.Snapshot{RoomSeq: fromSeq, State: resp.Msg.GetState()},
 			// The relay streams only events after the snapshot, so a commit the snapshot already
 			// holds is never acked by an Event; this mark is how the client learns it is durable.
-			LastClientSeq: resp.Msg.GetLastClientSeq(),
+			LastClientSeq:           resp.Msg.GetLastClientSeq(),
+			PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
 		}}})
 	} else {
 		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor.
 		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: &aetherv1.Joined{
-			RoomId:     room,
-			ClientId:   clientID,
-			CurrentSeq: fromSeq,
+			RoomId:                  room,
+			ClientId:                clientID,
+			CurrentSeq:              fromSeq,
+			PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
 		}}})
 	}
 
@@ -769,6 +789,16 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 // ephemeral relay (set up at Join), like any other subscriber.
 func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	room := b.GetRoomId()
+	// A Presence beat stating an interval outside the configured range is refused INVALID (client_seq
+	// 0: a broadcast has none). The check is here, not in the Authorizer, because an Authorizer can
+	// only allow or deny, and a deny is answered PERMISSION_DENIED: a client must be able to tell
+	// "you may not" from "this frame is malformed". It runs before the Authorizer, so a malformed frame
+	// costs no authorization work (which may do I/O). 0 means not stated and is always accepted, and
+	// a leave is never refused for its interval: losing it would keep the person listed until expiry.
+	if p := b.GetBody().GetPresence(); p != nil && !p.GetLeaving() && !c.srv.presence.Accepts(p.GetIntervalSeconds()) {
+		c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_INVALID))
+		return
+	}
 	if code := c.authorize(ctx, room, ActionBroadcast, b.GetBody()); code != "" {
 		if code == codePermissionDenied { // client_seq 0: a broadcast has none
 			c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED))
