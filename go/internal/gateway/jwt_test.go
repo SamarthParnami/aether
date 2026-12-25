@@ -10,9 +10,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -318,6 +320,14 @@ func TestJWTKeyTypeCheckedPerToken(t *testing.T) {
 		{"HS256 key not []byte", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgHS256, Key: string(k.hsSecret)}}, hs(k.hsSecret)},
 		{"RS256 key is PEM bytes", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: k.rsaPubPEM}}, sign(t, jwt.SigningMethodRS256, k.rsaPriv, baseClaims())},
 		{"RS256 key is 1024-bit", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &small.PublicKey}}, sign(t, jwt.SigningMethodRS256, small, baseClaims())},
+		// Nil keys must be refused, not panic: a typed-nil *rsa.PublicKey passes the type assertion,
+		// and a zero rsa.PublicKey has a nil modulus (BitLen would panic on it).
+		{"RS256 key is a typed nil", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: (*rsa.PublicKey)(nil)}}, sign(t, jwt.SigningMethodRS256, k.rsaPriv, baseClaims())},
+		{"RS256 key is a zero rsa.PublicKey", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &rsa.PublicKey{}}}, sign(t, jwt.SigningMethodRS256, k.rsaPriv, baseClaims())},
+		{"RS256 key is nil", fixedSource{[]string{gateway.AlgRS256}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: nil}}, sign(t, jwt.SigningMethodRS256, k.rsaPriv, baseClaims())},
+		{"EdDSA key is a nil slice", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgEdDSA, Key: ed25519.PublicKey(nil)}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
+		{"EdDSA key is nil", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgEdDSA, Key: nil}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
+		{"HS256 key is a nil slice", fixedSource{[]string{gateway.AlgHS256}, gateway.VerificationKey{Alg: gateway.AlgHS256, Key: []byte(nil)}}, hs(k.hsSecret)},
 		{"EdDSA key is RSA", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgEdDSA, Key: &k.rsaPriv.PublicKey}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
 		{"key Alg outside allow-list", fixedSource{[]string{gateway.AlgEdDSA}, gateway.VerificationKey{Alg: gateway.AlgRS256, Key: &k.rsaPriv.PublicKey}}, sign(t, jwt.SigningMethodEdDSA, k.edPriv, baseClaims())},
 		// An HS256-only source that hands out public PEM bytes labelled EdDSA or RS256. The parser's
@@ -579,6 +589,7 @@ func TestJWTClaimShapes(t *testing.T) {
 		"numeric sub":         func(c jwt.MapClaims) { c["sub"] = 42 },
 		"257-byte sub":        func(c jwt.MapClaims) { c["sub"] = strings.Repeat("s", 257) },
 		"tutor with *":        func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", "*"} },
+		"tutor junk then *":   func(c jwt.MapClaims) { c["rooms"] = []any{nil, "", "*"} },
 		"student with *":      func(c jwt.MapClaims) { c["role"], c["rooms"] = "student", []any{"*"} },
 		"no role (student) *": func(c jwt.MapClaims) { delete(c, "role"); c["rooms"] = []any{"*"} },
 		"numeric room":        func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", 7} },
@@ -597,8 +608,14 @@ func TestJWTClaimShapes(t *testing.T) {
 		"whitespace room":     func(c jwt.MapClaims) { c["rooms"] = []any{" "} },
 		"129-byte room":       func(c jwt.MapClaims) { c["rooms"] = []any{strings.Repeat("r", 129)} },
 	} {
-		if p, err := verify(mut); !errors.Is(err, gateway.ErrUnauthenticated) {
+		p, err := verify(mut)
+		if !errors.Is(err, gateway.ErrUnauthenticated) {
 			t.Fatalf("%s: accepted %+v (%v)", name, p, err)
+		}
+		// "*" for a non-admin has its own reason (a log line can tell a mis-minted token apart);
+		// no other refusal carries it.
+		if wild := strings.HasSuffix(name, "*"); errors.Is(err, gateway.ErrWildcardNotAdmin) != wild {
+			t.Fatalf("%s: errors.Is(err, ErrWildcardNotAdmin) = %v, want %v (%v)", name, !wild, wild, err)
 		}
 	}
 
@@ -630,6 +647,26 @@ func TestJWTClaimShapes(t *testing.T) {
 	p, err = verify(func(c jwt.MapClaims) { c["name"] = nil })
 	if err != nil || p.Name != "" {
 		t.Fatalf("null name: %+v %v", p, err)
+	}
+}
+
+// ValidRoomID is the one room-id rule, shared by the rooms claim, the gateway's Join and the
+// sign-in mint: printable, no whitespace, at most 128 bytes, valid UTF-8, never "*" (that is the
+// AllRooms grant, not a room).
+func TestValidRoomID(t *testing.T) {
+	for _, id := range []string{"class-a", "a", strings.Repeat("r", 128), "कक्षा-७", "class_a.b:c", "Physics101", "x/y#z"} {
+		if !gateway.ValidRoomID(id) {
+			t.Errorf("ValidRoomID(%q) = false, want true", id)
+		}
+	}
+	for _, id := range []string{
+		"", gateway.AllRooms, strings.Repeat("r", 129), strings.Repeat("क", 43), // 129 bytes
+		"Physics 101", " class-a", "class-a ", "class\tb", "class\nb", "class\rb", "class\x00b", "class\x1bb",
+		"class\x7fb", "class\u0085b", "class\u00a0b", "class\u2028b", "class\u3000b", "class\ufffdb", "class\xffb", "\xc0\x80",
+	} {
+		if gateway.ValidRoomID(id) {
+			t.Errorf("ValidRoomID(%q) = true, want false", id)
+		}
 	}
 }
 
@@ -887,11 +924,20 @@ func TestDevAuthenticatorRoleHeader(t *testing.T) {
 
 // End to end through gateway.NewServer: a real WebSocket handshake with a valid token (query
 // parameter — the browser path — and header) is accepted and served; a missing, expired, not yet
-// valid, forged, alg-none, wrong-issuer or wrong-audience token is refused 401 before the upgrade. The derived client_id is the same
-// one a DevAuthenticator principal with ID == sub gets: identity comes from `sub` alone.
+// valid, forged, alg-none, wrong-issuer or wrong-audience token is refused 401 before the upgrade,
+// and so is a student or tutor token whose rooms claim holds "*" (an admin's is accepted). The
+// derived client_id is the same one a DevAuthenticator principal with ID == sub gets: identity
+// comes from `sub` alone.
+//
+// Real sockets on a loaded machine: every dial gets its own generous budget (one shared deadline
+// let a slow early step starve the later ones), and the locators get a generous owner-call timeout.
 func TestJWTWebSocketHandshake(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	const budget = 2 * time.Minute
+	fresh := func() context.Context {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		t.Cleanup(cancel)
+		return ctx
+	}
 	k := mustKeys(t)
 	ks, _ := gateway.ParsePublicKeyPEM(k.edPubPEM)
 	auth, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{Issuer: testIssuer, Audience: testAudience, Keys: ks})
@@ -901,13 +947,14 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 
 	co := coord.NewMemory()
 	owner, _ := startOwner(t, co, "owner")
-	if _, applied, err := owner.Commit(context.Background(), "class-a", "seed", 1, kvBody("slide", "1")); err != nil || !applied {
+	if _, applied, err := owner.Commit(fresh(), "class-a", "seed", 1, kvBody("slide", "1")); err != nil || !applied {
 		t.Fatalf("seed: applied=%v err=%v", applied, err)
 	}
 	secret := gateway.WithClientIDSecret([]byte("test-cluster-secret"))
-	jwtGW := httptest.NewServer(gateway.NewServer(auth, gateway.NewOwnerLocator(co), secret))
+	callTimeout := gateway.WithOwnerCallTimeout(budget)
+	jwtGW := httptest.NewServer(gateway.NewServer(auth, gateway.NewOwnerLocator(co, callTimeout), secret))
 	defer jwtGW.Close()
-	devGW := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader}, gateway.NewOwnerLocator(co), secret))
+	devGW := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader}, gateway.NewOwnerLocator(co, callTimeout), secret))
 	defer devGW.Close()
 
 	now := time.Now()
@@ -923,8 +970,23 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 		}
 		return sign(t, jwt.SigningMethodEdDSA, k.edPriv, c)
 	}
-
-	join := func(ws *websocket.Conn) string {
+	// dialToken returns the handshake's HTTP status (0 when there was no response).
+	dialToken := func(ctx context.Context, tok string) (*websocket.Conn, int, error) {
+		u := wsURL(jwtGW)
+		if tok != "" {
+			u += "?access_token=" + url.QueryEscape(tok)
+		}
+		ws, resp, err := websocket.Dial(ctx, u, nil)
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+		return ws, status, err
+	}
+	join := func(ctx context.Context, ws *websocket.Conn) string {
 		writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
 			RoomId: "class-a", SessionNonce: "nonce-1",
 		}}})
@@ -936,10 +998,8 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 	}
 
 	// Accepted via ?access_token= (what the browser SDK sends).
-	ws, resp, err := websocket.Dial(ctx, wsURL(jwtGW)+"?access_token="+url.QueryEscape(live(nil)), nil)
-	if resp != nil && resp.Body != nil {
-		_ = resp.Body.Close()
-	}
+	ctx := fresh()
+	ws, _, err := dialToken(ctx, live(nil))
 	if err != nil {
 		t.Fatalf("valid token refused: %v", err)
 	}
@@ -947,36 +1007,51 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 	if readFrame(ctx, t, ws).GetPong().GetId() != "p" {
 		t.Fatal("no pong over the JWT-authenticated socket")
 	}
-	jwtClientID := join(ws)
+	jwtClientID := join(ctx, ws)
 	_ = ws.Close(websocket.StatusNormalClosure, "")
 
 	// Accepted via Authorization: Bearer.
+	ctx = fresh()
 	opts := &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + live(nil)}}}
-	ws, resp, err = websocket.Dial(ctx, wsURL(jwtGW), opts)
+	ws, resp, err := websocket.Dial(ctx, wsURL(jwtGW), opts)
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
 	if err != nil {
 		t.Fatalf("valid bearer header refused: %v", err)
 	}
-	if got := join(ws); got != jwtClientID {
+	if got := join(ctx, ws); got != jwtClientID {
 		t.Fatalf("same sub+nonce derived %q then %q — client_id must be stable across reconnects", jwtClientID, got)
 	}
 	_ = ws.Close(websocket.StatusNormalClosure, "")
 
+	ctx = fresh()
 	devWS := dial(ctx, t, devGW, "user-42") // the JWT's sub
-	if got := join(devWS); got != jwtClientID {
+	if got := join(ctx, devWS); got != jwtClientID {
 		t.Fatalf("client_id %q != dev-principal client_id %q: derivation must depend only on sub+nonce", jwtClientID, got)
 	}
 	_ = devWS.Close(websocket.StatusNormalClosure, "")
+	ctx = fresh()
 	other := dial(ctx, t, devGW, "user-43")
-	if join(other) == jwtClientID {
+	if join(ctx, other) == jwtClientID {
 		t.Fatal("a different principal derived the same client_id")
 	}
 	_ = other.Close(websocket.StatusNormalClosure, "")
 
-	// Refused before the upgrade.
-	for name, tok := range map[string]string{
+	// An admin token may hold every room: the handshake is accepted and the socket joins.
+	ctx = fresh()
+	ws, _, err = dialToken(ctx, live(func(c jwt.MapClaims) { c["role"], c["rooms"] = "admin", []any{"*"} }))
+	if err != nil {
+		t.Fatalf("admin * refused: %v", err)
+	}
+	join(ctx, ws)
+	_ = ws.Close(websocket.StatusNormalClosure, "")
+
+	// Refused before the upgrade. Only the wildcard refusals are logged, by their fixed reason.
+	logs := &lockedBuffer{}
+	log.SetOutput(logs)
+	defer log.SetOutput(os.Stderr)
+	refused := map[string]string{
 		"expired":        live(func(c jwt.MapClaims) { c["exp"] = now.Add(-time.Hour).Unix() }),
 		"forged":         sign(t, jwt.SigningMethodEdDSA, k.edOther, liveClaims()),
 		"wrong issuer":   live(func(c jwt.MapClaims) { c["iss"] = "https://evil.example.com" }),
@@ -984,22 +1059,51 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 		"not yet valid":  live(func(c jwt.MapClaims) { c["nbf"] = now.Add(time.Hour).Unix() }),
 		"alg none":       noneToken(t, liveClaims()),
 		"HS256 with PEM": sign(t, jwt.SigningMethodHS256, k.edPubPEM, liveClaims()),
+		"student *":      live(func(c jwt.MapClaims) { c["role"], c["rooms"] = "student", []any{"*"} }),
+		"tutor *":        live(func(c jwt.MapClaims) { c["role"], c["rooms"] = "tutor", []any{"class-a", "*"} }),
 		"none":           "",
-	} {
-		u := wsURL(jwtGW)
-		if tok != "" {
-			u += "?access_token=" + url.QueryEscape(tok)
-		}
-		ws, resp, err := websocket.Dial(ctx, u, nil)
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
-		}
+	}
+	for name, tok := range refused {
+		ws, status, err := dialToken(fresh(), tok)
 		if err == nil {
 			_ = ws.Close(websocket.StatusNormalClosure, "")
 			t.Fatalf("%s: handshake accepted", name)
 		}
-		if resp == nil || resp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("%s: status = %v, want 401", name, resp)
+		if status != http.StatusUnauthorized {
+			t.Fatalf("%s: status = %d, want 401", name, status)
 		}
 	}
+	got := logs.String()
+	if n := strings.Count(got, "gateway: handshake refused: "+gateway.ErrWildcardNotAdmin.Error()+"\n"); n != 2 {
+		t.Fatalf("wildcard refusals logged %d times, want 2 (student *, tutor *):\n%s", n, got)
+	}
+	if n := strings.Count(got, "handshake refused"); n != 2 {
+		t.Fatalf("%d handshake refusals logged, want only the 2 wildcard ones:\n%s", n, got)
+	}
+	for name, tok := range refused {
+		if tok != "" && strings.Contains(got, tok) {
+			t.Fatalf("%s: the token reached the log", name)
+		}
+	}
+	if strings.Contains(got, "user-42") {
+		t.Fatal("the sub reached the log")
+	}
+}
+
+// lockedBuffer collects log output written from server goroutines.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }

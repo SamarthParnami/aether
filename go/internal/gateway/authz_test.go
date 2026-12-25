@@ -29,6 +29,11 @@ type authzFixture struct {
 	gw    *httptest.Server
 }
 
+// authzBudget bounds each test (and every owner call) on real loopback sockets. It is generous on
+// purpose: a loaded CI runner can stall a goroutine for seconds, and a tight budget turns that
+// into a flake. Nothing here waits for the budget to pass, so it costs no time on a healthy run.
+const authzBudget = 2 * time.Minute
+
 func newAuthzFixture(ctx context.Context, t *testing.T, leeway time.Duration, opts ...gateway.ServerOption) *authzFixture {
 	t.Helper()
 	return newAuthzFixtureAt(ctx, t, leeway, nil, opts...)
@@ -57,7 +62,7 @@ func newAuthzFixtureAt(
 			t.Fatalf("seed %s: applied=%v err=%v", room, applied, err)
 		}
 	}
-	gw := httptest.NewServer(gateway.NewServer(auth, gateway.NewOwnerLocator(co), opts...))
+	gw := httptest.NewServer(gateway.NewServer(auth, gateway.NewOwnerLocator(co, gateway.WithOwnerCallTimeout(authzBudget)), opts...))
 	t.Cleanup(gw.Close)
 	return &authzFixture{t: t, ctx: ctx, owner: owner, gw: gw}
 }
@@ -141,7 +146,7 @@ func wantError(ctx context.Context, t *testing.T, ws *websocket.Conn, code strin
 // the refused Join does not pin the connection's identity — the same socket then joins class A
 // under a different nonce.
 func TestAuthzWrongRoomJoinRejected(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
 	defer cancel()
 	f := newAuthzFixture(ctx, t, 0)
 	ws := f.dial(f.token("student-1", "student", []string{"class-a"}, time.Hour))
@@ -179,7 +184,7 @@ func TestAuthzWrongRoomJoinRejected(t *testing.T) {
 // go through on the same connection. A watcher on class B sees the next REAL event right after the
 // seed — proof the refused commit never entered class B's log.
 func TestAuthzWrongRoomCommitAndBroadcastRejected(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
 	defer cancel()
 	f := newAuthzFixture(ctx, t, 0)
 	headB := f.head("class-b")
@@ -227,11 +232,14 @@ func TestAuthzWrongRoomCommitAndBroadcastRejected(t *testing.T) {
 
 // A connection authenticated with a token is closed when that token expires (code 4401), not left
 // open until the client happens to reconnect; reconnecting with the same token is then refused.
+// This is the real-clock run; TestAuthzExpiryCloseUsesInjectedClock pins the timing exactly. A
+// loaded runner may deliver the close before the Joined (the timer is armed at connect, not at
+// Join), so the Joined is optional here: what must hold is the 4401, and never before exp.
 func TestAuthzSocketClosedAtTokenExpiry(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
 	defer cancel()
 	f := newAuthzFixture(ctx, t, -1) // no leeway: the session ends exactly at exp
-	tok := f.token("student-1", "student", []string{"class-a"}, 3*time.Second)
+	tok := f.token("student-1", "student", []string{"class-a"}, 5*time.Second)
 	exp, _, err := jwt.NewParser().ParseUnverified(tok, &jwt.RegisteredClaims{})
 	if err != nil {
 		t.Fatal(err)
@@ -240,12 +248,9 @@ func TestAuthzSocketClosedAtTokenExpiry(t *testing.T) {
 
 	ws := f.dial(tok)
 	writeFrame(ctx, t, ws, joinMsg("class-a", "n"))
-	if readFrame(ctx, t, ws).GetJoined() == nil {
-		t.Fatal("expected Joined before expiry")
-	}
 
 	var closeErr error
-	for closeErr == nil {
+	for closeErr == nil { // Joined (or not yet), then the close
 		_, _, closeErr = ws.Read(ctx)
 	}
 	if time.Now().Before(expAt.Time) {
@@ -290,7 +295,7 @@ func (r *recordingAuthorizer) Authorize(
 // body), commit (the EventBody) and broadcast (the EphemeralBody). ErrForbidden → PERMISSION_DENIED; any other error is transient → UNAVAILABLE (Join
 // Error, commit Nack) so the client retries rather than giving up.
 func TestAuthzCustomAuthorizerHook(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
 	defer cancel()
 	rec := &recordingAuthorizer{deny: func(p gateway.Principal, room string, a gateway.Action) error {
 		switch {
@@ -323,7 +328,7 @@ func TestAuthzCustomAuthorizerHook(t *testing.T) {
 	writeFrame(ctx, t, ws, broadcastMsg("class-a")) // allowed: forwarded, no reply frame
 
 	// The ops worker serves frames in order; poll until it has consulted the hook for the broadcast.
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(authzBudget)
 	want := []string{
 		"student:class-b:join:nil", "student:class-a:join:nil", "student:class-a:commit:event:slide",
 		"student:class-b:commit:event:slide", "student:class-a:broadcast:ephemeral:cursor",
@@ -433,7 +438,7 @@ func (c *fakeClock) pending() int {
 // With an injected clock the expiry close is exact: the socket is still served 1s before exp, and
 // is closed 4401 "token expired" the moment the clock reaches exp (leeway disabled).
 func TestAuthzExpiryCloseUsesInjectedClock(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
 	defer cancel()
 	clk := &fakeClock{now: time.Unix(1_900_000_000, 0)}
 	f := newAuthzFixtureAt(ctx, t, -1, clk.Now, gateway.WithExpiryClock(clk))
@@ -466,7 +471,7 @@ func TestAuthzExpiryCloseUsesInjectedClock(t *testing.T) {
 
 // Browser pages on another origin are refused (403) unless allowed with WithOriginPatterns.
 func TestOriginPatterns(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
 	defer cancel()
 	// dialFrom returns the handshake's HTTP status (101 on success) and the dial error.
 	dialFrom := func(srv *httptest.Server, origin string) (int, error) {
@@ -517,14 +522,14 @@ func (bareAuthenticator) Authenticate(context.Context, *http.Request) (gateway.P
 // Fail closed end to end: a principal with nil Rooms joins nothing through the real gateway (the
 // review's S1 — nil used to mean unrestricted).
 func TestAuthzNilRoomsFailClosed(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
 	defer cancel()
 	co := coord.NewMemory()
 	owner, _ := startOwner(t, co, "owner")
 	if _, applied, err := owner.Commit(context.Background(), "class-a", "seed", 1, kvBody("slide", "1")); err != nil || !applied {
 		t.Fatalf("seed: applied=%v err=%v", applied, err)
 	}
-	gw := httptest.NewServer(gateway.NewServer(bareAuthenticator{}, gateway.NewOwnerLocator(co)))
+	gw := httptest.NewServer(gateway.NewServer(bareAuthenticator{}, gateway.NewOwnerLocator(co, gateway.WithOwnerCallTimeout(authzBudget))))
 	defer gw.Close()
 	ws, resp, err := websocket.Dial(ctx, wsURL(gw), nil)
 	if resp != nil && resp.Body != nil {

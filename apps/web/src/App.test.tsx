@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { FakeServer } from '../../../packages/react/src/testing/fakeServer.js';
 import { App } from './App.js';
-import { saveSession } from './session.js';
+import { loadSession, saveSession } from './session.js';
 import { toId } from './SignIn.js';
 
 let server: FakeServer;
@@ -141,6 +141,46 @@ it('a refused sign-in in mid-class says so, and offers another class', async () 
   expect(sam.page.getByRole('button', { name: 'Join' })).toBeTruthy();
 });
 
+it('a refusal says so if it cost someone a change', async () => {
+  const sam = await join('Sam', 'Student');
+  server.up = false;
+  server.dropAll();
+  await sam.click('Raise hand');
+  expect(sam.page.getByText('Will be sent when you’re back')).toBeTruthy();
+  server.up = true;
+  server.refuseSignIn = true;
+  await settle(20_000);
+  expect(sam.page.getByRole('heading').textContent).toContain('can’t join');
+  expect(sam.page.getByText(/Your last change may not have been saved/)).toBeTruthy();
+  expect(server.log('demo')).toHaveLength(0);
+});
+
+it.each([
+  ['Physics 101', 'physics-101'],
+  ['\u3000Physics\u00a0101 ', 'physics-101'],
+  ['भौतिकी ७', 'भौतिकी-७'],
+  ['𠮷'.repeat(99), '𠮷'.repeat(32)],
+])('a class typed as "%s" gets an id that the server takes', async (typed, id) => {
+  const { page } = open();
+  fireEvent.change(page.getByLabelText('Your name'), { target: { value: 'Sam' } });
+  const button = page.getByRole('button', { name: 'Join' });
+  fireEvent.change(page.getByLabelText('Class'), { target: { value: ' !' } });
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(page.getByLabelText('Class'), { target: { value: typed } });
+  fireEvent.click(button);
+  await settle();
+  expect(loadSession()?.room).toBe(id);
+  expect(new TextEncoder().encode(id).length).toBeLessThanOrEqual(128);
+  expect(page.getByText('In class (1)')).toBeTruthy();
+});
+
+it('a very long name is cut short, and everyone still sees the person', async () => {
+  const tara = await join('Tara', 'Teacher');
+  await join('𠮷'.repeat(20_000), 'Student');
+  expect(tara.page.getByText('In class (2)')).toBeTruthy();
+  expect(tara.page.getAllByText('𠮷'.repeat(64)).length).toBeGreaterThan(0);
+});
+
 it('a teacher who is still joining cannot move the class to a guessed slide', async () => {
   const sam = await join('Sam', 'Student');
   const tara = await join('Tara', 'Teacher');
@@ -227,6 +267,7 @@ it('names that differ only in a vowel sign are different people', () => {
   expect(toId('राम')).not.toBe(toId('रीमा'));
   expect(toId('Zoe\u0308')).toBe(toId('Zo\u00eb')); // typed in two ways, one name
   expect(toId('  Ada  Lovelace! ')).toBe('ada-lovelace');
+  expect(new TextEncoder().encode(toId('𠮷'.repeat(99))).length).toBe(256); // the server's limit
 });
 
 it.each([

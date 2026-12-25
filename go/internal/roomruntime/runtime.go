@@ -14,6 +14,9 @@
 //     owner's lease lapses, rebuilding state from the log.
 //   - Hard: the durable log's conditional Append (logstore.ErrConflict) still fails a write
 //     from a stale owner even if the lease is briefly wrong — the backstop against split-brain.
+//     The log also offers epoch fencing (logstore.ErrFenced), but this package does not use it
+//     yet: it writes at epoch 0, so only the room_seq condition is in force. Passing the lease
+//     token as the epoch is a separate change.
 //
 // Lease renewal here is "claim-on-serve": each Commit/Join renews the lease, so a busy room
 // stays owned and a quiet one's lease lapses (acceptable — the log is the truth; whoever next
@@ -254,7 +257,9 @@ func (r *Runtime) commitLocked(
 	ev.RoomId = roomID
 
 	// Ack-after-persist: the event is real only once the durable, conditional append wins.
-	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), ev); err != nil {
+	// Epoch 0 keeps today's behaviour: no room is fenced above 0 yet.
+	// TODO: pass the lease token as the fencing epoch (and Fence on claim) once acquire threads it.
+	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), 0, ev); err != nil {
 		delete(r.rooms, roomID) // stale/lost ownership — discard so the next access rebuilds
 		return nil, false, err
 	}
@@ -272,7 +277,9 @@ func (r *Runtime) commitLocked(
 // quiet (unowned) room can briefly bounce ownership — each re-claims, the loser gets
 // ErrNotOwner and retries. Acceptable for Phase 1; the gateway's owner-routing makes it a
 // non-issue in practice.
-func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, error) {
+//
+// With ForClient, the result also carries that client's dedup mark (Joined.LastClientSeq).
+func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (*aetherv1.Joined, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -287,12 +294,32 @@ func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, er
 	// Commit's fold would race (fatal concurrent map read/write) a caller still reading it, and
 	// the snapshot wouldn't actually be pinned at CurrentSeq.
 	snap := room.Snapshot()
-	return &aetherv1.Joined{
+	joined := &aetherv1.Joined{
 		RoomId:     roomID,
 		CurrentSeq: snap.RoomSeq,
 		Snapshot:   &aetherv1.Snapshot{RoomSeq: snap.RoomSeq, State: snap.State},
-	}, nil
+	}
+	var jo joinOptions
+	for _, opt := range opts {
+		opt(&jo)
+	}
+	if jo.clientID != "" {
+		// Read from the SAME snapshot as the state, under r.mu (held across Apply+Append), so the
+		// mark counts exactly the commits folded into snap.RoomSeq.
+		joined.LastClientSeq = snap.Dedup[jo.clientID]
+	}
+	return joined, nil
 }
+
+// JoinOption configures a single Join.
+type JoinOption func(*joinOptions)
+
+type joinOptions struct{ clientID string }
+
+// ForClient makes Join report clientID's dedup high-water mark as of the snapshot. The caller must
+// pass an id it derived itself (the gateway's HMAC id), never one a client supplied: the mark tells
+// the client which of its commits are already durable. An empty id reports 0.
+func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.clientID = clientID } }
 
 // SetDraining marks this node as accepting no NEW rooms (or clears that). Rooms already owned are
 // unaffected and keep being served until Released, so a drain is a handover rather than a cut.
@@ -462,12 +489,13 @@ func (r *Runtime) pruneOwnedLocked(now time.Time) int {
 // stale in-memory room is dropped and ErrNotOwner returned. Caller must hold r.mu.
 //
 // The granted Lease's EXPIRY is recorded in owned (a capacity cap has to count live leases, not
-// rooms ever touched). Its fencing Token is still intentionally discarded: in Phase 1 the only
-// thing fenced is the durable write, and that is fenced by the room_seq conditional Append, not
-// the token — so the token is not load-bearing here. The token's eventual job is fencing the
-// one durable write NOT conditioned on room_seq, logstore.WriteSnapshot (today an unconditional
-// overwrite), so a zombie owner can't clobber a fresher snapshot with a stale one. We thread
-// the token into snapshot writes when snapshots are added.
+// rooms ever touched). Its fencing Token is discarded for now, and every write goes to the log at
+// epoch 0. So today the only guard the log enforces against a deposed owner is the room_seq
+// condition on Append. logstore already offers epoch fencing (Fence, and the epoch on Append and
+// WriteSnapshot, refused with logstore.ErrFenced); wiring the Token in as that epoch, with a Fence
+// on every claim, follows in a separate roomruntime change. Until then a zombie owner whose
+// room_seq happens to be current can still append (and once the runtime writes snapshots,
+// nothing would stop it writing one).
 func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.
