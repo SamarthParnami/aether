@@ -596,13 +596,17 @@ func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint6
 	if fromSeq < floor {
 		return nil, fmt.Errorf("dynamolog: read %q from %d: floor %d: %w", roomID, fromSeq, floor, logstore.ErrTooOld)
 	}
+	if fromSeq >= head {
+		return nil, nil
+	}
 	in := &dynamodb.QueryInput{
 		TableName: &s.tables.Log,
-		// room_seq > fromSeq >= 0 also skips the META item at room_seq 0.
-		KeyConditionExpression:   aws.String("#r = :r AND #s > :from"),
+		// Bounded by the head just read: no event above it (an item past META's head is not part of
+		// the log), and room_seq >= fromSeq+1 >= 1 skips the META item at room_seq 0.
+		KeyConditionExpression:   aws.String("#r = :r AND #s BETWEEN :lo AND :hi"),
 		ExpressionAttributeNames: map[string]string{"#r": attrRoom, "#s": attrSeq, "#v": attrEvent, "#e": attrEpoch},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":r": str(roomID), ":from": num(fromSeq),
+			":r": str(roomID), ":lo": num(fromSeq + 1), ":hi": num(head),
 		},
 		ProjectionExpression: aws.String("#s, #v, #e"),
 		ConsistentRead:       aws.Bool(true),
@@ -633,8 +637,8 @@ func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint6
 	}
 }
 
-// checkRun refuses a short read: Read returns every event from fromSeq+1 on, at least up to the
-// head it read before its Query. Events at or below the floor may be deleted (by the retention TTL,
+// checkRun refuses a short read: Read returns every event from fromSeq+1 to the head it read
+// before its Query, exactly. Events at or below the floor may be deleted (by the retention TTL,
 // D-RET), and a delete between the floor check and the Query would otherwise show as a gap or a
 // missing tail. ErrTooOld sends the reader to a snapshot (a deep resume).
 func checkRun(roomID string, fromSeq, head uint64, run []logstore.EpochEvent) error {
@@ -643,7 +647,7 @@ func checkRun(roomID string, fromSeq, head uint64, run []logstore.EpochEvent) er
 			return fmt.Errorf("dynamolog: read %q from %d: room_seq %d is missing: %w", roomID, fromSeq, want, logstore.ErrTooOld)
 		}
 	}
-	if end := fromSeq + uint64(len(run)); head > fromSeq && end < head {
+	if end := fromSeq + uint64(len(run)); end != head {
 		return fmt.Errorf("dynamolog: read %q from %d: room_seq %d is missing (head %d): %w", roomID, fromSeq, end+1, head, logstore.ErrTooOld)
 	}
 	return nil

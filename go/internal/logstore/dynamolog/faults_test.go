@@ -731,8 +731,14 @@ func TestCorruptItemIsAnError(t *testing.T) {
 		room := "corrupt-" + strings.ReplaceAll(name, " ", "-")
 		item["room_id"] = &types.AttributeValueMemberS{Value: room}
 		item["room_seq"] = &types.AttributeValueMemberN{Value: "1"}
-		if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: item}); err != nil {
-			t.Fatal(err)
+		meta := map[string]types.AttributeValue{ // head 1: the corrupt item is part of the log
+			"room_id": item["room_id"], "room_seq": &types.AttributeValueMemberN{Value: "0"},
+			"head": &types.AttributeValueMemberN{Value: "1"}, "epoch": &types.AttributeValueMemberN{Value: "0"},
+		}
+		for _, it := range []map[string]types.AttributeValue{meta, item} {
+			if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: it}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		_, err := rig.store.Read(ctx, room, 0)
 		wantNotUnavailable(t, err, name+": Read")
