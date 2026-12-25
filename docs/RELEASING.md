@@ -27,20 +27,21 @@ marked **(#N)** comes with an open PR.
 ## Before you tag
 
 1. `main` is green on the commit: all four required checks (`proto`, `go`, `ts`, `pr-title`),
-   and also `chaos-smoke` (#87), the last `nightly-dst` (#117) and the last flaky sweep (#112).
+   and also `chaos-smoke`, the last `nightly-dst` (#117) and the last flaky sweep.
 2. **`buf breaking` against the last release, not only against main:**
    ```bash
    buf breaking --against '.git#tag=v0.1.0'     # the previous release tag
    ```
    CI checks each PR against `main`. This check also catches a chain of PRs that was additive
    step by step but adds up to a break, for example a field added and then removed again.
-3. Run the whole suite once more on that exact commit: `task test:all` (#85)
+3. Run the whole suite once more on that exact commit: `task test:all`
    (`GOFLAGS=-p=2 nice -n 10` on a shared machine).
 4. Write the changelog (below) and review it.
 
 ## Tag
 
-Only the owner tags. A tag is a release, and it can't be force-moved (no force-push, ever).
+Only the owner tags. A tag is a release, and it must never be moved (no force-push, ever). No
+ruleset guards tags today, so this is a rule for people, not a check.
 
 ```bash
 git switch main && git pull --ff-only
@@ -56,19 +57,22 @@ Every PR is squash-merged with a Conventional-Commit title (CI's `pr-title` chec
 line of every commit on `main` is already a changelog entry. Group them by type:
 
 ```bash
-prev=v0.1.0                                  # the last release tag (or the first commit, for v0.1.0)
-for t in feat fix perf test ci chore docs; do
-  lines=$(git log --format='- %s (%h)' "$prev"..HEAD | grep -E "^- $t(\(|:|!)" || true)
+prev=v0.1.0                                  # the last release tag; leave it empty for v0.1.0
+range=${prev:+$prev..}HEAD                   # v0.1.0: all of history, the first commit included
+for t in feat fix perf refactor build revert test ci chore docs; do
+  lines=$(git log --format='- %s (%h)' "$range" | grep -E "^- $t(\(|:|!)" || true)
   [ -n "$lines" ] && printf '\n### %s\n%s\n' "$t" "$lines"
 done
-git log --format='%s%n%b' "$prev"..HEAD | grep -E '^[a-z]+(\(.+\))?!:|BREAKING CHANGE' || true   # must be empty in 0.x for the wire
+git log --format='- %s (%h)' "$range" |
+  grep -vE '^- (feat|fix|perf|refactor|build|revert|test|ci|chore|docs)(\(|:|!)' || true   # other: review by hand
+git log --format='%s%n%b' "$range" | grep -E '^[a-z]+(\(.+\))?!:|BREAKING CHANGE' || true   # must be empty in 0.x for the wire
 ```
 
 Put `feat` and `fix` first, and link the PR numbers that GitHub appends to each title (`(#62)`).
 Call out any config or environment-variable change (`AETHER_*`) under its own heading, because an
 operator needs those even when the code change is small.
 
-## The aether-node image (#74)
+## The aether-node image
 
 `aether-node` is the one service binary: gateway and owner in one process. Its image is a static
 binary on distroless, running as nonroot, built from the **repo root**, because code generation

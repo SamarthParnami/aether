@@ -12,9 +12,9 @@ An item marked **(#N)** comes with an open PR.
      The fault matrix (#117) prints a ready-made `replay:` line that you can paste as it is.
    - **A shuffle seed.** `go test -shuffle=on` prints `-test.shuffle <seed>`. Replay it with
      **the same `-count`**: `go test -race -count=20 -shuffle=<seed> ./internal/…`.
-     `scripts/flaky.sh` (#112) writes this command into its report, along with a focused `-run`.
-   - **A chaos run (#87).** The history checker (#93) names the scenario, the room and the
-     violation. Rerun that scenario's test in `test/chaos`.
+     `scripts/flaky.sh` writes this command into its report, along with a focused `-run`.
+   - **A chaos run (#93, #124).** The history checker (#93) names the scenario, the room and the
+     violation. Rerun that scenario's test in `test/chaos` (the scenarios come with #124).
 3. **Same services.** CI runs DynamoDB Local 3.3.2 and Redis 7.4.2. `task services:start`
    runs the same images, or the local binaries if there is no docker. Then run
    `eval "$(scripts/dev-services.sh env)"` and set `AETHER_REQUIRE_INTEGRATION=1`, so a missing
@@ -22,7 +22,8 @@ An item marked **(#N)** comes with an open PR.
 
 ### Seeds that do not reproduce
 
-- **The owner DST** (`roomruntime`, in the `sim` kernel) is bit-for-bit deterministic. If a seed
+- **The owner DST** (`roomruntime`, in the `sim` kernel) is bit-for-bit deterministic. Its seeds
+  are not subtests, so rerun the whole test: `-run 'TestDST_FailoverConvergence$'`. If a seed
   does not fail again, something in domain code reads real time, real randomness or a real
   socket. That is a bug in its own right (CLAUDE.md invariant 7).
 - **The gateway DSTs** run real goroutines on a `testing/synctest` fake clock. Time is
@@ -31,7 +32,7 @@ An item marked **(#N)** comes with an open PR.
   - `-cpu 1,2,8` changes the scheduling.
   - Under `nice -n 10` (other work on the machine) the gateway DSTs hit interleavings that a
     quiet machine rarely does.
-- **Flaky (#112):** `FLAKY_RUN='^TestName$' scripts/flaky.sh <pkg> 200` gives the failure rate
+- **Flaky:** `FLAKY_RUN='^TestName$' scripts/flaky.sh <pkg> 200` gives the failure rate
   and the first failure's output.
 
 ## The race detector
@@ -57,7 +58,8 @@ GORACE='halt_on_error=1 history_size=7' go test -race -count=50 -run TestX ./int
 then every goroutine's stack.
 - The test at the top of the list is the one that hung.
 - In the goroutine dump, look for goroutines that are `[chan receive]` or `[select]` for minutes,
-  under `gateway.(*relay)`, `roomruntime.(*Runtime).Tail` or a test helper.
+  under `gateway.(*conn).relay`, `gateway.(*conn).ephemeralRelay`, `roomruntime.(*Runtime).Tail`
+  or a test helper.
 - A DST seed sweep can be slow without hanging. A slow seed shows as `…/seed=29 (9s)` while its
   parent has run for `10m`. That case is load, not a deadlock.
 - `-timeout 60m` is for long local sweeps (`-count` ≥ 20). Do not raise the timeout of a test that
@@ -65,7 +67,7 @@ then every goroutine's stack.
 - `GOTRACEBACK=all` (the default for test timeouts) prints every goroutine. `GOTRACEBACK=crash`
   also aborts with a core dump, where `ulimit -c` allows one.
 
-## aether-node: pprof and metrics (#74)
+## aether-node: pprof and metrics
 
 `aether-node` serves:
 
@@ -87,7 +89,7 @@ outlived its client. The long-class soak (#117) asserts that the count stays fla
 `leak_main_test.go` in gateway, ownerrpc and roomruntime, fails a package whose tests leave
 goroutines behind.
 
-## Chaos failures (#87, #93)
+## Chaos failures (#93, #124)
 
 `test/chaos/check` compares each client's recorded history with the room log read from DynamoDB,
 which is the only truth. Each violation kind maps to an invariant:
@@ -99,9 +101,11 @@ which is the only truth. Each violation kind maps to an invariant:
 | `lost-confirmed`, `nacked-durable` | ack-after-persist broken: a confirmed commit is missing, or a refused commit is durable |
 | `phantom-event`, `divergent-event`, `re-applied`, `out-of-order`, `not-caught-up`, `state-divergence` | delivery is not in order and gap-free, or clients did not converge |
 | `reload`, `client-id-changed`, `snapshot-mismatch` | recovery broken: a client reloaded or rewound instead of resuming from its cursor |
-| `epoch-regression` | two owners interleaved writes (split brain) |
+| `never-joined`, `terminal-error`, `unresolved-commit` | a client the scenario put in a room was never admitted, stopped recovering on an error, or ended with a commit neither confirmed nor refused |
+| `epoch-regression`, `epoch-shared`, `duplicate-seq` | two owners interleaved writes, two writers shared one fencing epoch, or two rows hold one `room_seq` (split brain) |
 | `unauthorized-delivery` | a refused client received room events |
 | `node-crash`, `missing-final` | a node panicked or raced, or a client never finished |
+| `harness` | the checker could not judge its input (two histories with one name, a bad option, an unreadable record): fix the scenario, not the system |
 
 Start from the first violation for the room. The node logs of the run (which the checker scans for
 panics and `DATA RACE`) show which node owned the room at that `room_seq`.
