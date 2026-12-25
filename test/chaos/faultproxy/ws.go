@@ -498,9 +498,13 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 		defer mu.Unlock()
 		// A frame held for reordering or waiting out its delay when the session ends is lost; a
 		// timer that already fired has enqueued (and counted) its frame itself.
-		if timer != nil && timer.Stop() { // a pending flush always has a held frame
+		if timer != nil && timer.Stop() {
 			cbs.Done()
-			cnt.dropped.Add(1)
+			// The close path may already have flushed the held frame (and counted it delivered)
+			// while its timer was still pending: only a frame still held is lost.
+			if held != nil {
+				cnt.dropped.Add(1)
+			}
 		}
 		for d := range delayed {
 			if d.t.Stop() {

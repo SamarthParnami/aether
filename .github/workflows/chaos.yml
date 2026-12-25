@@ -49,7 +49,7 @@ jobs:
         env:
           DDB_LOCAL_TELEMETRY: "0" # the only telemetry guard a service container can take
       redis:
-        image: redis:7
+        image: redis:7.4.2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -106,7 +106,7 @@ jobs:
         env:
           DDB_LOCAL_TELEMETRY: "0" # the only telemetry guard a service container can take
       redis:
-        image: redis:7
+        image: redis:7.4.2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"

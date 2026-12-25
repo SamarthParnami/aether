@@ -64,20 +64,12 @@ func TestTCPLatencyDelaysEachDirection(t *testing.T) {
 		t.Fatalf("round trip took %s, want ≥ 160ms with 80ms each way", rtt)
 	}
 
-	// After Clear, the fastest of a few round trips must be under one injected delay pair. Taking
-	// the best of five keeps a scheduler stall on a loaded machine from passing for leftover delay;
-	// a Clear that left the latency in place makes every round trip ≥ 160ms.
+	// Clear removes the latency: with an hour of it set and then cleared, a round trip must still
+	// complete within the generous bound (event-driven: no pass condition on elapsed time).
+	p.SetLatency(time.Hour, 0)
 	p.Clear()
-	best := time.Hour
-	for range 5 {
-		start = time.Now()
-		if _, err := roundTrip(c, []byte("ping"), soon); err != nil {
-			t.Fatal(err)
-		}
-		best = min(best, time.Since(start))
-	}
-	if best > 150*time.Millisecond {
-		t.Fatalf("fastest round trip after Clear took %s, want no injected delay", best)
+	if _, err := roundTrip(c, []byte("ping"), soon); err != nil {
+		t.Fatalf("round trip after Clear of a 1h latency: %v", err)
 	}
 }
 

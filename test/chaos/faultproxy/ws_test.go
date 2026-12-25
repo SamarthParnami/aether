@@ -591,10 +591,9 @@ func TestWSCloseSeversSessions(t *testing.T) {
 	}
 }
 
-// A frame still waiting out its Delay when the session ends was never delivered: it counts as
-// Dropped, so Frames + Duplicated == Delivered + Dropped once the session is over.
-// The same accounting when the Delay and Reorder timers fire around the moment the session ends:
-// a frame whose timer fires as the session closes must be counted once, as delivered or dropped.
+// Frames + Duplicated == Delivered + Dropped also when the Delay and Reorder timers fire around
+// the moment the session ends: a frame whose timer fires as the session closes must be counted
+// once, as delivered or dropped.
 func TestWSAccountingHoldsWhenTimersFireAsTheSessionEnds(t *testing.T) {
 	noLeak(t)
 	up := newWSUpstream(t)
