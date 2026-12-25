@@ -54,6 +54,8 @@ cd go && go test -race ./internal/roomruntime/...  # one package
 cd go && go test -run TestDST_FailoverConvergence ./internal/roomruntime/  # the chaos sweep
 yarn install --immutable && yarn test              # TS (needs `buf generate` first)
 yarn lint && yarn typecheck && yarn format:check   # TS checks (mirror CI)
+yarn demo                                          # the demo classroom on a real local server
+yarn e2e                                           # its browser tests (see apps/web/README.md)
 yarn verify:dual-build                             # build both formats + load each via require()/import()
 ```
 
