@@ -2,6 +2,7 @@ package roomruntime
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
@@ -69,9 +70,12 @@ func WithLogger(l *slog.Logger) Option {
 // RenewCounters sums them for the node's metrics.
 type RenewStats struct {
 	Renewed int // leases the store extended
-	Lost    int // the store said we do not hold it: the room was dropped
+	Lost    int // the store said we do not hold it: the room was dropped and its streams ended
 	Unknown int // the store did not answer: kept, served on the lease already confirmed
 	Expired int // records no lease of ours can still be behind: dropped with their rooms
+	// Ended counts rooms whose streams were ended because the directory, asked about a room this
+	// node streams but no longer holds, named another owner or none.
+	Ended int
 }
 
 // RenewCounters is every RenewStats since New, summed, plus the number of passes run: monotonic
@@ -80,14 +84,14 @@ type RenewStats struct {
 // stopped moving — so the binary exports these as
 //
 //	aether_lease_renew_passes_total
-//	aether_lease_renewals_total{outcome="renewed"|"lost"|"unknown"|"expired"}
+//	aether_lease_renewals_total{outcome="renewed"|"lost"|"unknown"|"expired"|"ended"}
 //
 // next to the gauge aether_lease_renewal_loop_running (RenewalRunning). An alert on "passes not
 // rising" or "unknown rising while renewed is flat" catches a dead loop or a coord outage before the
 // rooms move.
 type RenewCounters struct {
-	Passes                          uint64
-	Renewed, Lost, Unknown, Expired uint64
+	Passes                                 uint64
+	Renewed, Lost, Unknown, Expired, Ended uint64
 }
 
 func (c *RenewCounters) add(s RenewStats) {
@@ -96,6 +100,7 @@ func (c *RenewCounters) add(s RenewStats) {
 	c.Lost += uint64(s.Lost)
 	c.Unknown += uint64(s.Unknown)
 	c.Expired += uint64(s.Expired)
+	c.Ended += uint64(s.Ended)
 }
 
 // RenewCounters returns the renewal counters summed since New (see RenewCounters, the type).
@@ -198,7 +203,9 @@ func (r *Runtime) Stop() {
 // What each answer means:
 //   - renewed: the confirmed expiry moves to now+ttl.
 //   - false: the store says this node does not hold it — the room is dropped (record and
-//     materialized state). Streams on it keep reading the shared log, which stays correct.
+//     materialized state) and its streams are ended with ErrNotOwner, so each gateway re-resolves
+//     and re-subscribes at the new owner instead of trailing it through the log poll (and losing
+//     its ephemerals for good, which have no log to fall back on).
 //   - error: the store did not answer. We do NOT know we lost it, so nothing is dropped and serving
 //     continues on the expiry already confirmed — ambiguity freezes, it does not cut. The record
 //     notes the lease might now run to now+ttl, so Shutdown still releases it.
@@ -216,6 +223,12 @@ func (r *Runtime) Stop() {
 // A room with no stream is not renewed: it stays owned for the rest of the lease its last request
 // claimed, then lapses. That is deliberate — the class is over — and it is what bounds owned (and
 // with it the materialized rooms) on a long-lived node.
+//
+// A room that HAS streams but whose lease this node no longer holds (it lapsed while renewals went
+// unanswered, or the node froze past it) is asked about instead: one coord.Current, a read. If the
+// directory answers and names another node, or nobody, the term is over and the streams are ended,
+// so their gateways re-home them — within one pass of a takeover. If it does not answer, nothing is
+// ended: ambiguity freezes. If it names this node, the streams are left alone.
 func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 	var stats RenewStats
 
@@ -231,12 +244,16 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 	stats.Expired = r.pruneLocked(now)
 	type job struct {
 		roomID string
-		token  uint64
+		renew  bool       // held: renew it; otherwise ask who owns it
+		token  uint64     // for renew: the grant being renewed
+		set    *streamSet // for a check: the streams the answer is about
 	}
 	var jobs []job
-	for _, roomID := range sortedKeys(r.owned) {
-		if r.active[roomID] > 0 && r.holdsLocked(roomID, now) {
-			jobs = append(jobs, job{roomID, r.owned[roomID].token})
+	for _, roomID := range sortedKeys(r.active) {
+		if r.holdsLocked(roomID, now) {
+			jobs = append(jobs, job{roomID: roomID, renew: true, token: r.owned[roomID].token})
+		} else {
+			jobs = append(jobs, job{roomID: roomID, set: r.active[roomID]})
 		}
 	}
 	r.mu.Unlock()
@@ -248,8 +265,13 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 	}
 	answers := make([]answer, len(jobs))
 	r.forEachBounded(len(jobs), func(i int) {
-		lease, ok, err := r.coord.Renew(ctx, jobs[i].roomID, r.nodeID, now, r.ttl)
-		answers[i] = answer{lease, ok, err}
+		var a answer
+		if jobs[i].renew {
+			a.lease, a.ok, a.err = r.coord.Renew(ctx, jobs[i].roomID, r.nodeID, now, r.ttl)
+		} else {
+			a.lease, a.ok, a.err = r.coord.Current(ctx, jobs[i].roomID, now)
+		}
+		answers[i] = a
 	})
 
 	r.mu.Lock()
@@ -257,6 +279,17 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 	until := now.Add(r.ttl) // what each of this pass's Renews asked the store to write
 	for i, j := range jobs {
 		a := answers[i]
+		if !j.renew {
+			// Skip a stale question: re-taken meanwhile (a request claimed it), the streams it was
+			// about already gone, the directory silent, or naming us after all.
+			if r.holdsLocked(j.roomID, now) || r.active[j.roomID] != j.set || a.err != nil ||
+				(a.ok && a.lease.Owner == r.nodeID) {
+				continue
+			}
+			stats.Ended++
+			r.endStreamsLocked(j.roomID)
+			continue
+		}
 		landed := a.err != nil || a.ok // the Renew reached the store, or may have
 		rec := r.owned[j.roomID]
 		if rec == nil {
@@ -297,6 +330,7 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 			stats.Lost++
 			delete(r.owned, j.roomID)
 			delete(r.rooms, j.roomID)
+			r.endStreamsLocked(j.roomID)
 		default:
 			stats.Renewed++
 			if a.lease.Expiry.After(rec.held) {
@@ -309,18 +343,32 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 	return stats
 }
 
+// streamSet is the live Tail/TailEphemeral streams on one room during one stretch of this node's
+// ownership. ended is closed when that ownership ends; every stream in the set then returns
+// ErrNotOwner, and streams opened later join a fresh set.
+type streamSet struct {
+	n     int
+	ended chan struct{}
+}
+
 // openStream admits a Tail/TailEphemeral stream: it confirms ownership exactly like a write and
-// registers the stream, so renewal passes keep the room's lease while it is open. Every successful
-// openStream must be paired with closeStream.
-func (r *Runtime) openStream(ctx context.Context, roomID string) error {
+// registers the stream, so renewal passes keep the room's lease while it is open. The stream must
+// return termEnded when the set's ended channel closes, and every successful openStream must be
+// paired with closeStream.
+func (r *Runtime) openStream(ctx context.Context, roomID string) (*streamSet, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err := r.acquire(ctx, roomID); err != nil {
-		return err
+		return nil, err
 	}
-	r.active[roomID]++
+	set := r.active[roomID]
+	if set == nil {
+		set = &streamSet{ended: make(chan struct{})}
+		r.active[roomID] = set
+	}
+	set.n++
 	r.reportMissingRenewalLocked(roomID)
-	return nil
+	return set, nil
 }
 
 // reportMissingRenewalLocked reports, once per runtime, a stream opened while nothing renews the
@@ -338,14 +386,31 @@ func (r *Runtime) reportMissingRenewalLocked(roomID string) {
 		slog.String("node", r.nodeID), slog.String("room", roomID), slog.Duration("lease_ttl", r.ttl))
 }
 
-func (r *Runtime) closeStream(roomID string) {
+func (r *Runtime) closeStream(roomID string, set *streamSet) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.active[roomID] <= 1 {
+	set.n--
+	if set.n == 0 && r.active[roomID] == set {
 		delete(r.active, roomID)
-		return
 	}
-	r.active[roomID]--
+}
+
+// endStreamsLocked ends every stream on the room: this node's ownership of it is over (the store
+// said so, the log refused it, it was released, or the node is shutting down). Each stream returns
+// ErrNotOwner, which the gateway answers by re-resolving the owner and re-subscribing from its
+// cursor — rather than trailing the new owner through the log poll, up to a poll late, with its
+// ephemerals silently gone. A lapse alone, with the store unreachable, does NOT end them (see
+// RenewOwned). Caller must hold r.mu.
+func (r *Runtime) endStreamsLocked(roomID string) {
+	if set := r.active[roomID]; set != nil {
+		close(set.ended)
+		delete(r.active, roomID)
+	}
+}
+
+// termEnded is what a stream returns when this node's ownership of its room ends under it.
+func termEnded(roomID string) error {
+	return fmt.Errorf("%w: this node's ownership of %q ended", ErrNotOwner, roomID)
 }
 
 // forEachBounded calls fn(0..n-1) with at most leaseParallelism calls in flight, returning when all

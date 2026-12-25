@@ -234,8 +234,9 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 			"aether_lease_renewals_total{outcome=\"renewed\"} %d\n"+
 			"aether_lease_renewals_total{outcome=\"lost\"} %d\n"+
 			"aether_lease_renewals_total{outcome=\"unknown\"} %d\n"+
-			"aether_lease_renewals_total{outcome=\"expired\"} %d\n",
-			rc.Renewed, rc.Lost, rc.Unknown, rc.Expired)
+			"aether_lease_renewals_total{outcome=\"expired\"} %d\n"+
+			"aether_lease_renewals_total{outcome=\"ended\"} %d\n",
+			rc.Renewed, rc.Lost, rc.Unknown, rc.Expired, rc.Ended)
 	}
 	counter("aether_lease_release_errors_total", "Lease releases that failed (the lease lapses on its TTL instead).",
 		m.releaseErrors.Load())
