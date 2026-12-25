@@ -225,3 +225,43 @@ func TestDroppedCommitIsNotConfirmedByAnotherClientsEvent(t *testing.T) {
 		t.Fatalf("log %v, a resent %d: want b's commit then a's, a's only after a resend", log, drivertest.Count(ha, history.Resend))
 	}
 }
+
+// A re-join asks for exactly what the client lacks: from_seq is its cursor, the last room_seq it
+// applied, so on a quiet room the resume brings no event at all. (A re-join from an older cursor
+// is still correct — the replays are dropped — but it re-ships the room's tail on every reconnect,
+// and a driver that does it hides the replay path the other tests count on.)
+func TestResumeAsksOnlyForWhatItLacks(t *testing.T) {
+	gw, url := gateway(t, fakegw.Options{})
+	seedRoom(t, url)
+	c := newClient(t, "a", 1, []string{url}, nil)
+	commitN(t, c, "k", 3)
+	if err := c.WaitCursor(ctxT(t, 10*time.Second), 4); err != nil {
+		t.Fatal(err)
+	}
+	for drop := 1; drop <= 3; drop++ {
+		dials := c.Stats().Dials
+		gw.DropAll()
+		waitFor(t, c, func() bool { return c.Stats().Dials > dials && c.Connected() })
+		// The Joined and any catch-up are queued before the Pong on the same connection.
+		if err := c.Ping(ctxT(t, 10*time.Second), fmt.Sprint("after-drop-", drop)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := c.Close()
+	drivertest.Check(t, h, gw.Log(room))
+	joins := 0
+	for _, r := range h.Records {
+		switch {
+		case r.Kind == history.Join:
+			joins++
+			if joins > 1 && r.Seq != 4 {
+				t.Errorf("re-join %d from_seq %d, want the cursor 4", joins-1, r.Seq)
+			}
+		case r.Kind == history.Event && !r.Applied:
+			t.Errorf("a resume on a quiet room replayed room_seq %d", r.Seq)
+		}
+	}
+	if joins != 4 {
+		t.Fatalf("joins = %d, want 4 (the first and one per drop)", joins)
+	}
+}
