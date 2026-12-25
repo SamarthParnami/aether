@@ -235,6 +235,12 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 		notice = waitFor
 	}
 	f.down(t, env)
+	// A commit straight after the fault, before anything has noticed it: the breaker is still
+	// closed, so a commit path that published to Redis synchronously would wait out a hung Redis
+	// here (slowRedis: 40 s) and fail callBound. Once the fault is noticed the breaker is open and
+	// drops at Publish, which would hide that.
+	seq++
+	commit(a, "a", seq-1)
 	if f.noticed != nil {
 		eventuallyWithin(t, notice, "the cut-off node(s) to notice Redis is gone", func() bool { return f.noticed(ca, cb) })
 	}
