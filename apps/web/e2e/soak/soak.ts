@@ -65,6 +65,7 @@ class Soak {
   private readonly tasks = new Set<Promise<void>>();
   private readonly failures: string[] = [];
   private readonly evidence = new Map<string, number>();
+  private readonly saving: Promise<void>[] = [];
   private readonly memory: {
     hours: number;
     mb: Record<string, number>;
@@ -148,6 +149,7 @@ class Soak {
     this.stopped = true;
     this.checkHeap();
     await this.summary();
+    await Promise.allSettled(this.saving);
     await this.lesson.stop();
     await Promise.all(Object.values(this.browsers).map((b) => b.close().catch(() => undefined)));
     await web.close();
@@ -310,8 +312,11 @@ class Soak {
       }
     }
     d.end = Date.now();
-    for (const { view } of this.members)
-      if (everyone || view.name === who) view.waiting.push({ kind, since: d.end });
+    const views = this.members.map((x) => x.view);
+    this.measure.healed(
+      kind,
+      views.filter((v) => everyone || v.name === who),
+    );
   }
 
   /** Whoever goes with an unsaved write loses it, and is warned; so wait until all is saved. */
@@ -465,7 +470,8 @@ class Soak {
     // The first two of a kind say enough.
     const seen = this.evidence.get(check) ?? 0;
     this.evidence.set(check, seen + 1);
-    if (seen < 2) void this.saveEvidence(`${check.replace(/\W+/g, '-')}-${seen + 1}`, detail);
+    if (seen < 2)
+      this.saving.push(this.saveEvidence(`${check.replace(/\W+/g, '-')}-${seen + 1}`, detail));
   }
 
   private async saveEvidence(name: string, detail: string): Promise<void> {

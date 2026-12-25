@@ -51,7 +51,36 @@ A test that passes on a second try is a finding, so there are no retries.
 | `AETHER_E2E_CROWD` | how many people join at once (25) |
 | `AETHER_E2E_ROUNDS` | how many reconnects the memory test makes (60) |
 | `AETHER_E2E_SEED`, `AETHER_E2E_CHAOS_S` | replay a seed of the random case; how long it goes on (30) |
+| `AETHER_E2E_PORT` | the first port to use, then the next free ones (any free port) |
 | `AETHER_SERVER_BIN` | another server binary; it must accept `-addr` and `-data` |
+
+## A class for hours
+
+```bash
+yarn soak --minutes 180 --students 24 --seed 7 --out ~/aether-soak
+```
+
+A teacher, an admin and the students, spread over Chromium, Firefox and WebKit in one class that
+works at a normal pace, with one busy minute in every quarter of an hour. Meanwhile, at random:
+connections cut, silent (up to 3 minutes) or slow, the server killed, and tabs reloaded, closed and
+opened again. Half of the pages are never touched like that, and must stay as they are to the end.
+The seed decides all the faults; `soak.jsonl` starts with their list.
+
+- **Always:** every confirmed write is in the server's log file, once; every page's state equals the
+  log at every position; no page reloads by itself, throws, or stops answering.
+- **Every 5 minutes** the class pauses, everything heals, and `Class.verify()` runs.
+- **Delay** is measured in the page, from the click to the confirmation and to every screen. It is
+  "calm" if neither side had a fault in the last 75 s, which is how long the SDK may need to recover
+  (a dial that began in the outage gets 60 s, then a pause of up to 5 s). It fails the run if a calm
+  write takes over 5 s, the time after which the SDK sends it again, or if one page's median in a
+  10-minute window is over 150 ms (measured: at most 24 ms, with 26 pages on a busy laptop).
+- **Memory** is taken at each pause: per browser with all its processes, the server, and the heap of
+  the untouched Chromium pages after a garbage collection. Limits are still provisional.
+
+The results are in the `--out` folder: `summary.md`, `soak.jsonl` (every write, fault, window and
+reading, as it goes), the room's log, and for the first two failures of a kind a folder with the
+state of all pages. The exit code is 1 if any check failed. Ctrl-C ends the class early, with all the
+checks and the summary.
 
 ## Debugging a class
 

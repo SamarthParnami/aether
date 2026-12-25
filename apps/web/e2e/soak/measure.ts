@@ -6,10 +6,10 @@ import { digest, type Notes } from './pageProbe.js';
 import { Samples, spread } from './stats.js';
 
 /**
- * How long after a fault is over its effects may still show: the SDK notices a silent connection
- * after 30 s + 10 s, and then dials with a growing pause.
+ * How long after a fault is over its effects may still show. The worst is a dial that began in the
+ * outage: the SDK gives it up to 60 s, waits up to 5 s, and dials again.
  */
-const SETTLE_MS = 60_000;
+const SETTLE_MS = 75_000;
 /** The SDK sends a write again after 5 s. Without a fault, nothing should ever need that. */
 const CALM_MAX_MS = 5000;
 /** Median from click to screen on one page in one window. See README.md for the measurements. */
@@ -142,6 +142,17 @@ export class Measure {
     for (const w of view.waiting.filter((x) => at >= x.since)) {
       this.recoveries.put(`${w.kind} ${view.browser}`, at - w.since);
       view.waiting.splice(view.waiting.indexOf(w), 1);
+    }
+  }
+
+  /** From the end of a fault on, note how long `views` take to show something new. */
+  healed(kind: string, views: View[]): void {
+    const since = Date.now();
+    for (const view of views) {
+      // Two faults at once would be counted twice, and one of them wrongly.
+      const others = this.disturbances.filter((d) => d.who === view.name);
+      if (kind !== 'kill' || others.every((d) => d.end + SETTLE_MS < since))
+        view.waiting.push({ kind, since });
     }
   }
 
