@@ -967,6 +967,7 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 				}
 				mu.Unlock()
 				if len(res.violations) > 0 {
+					t.Logf("%s seed %d fault trace:\n  %s", sc.name, seed, strings.Join(res.trace, "\n  "))
 					t.Errorf("%s seed %d (%s): %d violation(s):\n  %s\nreplay: AETHER_DST_SEED_BASE=%d AETHER_DST_SEEDS=1 go test -race -run 'TestDST_Matrix/%s/seeds/seed=%d$' ./internal/gateway/",
 						sc.name, seed, sc.rows, len(res.violations), strings.Join(res.violations, "\n  "),
 						seed-1, sc.name, seed)

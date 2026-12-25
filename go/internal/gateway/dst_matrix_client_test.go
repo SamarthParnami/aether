@@ -42,23 +42,27 @@ import (
 // probe deadline (responseTimeoutMs): every link fault here closes the pipe, so a dead link is
 // always noticed.
 type mxClient struct {
-	cl        *mxCluster
-	name      string
-	principal string
-	nonce     string
-	room      string
-	wantID    string // the derived client_id every commit must travel under
-	presenter bool
-	quota     int           // commits to mint during the chaos phase
-	mintMin   time.Duration // spacing between minted commits; 0 = stratified over the chaos window
-	mintMax   time.Duration
-	slow      time.Duration   // per-frame read delay: a very slow client
-	ephemeral bool            // also broadcasts cursor ephemerals
-	malformed bool            // occasionally sends broken frames (W26)
-	overCap   bool            // also sends commits over the event body cap, which must be refused (W27)
-	rng       *chaostest.Rand // this client's own stream: its schedule, keys and junk
-	linkRng   *chaostest.Rand // its connection's network faults
-	mintC     chan struct{}   // a commit was queued (the app called commit)
+	cl             *mxCluster
+	name           string
+	principal      string
+	nonce          string
+	room           string
+	wantID         string // the derived client_id every commit must travel under
+	presenter      bool
+	quota          int           // commits to mint during the chaos phase
+	mintMin        time.Duration // spacing between minted commits; 0 = stratified over the chaos window
+	mintMax        time.Duration
+	slow           time.Duration   // per-frame read delay: a very slow client
+	ephemeral      bool            // also broadcasts cursor ephemerals
+	malformed      bool            // occasionally sends broken frames (W26)
+	overCap        bool            // also sends commits over the event body cap, which must be refused (W27)
+	lastEnd        string          // how the last session ended (for a non-converging seed's report)
+	lastStatus     string          // the last RoomStatus and when
+	joinPendingNow bool            // the current session has not had its Joined yet
+	sessionAt      time.Duration   // when the current session started
+	rng            *chaostest.Rand // this client's own stream: its schedule, keys and junk
+	linkRng        *chaostest.Rand // its connection's network faults
+	mintC          chan struct{}   // a commit was queued (the app called commit)
 
 	mu          sync.Mutex
 	joinedOnce  bool
@@ -95,7 +99,7 @@ type mxPending struct {
 type mxClientStats struct {
 	dials, dialFails, joins, reconnects, resends, nacks, dupDeliveries, frozen, live int
 	serverDrops, cutByLink, ephemerals, malformedSent, invalidSeen, sdkWouldGiveUp   int
-	maxAttempts, maxSends, overCapSent, overCapRefused                               int
+	maxAttempts, maxSends, overCapSent, overCapRefused, gaps                         int
 }
 
 // The TS SDK's defaults (packages/client/src/room.ts): commitMaxAttempts and commitRetryMs.
@@ -321,6 +325,8 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 		from = c.cursor
 	}
 	c.connected = true
+	c.joinPendingNow = true
+	c.sessionAt = time.Since(c.cl.start)
 	c.st.joins++
 	c.mu.Unlock()
 
@@ -452,6 +458,7 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 				c.st.serverDrops++ // the gateway hung up on us (slow-client overflow, …)
 			}
 			c.live = false
+			c.lastEnd = fmt.Sprintf("reader: %v", err)
 			c.mu.Unlock()
 			return joinedHere
 		case <-c.mintC:
@@ -485,8 +492,14 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 					continue
 				}
 				joinPending = false
+				c.mu.Lock()
+				c.joinPendingNow = false
+				c.mu.Unlock()
 				joinedHere = true
 				if !c.onJoined(b.Joined) {
+					c.mu.Lock()
+					c.lastEnd = "Joined refused by the model"
+					c.mu.Unlock()
 					return joinedHere
 				}
 				resend()
@@ -495,6 +508,8 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 				if !ok {
 					c.mu.Lock()
 					c.live = false
+					c.st.gaps++
+					c.lastEnd = fmt.Sprintf("gap: event @%d at cursor %d", b.Event.GetRoomSeq(), c.cursor)
 					c.mu.Unlock()
 					return joinedHere // a gap: resume from the cursor on a fresh connection
 				}
@@ -546,6 +561,7 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 					c.st.frozen++
 				}
 				c.live = live
+				c.lastStatus = fmt.Sprintf("%v @%v", b.RoomStatus.GetStatus(), time.Since(c.cl.start).Round(time.Millisecond))
 				c.mu.Unlock()
 				if live {
 					resend()
@@ -559,6 +575,7 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 					c.st.invalidSeen++
 					c.mu.Unlock()
 				case joinPending && code == "UNAVAILABLE":
+					c.lastEnd = "Join answered UNAVAILABLE: " + b.Error.GetMessage()
 					c.mu.Unlock()
 					return joinedHere // transient: drop and reconnect, as the SDK does
 				default:

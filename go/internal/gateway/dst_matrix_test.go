@@ -850,12 +850,18 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 		converged = cl.allSettled()
 	}
 
+	// What is unsettled, read while the clients still run (cancelling them ends every session).
+	stuck := ""
+	if !converged {
+		stuck = cl.stuckReport()
+	}
+
 	// Stop the clients, judge, then tear down. The verdict is taken before the teardown so nothing
 	// the teardown does (it kills every node) is counted. Every goroutine in the bubble must exit;
 	// synctest fails the test on a leak.
 	ccancel()
 	cl.cwg.Wait()
-	res := cl.verdict(converged)
+	res := cl.verdict(converged, stuck)
 	cl.cancel()
 	cl.mu.Lock()
 	cl.down = true
@@ -897,22 +903,39 @@ func (cl *mxCluster) allSettled() bool {
 // change that makes the runtime fence: the matrix then refuses any unfenced write outright.
 const mxRequireEpochs = false
 
-func (cl *mxCluster) verdict(converged bool) mxResult {
+// stuckReport describes every client that has not settled and every node, for a seed that did not
+// converge. It must be read before the clients are cancelled.
+func (cl *mxCluster) stuckReport() string {
+	heads := cl.heads()
+	var stuck []string
+	for _, c := range cl.clients {
+		c.mu.Lock()
+		if !c.joinedOnce || !c.connected || !c.live || len(c.queue) != 0 || c.cursor != heads[c.room] {
+			stuck = append(stuck, fmt.Sprintf("%s(cursor %d/%d, %d un-acked, joined=%v, connected=%v, live=%v, "+
+				"session since %v (Joined pending=%v), sessions=%d, gaps=%d, dialFails=%d, last status %s, last end %q)",
+				c.name, c.cursor, heads[c.room], len(c.queue), c.joinedOnce, c.connected, c.live,
+				c.sessionAt.Round(time.Millisecond), c.joinPendingNow, c.st.joins, c.st.gaps, c.st.dialFails, c.lastStatus, c.lastEnd))
+		}
+		c.mu.Unlock()
+	}
+	var nodes []string
+	cl.mu.Lock()
+	for _, g := range cl.gws {
+		nodes = append(nodes, fmt.Sprintf("%s(alive=%v, unreachable=%v)", g.id, g.alive, g.unreachable))
+	}
+	for _, o := range cl.owners {
+		nodes = append(nodes, fmt.Sprintf("%s(alive=%v, draining=%v, frozen=%v)", o.node, o.alive, o.draining, o.gate.Frozen()))
+	}
+	cl.mu.Unlock()
+	return fmt.Sprintf("did not converge within %v of healing: %v; nodes %v", cl.cfg.converge, stuck, nodes)
+}
+
+func (cl *mxCluster) verdict(converged bool, stuck string) mxResult {
 	res := mxResult{counters: map[string]int{}, lastBeforeHeal: -1, trace: cl.traceLines()}
 	bg := context.Background()
 	heads := cl.heads()
 	if !converged {
-		var stuck []string
-		for _, c := range cl.clients {
-			c.mu.Lock()
-			if !c.joinedOnce || !c.connected || !c.live || len(c.queue) != 0 || c.cursor != heads[c.room] {
-				stuck = append(stuck, fmt.Sprintf("%s(cursor %d/%d, %d un-acked, joined=%v, connected=%v, live=%v)",
-					c.name, c.cursor, heads[c.room], len(c.queue), c.joinedOnce, c.connected, c.live))
-			}
-			c.mu.Unlock()
-		}
-		res.violations = append(res.violations, fmt.Sprintf(
-			"did not converge within %v of healing: %v", cl.cfg.converge, stuck))
+		res.violations = append(res.violations, stuck)
 	}
 
 	appends := cl.book.Records()
@@ -1038,7 +1061,7 @@ func (cl *mxCluster) verdict(converged bool) mxResult {
 			"client.serverDrops": s.serverDrops, "client.cutByLink": s.cutByLink,
 			"client.ephemerals": s.ephemerals, "client.malformedSent": s.malformedSent,
 			"client.invalidSeen": s.invalidSeen, "client.sdkWouldGiveUp": s.sdkWouldGiveUp,
-			"client.dialFails": s.dialFails, "client.overCapSent": s.overCapSent, "client.overCapRefused": s.overCapRefused,
+			"client.dialFails": s.dialFails, "client.overCapSent": s.overCapSent, "client.overCapRefused": s.overCapRefused, "client.gaps": s.gaps,
 		} {
 			res.counters[k] += v
 		}
