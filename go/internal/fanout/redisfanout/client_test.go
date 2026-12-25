@@ -147,14 +147,14 @@ func blackholeAddr(t *testing.T) string {
 }
 
 // With no Redis at all, a node is still a complete single-node bus: local subscribers get every
-// publish synchronously and in order, and nothing blocks. Every Redis timeout is 30 s and no call
-// may take 10 s: a Publish or Subscribe that waited on the blackhole even once would take 30 s and
+// publish synchronously and in order, and nothing blocks. Every Redis timeout is 60 s and no call
+// may take 20 s: a Publish or Subscribe that waited on the blackhole even once would take 60 s and
 // fail, while a correct one, which takes microseconds, still passes on a runner starved of CPU for
-// seconds at a time (2.8 s was seen at a load average of 100). The queues hold only 8, so the
+// seconds at a time (2.8 s was seen at a load average of 100, longer stalls at 140 and nice 10). The queues hold only 8, so the
 // publisher is stuck on the blackhole with them full for almost all of the 2,000 publishes: an
 // enqueue that waited for room, rather than dropping, would block.
 func TestNoRedisLocalDeliveryStillComplete(t *testing.T) {
-	const redisWait, callBound = 30 * time.Second, 10 * time.Second
+	const redisWait, callBound = time.Minute, 20 * time.Second
 	for name, addr := range map[string]string{"refused": closedAddr(t), "blackhole": blackholeAddr(t)} {
 		t.Run(name, func(t *testing.T) {
 			c := New(addr, WithSubscribeWait(200*time.Millisecond), WithCommandTimeout(redisWait),
