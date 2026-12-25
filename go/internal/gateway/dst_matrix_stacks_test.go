@@ -32,7 +32,11 @@ func bubbleStacks(name string) string {
 			continue
 		}
 		mine = append(mine, g)
-		count[header[strings.Index(header, "["):]+" "+innerFrames(g)]++
+		state := header // "goroutine N [state, …, synctest bubble M]:" -> "[state, …]:"
+		if i := strings.IndexByte(header, '['); i >= 0 {
+			state = header[i:]
+		}
+		count[state+" "+innerFrames(g)]++
 	}
 	keys := make([]string, 0, len(count))
 	for k := range count {
