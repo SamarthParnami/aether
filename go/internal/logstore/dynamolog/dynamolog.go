@@ -6,10 +6,14 @@
 //	log table (default "aether-log"): PK room_id (S), SK room_seq (N)
 //	  room_seq >= 1  one item per event: ev (B, protobuf aether.v1.Event), epoch (N, the writer's
 //	                 fencing epoch, kept so the chaos harness can check epochs never decrease)
-//	  room_seq == 0  the room's META item: head (N, highest room_seq), epoch (N, fencing epoch);
-//	                 later floor (N) for compaction
-//	snapshot table (default "aether-snapshots"): PK room_id (S), SK snap_seq (N): data (B),
+//	  room_seq == 0  the room's META item: head (N, highest room_seq), epoch (N, fencing epoch),
+//	                 floor (N, Read below it is ErrTooOld; absent = 0) and snap_max (N, the newest
+//	                 snapshot's seq: Compact's cover; absent = no snapshot)
+//	snapshot table (default "aether-snapshots"): PK room_id (S), SK snap_seq (N), every item with
 //	                 token (N, the writer's fencing epoch)
+//	  snap_seq >= 0  one manifest per snapshot seq: data (B, the blob) up to MaxEventBytes, or, for a
+//	                 larger blob, wid (N), parts (N) and size (N), naming the parts below
+//	  snap_seq < 0   a part of a large blob (see snapshots.go)
 //
 // # How the guards are enforced
 //
@@ -18,7 +22,8 @@
 // event item on condition it does not exist. Both conditions hold or nothing is written, so the
 // sequence guard (no gap, no overwrite) and the fencing guard are atomic with the write itself.
 // Fence is a conditional Update of META; WriteSnapshot is a transaction of the same META epoch
-// Update plus the snapshot Put. A cancelled transaction is classified from its CancellationReasons
+// Update (with a head >= seq condition) plus the manifest Put; Compact and PruneSnapshots are fenced
+// on META too (compaction.go, snapshots.go). A cancelled transaction is classified from its CancellationReasons
 // codes and the old items DynamoDB returns with them (ReturnValuesOnConditionCheckFailure ALL_OLD),
 // never from error strings and never from a re-read of META: the old META item is the state the
 // condition was actually evaluated against, so ErrFenced vs ErrConflict cannot be confused by a
@@ -46,8 +51,9 @@
 // fence; a ConditionCheck on "room_seq = seq-1 exists" plus the Put stops gaps too, but costs the
 // same 4 units (a ConditionCheck is billed as a write) and still has nowhere to keep an epoch
 // atomically with the write. The META item buys fencing at no extra cost over that, makes Head a
-// single strongly consistent GetItem (1 read unit) instead of a reverse Query, and is where the
-// compaction floor will live. The price is a hot item per room: one item takes at most about
+// single strongly consistent GetItem (1 read unit) instead of a reverse Query, and holds the
+// compaction floor and cover, so Compact is one conditional UpdateItem (1 WRU) and Read's floor
+// check one GetItem (1 RRU; compaction.go). The price is a hot item per room: one item takes at most about
 // 1000 write units/s, so a single room tops out near 500 appends/s — far above what a classroom's
 // durable events need (ephemeral traffic never touches the log).
 //
@@ -88,6 +94,12 @@ const (
 	attrSnapSeq = "snap_seq"
 	attrData    = "data"
 	attrToken   = "token"
+	attrFloor   = "floor"
+	attrSnapMax = "snap_max"
+	attrWID     = "wid"
+	attrParts   = "parts"
+	attrSize    = "size"
+	attrPart    = "part"
 
 	metaSeq = 0 // room_seq of the per-room META item
 
@@ -104,6 +116,8 @@ type API interface {
 	Query(ctx context.Context, in *dynamodb.QueryInput, opts ...func(*dynamodb.Options)) (*dynamodb.QueryOutput, error)
 	UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
 	TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, opts ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error)
+	PutItem(ctx context.Context, in *dynamodb.PutItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
+	DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, opts ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
 }
 
 var _ API = (*dynamodb.Client)(nil)
@@ -399,48 +413,6 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 	return s.transact(ctx, op, rejection{epoch: epoch, seqErr: logstore.ErrConflict}, build)
 }
 
-// WriteSnapshot implements logstore.LogStore. A snapshot is one item, so DynamoDB's 400 KB item
-// limit applies: a blob over logstore.MaxEventBytes is refused with logstore.ErrTooLarge before
-// anything is sent.
-//
-// TODO(chunking): split a large blob into parts with a manifest item written last, so a snapshot
-// can be any size; the cap is an interim measure until then.
-//
-// TODO(compaction): keep only the newest few snapshots and raise META.floor; until then every
-// snapshot written is kept.
-func (s *Store) WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(data) > logstore.MaxEventBytes {
-		return fmt.Errorf("dynamolog: write snapshot %q seq %d: blob is %d bytes, over MaxEventBytes (%d): %w",
-			roomID, seq, len(data), logstore.MaxEventBytes, logstore.ErrTooLarge)
-	}
-	ctx, cancel := s.bounded(ctx)
-	defer cancel()
-	op := fmt.Sprintf("write snapshot %q seq %d epoch %d", roomID, seq, epoch)
-	blob := append([]byte{}, data...) // never nil: an empty snapshot is still a snapshot
-	build := func() *dynamodb.TransactWriteItemsInput {
-		return &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
-			{Update: s.metaUpdate(roomID, seq, epoch, false)},
-			{Put: &types.Put{
-				TableName: &s.tables.Snapshots,
-				Item: map[string]types.AttributeValue{
-					attrRoom:    str(roomID),
-					attrSnapSeq: num(seq),
-					attrData:    &types.AttributeValueMemberB{Value: blob},
-					attrToken:   num(epoch),
-				},
-			}},
-		}}
-	}
-	// META's epoch condition is the only one in this transaction, so a check failure is a fence.
-	// (A repeat of a landed snapshot needs no detection: it rewrites the same item, and passes the
-	// epoch condition again unless the room was fenced since — when ErrFenced is the true answer
-	// for the writer, and the snapshot it left is still a correct fold of a log prefix.)
-	return s.transact(ctx, op, rejection{epoch: epoch, seqErr: logstore.ErrFenced}, build)
-}
-
 // transact runs the transaction build() returns, retrying transient cancellations. A condition
 // failure is classified by rejected().
 func (s *Store) transact(
@@ -536,6 +508,9 @@ type rejection struct {
 	epoch  uint64
 	meta   map[string]types.AttributeValue // the old META item; nil: there was none
 	seqErr error                           // what a failure of the non-epoch condition means
+	// state, if set, replaces seqErr: it classifies a failure that is not a fence from the old META
+	// item (the compaction writes' head and cover checks).
+	state func(meta map[string]types.AttributeValue) error
 }
 
 // rejected turns a failed META condition into ErrFenced or rj.seqErr. ErrFenced wins whenever the
@@ -552,6 +527,9 @@ func rejected(op string, rj rejection) error {
 	}
 	if stored > rj.epoch {
 		return fmt.Errorf("dynamolog: %s: stored epoch %d: %w", op, stored, logstore.ErrFenced)
+	}
+	if rj.state != nil {
+		return rj.state(rj.meta)
 	}
 	return fmt.Errorf("dynamolog: %s: head %d: %w", op, head, rj.seqErr)
 }
@@ -611,13 +589,24 @@ func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint6
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	floor, head, err := s.floorAndHead(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+	if fromSeq < floor {
+		return nil, fmt.Errorf("dynamolog: read %q from %d: floor %d: %w", roomID, fromSeq, floor, logstore.ErrTooOld)
+	}
+	if fromSeq >= head {
+		return nil, nil
+	}
 	in := &dynamodb.QueryInput{
 		TableName: &s.tables.Log,
-		// room_seq > fromSeq >= 0 also skips the META item at room_seq 0.
-		KeyConditionExpression:   aws.String("#r = :r AND #s > :from"),
+		// Bounded by the head just read: no event above it (an item past META's head is not part of
+		// the log), and room_seq >= fromSeq+1 >= 1 skips the META item at room_seq 0.
+		KeyConditionExpression:   aws.String("#r = :r AND #s BETWEEN :lo AND :hi"),
 		ExpressionAttributeNames: map[string]string{"#r": attrRoom, "#s": attrSeq, "#v": attrEvent, "#e": attrEpoch},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":r": str(roomID), ":from": num(fromSeq),
+			":r": str(roomID), ":lo": num(fromSeq + 1), ":hi": num(head),
 		},
 		ProjectionExpression: aws.String("#s, #v, #e"),
 		ConsistentRead:       aws.Bool(true),
@@ -639,10 +628,29 @@ func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint6
 			out = append(out, e)
 		}
 		if len(page.LastEvaluatedKey) == 0 {
+			if err := checkRun(roomID, fromSeq, head, out); err != nil {
+				return nil, err
+			}
 			return out, nil
 		}
 		in.ExclusiveStartKey = page.LastEvaluatedKey
 	}
+}
+
+// checkRun refuses a short read: Read returns every event from fromSeq+1 to the head it read
+// before its Query, exactly. Events at or below the floor may be deleted (by the retention TTL,
+// D-RET), and a delete between the floor check and the Query would otherwise show as a gap or a
+// missing tail. ErrTooOld sends the reader to a snapshot (a deep resume).
+func checkRun(roomID string, fromSeq, head uint64, run []logstore.EpochEvent) error {
+	for i, e := range run {
+		if want := fromSeq + uint64(i) + 1; e.Event.GetRoomSeq() != want {
+			return fmt.Errorf("dynamolog: read %q from %d: room_seq %d is missing: %w", roomID, fromSeq, want, logstore.ErrTooOld)
+		}
+	}
+	if end := fromSeq + uint64(len(run)); end != head {
+		return fmt.Errorf("dynamolog: read %q from %d: room_seq %d is missing (head %d): %w", roomID, fromSeq, end+1, head, logstore.ErrTooOld)
+	}
+	return nil
 }
 
 func (s *Store) queryPage(ctx context.Context, in *dynamodb.QueryInput) (*dynamodb.QueryOutput, error) {
@@ -673,38 +681,4 @@ func decodeEvent(item map[string]types.AttributeValue) (logstore.EpochEvent, err
 		return logstore.EpochEvent{}, err
 	}
 	return logstore.EpochEvent{Epoch: epoch, Event: ev}, nil
-}
-
-// ReadSnapshot implements logstore.LogStore.
-func (s *Store) ReadSnapshot(ctx context.Context, roomID string) ([]byte, uint64, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, 0, false, err
-	}
-	ctx, cancel := s.bounded(ctx)
-	defer cancel()
-	out, err := s.db.Query(ctx, &dynamodb.QueryInput{
-		TableName:                 &s.tables.Snapshots,
-		KeyConditionExpression:    aws.String("#r = :r"),
-		ExpressionAttributeNames:  map[string]string{"#r": attrRoom},
-		ExpressionAttributeValues: map[string]types.AttributeValue{":r": str(roomID)},
-		ScanIndexForward:          aws.Bool(false), // highest snap_seq first
-		Limit:                     aws.Int32(1),
-		ConsistentRead:            aws.Bool(true),
-	})
-	if err != nil {
-		return nil, 0, false, fail(ctx, "read snapshot "+roomID, err)
-	}
-	if len(out.Items) == 0 {
-		return nil, 0, false, nil
-	}
-	item := out.Items[0]
-	seq, err := uintAttr(item, attrSnapSeq)
-	if err != nil {
-		return nil, 0, false, fmt.Errorf("dynamolog: read snapshot %q: %w", roomID, err)
-	}
-	data, err := bytesAttr(item, attrData)
-	if err != nil {
-		return nil, 0, false, fmt.Errorf("dynamolog: read snapshot %q: %w", roomID, err)
-	}
-	return data, seq, true, nil
 }
