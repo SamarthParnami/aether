@@ -358,10 +358,15 @@ func TestOwnerCallTimeout_JoinSnapshotOnHungOwnerErrorsUnavailable(t *testing.T)
 }
 
 // A Broadcast to a frozen owner is bounded too: it is dropped (best effort, no frame) at the bound,
-// and the op queued behind it is served right then.
+// and the op queued behind it is served right then. The owner-call bound is set BELOW
+// broadcastCallTimeout, so the interceptor's deadline is the one that fires: this is what proves
+// the interceptor covers Broadcast (with the two equal, an interceptor that skipped it would pass).
 func TestOwnerCallTimeout_FrozenBroadcastDoesNotWedgeWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const bound = time.Second
+		const bound = 300 * time.Millisecond
+		if bound >= broadcastCallTimeout {
+			t.Fatalf("bound %v must be below broadcastCallTimeout %v, or this test proves nothing", bound, broadcastCallTimeout)
+		}
 		co := coord.NewMemory()
 		n := newDSTNet()
 		rt := newRoutedOwner(co, logstore.NewMemory(), "owner-x")
@@ -506,5 +511,61 @@ func TestBoundUnaryDeadlines(t *testing.T) {
 		if streamHasDeadline {
 			t.Error("a streaming call got a deadline; streams must stay unbounded")
 		}
+	})
+}
+
+// resolveBlockingDir is a directory whose reads, once blocked, park until their ctx ends.
+type resolveBlockingDir struct {
+	coord.Coordinator
+	blocked atomic.Bool
+	parked  atomic.Int32
+}
+
+func (d *resolveBlockingDir) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	if d.blocked.Load() {
+		d.parked.Add(1)
+		<-ctx.Done()
+		return coord.Lease{}, false, ctx.Err()
+	}
+	return d.Coordinator.Current(ctx, roomID, now)
+}
+
+// The Broadcast bound covers the owner RESOLVE as well as the RPC: a directory read that hangs
+// (DynamoDB slow, W11) costs the worker exactly broadcastCallTimeout, and the op queued behind the
+// broadcast runs right then. With the owner-call bound off, so broadcastCallTimeout is the only
+// deadline in force.
+func TestBroadcastBoundCoversTheOwnerResolve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := coord.NewMemory()
+		dir := &resolveBlockingDir{Coordinator: co}
+		n := newDSTNet()
+		rt := newRoutedOwner(co, logstore.NewMemory(), "owner-x")
+		if _, applied, err := rt.Commit(context.Background(), "room", "seed", 1, eventBody("k", "1")); err != nil || !applied {
+			t.Fatalf("seed: applied=%v err=%v", applied, err)
+		}
+		stop := serveOwnerHandler(n, "owner-x", ownerrpc.NewServer(rt))
+		srv := NewServer(DevAuthenticator{Header: "X"},
+			NewOwnerLocator(dir, WithLocatorHTTPClient(n.httpClient()), WithOwnerCallTimeout(0)))
+		client, hangUp := dialGateway(srv, "user-1")
+		defer func() { hangUp(); stop() }()
+
+		joinFresh(t, client, "room")
+		dir.blocked.Store(true) // from here every directory read hangs
+		start := time.Now()
+		writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{
+			Broadcast: &aetherv1.Broadcast{RoomId: "room", Body: ephemeral("cursor", "1")},
+		}})
+		sendCommit(t, client, "elsewhere", 1, "v") // queued behind the broadcast; needs no resolve
+
+		if nack := readWithin(t, client, time.Minute).GetNack(); nack.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED {
+			t.Fatalf("op after the broadcast = %v, want Nack NOT_JOINED", nack)
+		}
+		if took := time.Since(start); took != broadcastCallTimeout {
+			t.Fatalf("next op served after %v, want exactly broadcastCallTimeout (%v)", took, broadcastCallTimeout)
+		}
+		if got := dir.parked.Load(); got < 1 {
+			t.Fatalf("%d directory reads parked, want the broadcast's resolve to have hung", got)
+		}
+		dir.blocked.Store(false)
 	})
 }
