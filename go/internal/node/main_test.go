@@ -22,8 +22,13 @@ func TestMain(m *testing.M) {
 	// No test may reach AWS. Every DynamoDB test names a loopback AETHER_DYNAMODB_ENDPOINT; on top of
 	// that, this process and every node it spawns find no shared AWS config or credentials and never
 	// ask the instance metadata service, so a test that forgot the endpoint fails instead of signing
-	// a request to a real account with a developer's profile.
+	// a request to a real account with a developer's profile. And should credentials appear anyway,
+	// every SDK client without an explicit endpoint dials a closed loopback port, not AWS (the
+	// node's own AETHER_DYNAMODB_ENDPOINT override is applied last, so it still wins).
 	for k, v := range map[string]string{
+		"AWS_ENDPOINT_URL":                       "http://127.0.0.1:1",
+		"AWS_ENDPOINT_URL_DYNAMODB":              "http://127.0.0.1:1",
+		"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS":    "",
 		"AWS_CONFIG_FILE":                        os.DevNull,
 		"AWS_SHARED_CREDENTIALS_FILE":            os.DevNull,
 		"AWS_EC2_METADATA_DISABLED":              "true",

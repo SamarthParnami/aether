@@ -62,9 +62,9 @@ func newDynamoDB(ctx context.Context, cfg Config, log *slog.Logger) (*dynamodb.C
 // COST (docs/09-cost.md §3, Mumbai on-demand: $0.71 per M write units, $0.1425 per M read units). The
 // request mix is the runtime's, not this wiring's: Append 4 WRU (TransactWriteItems), each Tail
 // stream 1 RRU per wake and per idle 3s tick, 1 WRU per lease claim, membership ≈ $1.1 per
-// node-month. This wiring adds the startup probe — 4 reads (≈ 4 RRU, $0.0000006) per process start,
-// nothing at fleet scale — and shares one HTTP pool among the three adapters instead of opening three (fewer TLS
-// handshakes to the DynamoDB endpoint, no cost difference).
+// node-month. This wiring adds the startup probe — 4 reads (≈ 4 RRU, $0.0000006) per process
+// start, nothing at fleet scale — and shares one HTTP pool among the three adapters instead of
+// opening three (fewer TLS handshakes to the DynamoDB endpoint, no cost difference).
 func dynamoBackends(ctx context.Context, cfg Config, log *slog.Logger) (Backends, error) {
 	db, err := newDynamoDB(ctx, cfg, log)
 	if err != nil {
