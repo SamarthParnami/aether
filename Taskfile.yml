@@ -20,6 +20,21 @@ tasks:
       - task: proto:gen
       - task: go:test
 
+  services:start:
+    desc: Start DynamoDB Local (:8000) + Redis (:6379) for integration tests
+    cmds:
+      - ./scripts/dev-services.sh start
+
+  services:stop:
+    desc: Stop the services started by services:start
+    cmds:
+      - ./scripts/dev-services.sh stop
+
+  services:status:
+    desc: Show whether the dev services are running
+    cmds:
+      - ./scripts/dev-services.sh status
+
   lint:
     desc: Lint everything (Go now; eslint wired in PR-03)
     cmds:
@@ -78,6 +93,12 @@ tasks:
     desc: Fail on backward-incompatible proto changes vs main
     cmds:
       - buf breaking --against '.git#branch=main'
+
+  # --- Infra (validate only; never plans or applies) ---
+  infra:validate:
+    desc: Offline Terraform fmt/validate/test (needs terraform on PATH)
+    cmds:
+      - infra/validate.sh
 
   # --- Wired in later PRs ---
   # ts:build / ts:test -> yarn build / yarn test (PR-03 scripts; orchestration TBD)
