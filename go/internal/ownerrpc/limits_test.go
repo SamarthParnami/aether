@@ -2,8 +2,10 @@ package ownerrpc
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -147,6 +149,46 @@ func TestOwnerRefusesARequestOverItsReadLimit(t *testing.T) {
 		t.Fatalf("request of %d bytes: err %v (code %v), want RESOURCE_EXHAUSTED from the read limit", maxRequestBytes+1, err, code)
 	}
 	if events := logOf(t, log, "room"); len(events) != 0 {
+		t.Fatalf("log has %d events, want none", len(events))
+	}
+}
+
+// The gateway relays one accepted client frame per request, so the largest frame it can accept, in
+// the request it becomes, must be read by the owner and answered — here Nack{INVALID}, its body
+// being over the event cap — never refused by the read limit: RESOURCE_EXHAUSTED would reach the
+// client as the gateway's Nack{UNAVAILABLE}, which the SDK resubmits forever. This also measures
+// the relayOverheadBytes the compile-time check in limits.go assumes, with the longest ids: a
+// 128-byte room_id (the gateway's cap) and twice the 64-byte client_id the gateway derives.
+func TestARelayedFullFrameFitsTheReadLimit(t *testing.T) {
+	ctx := context.Background()
+	log := logstore.NewMemory()
+	client := limitedOwner(t, roomruntime.New(log, fanout.NewMemory()))
+
+	room, clientID := strings.Repeat("r", 128), strings.Repeat("c", 128)
+	frame := sized(t, protocol.MaxClientFrameBytes, func(v []byte) *aetherv1.ClientMessage {
+		return &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
+			RoomId: room, ClientSeq: math.MaxUint64, Body: kv("k", v),
+		}}}
+	}).GetCommit()
+	// What the gateway sends for it (gateway/server.go, the Commit relay).
+	req := &aetherv1.CommitRequest{
+		RoomId: frame.GetRoomId(), ClientId: clientID, ClientSeq: frame.GetClientSeq(), Body: frame.GetBody(),
+	}
+	if overhead := proto.Size(req) - protocol.MaxClientFrameBytes; overhead > relayOverheadBytes {
+		t.Fatalf("a full frame relays as %d bytes, %d over the frame; limits.go assumes at most %d",
+			proto.Size(req), overhead, relayOverheadBytes)
+	}
+
+	resp, err := client.Commit(ctx, connect.NewRequest(req))
+	if err != nil {
+		t.Fatalf("relayed %d-byte frame: err %v (code %v), want it read and Nacked — an RPC error reaches the "+
+			"client as a retryable Nack{UNAVAILABLE}", protocol.MaxClientFrameBytes, err, connect.CodeOf(err))
+	}
+	if nack := resp.Msg.GetNack(); nack.GetReason() != aetherv1.NackReason_NACK_REASON_INVALID ||
+		nack.GetClientSeq() != math.MaxUint64 {
+		t.Fatalf("relayed %d-byte frame: outcome %v, want Nack{client_seq max, INVALID}", protocol.MaxClientFrameBytes, resp.Msg)
+	}
+	if events := logOf(t, log, room); len(events) != 0 {
 		t.Fatalf("log has %d events, want none", len(events))
 	}
 }

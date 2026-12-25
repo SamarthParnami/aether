@@ -64,6 +64,11 @@ func commitKV(ctx context.Context, t *testing.T, ws *websocket.Conn, room string
 // body being over the event cap — so nothing under the frame cap is a hang-up. Another client in
 // the room is unaffected throughout, and the closed client reconnects, resumes from its cursor with
 // no gap (I5), and commits again, exactly once.
+//
+// The owner is mounted as a node mounts it (ownerrpc.NewHandler, via startOwnerWithLog), so the
+// at-cap frame also proves the owner's request limit lets a full frame through: were it below one
+// frame, the owner would answer RESOURCE_EXHAUSTED and this client would get Nack{UNAVAILABLE},
+// which the SDK resubmits forever.
 func TestFrameOverTheCapClosesOnlyThatClient(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

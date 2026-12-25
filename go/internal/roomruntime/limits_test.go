@@ -39,7 +39,8 @@ func kvOfSize(t *testing.T, n int) *aetherv1.EventBody {
 // protocol.MaxEventBodyBytes is refused with the definite ErrEventBodyTooLarge before anything is
 // touched — no coord claim (no lease write: the refusal is free), no append, no fan-out, and the
 // room's in-memory state is not advanced, so the next commit lands at the next room_seq. A body of
-// exactly the cap is an ordinary commit.
+// exactly the cap is an ordinary commit. With a dead ctx the same oversized commit returns the ctx
+// error instead (dead ctx first, then the size refusal), also touching nothing.
 func TestCommitRefusesAnOversizedBodyBeforeTouchingAnything(t *testing.T) {
 	ctx := context.Background()
 	log := logstore.NewMemory()
@@ -49,7 +50,17 @@ func TestCommitRefusesAnOversizedBodyBeforeTouchingAnything(t *testing.T) {
 	fanned := 0
 	fo.Subscribe("room", func(*aetherv1.Event) { fanned++ })
 
-	ev, applied, err := rt.Commit(ctx, "room", "A", 1, kvOfSize(t, protocol.MaxEventBodyBytes+1))
+	// Precedence: a dead ctx wins over the size check. The caller gets its own ctx error, not a
+	// refusal of the commit (which the RPC layer would turn into Nack{INVALID}), and still nothing
+	// is touched.
+	dead, cancelDead := context.WithCancel(ctx)
+	cancelDead()
+	ev, applied, err := rt.Commit(dead, "room", "A", 1, kvOfSize(t, protocol.MaxEventBodyBytes+1))
+	if !errors.Is(err, context.Canceled) || errors.Is(err, roomruntime.ErrEventBodyTooLarge) || applied || ev != nil {
+		t.Fatalf("dead ctx + oversized commit: ev=%v applied=%v err=%v, want context.Canceled", ev, applied, err)
+	}
+
+	ev, applied, err = rt.Commit(ctx, "room", "A", 1, kvOfSize(t, protocol.MaxEventBodyBytes+1))
 	if !errors.Is(err, roomruntime.ErrEventBodyTooLarge) || applied || ev != nil {
 		t.Fatalf("oversized commit: ev=%v applied=%v err=%v, want ErrEventBodyTooLarge", ev, applied, err)
 	}
