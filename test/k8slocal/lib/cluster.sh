@@ -46,6 +46,11 @@ cmd_down() {
 # build_tools compiles the proclet and the LB (their own module: client-go never enters go/).
 build_tools() {
   mkdir -p "$STATE/bin"
+  if [ -n "${TOOLS_DIR:-}" ]; then
+    # Prebuilt (e.g. when a time slot is short): proclet and k8slb from TOOLS_DIR.
+    cp "$TOOLS_DIR/proclet" "$TOOLS_DIR/k8slb" "$STATE/bin/" || die "TOOLS_DIR=$TOOLS_DIR lacks proclet/k8slb"
+    return 0
+  fi
   log "build proclet + k8slb"
   (cd "$HERE" && GOWORK=off GOTOOLCHAIN=local nice -n 10 go build -o "$STATE/bin/" ./cmd/proclet ./cmd/k8slb) ||
     die "build proclet/k8slb"
@@ -209,6 +214,11 @@ cmd_rollout() {
   [ -f "$res" ] || printf 'run\tstarted\tload1\treplicas\trooms\tclients\trestart_status_s\trestart_settled_s\timage\timage_status_s\timage_settled_s\tcommits\treconnects\tdial_failures\twin_p99_ms\twin_max_ms\tall_max_ms\tnacks\tviolations\tunconfirmed\tok\tout\n' >"$res"
   local n
   for ((n = 1; n <= runs; n++)); do
+    # DEADLINE (unix seconds): start no run that could not finish by then (RUN_BUDGET s each).
+    if [ -n "${DEADLINE:-}" ] && [ $(($(date +%s) + ${RUN_BUDGET:-270})) -gt "$DEADLINE" ]; then
+      log "run $n: skipped, it would end after DEADLINE $(date -d "@$DEADLINE" +%H:%M:%S)"
+      break
+    fi
     local out
     out=$STATE/runs/$(date +%H%M%S)-$n
     mkdir -p "$out"
@@ -216,7 +226,7 @@ cmd_rollout() {
     load=$(cut -d' ' -f1 /proc/loadavg)
     log "run $n/$runs: classes ${ROOMS:-20}x${CLIENTS:-5} every ${INTERVAL:-1s} (load1 $load) -> $out"
     nice -n 10 "$bin" -url "ws://127.0.0.1:$LB_PORT/v1/ws" -rooms "${ROOMS:-20}" -clients "${CLIENTS:-5}" \
-      -interval "${INTERVAL:-1s}" -ddb "http://127.0.0.1:$DDB_PORT" -out "$out" -seed "$n" \
+      -interval "${INTERVAL:-1s}" -ddb "http://127.0.0.1:$DDB_PORT" -out "$out" -seed "$n" -settle "${SETTLE:-120s}" \
       -node-logs "$STATE/pods/*/aether-node.log" >"$out/classes.log" 2>&1 9>&- &
     local cpid=$!
     echo "classes-$n $cpid" >>"$STATE/pids"
