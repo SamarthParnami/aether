@@ -222,3 +222,58 @@ func TestReleaseAndShutdownEndStreams(t *testing.T) {
 	endsWithNotOwner(t, r2, "Shutdown")
 	endsWithNotOwner(t, e2, "Shutdown (ephemeral tier)")
 }
+
+// stalledCurrent answers Current from the store at call time, then, while armed, holds that answer
+// until the test lets it go — an answer that is stale by the time it arrives.
+type stalledCurrent struct {
+	coord.Coordinator
+	armed   atomic.Bool
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (s *stalledCurrent) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	l, ok, err := s.Coordinator.Current(ctx, roomID, now)
+	if s.armed.Load() {
+		s.entered <- struct{}{}
+		<-s.gate
+	}
+	return l, ok, err
+}
+
+// The directory's answer is about the moment it was asked. If a request takes the room back while
+// the question is in flight, "nobody owns it" is stale when it lands, and must not end streams on a
+// room this node holds again.
+func TestAStaleDirectoryAnswerDoesNotEndStreamsOnARoomTakenBack(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	co := &stalledCurrent{Coordinator: coord.NewMemory(), entered: make(chan struct{}), gate: make(chan struct{})}
+	c := newCluster(co)
+	a := c.node("A")
+
+	mustCommit(t, a, "room", "x", 1)
+	events := startReader(ctx, t, a, "room")
+	c.clk.advance(testTTL) // nothing renewed it: the lease lapsed and nobody holds the room
+
+	co.armed.Store(true)
+	pass := make(chan roomruntime.RenewStats, 1)
+	go func() { pass <- a.RenewOwned(ctx) }()
+	select {
+	case <-co.entered: // the pass asked; the store said "nobody"; the answer is held
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pass never asked the directory about the lapsed room")
+	}
+	co.armed.Store(false)
+	if _, err := a.Join(ctx, "room"); err != nil { // a request takes the room back meanwhile
+		t.Fatalf("Join while the question is in flight = %v", err)
+	}
+	close(co.gate)
+
+	if stats := <-pass; stats.Ended != 0 {
+		t.Fatalf("stats = %+v: a stale \"nobody\" ended the streams of a room this node holds again", stats)
+	}
+	if !a.HoldsLease("room") {
+		t.Fatal("A lost the room it took back")
+	}
+	stillStreaming(t, events, "a stale directory answer")
+}
