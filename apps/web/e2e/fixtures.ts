@@ -100,6 +100,8 @@ interface E2EWindow {
 
 export interface JoinOptions {
   ttl?: number;
+  /** Seconds between presence announcements. */
+  presence?: number;
   browser?: Browser;
   /** Open as another tab of this client's browser window. */
   tabOf?: Client;
@@ -131,6 +133,7 @@ export class Class {
     client.page.on('pageerror', (e) => expect.soft(e, `${name}'s page threw`).toBeUndefined());
     const query = new URLSearchParams({ name, role, room: this.room });
     if (opts.ttl) query.set('ttl', String(opts.ttl));
+    if (opts.presence) query.set('presence', String(opts.presence));
     await client.page.goto(`http://127.0.0.1:${net.port}/?${query}`);
     await client.page.getByRole('button', { name: 'Join' }).click();
     this.clients.push(client);

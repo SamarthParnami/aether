@@ -31,6 +31,7 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `network.spec.ts` | a long time offline, a slow and lossy link, the teacher drops out and returns |
 | `server.spec.ts` | the server killed during writes, tokens that expire, a crowd joining, no permission |
 | `sleep.spec.ts` | a sleeping laptop (not WebKit), a frozen background tab |
+| `presence.spec.ts` | how long someone who vanished stays listed, announcing every 30 and every 60 s (5 minutes; only with `AETHER_E2E_PRESENCE=1`) |
 | `hidden.spec.ts` | a hidden tab with slowed-down timers, and a server crash meanwhile (Chromium only) |
 | `tabs.spec.ts` | a reload, a reload with an unsaved write, one person in two tabs |
 | `new-class.spec.ts` | the connection or the server is lost before anyone has seen an event |
