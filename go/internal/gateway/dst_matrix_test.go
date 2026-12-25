@@ -556,6 +556,7 @@ type mxSample struct {
 	at         time.Duration // fake time since the chaos phase started
 	goroutines int
 	heapBytes  uint64
+	appends    int // appends landed in the log so far (the harness keeps every one: heap grows with them)
 }
 
 type mxScenario struct {
@@ -643,6 +644,7 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 			runtime.ReadMemStats(&ms)
 			samples = append(samples, mxSample{
 				at: time.Since(chaosStart), goroutines: runtime.NumGoroutine(), heapBytes: ms.HeapAlloc,
+				appends: cl.book.Stats().Appends,
 			})
 		}
 	}

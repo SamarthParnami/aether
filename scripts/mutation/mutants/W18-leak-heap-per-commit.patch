@@ -1,0 +1,25 @@
+# guarantee: W18 nothing outlives its work: live heap grows no faster than the log a long class writes (no per-commit retention)
+# run: TestDST_LongClassSoak
+diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
+index ef44a81..f31d608 100644
+--- a/go/internal/roomruntime/runtime.go
++++ b/go/internal/roomruntime/runtime.go
+@@ -226,10 +226,18 @@ func (r *Runtime) Commit(
+ 		// synchronously, so publishing under r.mu would let a slow subscriber stall every room
+ 		// and would deadlock a subscriber that calls back into Commit/Join (mutex is non-reentrant).
+ 		r.fanout.Publish(roomID, ev)
++		leakMu.Lock() // MUTANT: 16 KiB per commit pinned for the life of the process
++		leaked = append(leaked, make([]byte, 16<<10))
++		leakMu.Unlock()
+ 	}
+ 	return ev, applied, err
+ }
+ 
++var ( // MUTANT
++	leakMu sync.Mutex
++	leaked [][]byte
++)
++
+ // commitLocked runs the durable critical section under the lock and returns the committed
+ // event without publishing it (the caller publishes after unlocking).
+ func (r *Runtime) commitLocked(
