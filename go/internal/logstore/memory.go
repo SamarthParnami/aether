@@ -150,6 +150,9 @@ func (m *Memory) WriteSnapshot(ctx context.Context, roomID string, seq, epoch ui
 	if epoch < r.epoch {
 		return ErrFenced
 	}
+	if seq > r.head() {
+		return ErrInvalidArgument // a snapshot of events that do not exist yet
+	}
 	r.epoch = epoch
 	cp := make([]byte, len(data))
 	copy(cp, data)
@@ -251,17 +254,17 @@ func (m *Memory) Compact(ctx context.Context, roomID string, floor, epoch uint64
 	if epoch < r.epoch {
 		return ErrFenced
 	}
-	if len(r.snaps) == 0 || floor > r.snaps[len(r.snaps)-1].seq {
-		return ErrNotCovered // nothing above every snapshot is ever removed
+	// Nothing above every snapshot is ever removed, and nothing above the head: a floor past the
+	// head would hide the events appended next, acked and never readable.
+	if len(r.snaps) == 0 || floor > r.snaps[len(r.snaps)-1].seq || floor > r.head() {
+		return ErrNotCovered
 	}
 	r.epoch = epoch
 	if floor <= r.floor {
 		return nil // the floor never falls
 	}
 	r.floor = floor
-	// Free the events at or below the new floor. A floor past the head (a snapshot written above
-	// the head, which callers must not do) frees them all but leaves the head where it was.
-	drop := min(floor, r.head()) - r.base
+	drop := floor - r.base // free the events at or below the new floor (floor <= head, checked above)
 	if rest := r.events[drop:]; len(rest) > 0 {
 		r.events = slices.Clone(rest) // a fresh array, so the dropped events are freed
 	} else {

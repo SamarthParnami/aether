@@ -29,9 +29,10 @@ import (
 // discovers it has lost ownership.
 var ErrConflict = errors.New("logstore: sequence conflict")
 
-// ErrFenced is returned by Fence, Append and WriteSnapshot when the writer's epoch is below the
-// room's stored fencing epoch: a newer owner has taken over and this writer is deposed. It is
-// never retried by the store; the caller must stop acting as owner.
+// ErrFenced is returned by every write (Fence, Append, WriteSnapshot, PruneSnapshots, Compact)
+// when the writer's epoch is below the room's stored fencing epoch: a newer owner has taken over
+// and this writer is deposed. It is never retried by the store; the caller must stop acting as
+// owner.
 var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 
 // ErrInvalidEvent is returned by Append when the event's room_seq is not expectedSeq: a caller
@@ -42,10 +43,11 @@ var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expect
 // LogStore is a durable, append-only, per-room ordered event log plus snapshot storage.
 //
 // Fencing: each room has a fencing epoch, 0 until first raised. Every write (Fence, Append,
-// WriteSnapshot, PruneSnapshots, Compact) at epoch e fails with ErrFenced if e is below it; a write
-// that succeeds also raises it to e, so a successful Append or WriteSnapshot is an implicit Fence. Consequently the
-// epochs recorded along a room's log never decrease. A rejected write changes nothing — not the
-// log, not the snapshot, not the fencing epoch.
+// WriteSnapshot, PruneSnapshots, Compact) at epoch e fails with ErrFenced if e is below it; a
+// write that succeeds also raises it to e, so a successful Append, WriteSnapshot, PruneSnapshots
+// or Compact is an implicit Fence. Consequently the epochs recorded along a room's log never
+// decrease. A rejected write changes nothing — not the log, not the snapshots, not the floor, not
+// the fencing epoch.
 //
 // Precedence when several checks fail: a dead context first, then ErrInvalidEvent, then
 // ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
@@ -80,8 +82,8 @@ type LogStore interface {
 	// bytes, of any size (see Compaction for what that asks of a store with an item limit). A room
 	// keeps one snapshot per seq: a later write at the same seq replaces the earlier one; a write
 	// below the newest snapshot's seq is kept as an older one and never shadows the newest — and,
-	// like any successful write, still raises the fencing epoch. A snapshot describes a log prefix: callers must not write one at
-	// a seq above the log's head (stores do not check this), and a snapshot never moves the head.
+	// like any successful write, still raises the fencing epoch. A snapshot describes a log
+	// prefix: a seq above the log's head is ErrInvalidArgument, and a snapshot never moves the head.
 	WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error
 
 	// ReadSnapshot returns the snapshot with the highest room_seq written so far, and that

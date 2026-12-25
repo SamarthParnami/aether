@@ -33,6 +33,7 @@ func compactionCases() []suiteCase {
 		{"SnapshotWriteIsAllOrNothing", plain(testSnapshotWriteIsAllOrNothing)},
 		{"PruneKeepsExactlyTheNewestN", plain(testPruneKeepsNewestN)},
 		{"CompactRefusedAboveNewestSnapshot", plain(testCompactRefusedAboveNewestSnapshot)},
+		{"NothingPassesTheHead", plain(testNothingPassesTheHead)},
 		{"ReadBelowFloorIsTooOld", plain(testReadBelowFloorIsTooOld)},
 		{"CompactionNeverMovesTheHead", plain(testCompactionNeverMovesTheHead)},
 		{"FloorIsPerRoom", plain(testFloorIsPerRoom)},
@@ -158,6 +159,7 @@ func testCompactionEmptyRoom(t *testing.T, s logstore.LogStore) {
 // one, a same-seq write replaces, and ReadSnapshotBefore is strictly "before".
 func testSnapshotsWalkNewestFirst(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
+	log := fill(t, s, "r", 9)
 	for _, seq := range []uint64{5, 9, 7, 3, 0} {
 		mustWriteSnap(t, s, "r", seq, []byte("first"))
 	}
@@ -189,7 +191,7 @@ func testSnapshotsWalkNewestFirst(t *testing.T, s logstore.LogStore) {
 	}
 	// Reading never removes anything, and the log is untouched.
 	assertSnapshots(t, s, "r", 9, 7, 5, 3, 0)
-	assertSnapshotsLeftLogAlone(t, s, "r")
+	assertSnapshotsLeftLogAlone(t, s, "r", log)
 }
 
 // A blob of any size round-trips whole: under, over and well over DynamoDB's 400 KB item limit,
@@ -202,6 +204,7 @@ func testSnapshotOverOneMiB(t *testing.T, s logstore.LogStore) {
 		2: noise(102, 401<<10),
 		3: noise(103, 1<<20),
 	}
+	log := fill(t, s, "r", 3)
 	for seq := uint64(1); seq <= 3; seq++ {
 		mustWriteSnap(t, s, "r", seq, blobs[seq])
 	}
@@ -232,7 +235,7 @@ func testSnapshotOverOneMiB(t *testing.T, s logstore.LogStore) {
 		t.Fatalf("PruneSnapshots(keep 1) kept %v, want [3]", kept)
 	}
 	mustSnapshot(t, s, "r", 3, []byte("tiny"))
-	assertSnapshotsLeftLogAlone(t, s, "r")
+	assertSnapshotsLeftLogAlone(t, s, "r", log)
 }
 
 // A WriteSnapshot cut off at any point — here by deadlines from "already expired" to "long enough"
@@ -245,6 +248,7 @@ func testSnapshotWriteIsAllOrNothing(t *testing.T, s logstore.LogStore) {
 		2 * time.Millisecond, 10 * time.Millisecond, 50 * time.Millisecond, 30 * time.Second,
 	}
 	visible := map[uint64][]byte{1: noise(200, size)} // what each seq holds, as far as the test knows
+	fill(t, s, "r", uint64(len(deadlines))+1)
 	mustWriteSnap(t, s, "r", 1, visible[1])
 
 	// at reads just the snapshot at seq, if there is one.
@@ -346,6 +350,7 @@ func testCompactRefusedAboveNewestSnapshot(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
 	log := fill(t, s, "r", 10)
 	wantIs(t, s.Compact(ctx, "r", 1, 0), logstore.ErrNotCovered, "Compact(1) with no snapshot")
+	wantIs(t, s.Compact(ctx, "r", 0, 0), logstore.ErrNotCovered, "Compact(0) with no snapshot, at the floor")
 	mustWriteSnap(t, s, "r", 5, snapBlob("r", 5))
 	for _, floor := range []uint64{6, 10, 11, math.MaxUint64} {
 		wantIs(t, s.Compact(ctx, "r", floor, 0), logstore.ErrNotCovered, fmt.Sprintf("Compact(%d) above the seq-5 snapshot", floor))
@@ -366,12 +371,74 @@ func testCompactRefusedAboveNewestSnapshot(t *testing.T, s logstore.LogStore) {
 	mustWriteSnap(t, s, "r", 8, snapBlob("r", 8))
 	mustWriteSnap(t, s, "r", 2, snapBlob("r", 2)) // a late older snapshot does not lower the cover
 	wantIs(t, s.Compact(ctx, "r", 9, 0), logstore.ErrNotCovered, "Compact(9) above the seq-8 snapshot")
-	mustPruneAt(t, s, "r", 1, 0)
+	// The cover is the NEWEST snapshot, not any older one: with {2, 5, 8} and no prune, a floor
+	// above the older two and up to the newest is covered.
+	mustCompactAt(t, s, "r", 7, 0)
 	mustCompactAt(t, s, "r", 8, 0)
 	if f := mustFloor(t, s, "r"); f != 8 {
 		t.Fatalf("Floor = %d, want 8", f)
 	}
 	assertReadsFromFloor(t, s, "r", log)
+	// Compact deletes no snapshot, not even those below the floor: they stay until a prune.
+	assertSnapshots(t, s, "r", 8, 5, 2)
+	if kept := mustPruneAt(t, s, "r", 1, 0); !slices.Equal(kept, []uint64{8}) {
+		t.Fatalf("PruneSnapshots(keep 1) kept %v, want [8]", kept)
+	}
+	assertSnapshots(t, s, "r", 8)
+	assertReadsFromFloor(t, s, "r", log)
+}
+
+// Nothing passes the head. A snapshot above it would describe events that do not exist yet, and a
+// floor above it would hide the events appended next: acked, and never readable. Both are refused
+// — the floor even when a snapshot would cover it — definitely, and like every rejected write they
+// raise nothing. At a fenced epoch, ErrFenced comes first.
+func testNothingPassesTheHead(t *testing.T, s logstore.LogStore) {
+	ctx := ctxT(t)
+	for _, seq := range []uint64{1, math.MaxUint64} { // only seq 0 describes an empty room
+		wantIs(t, writeSnap(ctx, s, "empty", seq, snapBlob("empty", seq)), logstore.ErrInvalidArgument,
+			fmt.Sprintf("WriteSnapshot(empty room, %d)", seq))
+	}
+	if _, _, ok, err := s.ReadSnapshot(ctx, "empty"); err != nil || ok {
+		t.Fatalf("ReadSnapshot(empty) ok=%v err=%v after refused writes, want none", ok, err)
+	}
+
+	log := fill(t, s, "r", 5)
+	for _, seq := range []uint64{6, 10, math.MaxUint64} {
+		wantIs(t, writeSnap(ctx, s, "r", seq, snapBlob("r", seq)), logstore.ErrInvalidArgument,
+			fmt.Sprintf("WriteSnapshot(%d) above head 5", seq))
+	}
+	mustWriteSnap(t, s, "r", 5, snapBlob("r", 5))
+	for _, floor := range []uint64{6, 10, math.MaxUint64} {
+		wantIs(t, s.Compact(ctx, "r", floor, 0), logstore.ErrNotCovered, fmt.Sprintf("Compact(%d) above head 5", floor))
+	}
+	// Had either been accepted, these acked appends would be unreadable.
+	for seq := uint64(6); seq <= 10; seq++ {
+		ev := Event("r", seq, "w")
+		mustAppend(t, s, "r", seq, ev)
+		log = append(log, ev)
+	}
+	assertSnapshots(t, s, "r", 5)
+	if f := mustFloor(t, s, "r"); f != 0 {
+		t.Fatalf("Floor = %d after refused compactions, want 0", f)
+	}
+	assertLog(t, s, "r", log)
+	mustWriteSnap(t, s, "r", 10, snapBlob("r", 10)) // up to the head is fine
+	mustCompactAt(t, s, "r", 10, 0)
+	assertReadsFromFloor(t, s, "r", log)
+
+	// Definite, and a rejected write raises nothing: refused at epoch 9, epoch 1 still writes.
+	mustAppendAt(t, s, "e", 1, 1)
+	if err := writeSnapAt(ctx, s, "e", 1, 1, snapBlob("e", 1)); err != nil {
+		t.Fatalf("WriteSnapshot(e, 1, epoch 1): %v", err)
+	}
+	wantIs(t, writeSnapAt(ctx, s, "e", 2, 9, snapBlob("e", 2)), logstore.ErrInvalidArgument, "WriteSnapshot(2) above head 1, epoch 9")
+	wantIs(t, s.Compact(ctx, "e", 2, 9), logstore.ErrNotCovered, "Compact(2) above head 1, epoch 9")
+	mustAppendAt(t, s, "e", 2, 1)
+	mustEpochs(t, s, "e", 1, 1)
+	mustSnapshot(t, s, "e", 1, snapBlob("e", 1))
+	mustFence(t, s, "e", 5)
+	wantFenced(t, writeSnapAt(ctx, s, "e", 9, 4, snapBlob("e", 9)), "WriteSnapshot(9) above the head at a fenced epoch")
+	wantFenced(t, s.Compact(ctx, "e", 9, 4), "Compact(9) above the head at a fenced epoch")
 }
 
 // assertReadsFromFloor checks the log as a reader sees it after compaction: below the floor every
@@ -446,7 +513,7 @@ func testCompactionNeverMovesTheHead(t *testing.T, s logstore.LogStore) {
 	// A snapshot at seq 0 (the empty room) covers floor 0, and compacting to it changes nothing.
 	mustWriteSnap(t, s, "zero", 0, nil)
 	mustCompactAt(t, s, "zero", 0, 0)
-	assertSnapshotsLeftLogAlone(t, s, "zero")
+	assertSnapshotsLeftLogAlone(t, s, "zero", nil)
 }
 
 func testFloorIsPerRoom(t *testing.T, s logstore.LogStore) {

@@ -222,6 +222,9 @@ func testInvalidEventOutranksFence(t *testing.T, s logstore.LogStore) {
 
 func testSnapshotIsFenced(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
+	for seq := uint64(1); seq <= 3; seq++ {
+		mustAppendAt(t, s, "r", seq, 5) // snapshots describe a prefix: give them one to describe
+	}
 	if err := writeSnapAt(ctx, s, "r", 1, 5, []byte("at-5")); err != nil {
 		t.Fatalf("WriteSnapshot(epoch 5): %v", err)
 	}
