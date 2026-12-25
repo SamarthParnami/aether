@@ -61,6 +61,7 @@ func newDDBStore(t *testing.T) *ddbStore {
 		"AETHER_DYNAMODB_SNAPSHOT_TABLE":   s.log.Snapshots,
 		"AETHER_DYNAMODB_LEASE_TABLE":      s.leases,
 		"AETHER_DYNAMODB_MEMBERSHIP_TABLE": s.members,
+		"AETHER_ALLOW_DEV_AUTH":            "1", // -dev alone no longer allows dev auth on a durable store (#74 S5)
 		// testEnv's 50ms heartbeat bounds each membership call by 50ms: fine in memory, shorter than
 		// one DynamoDB Local round trip on a busy machine. These are still 4× faster than production.
 		"AETHER_HEARTBEAT_INTERVAL": "500ms",
