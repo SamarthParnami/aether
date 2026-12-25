@@ -79,6 +79,10 @@ func Run(t *testing.T, newRegistry Factory) {
 		{"RegisterAfterDeregisterRejoins", testRegisterAfterDeregisterRejoins},
 		{"RegisterAfterDeregisterFromALaggingClockStillAdvances", testRejoinFromALaggingClock},
 		{"W16_SupersededIncarnationIsFencedOut", testSupersededIncarnationIsFencedOut},
+		{"Lifecycle_PlainRefusalsAreNotSuperseded", testPlainRefusalsAreNotSuperseded},
+		{"Lifecycle_SupersededByALiveOtherProcessMustNotReclaim", testSupersededByLiveOther},
+		{"Lifecycle_SupersededByItsOwnLateRegisterMayReclaim", testSupersededByOwnLateRegister},
+		{"Lifecycle_SupersededByADrainedOrLapsedSuccessorMayReclaim", testSupersededByGoneSuccessor},
 		{"ViewIsSortedByIDWithOneRowPerNode", testViewIsSortedByID},
 		{"NodeIDsAreCaseSensitive", testNodeIDsAreCaseSensitive},
 		{"FleetExpiredOnlyWhenRegistrationsLapsed", testFleetExpired},
@@ -148,6 +152,30 @@ func expectNotRegistered(t *testing.T, err error, what string) {
 	t.Helper()
 	if !errors.Is(err, membership.ErrNotRegistered) {
 		t.Fatalf("%s: error = %v, want ErrNotRegistered", what, err)
+	}
+}
+
+// expectSuperseded asserts err is a *SupersededError (matching ErrSuperseded and ErrNotRegistered)
+// naming id and the refused epoch, and that it carries the registration now holding the id.
+func expectSuperseded(t *testing.T, err error, what, id string, refused uint64, holder membership.Node, holderEpoch uint64, drained bool) membership.SupersededError {
+	t.Helper()
+	var se *membership.SupersededError
+	if !errors.As(err, &se) || !errors.Is(err, membership.ErrSuperseded) || !errors.Is(err, membership.ErrNotRegistered) {
+		t.Fatalf("%s: error = %v, want a *SupersededError matching ErrSuperseded and ErrNotRegistered", what, err)
+	}
+	if se.NodeID != id || se.Epoch != refused || se.Current.Node != holder || se.Current.Epoch != holderEpoch || se.Current.Drained != drained {
+		t.Fatalf("%s: %+v, want node %q epoch %d held by %+v at epoch %d (drained=%t)", what, se, id, refused, holder, holderEpoch, drained)
+	}
+	return *se // a value, so callers that only assert need not discard an error
+}
+
+// expectPlainNotRegistered asserts err is ErrNotRegistered but NOT ErrSuperseded: nobody else
+// holds the id, so the lifecycle may (must, unless draining) Register again.
+func expectPlainNotRegistered(t *testing.T, err error, what string) {
+	t.Helper()
+	expectNotRegistered(t, err, what)
+	if errors.Is(err, membership.ErrSuperseded) {
+		t.Fatalf("%s: error = %v matches ErrSuperseded, but no other registration holds the id", what, err)
 	}
 }
 
@@ -486,8 +514,10 @@ func testSupersededIncarnationIsFencedOut(t *testing.T, r membership.Registry) {
 	successor := membership.Node{ID: nodeA.ID, Addr: "10.0.7.7:7001", Zone: "az-3"}
 	current := register(t, r, successor, ms(500), ttl)
 
-	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(1000), time.Hour), "old incarnation's heartbeat")
-	expectNotRegistered(t, r.Deregister(t.Context(), nodeA.ID, old, ms(1000)), "old incarnation's Deregister")
+	expectSuperseded(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(1000), time.Hour), "old incarnation's heartbeat",
+		nodeA.ID, old, successor, current, false)
+	expectSuperseded(t, r.Deregister(t.Context(), nodeA.ID, old, ms(1000)), "old incarnation's Deregister",
+		nodeA.ID, old, successor, current, false)
 
 	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != successor {
 		t.Fatalf("view after the old incarnation woke = %+v, want only the successor %+v", got, successor)
@@ -495,6 +525,96 @@ func testSupersededIncarnationIsFencedOut(t *testing.T, r membership.Registry) {
 	heartbeat(t, r, nodeA.ID, current, ms(2000))
 	// And the old heartbeat's 1h ttl did not land: the successor lapses on its own schedule.
 	expectFleetExpired(t, r, ms(2000).Add(ttl))
+}
+
+// The refusals that mean "nobody else holds this id" — the row is absent, or this process's own
+// epoch lapsed or was drained — must NOT read as ErrSuperseded: in those cases the lifecycle must
+// Register again (unless draining), and confusing them with a takeover would make it exit.
+func testPlainRefusalsAreNotSuperseded(t *testing.T, r membership.Registry) {
+	expectPlainNotRegistered(t, r.Heartbeat(t.Context(), "ghost", 1, T0, ttl), "heartbeat of an absent row")
+
+	lapsing := register(t, r, nodeA, T0, ttl)
+	expectPlainNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, lapsing, T0.Add(ttl), ttl), "heartbeat of this process's own lapsed epoch")
+
+	drained := register(t, r, nodeB, T0, ttl)
+	deregister(t, r, nodeB.ID, drained, ms(1000))
+	expectPlainNotRegistered(t, r.Heartbeat(t.Context(), nodeB.ID, drained, ms(2000), ttl), "heartbeat of this process's own drained epoch")
+}
+
+// W16 with a LIVE successor at another address. The woken old process must learn that another
+// process holds the id, and MayReclaim must say no: re-registering would overwrite the
+// successor's address and start the two fighting over the row. Its refused calls change nothing.
+func testSupersededByLiveOther(t *testing.T, r membership.Registry) {
+	old := register(t, r, nodeA, T0, ttl)
+	successor := membership.Node{ID: nodeA.ID, Addr: "10.0.7.7:7001", Zone: "az-3"}
+	current := register(t, r, successor, ms(500), ttl)
+
+	se := expectSuperseded(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(1000), ttl), "old heartbeat",
+		nodeA.ID, old, successor, current, false)
+	if !se.Current.Expiry.Equal(ms(500).Add(ttl)) {
+		t.Fatalf("superseding registration expiry = %s, want %s", se.Current.Expiry.Sub(T0), ms(500).Add(ttl).Sub(T0))
+	}
+	if se.MayReclaim(nodeA.Addr, ms(1000)) {
+		t.Fatalf("MayReclaim(own addr %q) = true while another process serves the id live at %q", nodeA.Addr, successor.Addr)
+	}
+	expectSuperseded(t, r.Deregister(t.Context(), nodeA.ID, old, ms(1000)), "old drain", nodeA.ID, old, successor, current, false)
+
+	heartbeat(t, r, nodeA.ID, current, ms(2000))
+	if got := view(t, r, ms(2000)); len(got) != 1 || got[0] != successor {
+		t.Fatalf("view = %+v, want only the successor %+v", got, successor)
+	}
+}
+
+// The superseding registration is this process's OWN: a Register whose write landed after the call
+// gave up (same address, newer epoch). MayReclaim says yes, and a drain that sees it deregisters
+// the epoch the error names — no Register needed.
+func testSupersededByOwnLateRegister(t *testing.T, r membership.Registry) {
+	first := register(t, r, nodeA, T0, ttl)
+	landed := register(t, r, nodeA, ms(500), ttl) // the "lost" Register: the lifecycle still holds first
+
+	se := expectSuperseded(t, r.Heartbeat(t.Context(), nodeA.ID, first, ms(1000), ttl), "heartbeat of the epoch the lifecycle holds",
+		nodeA.ID, first, nodeA, landed, false)
+	if !se.MayReclaim(nodeA.Addr, ms(1000)) {
+		t.Fatalf("MayReclaim(own addr) = false for this process's own late Register")
+	}
+	se = expectSuperseded(t, r.Deregister(t.Context(), nodeA.ID, first, ms(1000)), "drain of the epoch the lifecycle holds",
+		nodeA.ID, first, nodeA, landed, false)
+	deregister(t, r, nodeA.ID, se.Current.Epoch, ms(1000))
+	if got := view(t, r, ms(1000)); len(got) != 0 {
+		t.Fatalf("view after draining the epoch the error named = %+v, want empty", got)
+	}
+}
+
+// The successor is gone — drained, or lapsed by the caller's clock. Nobody serves the id, so the
+// old process may take it back, and its Register wins with a greater epoch.
+func testSupersededByGoneSuccessor(t *testing.T, r membership.Registry) {
+	old := register(t, r, nodeA, T0, ttl)
+	successor := membership.Node{ID: nodeA.ID, Addr: "10.0.7.7:7001"}
+	current := register(t, r, successor, ms(500), ttl)
+
+	// Lapsed: the successor's registration ran out at T0+10.5s by the old process's clock.
+	se := expectSuperseded(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(500).Add(ttl), ttl), "heartbeat after the successor lapsed",
+		nodeA.ID, old, successor, current, false)
+	if se.MayReclaim(nodeA.Addr, ms(500).Add(ttl-time.Millisecond)) || !se.MayReclaim(nodeA.Addr, ms(500).Add(ttl)) {
+		t.Fatalf("MayReclaim must turn true exactly when the successor lapses (half-open, like View)")
+	}
+
+	// Drained: the successor deregistered.
+	deregister(t, r, nodeA.ID, current, ms(1000))
+	se = expectSuperseded(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(1000), ttl), "heartbeat after the successor drained",
+		nodeA.ID, old, successor, current, true)
+	// Asked from a clock 100ms behind the drainer's, the drained row's expiry (the drain instant)
+	// is still ahead: it is the drain mark, not the time, that frees the id.
+	if !se.MayReclaim(nodeA.Addr, ms(1000)) || !se.MayReclaim(nodeA.Addr, ms(900)) {
+		t.Fatalf("MayReclaim = false although the successor is drained")
+	}
+	again := register(t, r, nodeA, ms(1000), ttl)
+	if again <= current {
+		t.Fatalf("reclaiming Register epoch %d is not greater than the successor's %d", again, current)
+	}
+	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("view after reclaiming = %+v, want %+v", got, nodeA)
+	}
 }
 
 func testViewIsSortedByID(t *testing.T, r membership.Registry) {
@@ -746,6 +866,19 @@ type modelRow struct {
 
 type model map[string]*modelRow
 
+// checkSuperseded fails unless err is the *SupersededError for a call naming epoch on this row.
+func (row *modelRow) checkSuperseded(rt *rapid.T, what, id string, epoch uint64, err error) {
+	var se *membership.SupersededError
+	if !errors.As(err, &se) || !errors.Is(err, membership.ErrNotRegistered) {
+		rt.Fatalf("%s(%s, epoch %d) on %+v = %v, want a *SupersededError", what, id, epoch, row, err)
+	}
+	want := membership.Registration{Node: row.node, Epoch: row.epoch, Expiry: row.expiry, Drained: row.drained}
+	if se.NodeID != id || se.Epoch != epoch || se.Current.Node != want.Node || se.Current.Epoch != want.Epoch ||
+		!se.Current.Expiry.Equal(want.Expiry) || se.Current.Drained != want.Drained {
+		rt.Fatalf("%s(%s, epoch %d) = %+v, want current %+v", what, id, epoch, se, want)
+	}
+}
+
 // view is what the registry must return at now: the live nodes in id order, and whether the
 // result must be ErrFleetExpired.
 func (m model) view(now time.Time) (live []membership.Node, fleetExpired bool) {
@@ -865,13 +998,16 @@ func propMatchesModel(t *testing.T, newRegistry Factory) {
 					stamp = T0
 				}
 				err := r.Heartbeat(ctx, id, epoch, stamp, lifetime)
-				if row != nil && epoch == row.epoch && !row.drained && stamp.Before(row.expiry) {
+				switch {
+				case row != nil && epoch == row.epoch && !row.drained && stamp.Before(row.expiry):
 					if err != nil {
 						rt.Fatalf("%s: Heartbeat(%s, current epoch %d, stamped %s): %v", label, id, epoch, stamp.Sub(T0), err)
 					}
 					row.expiry = stamp.Add(lifetime)
-				} else if !errors.Is(err, membership.ErrNotRegistered) {
-					rt.Fatalf("%s: Heartbeat(%s, epoch %d) on %+v = %v, want ErrNotRegistered", label, id, epoch, row, err)
+				case row != nil && epoch != row.epoch:
+					row.checkSuperseded(rt, label+": Heartbeat", id, epoch, err)
+				case !errors.Is(err, membership.ErrNotRegistered) || errors.Is(err, membership.ErrSuperseded):
+					rt.Fatalf("%s: Heartbeat(%s, epoch %d) on %+v = %v, want a plain ErrNotRegistered", label, id, epoch, row, err)
 				}
 			case 2: // Deregister: nil for an unknown node or the current epoch, refused for any other
 				epoch := pickEpoch(row)
@@ -886,8 +1022,8 @@ func propMatchesModel(t *testing.T, newRegistry Factory) {
 						rt.Fatalf("%s: Deregister(%s, current epoch %d): %v", label, id, epoch, err)
 					}
 					row.drained, row.expiry = true, now
-				case !errors.Is(err, membership.ErrNotRegistered):
-					rt.Fatalf("%s: Deregister(%s, epoch %d) on %+v = %v, want ErrNotRegistered", label, id, epoch, row, err)
+				default:
+					row.checkSuperseded(rt, label+": Deregister", id, epoch, err)
 				}
 			case 3:
 				checkView(label)

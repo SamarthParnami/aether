@@ -300,24 +300,42 @@ func splitmix64(x uint64) uint64 {
 // mirrors coord, where Renew only extends an unexpired lease and an expired one must be re-claimed.
 //
 // The epoch also settles which of two processes claiming one node id is current. The newest
-// Register wins the row outright; an older incarnation that wakes from a freeze gets
-// ErrNotRegistered on its next heartbeat instead of swapping its stale address back in, and its
-// Deregister is refused (ErrNotRegistered again) instead of draining its successor.
+// Register wins the row outright. An older incarnation that wakes from a freeze is told so: its
+// next Heartbeat, and its Deregister, are refused with a *SupersededError (matching both
+// ErrSuperseded and ErrNotRegistered) that carries the registration now holding the id. It neither
+// swaps its stale address back in nor drains its successor.
 //
 // A heartbeat loop that gets ErrNotRegistered must STOP; it must never Register on its own. The
-// node's lifecycle decides: if it is draining it stays out; otherwise it MUST Register again (a
-// new epoch) — that is how an aborted drain rejoins, how a frozen process comes back, and how a
-// node whose row was reaped during a long partition returns. A node that is serving but not
-// registered is invisible to placement, so "stay out" is only ever right for a drain.
+// node's lifecycle decides, and the two refusals mean different things:
+//
+//   - plain ErrNotRegistered — this id's row is absent (never registered, or reaped), or this
+//     process's own epoch lapsed or was drained. Nobody else holds the id. Unless it is draining,
+//     the lifecycle MUST Register again (a new epoch): that is how an aborted drain rejoins, how a
+//     frozen process comes back, and how a node whose row was reaped during a long partition
+//     returns. A node that serves but is not registered is invisible to placement.
+//   - ErrSuperseded — a different registration holds the id. Register again only if
+//     SupersededError.MayReclaim says so: that registration is drained, lapsed, or published at
+//     this process's own address (its own Register, landed after the call gave up). Otherwise
+//     ANOTHER process is serving under this id, and re-registering would overwrite its address,
+//     make its next heartbeat fail, provoke it to re-register in turn, and flip the published
+//     address on every beat. The lifecycle must touch nothing further and exit.
 //
 // A drain must first cancel any Register still in flight AND WAIT for it to return, then stop the
-// heartbeat loop, then Deregister the epoch that Register returned. A Register that lands after
-// the Deregister publishes the node again — Register is the one call allowed to revive — so it
-// must not be left racing the drain. If Deregister nonetheless returns ErrNotRegistered, a
-// Register write reached the store after its caller had given up on it (a timed-out call whose
-// write still landed), and the node is registered under an epoch the lifecycle never learned. The
-// drain has then NOT happened: Register once more to learn the current epoch and Deregister that.
-// Publishing the node again for that moment is safe, because the drain runs while it still serves.
+// heartbeat loop, then Deregister the epoch that Register returned. If Deregister returns
+// ErrSuperseded anyway, look at the registration it carries. If it is published at this
+// process's own address and not drained, a Register write of this process reached the store after
+// the call had given up, so Deregister the epoch the error names (repeat if that, too, was
+// superseded). If it is anyone else's, this process's registration is already gone and the drain
+// has nothing left to do in the registry: touch nothing.
+//
+// One window stays open, and it is bounded. A Register write that outlives its cancelled call can
+// land AFTER Deregister has returned nil; the node is then placeable again for up to one TTL (6s
+// with the binary's defaults), since its heartbeat loop is stopped and nothing renews the row. The
+// backstop is the drain's own next step: SetDraining(true) refuses every new room, so a placement
+// onto the node in that window costs one refused RPC, never an owner.
+//
+// Deregister drains by EPOCH, not by time, so a drainer whose clock lags still drains
+// immediately; its now only sets when the drained row's retention starts.
 //
 // # Reaping belongs to a sweeper on one trusted clock, never to a call
 //
@@ -373,9 +391,9 @@ type Registry interface {
 	// drain and must run BEFORE the node stops accepting rooms (see the type doc). Draining an
 	// epoch that is already drained, or a node the registry does not hold at all (never
 	// registered, or reaped), is a no-op returning nil. If the node is registered under ANOTHER
-	// epoch it changes nothing and returns an error wrapping ErrNotRegistered: a superseded
-	// incarnation's drain must not drain its successor, and a drain whose own epoch was superseded
-	// must not believe it succeeded (see the type doc).
+	// epoch it changes nothing and returns a *SupersededError (matching ErrSuperseded and
+	// ErrNotRegistered): a superseded incarnation's drain must not drain its successor, and a drain
+	// whose own epoch was superseded must not believe it succeeded (see the type doc).
 	Deregister(ctx context.Context, nodeID string, epoch uint64, now time.Time) error
 
 	// View returns the nodes live at now: registered, not drained, and now before their expiry.
@@ -392,15 +410,50 @@ var (
 
 	// ErrNotRegistered is returned by Heartbeat when the named epoch is not the node's live
 	// registration: the node is unknown (never registered, or its row was reaped), drained,
-	// lapsed, or superseded by a newer Register. The heartbeat loop must stop. Deregister returns
-	// it when the node is registered under a different epoch, so the drain did not happen.
+	// lapsed, or superseded (then as a *SupersededError). The heartbeat loop must stop. Deregister
+	// returns it, as a *SupersededError, when the node is registered under a different epoch, so
+	// the drain did not happen.
 	ErrNotRegistered = errors.New("membership: no such registration (unknown, drained or superseded)")
+
+	// ErrSuperseded is matched by the *SupersededError that Heartbeat and Deregister return when
+	// the node id is held by a registration other than the epoch they named — a newer Register,
+	// usually by another process. Such an error also matches ErrNotRegistered.
+	ErrSuperseded = errors.New("membership: node id is held by another registration")
 
 	// ErrFleetExpired is returned by View when no node is live but at least one registration has
 	// lapsed without being drained — the signature of a reader clock running ahead, or of every
 	// node's heartbeat stalling at once, as opposed to a genuinely empty fleet.
 	ErrFleetExpired = errors.New("membership: every registration has lapsed")
 )
+
+// SupersededError is the refusal Heartbeat and Deregister return when NodeID is held by a
+// registration other than the Epoch they named. It matches both ErrSuperseded and
+// ErrNotRegistered, and carries the registration that holds the id now, so the caller can tell
+// its own late-landing Register apart from another process (see "Lifecycle" on Registry).
+type SupersededError struct {
+	NodeID  string
+	Epoch   uint64       // the epoch the refused call named
+	Current Registration // the registration holding NodeID when the call was refused
+}
+
+func (e *SupersededError) Error() string {
+	return fmt.Sprintf("membership: node %q epoch %d is superseded by epoch %d at %q", e.NodeID, e.Epoch,
+		e.Current.Epoch, e.Current.Node.Addr)
+}
+
+// Is makes a *SupersededError match ErrSuperseded and ErrNotRegistered.
+func (e *SupersededError) Is(target error) bool {
+	return target == ErrSuperseded || target == ErrNotRegistered
+}
+
+// MayReclaim reports whether a process publishing addr may Register this node id again: only if
+// the registration that superseded it is drained, has lapsed by now (the caller's clock), or is
+// published at addr — the caller's own Register, landed after the call had given up. Otherwise
+// another process is serving under the id, and the caller must not Register or Deregister it.
+func (e *SupersededError) MayReclaim(addr string, now time.Time) bool {
+	c := e.Current
+	return c.Drained || !now.Before(c.Expiry) || c.Node.Addr == addr
+}
 
 // Registration is one registry row as a reader sees it: the node, its epoch, when it lapses, and
 // whether it has been drained. Registry implementations hand their rows to LiveView so that both

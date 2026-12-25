@@ -335,8 +335,10 @@ func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.cli
 // AND waited for before Deregister: one that lands afterwards publishes the node again. Stopping
 // the heartbeat loop before Deregister is still the order, so the loop does not report the drain
 // it is about to see (ErrNotRegistered) as a lost registration. If Deregister itself returns
-// ErrNotRegistered, a Register the lifecycle gave up on still landed; the drain has not happened
-// until the epoch that Register created is deregistered. See membership.Registry.
+// membership.ErrSuperseded, look at the registration it carries: at this node's own address, a
+// Register the lifecycle gave up on still landed, so deregister the epoch it names; at any other
+// address, another process holds the id and the drain must touch nothing. Never "Register again
+// to learn the epoch" — that would overwrite another process's row. See membership.Registry.
 //
 // Deregistering first is what makes the drain converge. Because a node is gateway + owner in one
 // binary, a gateway holding a slightly stale fleet view can still rank this pod first — and if the
