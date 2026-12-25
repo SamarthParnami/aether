@@ -1,7 +1,15 @@
 # Every 2 minutes, one short-lived pod (upstream kubernetes/cronjob/cronjob.yaml, release-1.37).
 # Cost: 100m / 128Mi for a few seconds per run ≈ $0.1/mo — effectively free. Gain: after a
-# zone-blind scale-down or rollout, an AZ that fell to 0 or to skew ≥ 2 is re-filled within ~2.5
-# minutes, instead of staying uneven (and, at 0, out of the NLB's DNS) until the next rollout.
+# zone-blind scale-down or rollout, an AZ that fell to 0 or to skew ≥ 2 is re-filled instead of
+# staying uneven (and, at 0, out of the NLB's DNS) until the next rollout.
+# How fast: each run evicts one pod (policy.yaml's caps), the evicted pod waits for a new node in
+# the thin AZ (Karpenter ≈ 1 min, plus the pod start), and the PDB blocks the next eviction until
+# that replacement is Ready: about 2-3 minutes per correction. A 3/3/0 skew needs two, ≈ 4-6 minutes.
+# Two cases it cannot fix:
+# - No capacity in the thin AZ (ICE): the evicted pod stays Pending, so the skew becomes one
+#   Pending pod (n - 1 serving). The caps keep it at one.
+# - An AZ whose last eligible node Karpenter consolidated away is not a spread domain at all (no
+#   minDomains), for the scheduler and the descheduler alike. Nothing here refills it.
 apiVersion: batch/v1
 kind: CronJob
 metadata:

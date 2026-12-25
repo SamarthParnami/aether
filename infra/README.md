@@ -203,7 +203,9 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
   Pods tolerate the `NoExecute` not-ready/unreachable taints for **30 s** instead of the default
   300 s, so a dead AZ's pods are evicted and replaced about 4.5 minutes sooner (rooms re-home on
   lease expiry either way; this is about capacity). Cost: a node unreachable for 30-300 s now
-  loses its pod, i.e. one pod start; `policy_check.py` requires 10-60 s.
+  loses its pod, i.e. one pod start; `policy_check.py` requires 10-60 s. It also refuses a
+  keyless toleration: `- operator: Exists` would tolerate every taint at once (Spot's, a dead
+  node's `NoExecute` forever, and the `NoSchedule` taints that take a dead AZ out of the spread).
   *Not tested against a real scheduler here* (no cluster on this machine); `policy_check.py`
   enforces the fields.
 - **Clean drain, no preStop.** The binary drains on SIGTERM (deregister → `/readyz` false → wait
@@ -412,8 +414,9 @@ offline, with AWS credentials stripped from the environment:
    policy re-balances the hard zone spread in `aether`, may evict the emptyDir pods, evicts with
    no existing fit (`nodeFit`/`topologyBalanceNodeFit` false), evicts at most one pod per run, and
    is mounted (`k8s/descheduler_check.py`).
-6. `policy_check_test.py`: the prod rendering passes, and 17 + 33 in-memory mutations (one
-   guarantee each; 29 come from the #104 review's mutants, 4 from the delta review's toleration) each make the matching rule fire —
+6. `policy_check_test.py`: the prod rendering passes, and 17 + 36 in-memory mutations (one
+   guarantee each; 29 come from the #104 review's mutants, 4 from the delta review's toleration,
+   3 from the day-2 review's keyless and NoSchedule tolerations) each make the matching rule fire —
    so a rule that silently stopped checking fails CI. A Pod Identity ServiceAccount (no IRSA
    annotation, declared with `aether.example.com/aws-auth: pod-identity`) passes.
 

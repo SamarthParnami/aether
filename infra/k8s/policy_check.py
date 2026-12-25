@@ -229,6 +229,12 @@ class Checker:
                     self.fail("no-spot", "preferred nodeAffinity must not prefer Spot capacity")
         if any(t.get("key") in ("karpenter.sh/capacity-type", "eks.amazonaws.com/capacityType") for t in pod.get("tolerations", [])):
             self.fail("no-spot", "no tolerations for capacity-type taints (Spot pools are often tainted)")
+        # The no-spot and taint-eviction rules look tolerations up by key, so a keyless one
+        # (`operator: Exists`, any or no effect) slips past both while tolerating every taint:
+        # Spot's, a dead node's NoExecute forever, and unreachable:NoSchedule, which keeps a dead
+        # AZ an eligible spread domain under nodeTaintsPolicy: Honor.
+        if any(not t.get("key") for t in pod.get("tolerations", [])):
+            self.fail("tolerations", "every toleration needs a key (a keyless Exists tolerates every taint)")
         # A dead AZ's pods must be evicted in under a minute, not the default 300 s, so that
         # replacement capacity starts while the class is still re-homing.
         for key in ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"):

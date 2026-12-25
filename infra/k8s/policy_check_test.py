@@ -79,6 +79,14 @@ MORE_MUTATIONS = [
      lambda d: next(t for t in pod(d)["tolerations"] if t["key"] == "node.kubernetes.io/unreachable").update(tolerationSeconds=0)),
     ("taint-eviction", "unreachable pods kept forever (no tolerationSeconds)",
      lambda d: next(t for t in pod(d)["tolerations"] if t["key"] == "node.kubernetes.io/unreachable").pop("tolerationSeconds")),
+    # From the day-2 review (F2): a keyless toleration tolerates every taint, and the two rules
+    # above look tolerations up by key.
+    ("tolerations", "keyless Exists tolerates every taint",
+     lambda d: pod(d)["tolerations"].append({"operator": "Exists"})),
+    ("tolerations", "keyless Exists for NoSchedule (a dead AZ stays a spread domain)",
+     lambda d: pod(d)["tolerations"].append({"operator": "Exists", "effect": "NoSchedule"})),
+    ("taint-eviction", "unreachable NoSchedule tolerated (a dead AZ stays a spread domain)",
+     lambda d: pod(d)["tolerations"].append({"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoSchedule"})),
     ("az-spread", "minDomains back (an AZ outage blocks recovery)",
      lambda d: pod(d)["topologySpreadConstraints"][0].update(minDomains=3)),
     ("az-spread", "taints ignored (a dead AZ stays a domain)",
