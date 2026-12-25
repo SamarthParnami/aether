@@ -32,9 +32,9 @@
 # Safety: a process is signalled only if its pid, its start time (ps lstart, read in UTC) AND its
 # command line (service + port) all match what start recorded, so a recycled pid or another agent's
 # DynamoDB/Redis is never touched. If the command and port match but the start time does not, the
-# script warns and keeps the state files rather than guess. start and stop hold an exclusive lock
-# (flock(1) on .dev/lock, or perl's flock where flock(1) is missing, as on macOS), so concurrent
-# starts cannot both launch a service.
+# script warns and keeps the state files rather than guess. start and stop hold an exclusive
+# per-user lock (flock(1), or perl's flock where flock(1) is missing, as on macOS), so concurrent
+# starts, from any worktree, cannot both launch a service.
 #
 # Portable to macOS's bash 3.2: no associative arrays, no /proc, no setsid.
 set -euo pipefail
@@ -109,8 +109,8 @@ ${CR}
 
 # wait_ready NAME PORT — 0 once it answers; 2 if its process or container exited; 1 on timeout.
 wait_ready() {
-  local name="$1" port="$2" cid
-  for _ in $(seq 1 $((START_TIMEOUT * 4))); do
+  local name="$1" port="$2" cid end=$((SECONDS + START_TIMEOUT))
+  while ((SECONDS < end)); do # a deadline, not a loop count: one probe can take seconds
     ready "$name" "$port" && return 0
     if [[ -f "$DEV_DIR/$name.pid" ]] && ! kill -0 "$(cat "$DEV_DIR/$name.pid")" 2>/dev/null; then
       log "$name exited during startup; last lines of $DEV_DIR/$name.log:"
@@ -231,21 +231,25 @@ ddb_local() {
     log "found $jar but no java (set JAVA or JAVA_HOME)"
     return 1
   }
-  # 9>&- on every daemon: the start lock is fd 9, and a daemon holding it would hold the lock.
+  # 9>&- on every daemon: the start lock is fd 9, and a daemon holding it would hold the lock. It
+  # goes on the subshell: on the exec inside it, macOS's bash 3.2 keeps a saved copy of fd 9 open.
   # In-memory and NOT -sharedDb, like CI's amazon/dynamodb-local container: tables are scoped by
   # access key + region, so tests must sign consistently (go/internal/testinfra explains).
   set -m # job control: the daemon gets its own process group (no setsid on macOS)
   (cd "$DEV_DIR" && DDB_LOCAL_TELEMETRY=0 exec nohup "$java" \
     "-Djava.library.path=$(dirname "$jar")/DynamoDBLocal_lib" -jar "$jar" \
-    -inMemory -disableTelemetry -port "$port" >dynamodb.log 2>&1 </dev/null 9>&-) &
+    -inMemory -disableTelemetry -port "$port") >"$DEV_DIR/dynamodb.log" 2>&1 </dev/null 9>&- &
   record_pid dynamodb $!
   set +m
 }
 
+# docker run keeps fd 9 on purpose: if start is killed during a pull, the CLI goes on and writes
+# the container id when it is done; holding the lock until then keeps the next start from
+# launching a second container. The CLI exits once the container is up, so it never holds it long.
 ddb_docker() {
   docker run -d --rm -e DDB_LOCAL_TELEMETRY=0 -p "127.0.0.1:$1:8000" "$DDB_IMAGE" \
     -jar DynamoDBLocal.jar -inMemory -disableTelemetry >"$DEV_DIR/dynamodb.container" \
-    2>"$DEV_DIR/dynamodb.log" 9>&-
+    2>"$DEV_DIR/dynamodb.log"
 }
 
 redis_local() {
@@ -261,7 +265,7 @@ redis_local() {
 
 redis_docker() {
   docker run -d --rm -p "127.0.0.1:$1:6379" "$REDIS_IMAGE" >"$DEV_DIR/redis.container" \
-    2>"$DEV_DIR/redis.log" 9>&-
+    2>"$DEV_DIR/redis.log"
 }
 
 launch() { # launch NAME RUNTIME PORT
@@ -351,7 +355,7 @@ start_one() {
         return 0
       fi
     fi
-    stop_one "$name"
+    stop_one "$name" || return 1 # could not clean up: do not launch another on top
     [[ $rc == 2 && "$want" == 0 && $attempt -lt 3 ]] || return 1
     log "$name exited during startup on :$port; retrying on another port"
   done
@@ -368,16 +372,17 @@ stop_one() { # stop_one NAME
   fi
   if pid="$(ours_pid "$name")"; then
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 40); do
-      kill -0 "$pid" 2>/dev/null || break
-      sleep 0.25
-    done
+    local end=$((SECONDS + 10))
+    while ((SECONDS < end)) && kill -0 "$pid" 2>/dev/null; do sleep 0.25; done
     # Re-check the identity before escalating: the pid may have been recycled during the wait.
     if pid="$(ours_pid "$name")"; then kill -9 "$pid" 2>/dev/null || true; fi
     log "$name stopped (pid $(cat "$DEV_DIR/$name.pid"))"
   fi
   if cid="$(ours_container "$name")"; then
-    if docker stop "$cid" >/dev/null 2>&1; then log "$name stopped (container ${cid:0:12})"; fi
+    if docker stop "$cid" >/dev/null 2>&1; then log "$name stopped (container ${cid:0:12})"; else
+      log "$name: docker stop ${cid:0:12} failed; state kept in $DEV_DIR so a later stop can retry"
+      return 1
+    fi
   fi
   clear_state "$name"
 }
@@ -385,13 +390,23 @@ stop_one() { # stop_one NAME
 up() { running "$1" && [[ -n "$(state_port "$1")" ]] && ready "$1" "$(state_port "$1")"; }
 
 # --- lock -----------------------------------------------------------------------------------
-# An exclusive flock on fd 9 (.dev/lock). The lock belongs to the open file, so it outlives the
+# One lock per user, not per state dir: two worktrees starting the same fixed port must not both
+# launch (one would then read the other's answer as its own). The directory is per-user and
+# private where one exists ($XDG_RUNTIME_DIR on Linux, $TMPDIR on macOS).
+LOCK_FILE="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+LOCK_FILE="${LOCK_FILE%/}/aether-dev-services-$(id -u).lock"
+# An exclusive flock on fd 9 (LOCK_FILE). The lock belongs to the open file, so it outlives the
 # flock/perl helper that took it and goes away when this script exits, however it exits: there is
-# no stale lock to break. Daemons are started with 9>&- so they never inherit it. The wait covers
-# both services' start timeouts plus a first docker pull.
+# no stale lock to break. Daemons are started with 9>&- so they never inherit it (the docker CLI
+# keeps it on purpose, see ddb_docker). The wait covers both services' start timeouts plus a
+# first docker pull.
 lock() {
   local wait=$((2 * START_TIMEOUT + 180))
-  exec 9>>"$DEV_DIR/lock"
+  if ! : 2>/dev/null >>"$LOCK_FILE"; then
+    log "cannot open the lock file $LOCK_FILE"
+    return 1
+  fi
+  exec 9>>"$LOCK_FILE"
   if command -v flock >/dev/null 2>&1; then
     flock -w "$wait" 9 && return 0
   elif command -v perl >/dev/null 2>&1; then
@@ -402,7 +417,7 @@ lock() {
     log "neither flock(1) nor perl found: concurrent starts are not serialised"
     return 0
   fi
-  log "timed out after ${wait}s waiting for $DEV_DIR/lock (another dev-services.sh start/stop)"
+  log "timed out after ${wait}s waiting for $LOCK_FILE (another dev-services.sh start/stop)"
   return 1
 }
 
@@ -434,7 +449,7 @@ start)
   ;;
 stop)
   lock
-  for s in "${SERVICES[@]}"; do stop_one "$s"; done
+  for s in "${SERVICES[@]}"; do stop_one "$s" || rc=1; done
   ;;
 status)
   for s in "${SERVICES[@]}"; do

@@ -99,5 +99,11 @@ tasks:
     cmds:
       - buf breaking --against '.git#branch=main'
 
+  # --- Infra (validate only; never plans or applies) ---
+  infra:validate:
+    desc: Offline Terraform fmt/validate/test (needs terraform on PATH)
+    cmds:
+      - infra/validate.sh
+
   # --- Wired in later PRs ---
   # ts:build / ts:test -> yarn build / yarn test (PR-03 scripts; orchestration TBD)

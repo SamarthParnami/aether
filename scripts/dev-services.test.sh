@@ -3,8 +3,10 @@
 #   - `stop` never signals a process it did not start, even when its pid files point at one that
 #     names the same service and port (pid reuse on a machine where other DynamoDB Locals /
 #     Redises run), and it does stop the one it did start.
-#   - start/stop are serialised by an exclusive lock that no daemon inherits.
-# The guard cases need neither DynamoDB nor Redis: the processes are `sleep`s renamed with exec -a.
+#   - start/stop are serialised by an exclusive per-user lock that no daemon inherits.
+#   - every DynamoDB Local start path turns telemetry off (fake java and fake docker record it).
+# The guard and fake cases need neither DynamoDB nor Redis: the processes are `sleep`s renamed with
+# exec -a, or fake java/docker scripts.
 # The live cases need redis-server (REDIS_SERVER or on PATH) and are skipped without it.
 #
 #   scripts/dev-services.test.sh      # exit 0 = PASS
@@ -31,7 +33,7 @@ fail() {
 }
 LAST=""
 impostor() { # impostor ARGV0 — start a sleep that calls itself ARGV0; its pid lands in LAST
-  bash -c "exec -a '$1' sleep 300" >/dev/null 2>&1 </dev/null &
+  bash -c "exec -a '$1' sleep 3600" >/dev/null 2>&1 </dev/null & # outlives any run; cleanup kills it
   LAST=$!
   KILL+=("$LAST")
 }
@@ -124,24 +126,155 @@ else ok "ours: state cleared"; fi
 expect_alive "ours (bystanders)" "$R" "$J"
 
 # --- the lock -------------------------------------------------------------------------------
+# One per user, wherever the state dir is (as dev-services.sh computes it).
+LOCKF="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+LOCKF="${LOCKF%/}/aether-dev-services-$(id -u).lock"
+holds_lock() { # holds_lock PID — the process has the lock file open (matched by name: macOS
+  local fd #    lsof prints /private/var/… for $TMPDIR's /var/…)
+  if [[ -d /proc/$1/fd ]]; then
+    for fd in "/proc/$1/fd"/*; do
+      if [[ "$(readlink "$fd" 2>/dev/null || true)" == */"${LOCKF##*/}" ]]; then return 0; fi
+    done
+    return 1
+  fi
+  lsof -p "$1" 2>/dev/null | grep -qF "${LOCKF##*/}"
+}
+expect_no_lock_fd() { # expect_no_lock_fd WHAT PID
+  if [[ -z "$2" ]]; then fail "lock: $1: no pid to check"; elif holds_lock "$2"; then
+    fail "lock: $1 inherited the lock fd (every later start/stop would wait for it to exit)"
+  else ok "lock: $1 does not hold the lock fd"; fi
+}
 
-# F: stop waits for a held lock instead of running alongside its holder.
-hold_lock() { # hold_lock SECONDS — hold $AETHER_DEV_DIR/lock from a background process
+# F: stop waits for a held lock instead of running alongside its holder, even from another state
+# dir (another worktree): the lock is per user.
+hold_lock() { # hold_lock SECONDS — hold the lock from a background process
   if command -v flock >/dev/null 2>&1; then
-    flock "$AETHER_DEV_DIR/lock" sleep "$1" &
+    flock "$LOCKF" sleep "$1" &
   else
     perl -MFcntl=:flock -e 'open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; sleep $ARGV[1]' \
-      "$AETHER_DEV_DIR/lock" "$1" &
+      "$LOCKF" "$1" &
   fi
   KILL+=("$!")
   sleep 0.5
 }
 hold_lock 3
 t0=$SECONDS
-"$SCRIPT" stop >/dev/null 2>&1
-if ((SECONDS - t0 >= 2)); then ok "lock: stop waited for the holder ($((SECONDS - t0))s)"; else
-  fail "lock: stop did not wait for the holder ($((SECONDS - t0))s)"
+AETHER_DEV_DIR="$WORK/other-worktree" "$SCRIPT" stop >/dev/null 2>&1
+if ((SECONDS - t0 >= 2)); then ok "lock: a stop from another state dir waited for the holder ($((SECONDS - t0))s)"; else
+  fail "lock: a stop from another state dir did not wait for the holder ($((SECONDS - t0))s)"
 fi
+
+# --- fakes: how each DynamoDB Local start path launches it -------------------------------------
+unused_port() { # unused_port — print a port nothing listens on (random: test runs may overlap)
+  local p
+  for _ in $(seq 1 100); do
+    p=$((20000 + RANDOM % 12768))
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+      echo "$p"
+      return 0
+    fi
+  done
+  echo "unused_port: no free port found" >&2
+  return 1
+}
+mkdir -p "$WORK/bin" "$WORK/ddb" "$WORK/fakedocker"
+
+# L: the jar path. A fake java records its argv, env and cwd, then idles without answering: start
+# must have turned telemetry off both ways, run it from the state dir, not leaked the lock into
+# it, and, when it never answers, stopped it again.
+: >"$WORK/ddb/DynamoDBLocal.jar"
+cat >"$WORK/bin/java" <<FAKE
+#!/usr/bin/env bash
+{ echo "argv: \$*"; echo "env: DDB_LOCAL_TELEMETRY=\${DDB_LOCAL_TELEMETRY:-unset}"; echo "cwd: \$PWD"; } >"$WORK/java.rec"
+while :; do sleep 1; done
+FAKE
+chmod +x "$WORK/bin/java"
+JAVA="$WORK/bin/java" DYNAMODB_LOCAL_JAR="$WORK/ddb/DynamoDBLocal.jar" AETHER_DEV_RUNTIME=local \
+  AETHER_DEV_DYNAMODB_PORT=0 AETHER_DEV_START_TIMEOUT=5 "$SCRIPT" start dynamodb >"$WORK/fakejava.log" 2>&1 &
+st=$!
+while kill -0 "$st" 2>/dev/null && ! [[ -s "$WORK/java.rec" && -s "$AETHER_DEV_DIR/dynamodb.started" ]]; do
+  sleep 0.1 # (the start may first wait for the lock)
+done
+jpid="$(cat "$AETHER_DEV_DIR/dynamodb.pid" 2>/dev/null || true)"
+rec="$(cat "$WORK/java.rec" 2>/dev/null || true)"
+if [[ "$rec" == *" -disableTelemetry "* && "$rec" == *"DDB_LOCAL_TELEMETRY=0"* && "$rec" == *"cwd: $AETHER_DEV_DIR"* ]]; then
+  ok "jar path: -disableTelemetry, DDB_LOCAL_TELEMETRY=0, run in the state dir"
+else fail "jar path: telemetry or cwd wrong: $rec"; fi
+expect_no_lock_fd "DynamoDB Local (jar)" "$jpid"
+if wait "$st"; then fail "jar path: start reported a DynamoDB that never answered"; else
+  ok "jar path: start fails when DynamoDB never answers"
+fi
+expect_dead "jar path: stopped after the timeout" "$jpid"
+
+# M: the docker path. A fake docker records `docker run`; its container never comes up.
+cat >"$WORK/fakedocker/docker" <<FAKE
+#!/usr/bin/env bash
+case "\$1" in
+info) exit 0 ;;
+run) echo "\$*" >>"$WORK/docker.rec" && sleep "\${FAKE_RUN_SECONDS:-0}" && echo 0123456789abcdef ;;
+inspect) if [[ -e "$WORK/container.up" ]]; then echo true; else echo false; fi ;;
+stop) exit 1 ;;
+esac
+FAKE
+chmod +x "$WORK/fakedocker/docker"
+PATH="$WORK/fakedocker:$PATH" AETHER_DEV_RUNTIME=docker AETHER_DEV_DYNAMODB_PORT="$(unused_port)" \
+  "$SCRIPT" start dynamodb >/dev/null 2>&1 || true
+rec="$(cat "$WORK/docker.rec" 2>/dev/null || true)"
+if [[ "$rec" == *"-e DDB_LOCAL_TELEMETRY=0 "* && "$rec" == *" -disableTelemetry"* && "$rec" == *"-p 127.0.0.1:"* ]]; then
+  ok "docker path: -e DDB_LOCAL_TELEMETRY=0, -disableTelemetry, published on 127.0.0.1 only"
+else fail "docker path: docker run was: $rec"; fi
+
+# O: a start killed during `docker run` (say, a long pull). The CLI goes on, and holds the lock
+# until it has written the container id, so the next start finds that container rather than
+# launching a second one.
+: >"$WORK/docker.rec"
+touch "$WORK/container.up"
+PATH="$WORK/fakedocker:$PATH" AETHER_DEV_RUNTIME=docker AETHER_DEV_REDIS_PORT="$(unused_port)" \
+  FAKE_RUN_SECONDS=4 "$SCRIPT" start redis >/dev/null 2>&1 &
+st=$!
+while kill -0 "$st" 2>/dev/null && [[ ! -s "$WORK/docker.rec" ]]; do sleep 0.1; done # until the CLI runs
+kill "$st" 2>/dev/null || true
+wait "$st" 2>/dev/null || true
+PATH="$WORK/fakedocker:$PATH" AETHER_DEV_RUNTIME=docker AETHER_DEV_REDIS_PORT="$(unused_port)" \
+  AETHER_DEV_START_TIMEOUT=2 "$SCRIPT" start redis >/dev/null 2>&1 || true
+runs="$(grep -c . "$WORK/docker.rec" || true)"
+if [[ "$runs" == 1 && "$(cat "$AETHER_DEV_DIR/redis.container" 2>/dev/null)" == 0123456789abcdef ]]; then
+  ok "killed mid docker run: the next start found its container, no second docker run"
+else fail "killed mid docker run: $runs docker runs, container file: $(cat "$AETHER_DEV_DIR/redis.container" 2>/dev/null)"; fi
+rm -f "$WORK/container.up"
+PATH="$WORK/fakedocker:$PATH" "$SCRIPT" stop redis >/dev/null 2>&1 || true
+
+# P: AETHER_DEV_START_TIMEOUT is seconds, even when each probe is slow: a "container" whose port
+# accepts connections and never answers (a perl listener) is given up on after ~3s, not after
+# 12 probes of 2s each.
+sink="$(unused_port)"
+perl -MIO::Socket::INET -e 'my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => $ARGV[0],
+  Listen => 16, ReuseAddr => 1) or die "listen: $!\n"; my @held; while (my $c = $s->accept) { push @held, $c }' \
+  "$sink" >/dev/null 2>&1 &
+KILL+=("$!")
+sleep 0.5
+touch "$WORK/container.up"
+echo 0123456789abcdef >"$AETHER_DEV_DIR/redis.container"
+echo "$sink" >"$AETHER_DEV_DIR/redis.port"
+t0=$SECONDS
+PATH="$WORK/fakedocker:$PATH" AETHER_DEV_START_TIMEOUT=3 "$SCRIPT" start redis >/dev/null 2>&1 || true
+if ((SECONDS - t0 <= 12)); then ok "start timeout: 3s took $((SECONDS - t0))s with slow probes"; else
+  fail "start timeout: 3s took $((SECONDS - t0))s with slow probes"
+fi
+rm -f "$WORK/container.up"
+PATH="$WORK/fakedocker:$PATH" "$SCRIPT" stop redis >/dev/null 2>&1 || true
+
+# N: a container that docker fails to stop: stop says so, exits 1, and keeps the state.
+touch "$WORK/container.up"
+echo 0123456789abcdef >"$AETHER_DEV_DIR/redis.container"
+echo 6399 >"$AETHER_DEV_DIR/redis.port"
+if PATH="$WORK/fakedocker:$PATH" "$SCRIPT" stop redis >/dev/null 2>&1; then
+  fail "docker stop failed: stop exited 0"
+elif [[ ! -f "$AETHER_DEV_DIR/redis.container" ]]; then fail "docker stop failed: state dropped"; else
+  ok "docker stop failed: stop exits 1 and keeps the state"
+fi
+rm -f "$WORK/container.up"
+PATH="$WORK/fakedocker:$PATH" "$SCRIPT" stop redis >/dev/null 2>&1 || true # gone now: clears it
 
 # --- live (real redis-server) ---------------------------------------------------------------
 if ! command -v "${REDIS_SERVER:-redis-server}" >/dev/null 2>&1; then
@@ -163,19 +296,7 @@ else
   fi
   pid="$(cat "$AETHER_DEV_DIR/redis.pid" 2>/dev/null || true)"
   # H: the daemon does not hold the lock (it would block every later start/stop until it exits).
-  if [[ -d /proc/$pid/fd ]]; then
-    held=no
-    for fd in "/proc/$pid/fd"/*; do
-      if [[ "$(readlink "$fd" 2>/dev/null || true)" == "$AETHER_DEV_DIR/lock" ]]; then held=yes; fi
-    done
-    if [[ $held == yes ]]; then fail "lock: redis inherited the lock fd"; else
-      ok "lock: redis does not hold the lock fd"
-    fi
-  elif command -v lsof >/dev/null 2>&1; then
-    if lsof -p "$pid" 2>/dev/null | grep -q "$AETHER_DEV_DIR/lock"; then fail "lock: redis inherited the lock fd"; else
-      ok "lock: redis does not hold the lock fd"
-    fi
-  fi
+  expect_no_lock_fd "redis" "$pid"
   if "$SCRIPT" status redis >/dev/null && "$SCRIPT" stop redis && ! kill -0 "$pid" 2>/dev/null; then
     ok "live: status up, stop stopped pid $pid"
   else fail "live: status/stop of a real redis (pid $pid)"; fi
@@ -183,7 +304,6 @@ else
   # I: with port 0, a redis that dies at once (it lost the port to someone between the probe and
   # the bind) is retried on another port. The wrapper fails its first run, then is the real thing.
   real="$(command -v "${REDIS_SERVER:-redis-server}")"
-  mkdir -p "$WORK/bin"
   cat >"$WORK/bin/redis-server" <<WRAPPER
 #!/usr/bin/env bash
 n="\$(cat "$WORK/tries" 2>/dev/null || echo 0)"
@@ -204,13 +324,7 @@ WRAPPER
 
   # J: a port the user asked for is not swapped for another behind their back.
   echo 0 >"$WORK/tries"
-  fixed=""
-  for p in 23456 23457 23458 23459; do
-    if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
-      fixed=$p
-      break
-    fi
-  done
+  fixed="$(unused_port)"
   if REDIS_SERVER="$WORK/bin/redis-server" AETHER_DEV_REDIS_PORT="$fixed" "$SCRIPT" start redis >"$WORK/fixed.log" 2>&1; then
     fail "fixed port: start succeeded after the service exited"
   elif grep -q 'retrying' "$WORK/fixed.log" || [[ "$(cat "$WORK/tries")" != 1 ]]; then
@@ -227,9 +341,8 @@ exec "$real" "\$@"
 WRAPPER
   REDIS_SERVER="$WORK/bin/redis-server" "$SCRIPT" start redis >/dev/null 2>&1 &
   first=$!
-  for _ in $(seq 1 300); do # until the first start has launched it and recorded it
-    if [[ -s "$AETHER_DEV_DIR/redis.started" ]]; then break; fi
-    sleep 0.1
+  while kill -0 "$first" 2>/dev/null && [[ ! -s "$AETHER_DEV_DIR/redis.started" ]]; do
+    sleep 0.1 # until the first start has launched it and recorded it
   done
   kill "$first" 2>/dev/null || true
   wait "$first" 2>/dev/null || true
