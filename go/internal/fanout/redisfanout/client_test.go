@@ -270,6 +270,40 @@ func mustSharded(t *testing.T, c *Client) bool {
 	return s
 }
 
+// Subscribe returns only once Redis has confirmed the channel (while the subscription connection
+// is up), so a publish anywhere after it returns is delivered. The publisher here is a raw client
+// that publishes straight after each Subscribe returns, which beats a subscription still on its
+// way to Redis; with twenty rooms, a Subscribe that returned early loses some of them.
+func TestSubscribeReturnsOnceRedisWillDeliver(t *testing.T) {
+	addr := redisAddr(t)
+	admin := adminClient(t, addr)
+	b := newTestClient(t, addr)
+	waitHealthy(t, b)
+	sharded := mustSharded(t, b)
+	body, err := proto.Marshal(&aetherv1.Event{RoomSeq: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := encodeFrame(b.cfg.origin+1, body)
+	const rooms = 20
+	var got atomic.Int64
+	for range rooms {
+		room := uniqueRoom(t)
+		defer b.Events().Subscribe(room, func(*aetherv1.Event) { got.Add(1) }).Cancel()
+		if sharded {
+			err = admin.SPublish(context.Background(), eventChannel(room), frame).Err()
+		} else {
+			err = admin.Publish(context.Background(), eventChannel(room), frame).Err()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	eventually(t, fmt.Sprintf("all %d publishes made right after Subscribe returned to arrive", rooms), func() bool {
+		return got.Load() == rooms
+	})
+}
+
 // A node's own subscribers get its publishes exactly once: directly, in-process — and the copy
 // Redis echoes back is recognised by its origin and dropped. (Proved by waiting until another
 // node has received every message, i.e. the echoes have had every chance to arrive.)
