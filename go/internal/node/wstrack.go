@@ -25,6 +25,8 @@ type wsTracker struct {
 	seq      uint64
 	conns    map[uint64]context.CancelFunc
 	wg       sync.WaitGroup
+
+	onDrainClose func() // nil outside tests
 }
 
 func newWSTracker(next http.Handler, m *metrics) *wsTracker {
@@ -103,6 +105,9 @@ func (t *wsTracker) drain(ctx context.Context, spread time.Duration) error {
 		}
 		cancel()
 		t.m.wsDrainClosed.Add(1)
+		if t.onDrainClose != nil {
+			t.onDrainClose()
+		}
 	}
 
 	done := make(chan struct{})

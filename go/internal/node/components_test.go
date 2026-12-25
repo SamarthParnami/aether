@@ -229,7 +229,7 @@ func TestHeartbeatRejoinsAfterTheRegistrationLapses(t *testing.T) {
 	inView := func() bool { v, err := reg.View(ctx, time.Now()); return err == nil && v.Len() == 1 }
 	// The row is in the view as soon as Register writes it, a moment before the loop records the
 	// epoch, so wait on the loop's own state, not only the view.
-	registered := func(n int64) func() bool {
+	registered := func(n uint64) func() bool {
 		return func() bool { return m.registrations.Load() >= n && h.currentEpoch() != 0 && inView() }
 	}
 	eventually(t, 2*time.Second, "the node registered and in the view", registered(1))

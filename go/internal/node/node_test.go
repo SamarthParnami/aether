@@ -545,6 +545,9 @@ type wedgedRegistry struct {
 	deregDelay time.Duration // Deregister takes this long
 	inFlight   atomic.Int32
 	release    chan struct{}
+
+	deregOnce    sync.Once
+	deregStarted chan struct{} // closed when the first Deregister arrives
 }
 
 func (w *wedgedRegistry) Heartbeat(ctx context.Context, id string, epoch uint64, now time.Time, ttl time.Duration) error {
@@ -556,6 +559,7 @@ func (w *wedgedRegistry) Heartbeat(ctx context.Context, id string, epoch uint64,
 }
 
 func (w *wedgedRegistry) Deregister(ctx context.Context, id string, epoch uint64, now time.Time) error {
+	w.deregOnce.Do(func() { close(w.deregStarted) })
 	select {
 	case <-time.After(w.deregDelay):
 	case <-w.release:
@@ -564,7 +568,7 @@ func (w *wedgedRegistry) Deregister(ctx context.Context, id string, epoch uint64
 }
 
 func newWedgedRegistry(t *testing.T, b *Backends) *wedgedRegistry {
-	w := &wedgedRegistry{Registry: b.Members, release: make(chan struct{})}
+	w := &wedgedRegistry{Registry: b.Members, release: make(chan struct{}), deregStarted: make(chan struct{})}
 	t.Cleanup(func() { close(w.release) })
 	b.Members = w
 	return w
@@ -615,12 +619,24 @@ func TestSlowDeregisterDelaysNeitherReadyzNorTheCloseSpread(t *testing.T) {
 	b := MemoryBackends()
 	reg := newWedgedRegistry(t, &b)
 	reg.deregDelay = 15 * time.Second
+	// The close times are taken where the drain closes each socket, not where a client's read
+	// goroutine notices: on a loaded machine those goroutines wake late and unevenly, and once made
+	// five closes 1s apart look 493ms apart.
+	var (
+		closesMu sync.Mutex
+		times    []time.Time
+	)
+	const spread = time.Second
 	n := startNode(t, testConfig(t, "node-1", map[string]string{
-		"AETHER_DRAIN_TIMEOUT": "10s", "AETHER_DRAIN_CLOSE_SPREAD": "1s",
-	}), WithBackends(b))
+		"AETHER_DRAIN_TIMEOUT": "10s", "AETHER_DRAIN_CLOSE_SPREAD": spread.String(),
+	}), WithBackends(b), withDrainCloseObserver(func() {
+		closesMu.Lock()
+		times = append(times, time.Now())
+		closesMu.Unlock()
+	}))
 
 	const clients = 5
-	closedAt := make(chan time.Time, clients)
+	closed := make(chan struct{}, clients)
 	for i := range clients {
 		c := dialNode(ctx, t, n, fmt.Sprintf("p%d", i))
 		c.join(ctx, "room-1", "n", 0)
@@ -628,7 +644,7 @@ func TestSlowDeregisterDelaysNeitherReadyzNorTheCloseSpread(t *testing.T) {
 		go func() {
 			for {
 				if _, _, err := c.ws.Read(ctx); err != nil {
-					closedAt <- time.Now()
+					closed <- struct{}{}
 					return
 				}
 			}
@@ -640,32 +656,133 @@ func TestSlowDeregisterDelaysNeitherReadyzNorTheCloseSpread(t *testing.T) {
 	sigs <- syscall.SIGTERM
 	signalled := time.Now()
 	go func() { exited <- Run(n, sigs) }()
-	for httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz) == http.StatusOK {
-		if time.Since(signalled) > 100*time.Millisecond {
-			t.Fatal("/readyz still 200 100ms after SIGTERM, behind a slow Deregister")
+	// On a failure below, let the drain finish before the test does: it logs into the test.
+	t.Cleanup(func() {
+		select {
+		case code := <-exited:
+			exited <- code
+		case <-time.After(15 * time.Second):
 		}
-		time.Sleep(2 * time.Millisecond)
+	})
+	// The proof is the order: by the time the Deregister reaches the store, /readyz already says 503.
+	// A drain that flipped it after the store call would still say 200 here, for up to the 2s bound.
+	select {
+	case <-reg.deregStarted:
+	case <-ctx.Done():
+		t.Fatal("the drain never called Deregister")
+	}
+	if code := httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz); code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz = %d while the Deregister is in flight, want 503: readiness waited on the store", code)
+	}
+	// A loose wall-clock check on top. Not 100ms: at load 130 on 8 cores (this machine, a night of
+	// parallel agents) the drain goroutine alone started 196ms after the signal. 1s still sits under
+	// the 2s a store call ahead of readyz would cost.
+	if took := time.Since(signalled); took > time.Second {
+		t.Fatalf("/readyz went 503 %v after SIGTERM, want well under the 2s store bound", took)
 	}
 
-	var times []time.Time
 	for range clients {
 		select {
-		case at := <-closedAt:
-			times = append(times, at)
+		case <-closed:
 		case <-ctx.Done():
 			t.Fatal("not every client was closed")
 		}
 	}
-	slices.SortFunc(times, func(a, b time.Time) int { return a.Compare(b) })
-	if spread := times[clients-1].Sub(times[0]); spread < 500*time.Millisecond {
-		t.Fatalf("closes spread over %v, want most of AETHER_DRAIN_CLOSE_SPREAD (1s): the slow Deregister ate it", spread)
-	}
 	select {
-	case <-exited:
+	case code := <-exited:
+		exited <- code
 	case <-ctx.Done():
 		t.Fatal("Run never returned")
 	}
+	closesMu.Lock()
+	defer closesMu.Unlock()
+	if len(times) != clients {
+		t.Fatalf("the drain closed %d sockets, want %d", len(times), clients)
+	}
+	// Each close waits a full gap after the one before it, so an unhurried drain spreads them over
+	// at least AETHER_DRAIN_CLOSE_SPREAD; one whose deadline the Deregister ate closes them at once.
+	if got := times[clients-1].Sub(times[0]); got < spread {
+		t.Fatalf("closes spread over %v, want at least AETHER_DRAIN_CLOSE_SPREAD (%v): the slow Deregister ate it", got, spread)
+	}
 	if took := time.Since(signalled); took > 10*time.Second {
 		t.Fatalf("drain took %v, over its 10s budget", took)
+	}
+}
+
+// lostReplyRegistry lands every Register in the store but, while lose is set, reports it failed —
+// the reply of a timed-out call whose write still went through.
+type lostReplyRegistry struct {
+	membership.Registry
+	lose atomic.Bool
+}
+
+func (r *lostReplyRegistry) Register(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) (uint64, error) {
+	epoch, err := r.Registry.Register(ctx, n, now, ttl)
+	if err == nil && r.lose.Load() {
+		return 0, context.DeadlineExceeded
+	}
+	return epoch, err
+}
+
+// inViewAt reports whether node id is routable in reg's view at now.
+func inViewAt(t *testing.T, reg membership.Registry, id string, now time.Time) bool {
+	t.Helper()
+	v, err := reg.View(context.Background(), now)
+	if err != nil {
+		return false
+	}
+	for _, n := range v.Nodes() {
+		if n.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// A Register whose write landed after the loop gave up on it leaves the node registered under an
+// epoch the loop never learned, and Deregister of the old epoch is refused. The drain has then NOT
+// happened; it must Register once more and drain the epoch that returns (membership.Registry type
+// doc), or the exiting node stays placeable for a whole membership TTL.
+func TestDrainDeregistersAnEpochItNeverLearned(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	// An hour between heartbeats: the loop does nothing between the registration and the drain.
+	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_HEARTBEAT_INTERVAL": "1h", "AETHER_MEMBERSHIP_TTL": "3h"}), WithBackends(b))
+	eventually(t, 2*time.Second, "registered", func() bool { return n.hb.currentEpoch() != 0 })
+	// A second write of the same registration lands unseen, superseding the epoch the loop holds.
+	if _, err := b.Members.Register(ctx, n.self, time.Now(), n.cfg.MembershipTTL); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if inViewAt(t, b.Members, n.ID(), time.Now()) {
+		t.Fatal("the drained node is still in the fleet view under the epoch it never learned")
+	}
+}
+
+// The same with no epoch at all: every Register's reply was lost, so the loop holds epoch 0 while
+// the store holds a live registration.
+func TestDrainDeregistersARegisterWhoseReplyWasLost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	reg := &lostReplyRegistry{Registry: b.Members}
+	reg.lose.Store(true)
+	b.Members = reg
+	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_HEARTBEAT_INTERVAL": "1h", "AETHER_MEMBERSHIP_TTL": "3h"}), WithBackends(b))
+	eventually(t, 2*time.Second, "the lost registration in the view", func() bool {
+		return n.m.heartbeatErrors.Load() == 1 && inViewAt(t, reg, n.ID(), time.Now())
+	})
+	if e := n.hb.currentEpoch(); e != 0 {
+		t.Fatalf("loop epoch = %d, want 0 (the reply was lost)", e)
+	}
+	reg.lose.Store(false) // the store answers again by the time the drain runs
+	if err := n.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	if inViewAt(t, reg, n.ID(), time.Now()) {
+		t.Fatal("the drained node is still in the fleet view under a registration whose reply was lost")
 	}
 }

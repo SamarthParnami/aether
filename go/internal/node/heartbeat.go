@@ -142,7 +142,11 @@ func (h *heartbeater) register(ctx context.Context) error {
 		// or the draining node sits in every view until the new registration lapses.
 		dctx, dcancel := context.WithTimeout(context.Background(), h.interval)
 		defer dcancel()
-		if derr := h.reg.Deregister(dctx, h.self.ID, epoch, h.now()); derr != nil {
+		switch derr := h.reg.Deregister(dctx, h.self.ID, epoch, h.now()); {
+		case errors.Is(derr, membership.ErrNotRegistered):
+			// A newer epoch is current: the drain's own Register-then-Deregister superseded this one.
+			h.log.Info("a registration that landed during the drain was already superseded", "epoch", epoch)
+		case derr != nil:
 			h.log.Warn("could not deregister a registration that landed during the drain", "epoch", epoch, "err", derr)
 		}
 		return errStopping

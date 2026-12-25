@@ -42,6 +42,8 @@ type options struct {
 	log      *slog.Logger
 	clock    func() time.Time
 	getenv   Getenv
+
+	onDrainClose func() // test seam: called as the drain closes each client socket
 }
 
 // WithBackends injects the store and buses instead of opening the configured ones. Several nodes
@@ -211,6 +213,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
 	}
 	n.ws = newWSTracker(gateway.NewServer(auth, locator, gwOpts...), n.m)
+	n.ws.onDrainClose = o.onDrainClose
 
 	n.httpSrv = n.newHTTPServer()
 	n.rpcSrv = n.newRPCServer()
