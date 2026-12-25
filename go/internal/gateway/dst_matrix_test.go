@@ -909,13 +909,19 @@ const mxRequireEpochs = false
 // converge. It must be read before the clients are cancelled.
 func (cl *mxCluster) stuckReport(settledAt time.Duration) string {
 	heads := cl.heads()
+	onGW := map[*mxClient]string{}
+	cl.mu.Lock()
+	for c, l := range cl.links {
+		onGW[c] = fmt.Sprintf("gw-%d", l.gw)
+	}
+	cl.mu.Unlock()
 	var stuck []string
 	for _, c := range cl.clients {
 		c.mu.Lock()
 		if !c.joinedOnce || !c.connected || !c.live || len(c.queue) != 0 || c.cursor != heads[c.room] {
-			stuck = append(stuck, fmt.Sprintf("%s(cursor %d/%d, %d un-acked, joined=%v, connected=%v, live=%v, "+
+			stuck = append(stuck, fmt.Sprintf("%s(on %s, cursor %d/%d, %d un-acked, joined=%v, connected=%v, live=%v, "+
 				"session since %v (Joined pending=%v), sessions=%d, gaps=%d, dialFails=%d, last status %s, last end %q)",
-				c.name, c.cursor, heads[c.room], len(c.queue), c.joinedOnce, c.connected, c.live,
+				c.name, onGW[c], c.cursor, heads[c.room], len(c.queue), c.joinedOnce, c.connected, c.live,
 				c.sessionAt.Round(time.Millisecond), c.joinPendingNow, c.st.joins, c.st.gaps, c.st.dialFails, c.lastStatus, c.lastEnd))
 		}
 		c.mu.Unlock()
