@@ -478,6 +478,8 @@ func TestRefusedWritesWriteNothing(t *testing.T) {
 		transient bool // a server error clears with time (ErrUnavailable); a bad request does not
 	}{
 		{internalError, true}, {unavailable, true}, {accessDenied, false}, {cancelled("ValidationError", "None"), false},
+		// META failed validation: nothing is known about the head, whatever the event item says.
+		{cancelled("ValidationError", "ConditionalCheckFailed"), false},
 	} {
 		flt := tc.flt
 		check := wantNotUnavailable
