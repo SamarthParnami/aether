@@ -1,0 +1,21 @@
+# guarantee: I4 one owner writing: the log append is conditional (no overwrite, no gap)
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/logstore/memory.go b/go/internal/logstore/memory.go
+index 7f898e1..0862ff2 100644
+--- a/go/internal/logstore/memory.go
++++ b/go/internal/logstore/memory.go
+@@ -69,9 +69,13 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
+ 	if epoch < r.epoch {
+ 		return ErrFenced // checked before the seq: being deposed outranks a seq mismatch
+ 	}
+-	if expectedSeq != uint64(len(r.events))+1 {
++	if expectedSeq == 0 {
+ 		return ErrConflict
+ 	}
++	if expectedSeq <= uint64(len(r.events)) { // MUTANT: overwrite instead of conflicting
++		r.events[expectedSeq-1] = EpochEvent{Epoch: epoch, Event: proto.Clone(event).(*aetherv1.Event)}
++		return nil
++	}
+ 	r.events = append(r.events, EpochEvent{Epoch: epoch, Event: proto.Clone(event).(*aetherv1.Event)})
+ 	r.epoch = epoch
+ 	return nil

@@ -1,0 +1,14 @@
+# guarantee: W18 nothing outlives its work: goroutines stay flat over a long class (none piles up per event for a stream's life)
+# run: TestDST_LongClassSoak
+diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
+index 0f5310a..fdd8289 100644
+--- a/go/internal/roomruntime/tail.go
++++ b/go/internal/roomruntime/tail.go
+@@ -110,6 +110,7 @@ func (r *Runtime) Tail(
+ 			if err := send(ev); err != nil {
+ 				return err
+ 			}
++			go func() { <-ctx.Done() }() // MUTANT: a per-event watcher that lives as long as the stream
+ 			next = ev.GetRoomSeq() + 1
+ 		}
+ 

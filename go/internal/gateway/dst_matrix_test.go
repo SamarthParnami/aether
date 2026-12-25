@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -49,7 +50,8 @@ type mxConfig struct {
 	emptyRooms              bool // no bootstrap commit: clients first join an EMPTY room (cursor 0)
 	slowWatchers            int
 	slowDelay               time.Duration
-	sockBuf                 int // frames the gateway-side socket buffer holds (default 256, about 50 KB)
+	sockBuf                 int           // frames the gateway-side socket buffer holds (default 256, about 50 KB)
+	sampleEvery             time.Duration // >0: read goroutines and heap this often during chaos (soak)
 	ephemeral, malformed    bool
 	overCap                 bool // presenters also send commits over the event body cap
 }
@@ -728,10 +730,19 @@ type mxResult struct {
 	counters   map[string]int
 	heads      []uint64
 	wall       time.Duration
+	samples    []mxSample // with cfg.sampleEvery: the process over the chaos phase (see the soak test)
 	// lastBeforeHeal is how long before the heal the last pre-heal append landed (fake time): small
 	// means the faults hit a busy log. -1 if nothing landed before the heal.
 	lastBeforeHeal time.Duration
 	trace          []string
+}
+
+// mxSample is one reading of the whole test process, taken after a forced GC.
+type mxSample struct {
+	at         time.Duration // fake time since the chaos phase started
+	goroutines int
+	heapBytes  uint64
+	appends    int // appends landed in the log so far (the harness keeps every one: heap grows with them)
 }
 
 type mxScenario struct {
@@ -819,6 +830,20 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 	if sc.chaos != nil {
 		sc.chaos(cl)
 	}
+	var samples []mxSample
+	if cfg.sampleEvery > 0 {
+		chaosStart := time.Now()
+		for time.Until(cl.chaosEnd) > cfg.sampleEvery {
+			time.Sleep(cfg.sampleEvery)
+			runtime.GC()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			samples = append(samples, mxSample{
+				at: time.Since(chaosStart), goroutines: runtime.NumGoroutine(), heapBytes: ms.HeapAlloc,
+				appends: cl.book.Stats().Appends,
+			})
+		}
+	}
 	time.Sleep(time.Until(cl.chaosEnd))
 
 	// HEAL + CONVERGE.
@@ -864,6 +889,7 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 	ccancel()
 	cl.cwg.Wait()
 	res := cl.verdict(converged, stuck)
+	res.samples = samples
 	cl.cancel()
 	cl.mu.Lock()
 	cl.down = true

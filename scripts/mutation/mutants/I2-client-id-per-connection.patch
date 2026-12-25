@@ -1,0 +1,15 @@
+# guarantee: I2 nothing applied twice: client_id stays the same across reconnects
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/gateway/server.go b/go/internal/gateway/server.go
+index 527e3bd..26bff16 100644
+--- a/go/internal/gateway/server.go
++++ b/go/internal/gateway/server.go
+@@ -264,7 +264,7 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
+ 		c.send(errorFrame("INVALID", "session_nonce required"))
+ 		return
+ 	}
+-	clientID := deriveClientID(c.srv.secret, c.principal.ID, join.GetSessionNonce())
++	clientID := deriveClientID(c.srv.secret, c.principal.ID, join.GetSessionNonce()+time.Now().String()) // MUTANT: a new id per connection
+ 	// Pin the dedup identity on the FIRST Join. A later Join with a different nonce would shift
+ 	// c.clientID mid-session, so a subsequent commit (even to an earlier room) would go out under a
+ 	// different identity and a replay wouldn't dedup — breaking exactly-once. Reject the mismatch

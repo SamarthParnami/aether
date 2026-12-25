@@ -1,0 +1,17 @@
+# guarantee: I1 no confirmed event lost: a commit is confirmed only once its append landed (ack-after-persist)
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
+index 13e7e5c..e32332b 100644
+--- a/go/internal/roomruntime/runtime.go
++++ b/go/internal/roomruntime/runtime.go
+@@ -260,8 +260,8 @@ func (r *Runtime) commitLocked(
+ 	// Epoch 0 keeps today's behaviour: no room is fenced above 0 yet.
+ 	// TODO: pass the lease token as the fencing epoch (and Fence on claim) once acquire threads it.
+ 	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), 0, ev); err != nil {
+-		delete(r.rooms, roomID) // stale/lost ownership — discard so the next access rebuilds
+-		return nil, false, err
++		delete(r.rooms, roomID) // MUTANT: confirm the commit although the append failed
++		return ev, true, nil
+ 	}
+ 	return ev, true, nil
+ }

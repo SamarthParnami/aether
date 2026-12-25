@@ -1,0 +1,16 @@
+# guarantee: I4 one owner writing: a node that loses the claim stops writing
+# run: ^TestDST_Matrix$
+# pkgs: ./internal/gateway/
+diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
+index ba85a8b..a2d5e90 100644
+--- a/go/internal/roomruntime/runtime.go
++++ b/go/internal/roomruntime/runtime.go
+@@ -695,7 +695,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
+ 		r.recordLocked(roomID).extendMaybe(now.Add(r.ttl))
+ 		return coordErr(ctx, "claim", roomID, err)
+ 	}
+-	if !ok {
++	if !ok && false { // MUTANT: write without holding the lease
+ 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
+ 		delete(r.owned, roomID)
+ 		return ErrNotOwner
