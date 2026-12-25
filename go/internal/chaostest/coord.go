@@ -14,19 +14,21 @@ import (
 // Injected errors. Every one is distinguishable from the real component's errors so a checker (or a
 // reader of a failing seed's log) can tell an injected fault from a bug.
 var (
-	ErrThrottled    = errors.New("chaostest: store throttled the request")
-	ErrRefused      = errors.New("chaostest: store refused the write")
-	ErrAmbiguous    = errors.New("chaostest: request timed out (the write may have landed)")
-	ErrNodeDead     = errors.New("chaostest: node is dead")
-	ErrCoordDown    = errors.New("chaostest: coordinator unavailable")
-	ErrFrozen       = errors.New("chaostest: node is frozen")
-	ErrUnreachable  = errors.New("chaostest: store unreachable from this node (partitioned)")
-	errHostDown     = errors.New("chaostest: host went down")
-	errRefusedDial  = errors.New("chaostest: connection refused")
-	errUnreachable  = errors.New("chaostest: no route to host (partitioned)")
-	errDropped      = errors.New("chaostest: message dropped")
-	errConnReset    = errors.New("chaostest: connection reset")
-	errResponseLost = errors.New("chaostest: reply lost")
+	ErrThrottled = errors.New("chaostest: store throttled the request")
+	ErrRefused   = errors.New("chaostest: store refused the write")
+	ErrAmbiguous = errors.New("chaostest: request timed out (the write may have landed)")
+	ErrNodeDead  = errors.New("chaostest: node is dead")
+	ErrCoordDown = errors.New("chaostest: coordinator unavailable")
+	// ErrCoordAmbiguous: the coordinator applied the call, but the reply was lost.
+	ErrCoordAmbiguous = errors.New("chaostest: coordinator call timed out (it may have landed)")
+	ErrFrozen         = errors.New("chaostest: node is frozen")
+	ErrUnreachable    = errors.New("chaostest: store unreachable from this node (partitioned)")
+	errHostDown       = errors.New("chaostest: host went down")
+	errRefusedDial    = errors.New("chaostest: connection refused")
+	errUnreachable    = errors.New("chaostest: no route to host (partitioned)")
+	errDropped        = errors.New("chaostest: message dropped")
+	errConnReset      = errors.New("chaostest: connection reset")
+	errResponseLost   = errors.New("chaostest: reply lost")
 )
 
 // Grant is one successful Claim: who was granted which lease on which room, when (true time and the
@@ -164,6 +166,31 @@ func (c *CheckedCoord) Current(ctx context.Context, roomID string, now time.Time
 	return c.inner.Current(ctx, roomID, now)
 }
 
+// Atomically runs fn inside the coordinator's critical section, with node's latest grant on room and
+// the room's highest granted token as they stand: no Claim, Renew or Release can land while fn runs.
+// The log wrapper lands an append inside it, so "was this writer already superseded?" is decided
+// against the exact coordinator state at the instant of the write. fn must not block or call back
+// into the coordinator.
+func (c *CheckedCoord) Atomically(room, node string, fn func(latest Grant, granted bool, maxTok uint64)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g, ok := c.latest[room][node]
+	fn(g, ok, c.maxTok[room])
+}
+
+// Grants returns, for room, which node every fencing token was granted to.
+func (c *CheckedCoord) Grants(room string) map[uint64]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[uint64]string{}
+	for _, g := range c.history {
+		if g.Room == room {
+			out[g.Token] = g.Node
+		}
+	}
+	return out
+}
+
 // LatestGrant returns node's most recent grant on room (ok false if it was never granted it).
 func (c *CheckedCoord) LatestGrant(room, node string) (Grant, bool) {
 	c.mu.Lock()
@@ -223,6 +250,9 @@ var _ coord.Coordinator = (*CheckedCoord)(nil)
 type CoordFaults struct {
 	ErrProb float64 // each call fails with ErrCoordDown with this probability (a brownout)
 	Down    bool    // every call fails with ErrCoordDown (an outage)
+	// AmbiguousProb: a Claim or Renew LANDS at the store, then reports ErrCoordAmbiguous (the reply
+	// timed out) — the caller holds a lease it does not know about.
+	AmbiguousProb float64
 }
 
 // Coord is one node incarnation's view of the shared coordinator. Faults fail FAST — never block
@@ -232,11 +262,12 @@ type Coord struct {
 	rng   *Rand
 	prof  *Profile
 
-	mu     sync.Mutex
-	dead   bool
-	frozen bool
-	cut    bool
-	errs   int
+	mu        sync.Mutex
+	dead      bool
+	frozen    bool
+	cut       bool
+	errs      int
+	ambiguous int
 }
 
 // NewCoord returns node's view of inner, drawing faults from prof with rng.
@@ -255,6 +286,20 @@ func (c *Coord) SetCut(cut bool) { c.mu.Lock(); c.cut = cut; c.mu.Unlock() }
 
 // Errors counts injected failures.
 func (c *Coord) Errors() int { c.mu.Lock(); defer c.mu.Unlock(); return c.errs }
+
+// Ambiguous counts calls that landed but were reported as failed.
+func (c *Coord) Ambiguous() int { c.mu.Lock(); defer c.mu.Unlock(); return c.ambiguous }
+
+// landedButLost decides, after a call that landed, whether its reply is lost.
+func (c *Coord) landedButLost(err error) error {
+	if err != nil || !c.rng.Chance(c.prof.Coord().AmbiguousProb) {
+		return err
+	}
+	c.mu.Lock()
+	c.ambiguous++
+	c.mu.Unlock()
+	return ErrCoordAmbiguous
+}
 
 func (c *Coord) fault() error {
 	c.mu.Lock()
@@ -284,7 +329,11 @@ func (c *Coord) Claim(
 	if err := c.fault(); err != nil {
 		return coord.Lease{}, false, err
 	}
-	return c.inner.Claim(ctx, roomID, owner, addr, now, ttl)
+	l, ok, err := c.inner.Claim(ctx, roomID, owner, addr, now, ttl)
+	if err := c.landedButLost(err); err != nil {
+		return coord.Lease{}, false, err
+	}
+	return l, ok, nil
 }
 
 // Renew implements coord.Coordinator.
@@ -294,7 +343,11 @@ func (c *Coord) Renew(
 	if err := c.fault(); err != nil {
 		return coord.Lease{}, false, err
 	}
-	return c.inner.Renew(ctx, roomID, owner, now, ttl)
+	l, ok, err := c.inner.Renew(ctx, roomID, owner, now, ttl)
+	if err := c.landedButLost(err); err != nil {
+		return coord.Lease{}, false, err
+	}
+	return l, ok, nil
 }
 
 // Release implements coord.Coordinator.

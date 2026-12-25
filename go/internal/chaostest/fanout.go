@@ -26,6 +26,7 @@ type bus[T any] struct {
 	gen   int // bumped by Wipe; a subscription from an older generation is silently dead
 	next  int
 	subs  map[string][]busSub[T]
+	rngs  map[string]*Rand // one stream per room ("fanout/<room>"), so rooms never shift each other's draws
 	stats FanoutStats
 }
 
@@ -36,7 +37,7 @@ type busSub[T any] struct {
 }
 
 func newBus[T any](rng *Rand, prof *Profile) *bus[T] {
-	return &bus[T]{rng: rng, prof: prof, subs: map[string][]busSub[T]{}}
+	return &bus[T]{rng: rng, prof: prof, subs: map[string][]busSub[T]{}, rngs: map[string]*Rand{}}
 }
 
 func (b *bus[T]) subscribe(room string, fn func(T)) fanout.Subscription {
@@ -57,6 +58,11 @@ func (b *bus[T]) publish(room string, msg T) {
 		b.mu.Unlock()
 		return
 	}
+	rng := b.rngs[room]
+	if rng == nil {
+		rng = b.rng.Derive("fanout/" + room)
+		b.rngs[room] = rng
+	}
 	var fns []func(T)
 	for _, s := range b.subs[room] {
 		if s.gen != b.gen {
@@ -68,18 +74,18 @@ func (b *bus[T]) publish(room string, msg T) {
 
 	for _, fn := range fns {
 		switch {
-		case b.rng.Chance(f.DropProb):
+		case rng.Chance(f.DropProb):
 			b.count(func(s *FanoutStats) { s.Dropped++ })
 			continue
-		case b.rng.Chance(f.Delay):
+		case rng.Chance(f.Delay):
 			fn := fn
 			b.count(func(s *FanoutStats) { s.Delayed++ })
-			time.AfterFunc(b.rng.Dur(f.MaxDelay), func() { deliver(fn, msg) })
+			time.AfterFunc(rng.Dur(f.MaxDelay), func() { deliver(fn, msg) })
 		default:
 			deliver(fn, msg)
 		}
 		b.count(func(s *FanoutStats) { s.Delivered++ })
-		if b.rng.Chance(f.DupProb) {
+		if rng.Chance(f.DupProb) {
 			b.count(func(s *FanoutStats) { s.Duplicated++ })
 			deliver(fn, msg)
 		}
