@@ -6,8 +6,37 @@
 // *soft* coordination that decides who should own a room and lets gateways route to it;
 // the durable log's conditional write (logstore.ErrConflict) is the *hard* backstop that
 // makes split-brain writes fail even if the lease is briefly wrong. The lease's Token is
-// meant to become the log's fencing epoch (logstore.ErrFenced) as a second hard guard; the
-// log store supports that already, but roomruntime does not pass the Token through yet.
+// the log's fencing epoch (logstore.ErrFenced), a second hard guard: roomruntime fences the
+// log with it before serving a new term and writes at it. So a Token must never go back
+// down: an implementation must not reset or expire a room's lease record (a DynamoDB TTL on
+// the lease item would, and so would restoring the table from a backup).
+//
+// What a token regression does (roomruntime, TestATokenRegressionClimbsBackToTheLogsEpoch): the
+// next owner gets a token t the log is already past (epoch E > t), so its Fence is refused and it
+// serves nothing. It hands the lease back, and the next request's Claim of the now-free row takes
+// t+1. The token climbs by one per refused request until it EQUALS E; Fence is idempotent at an
+// equal epoch, so that term serves, at epoch E. The room recovers without an operator, after
+// E−t refused requests (a Claim, a Fence and a Release each), but it then shares epoch E with
+// the last term that fenced the log at E. Against that term's writer only the log's room_seq
+// condition still holds, which is the hard guard that predates fencing. That writer stops
+// within one renewal interval, when its Renew meets the rewound row.
+//
+// That is accepted on purpose. A strict fence for a new term (equal refused, only a higher
+// epoch accepted) would close the window. But the log could then not tell a retry of a term's
+// own Fence, whose answer was lost, from a second term at the same epoch, unless it recorded
+// which term fenced it. That is a change to logstore's contract, to the DynamoDB log's item and
+// to the conformance suite, and without it every lost Fence answer would cost a whole term.
+// A regression needs this contract broken in the first place. The fix for it is to keep the
+// token rising, not to make the log stricter.
+//
+// Owner ids must be unique per PROCESS START, not per pod. A holder's re-claim keeps the
+// token, so a process that restarts under its predecessor's id inside the TTL re-claims the
+// live lease at the SAME token. A frozen predecessor that wakes up (it never knew it was
+// replaced) then writes at an epoch the log still accepts, and fencing cannot separate the
+// two. With a fresh id the new process is another holder: it waits out or follows the old
+// lease, and its Claim takes a strictly higher token. (A same-id Claim after a Release or an
+// expiry also bumps the token, since the row is free; only the re-claim of a live lease does
+// not, and that is what serve-path coalescing relies on.)
 //
 // Time (`now`) and the TTL are passed in explicitly so the layer is deterministic and
 // testable — there is no hidden wall clock. Using time.Time / time.Duration (rather than an
@@ -17,10 +46,9 @@
 // Clock skew: in prod `now` is the wall clock, so a lease's Expiry is set by the owner's
 // clock but evaluated by a survivor's on failover. Failover *timing* therefore assumes
 // TTL >> max inter-node clock skew. This is not a safety hole — the hard backstop above
-// (the room_seq conditional write today; the fencing token too once it is wired in) still
-// prevents a double-owner write; skew can only widen the failover-detection window. Lease
-// *renewal scheduling* should read a monotonic clock; only the expiry comparisons here use these
-// wall-clock instants.
+// (the room_seq conditional write and the fencing token) still prevents a double-owner
+// write; skew can only widen the failover-detection window. Lease *renewal scheduling* should
+// read a monotonic clock; only the expiry comparisons here use these wall-clock instants.
 package coord
 
 import (
@@ -33,7 +61,7 @@ type Lease struct {
 	Owner  string    // node id currently holding the room
 	Addr   string    // owner's dialable RPC address, published atomically with the claim
 	Expiry time.Time // instant at which the lease lapses
-	Token  uint64    // fencing token; increments on every ownership takeover
+	Token  uint64    // fencing token; increments on every ownership takeover, and is never 0 (the log's unfenced epoch)
 }
 
 // Coordinator manages room ownership and answers the directory lookup.

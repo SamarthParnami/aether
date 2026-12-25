@@ -36,6 +36,17 @@ func (r *Runtime) OpenStream(ctx context.Context, roomID string) error {
 
 func (r *Runtime) CloseStream(roomID string) { r.closeStream(roomID) }
 
+// FencedEpoch returns the token this node last fenced the room's log at — the term it is serving
+// under — or 0 if it has none.
+func (r *Runtime) FencedEpoch(roomID string) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rec := r.owned[roomID]; rec != nil {
+		return rec.fenced
+	}
+	return 0
+}
+
 // WithManualRenewal declares that the caller drives RenewOwned itself, on its own schedule, instead
 // of calling Start: a seeded simulator does. It only silences the report of a missing renewal loop
 // (see Start); renewal itself is whatever the caller makes it. Test-only on purpose: a production

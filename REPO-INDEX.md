@@ -172,8 +172,8 @@ Everything correctness-critical, testable in isolation.
   (conditional: only if `expectedSeq == head+1`, else `ErrConflict` — the **split-brain guard**; and
   fenced: `ErrFenced` if `epoch` is below the room's fencing epoch), `Fence(roomID, epoch)`,
   `Read(from)`, `Head`, `WriteSnapshot(roomID, seq, epoch, data)` / `ReadSnapshot`. `ErrConflict` and
-  `ErrFenced` are how a stale owner discovers it lost. The runtime writes at epoch 0 until it passes
-  the lease token (see the `acquire` doc in roomruntime).
+  `ErrFenced` are how a stale owner discovers it lost. The runtime fences each new term with its
+  lease token and writes at it (see the `acquire` doc in roomruntime).
 - [memory.go](go/internal/logstore/memory.go): in-memory impl enforcing the same conditional-append.
 - **Pending:** the DynamoDB impl (`pk=room_id, sk=room_seq`, conditional write) — design's PR-13.
 

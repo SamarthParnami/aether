@@ -12,11 +12,13 @@
 //     that cannot hold the lease refuses to act as owner (ErrNotOwner) and drops its in-memory
 //     copy of the room. This avoids wasted work and lets a survivor take over once the dead
 //     owner's lease lapses, rebuilding state from the log.
-//   - Hard: the durable log's conditional Append (logstore.ErrConflict) still fails a write
-//     from a stale owner even if the lease is briefly wrong — the backstop against split-brain.
-//     The log also offers epoch fencing (logstore.ErrFenced), but this package does not use it
-//     yet: it writes at epoch 0, so only the room_seq condition is in force. Passing the lease
-//     token as the epoch is a separate change.
+//   - Hard: the durable log refuses a deposed owner's writes even if its lease belief is wrong.
+//     Every grant carries a fencing token that rises on each takeover. Before a node serves a room
+//     under a new token it raises the log's fencing epoch to it (logstore.Fence), and every Append
+//     carries the token, so once the new owner has fenced, the old one can write NOTHING
+//     (logstore.ErrFenced) — not even the next room_seq, which the conditional Append
+//     (logstore.ErrConflict) alone would still accept while the new owner has not written yet.
+//     A frozen owner that wakes mid-commit after a takeover is the case this exists for.
 //
 // Lease renewal has two halves. Every Commit/Join/Broadcast/stream open claims-or-renews the lease
 // on the request path ("claim-on-serve"), and a per-ROOM background loop (Start, or RenewOwned
@@ -104,6 +106,12 @@ var ErrNotOwner = errors.New("roomruntime: not the room owner")
 // every store brownout reported to clients as an internal error.
 var ErrCoordUnavailable = errors.New("roomruntime: coordinator unavailable")
 
+// ErrZeroToken is returned when the coordinator grants a lease at token 0. The token is the log's
+// fencing epoch, and 0 is the epoch of a log nobody has fenced: a term at 0 would fence nothing.
+// Tokens start at 1 (coord.Lease), so this is a broken coordinator adapter — a bug, reported as
+// such (INTERNAL), and nothing is served under that grant.
+var ErrZeroToken = errors.New("roomruntime: coordinator granted token 0")
+
 // ErrDraining and ErrAtCapacity are REFUSALS, not ownership verdicts: this node could serve the
 // room and is choosing not to. They are distinct from ErrNotOwner because the caller must do
 // something different with them — ErrNotOwner says "go find the owner", these say "go find ANOTHER
@@ -140,9 +148,13 @@ const defaultLeaseParallelism = 16
 //     if we never got it, and the only way to hand it back at once if we did — and the record is
 //     dropped once now passes maybe, since then no lease of ours can be left.
 type leaseRecord struct {
-	token uint64    // fencing token of the last confirmed grant; 0 if never confirmed
-	held  time.Time // confirmed expiry; zero if never confirmed
-	maybe time.Time // latest instant a lease of ours could still be live
+	token uint64 // fencing token of the last confirmed grant; 0 if never confirmed
+	// fenced is the token the log was last fenced at by this node. The room is served only while
+	// fenced == token: a new grant (another term) must raise the log's epoch before anything is
+	// read or written under it. Zero after ErrFenced, so a term the log refused is never served.
+	fenced uint64
+	held   time.Time // confirmed expiry; zero if never confirmed
+	maybe  time.Time // latest instant a lease of ours could still be live
 	// releasing: a Release did not answer. The node has stopped serving the room, so it is never
 	// treated as held or renewed again, and Shutdown retries the release.
 	releasing bool
@@ -221,7 +233,11 @@ type Runtime struct {
 // in-memory coordinator, node id "local", the wall clock, and defaultLeaseTTL.
 type Option func(*Runtime)
 
-// WithNodeID sets this node's lease-owner identity. Each node in a cluster needs a distinct id.
+// WithNodeID sets this node's lease-owner identity. Each node in a cluster needs a distinct id, and
+// so does each START of a process: the binary suffixes the pod name with a random per-start id.
+// Reusing an id across a restart defeats fencing. A holder's re-claim keeps the lease token, so the
+// restarted process would serve under its predecessor's token, and a predecessor that froze and then
+// woke up would write at an epoch the log still accepts (see coord's package doc).
 func WithNodeID(id string) Option { return func(r *Runtime) { r.nodeID = id } }
 
 // WithAddr sets this node's dialable RPC address, published into the lease on each claim so the
@@ -315,9 +331,10 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 //
 //   - applied:  a new commit — assigned room_seq, persisted, and fanned out (event != nil).
 //   - !applied: a duplicate (replayed) commit — ignored, exactly-once (event == nil, err == nil).
-//   - err:      ErrNotOwner if this node does not hold the room lease; otherwise persistence
-//     failed. On a sequence conflict the in-memory room is dropped so it rebuilds from the log
-//     (a conflict means this node is not really the owner).
+//   - err:      ErrNotOwner if this node does not hold the room lease, or if the log has fenced it
+//     out (a newer owner took over; the error then also matches logstore.ErrFenced and nothing
+//     was written). Otherwise persistence failed: on a sequence conflict or an unknown outcome
+//     the in-memory room is dropped so it rebuilds from the log.
 func (r *Runtime) Commit(
 	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody,
 ) (*aetherv1.Event, bool, error) {
@@ -357,11 +374,15 @@ func (r *Runtime) commitLocked(
 	// per stored event; negligible next to the 1 KB write-unit rounding.)
 	ev.RoomId = roomID
 
-	// Ack-after-persist: the event is real only once the durable, conditional append wins.
-	// Epoch 0 keeps today's behaviour: no room is fenced above 0 yet.
-	// TODO: pass the lease token as the fencing epoch (and Fence on claim) once acquire threads it.
-	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), 0, ev); err != nil {
-		delete(r.rooms, roomID) // stale/lost ownership — discard so the next access rebuilds
+	// Ack-after-persist: the event is real only once the durable, conditional append wins. It is
+	// written at this term's token, so a successor that has fenced the log refuses it.
+	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), r.owned[roomID].token, ev); err != nil {
+		if errors.Is(err, logstore.ErrFenced) {
+			return nil, false, r.deposedLocked(ctx, roomID, err)
+		}
+		// A conflict, or an unknown outcome (the write may have landed): the log is the answer, so
+		// discard the copy and let the next access rebuild from it.
+		delete(r.rooms, roomID)
 		return nil, false, err
 	}
 	return ev, true, nil
@@ -639,14 +660,10 @@ func (r *Runtime) heldCountLocked(now time.Time) int {
 // stale in-memory room is dropped and ErrNotOwner returned. Caller must hold r.mu.
 //
 // The granted lease is recorded in owned: its expiry (a capacity cap has to count live leases, not
-// rooms ever touched) and its fencing token, which a renewal pass uses to tell "the record I renewed"
-// from "a newer grant that replaced it while the Renew was in flight". The token is not yet used to
-// fence writes: every write goes to the log at epoch 0, so the room_seq condition on Append is the
-// only guard the log enforces against a deposed owner. logstore already offers epoch fencing (Fence,
-// and the epoch on Append and WriteSnapshot, refused with logstore.ErrFenced); wiring the token in as
-// that epoch, with a Fence on every new term, follows in a separate roomruntime change. Until then a
-// zombie owner whose room_seq happens to be current can still append (and once the runtime writes
-// snapshots, nothing would stop it writing one).
+// rooms ever touched) and its fencing token. A renewal pass uses the token to tell "the record I
+// renewed" from "a newer grant that replaced it while the Renew was in flight"; and a token this
+// node has not served under yet starts a new term, which must fence the log before anything is read
+// or written (see the package doc).
 func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.
@@ -666,10 +683,12 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
 		// only writers is extended by the first request past the halfway mark, at most one Claim per
 		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
-		// the log's conditional append is still the backstop if that belief is wrong. This is what
-		// puts the clock-skew SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead
-		// than that could take the room while this one is still inside this branch.
-		return nil
+		// the log's fence is the backstop if that belief is wrong. This is what puts the clock-skew
+		// SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead than that could take
+		// the room while this one is still inside this branch, and the log's fence is then what
+		// refuses this node's writes. The fence step itself still runs: it is a no-op once this term
+		// has fenced, and the only thing that serves a term whose fence did not land is nothing.
+		return r.fenceLocked(ctx, roomID)
 	}
 	if !held {
 		if r.draining {
@@ -701,9 +720,88 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		return ErrNotOwner
 	}
 	rec := r.recordLocked(roomID)
+	if rec.token != lease.Token {
+		// A new term — the first grant, or the lease lapsed and was taken again (by anyone, us
+		// included) since. A copy materialized under the old term may be missing whatever the
+		// owners in between wrote, so it is dropped and rebuilt from the log after the fence.
+		delete(r.rooms, roomID)
+	}
 	rec.token, rec.held, rec.releasing = lease.Token, lease.Expiry, false
 	rec.extendMaybe(lease.Expiry)
+	return r.fenceLocked(ctx, roomID)
+}
+
+// fenceLocked makes sure the log has been fenced at this node's current token before anything is
+// served under it. From the moment the fence lands every older term's write is refused, so the Read
+// that rebuilds the room (ensureRoom, after this) sees everything a predecessor will ever write.
+// Once per term — one store write per takeover, not per request. The room must have a confirmed
+// record. Caller must hold r.mu.
+func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
+	rec := r.owned[roomID]
+	if rec.token == 0 {
+		// 0 is the log's epoch before any fence, and "never fenced" here: a term at token 0 would
+		// count as fenced without a Fence, and write at an epoch every older writer still passes.
+		// The coordinator contract starts tokens at 1 (coord/dynamo refuses to hand out a 0), so
+		// this is a broken adapter. Serve nothing, and say so.
+		return fmt.Errorf("%w: room %q granted at token 0, which cannot fence the log", ErrZeroToken, roomID)
+	}
+	if rec.fenced == rec.token {
+		return nil
+	}
+	if err := r.log.Fence(ctx, roomID, rec.token); err != nil {
+		if errors.Is(err, logstore.ErrFenced) {
+			// The log already carries a higher epoch than the lease we hold. Either a successor
+			// fenced it — our belief is stale — or the coordinator's tokens went backwards; serving
+			// would be unsafe either way.
+			return r.deposedLocked(ctx, roomID, err)
+		}
+		// Unknown outcome. The lease is ours, but nothing is served until a fence lands; the next
+		// request retries it (Fence is idempotent at an equal epoch).
+		return fenceErr(ctx, roomID, rec.token, err)
+	}
+	rec.fenced = rec.token
 	return nil
+}
+
+// fenceErr wraps a Fence whose outcome is unknown. It reads as the log being unavailable
+// (logstore.ErrUnavailable, so UNAVAILABLE on the wire: retry), whatever the adapter returned, unless
+// the caller's own context is done, which reads as that. A plain store error would otherwise fall
+// through to INTERNAL, which says "bug" about what is a store that did not answer, and which
+// clients do not retry.
+func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error {
+	switch {
+	case ctx.Err() != nil:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, ctx.Err(), err)
+	case errors.Is(err, logstore.ErrUnavailable):
+		return fmt.Errorf("fence %q at epoch %d: %w", roomID, epoch, err)
+	default:
+		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, logstore.ErrUnavailable, err)
+	}
+}
+
+// deposedLocked ends this node's term on a room the log has fenced it out of: a newer owner has
+// raised the room's epoch, so nothing this term writes can land. The node stops serving the room,
+// stops renewing it, and hands the lease back — dropping only the in-memory copy would leave it
+// renewing a lease it can no longer use, with the directory still naming it, so the gateway would
+// re-resolve onto it forever. Normally the lease is already someone else's and the Release is a
+// no-op at the store; if it does not answer, the record stays as releasing so Shutdown retries it.
+//
+// The returned error matches both ErrNotOwner (what the caller acts on: re-resolve and retry; the
+// write did not land) and the store's cause. Caller must hold r.mu.
+func (r *Runtime) deposedLocked(ctx context.Context, roomID string, cause error) error {
+	delete(r.rooms, roomID)
+	rec := r.owned[roomID]
+	if rec == nil {
+		return fmt.Errorf("%w: %w", ErrNotOwner, cause)
+	}
+	rec.fenced, rec.releasing = 0, true // never serve or renew this term again
+	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
+		// Reported, not wrapped: the caller's action is ErrNotOwner's, whatever the store said, so
+		// the release error must not also match ErrCoordUnavailable.
+		return fmt.Errorf("%w: %w (release: %s)", ErrNotOwner, cause, err.Error())
+	}
+	delete(r.owned, roomID)
+	return fmt.Errorf("%w: %w", ErrNotOwner, cause)
 }
 
 // recordLocked returns the room's lease record, creating an empty one. Caller must hold r.mu.

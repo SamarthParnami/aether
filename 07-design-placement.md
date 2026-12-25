@@ -314,14 +314,12 @@ NTP-synced nodes at <100ms is two orders of margin.
 **What placement genuinely worsens: exposure, not the hole.** Pre-placement an unowned-looking room
 received no traffic, so nobody was there to race. Post-placement a divergent view actively
 manufactures a second claimant, so takeovers go from rare to routine — and every takeover bumps the
-fencing token (`coord/memory.go:51`). Today that is free: the token is fetched and discarded (see the
-`acquire` doc in `runtime.go`). It stops being free the moment snapshots land. The log store already
-takes the other half: `Append` and `WriteSnapshot` carry an epoch and refuse a write below the
-stored one with `logstore.ErrFenced`, and `Fence` raises it. But `Runtime` still writes at epoch 0,
-so in practice any writer, including a zombie owner, could still write a snapshot. **Hard
-prerequisite: `Runtime` must retain the granted lease per room, `Fence` the log with its token on
-every claim, and pass the token as the epoch on every write, *before* snapshots ship.** Shipping
-placement and unfenced snapshots together is the one combination that breaks invariant 4.
+fencing token (`coord/memory.go:51`). The log store enforces it: `Append` and `WriteSnapshot` carry an
+epoch and refuse a write below the stored one with `logstore.ErrFenced`, and `Fence` raises it.
+`Runtime` keeps the granted lease per room, `Fence`s the log with its token before serving a new
+term, and passes the token as the epoch on every write, so a zombie owner can write neither an
+event nor a snapshot once the new owner has fenced. That was the hard prerequisite for snapshots:
+shipping placement and unfenced snapshots together is the one combination that breaks invariant 4.
 
 ---
 
@@ -1173,8 +1171,8 @@ Not numbered:
 
 - The per-room renewal loop on `coord.Renew` (§11.3). It travels with P2 and must land before P10.
 - [#61](https://github.com/SamarthParnami/aether/pull/61), epoch fencing on every log write. It designates the lease token as the log's fencing
-  epoch, which is why §11.11 forbids deleting lease rows. Until the runtime is wired to it, the
-  runtime still writes at epoch 0.
+  epoch, which is why §11.11 forbids deleting lease rows. The runtime fences the log with its
+  lease token before it serves a term, and writes at that token.
 
 #53 was stacked on #51 because both rewrite `acquire`, even though §8 gives P4 no dependency. [#53]
 
@@ -1191,8 +1189,8 @@ what was decided; the other tags mean what they mean above.
   attribute. This section does not choose between the two layouts. [decision; the layout note is
   inferred] #62 already does this: `aether-leases` has deletion protection on, no PITR and no TTL,
   and a Terraform test asserts that snapshots and leases never have a TTL. [#62]
-- **Why.** #61 designates the lease token as the log's fencing epoch; the runtime still writes at
-  epoch 0 until it is wired to it. `logstore` refuses a write whose
+- **Why.** #61 designates the lease token as the log's fencing epoch, and the runtime writes at
+  it. `logstore` refuses a write whose
   epoch is below the one it has stored, with `ErrFenced`. The token must therefore rise forever. A
   reaped row restarts it: with §9's `ADD #token :one` a recreated row starts again at 1, every later
   owner's epoch sits below the log's stored epoch, and the room is bricked behind `ErrFenced`.
@@ -1223,6 +1221,16 @@ what was decided; the other tags mean what they mean above.
   backwards is fenced behind `ErrFenced`. The backstop covers only rows that are missing. This is why
   #62 gives `aether-leases` no PITR ("restoring old leases would rewind tokens"). Never deleting and
   never restoring are the guarantee. [#62; the rest is inferred]
+  - Such a room is not lost for good. Each refused term releases its lease, and the next claim takes
+    token+1, so the token climbs one step per refused request until it equals the log's epoch E.
+    `Fence` is idempotent at an equal epoch, so that term serves at E. While it does, it shares E with
+    the last term that fenced the log, and only the `room_seq` condition separates their writes.
+    That older writer stops at its next renewal, which meets the rewound row.
+    `TestATokenRegressionClimbsBackToTheLogsEpoch` pins this.
+    [decision, #118]: accepted. A strict new-term fence would need the log to record which term
+    fenced it, so that an idempotent retry is not mistaken for a second term. That is a change to
+    logstore's contract and to the DynamoDB item. Without that record, every lost `Fence` answer
+    would cost a term (see `coord.go`).
 - **Consequences.** [inferred, apart from the tagged items]
   - Tokens from the DynamoDB adapter start near the first claim's wall-clock milliseconds, not at 1,
     because a first claim and a recreated row look the same to the condition expression. They stay
