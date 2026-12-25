@@ -333,6 +333,12 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 	if err != nil {
 		return fmt.Errorf("dynamolog: append %q seq %d: marshal event: %w", roomID, expectedSeq, err)
 	}
+	if len(ev) > logstore.MaxEventBytes {
+		// Refused here, definitely, rather than by DynamoDB's 400 KB item limit: its validation
+		// error would be an unknown outcome to the caller, which would retry it for ever.
+		return fmt.Errorf("dynamolog: append %q seq %d: event is %d bytes, over MaxEventBytes (%d): %w",
+			roomID, expectedSeq, len(ev), logstore.MaxEventBytes, logstore.ErrTooLarge)
+	}
 	ctx, cancel := s.bounded(ctx)
 	defer cancel()
 	op := fmt.Sprintf("append %q seq %d epoch %d", roomID, expectedSeq, epoch)
@@ -366,14 +372,22 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 	return s.transact(ctx, op, rejection{roomID: roomID, seq: expectedSeq, epoch: epoch, ev: ev, seqErr: logstore.ErrConflict}, build)
 }
 
-// WriteSnapshot implements logstore.LogStore. Snapshot items are limited by DynamoDB's 400 KB item
-// size; a larger blob is rejected with DynamoDB's validation error.
+// WriteSnapshot implements logstore.LogStore. A snapshot is one item, so DynamoDB's 400 KB item
+// limit applies: a blob over logstore.MaxEventBytes is refused with logstore.ErrTooLarge before
+// anything is sent.
+//
+// TODO(chunking): split a large blob into parts with a manifest item written last, so a snapshot
+// can be any size; the cap is an interim measure until then.
 //
 // TODO(compaction): keep only the newest few snapshots and raise META.floor; until then every
 // snapshot written is kept.
 func (s *Store) WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if len(data) > logstore.MaxEventBytes {
+		return fmt.Errorf("dynamolog: write snapshot %q seq %d: blob is %d bytes, over MaxEventBytes (%d): %w",
+			roomID, seq, len(data), logstore.MaxEventBytes, logstore.ErrTooLarge)
 	}
 	ctx, cancel := s.bounded(ctx)
 	defer cancel()

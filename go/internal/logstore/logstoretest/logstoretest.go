@@ -7,6 +7,8 @@
 //     logstore.ErrConflict (matched with errors.Is), and a rejected Append changes nothing. This is
 //     the split-brain guard: of several writers racing for the same room_seq exactly one wins.
 //   - An event whose room_seq is not expectedSeq is logstore.ErrInvalidEvent and writes nothing.
+//   - An event (and, for now, a snapshot blob) up to logstore.MaxEventBytes is stored; one byte
+//     more is logstore.ErrTooLarge, an ErrInvalidEvent checked before the fence, and writes nothing.
 //   - Read(from) returns exactly the events with room_seq > from, ascending, equal to what was
 //     appended, isolated from later mutation by the caller — across any page boundary a backing
 //     store has (by item count or by bytes).
@@ -103,6 +105,7 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 		{"ConcurrentRoomsDoNotInterfere", plain(testConcurrentRooms)},
 	}
 	cases = append(cases, fencingCases()...)
+	cases = append(cases, sizeCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
