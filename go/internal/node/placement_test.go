@@ -106,6 +106,12 @@ type gatedRegistry struct {
 	gate     chan struct{}
 	arrived  chan struct{} // closed when the first Register arrives
 	arriveOK atomic.Bool
+	views    atomic.Int64 // View calls (fleet-view Scans) so far
+}
+
+func (g *gatedRegistry) View(ctx context.Context, now time.Time) (membership.View, error) {
+	g.views.Add(1)
+	return g.Registry.View(ctx, now)
 }
 
 func (g *gatedRegistry) Register(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) (uint64, error) {
@@ -168,6 +174,41 @@ func TestStartWaitsUntilTheNodeSeesItselfInItsFleetView(t *testing.T) {
 	}
 	if got := httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz); got != http.StatusOK {
 		t.Fatalf("/readyz = %d after Start, want 200", got)
+	}
+}
+
+// While a node waits to see itself, its re-reads of the fleet view back off to one per refresh, so
+// a node booting into a store that answers reads but holds its Register does not Scan the
+// membership table every few milliseconds. With a 1s refresh and the Register held for 1.5s, the
+// whole node reads the view about 9 times (the refresh loop about twice, Start's own reads at 20,
+// 40, 80, ... ms); polling every 20ms instead would be about 75.
+func TestStartBacksOffItsFleetViewReadsWhileItWaits(t *testing.T) {
+	b := MemoryBackends()
+	reg := &gatedRegistry{Registry: b.Members, gate: make(chan struct{}), arrived: make(chan struct{})}
+	b.Members = reg
+	cfg := testConfig(t, "node-1", map[string]string{"AETHER_VIEW_REFRESH": "1s"})
+	done := make(chan *Node, 1)
+	go func() {
+		n, err := Start(context.Background(), cfg, WithBackends(b), WithLogger(testLogger(t)))
+		if err != nil {
+			t.Errorf("Start: %v", err)
+		}
+		done <- n
+	}()
+	select {
+	case <-reg.arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node never registered")
+	}
+	time.Sleep(1500 * time.Millisecond)
+	views := reg.views.Load()
+	close(reg.gate)
+	if n := <-done; n != nil {
+		t.Cleanup(n.Close)
+	}
+	t.Logf("%d fleet-view reads while the Register was held", views)
+	if views > 20 {
+		t.Fatalf("%d fleet-view reads while the Register was held for 1.5s at a 1s refresh, want at most 20", views)
 	}
 }
 

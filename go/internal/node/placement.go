@@ -14,7 +14,9 @@ import (
 // owes that view: it reports ready only once it is in it, and it leaves it slowly enough on a drain
 // that no gateway is still sending it new rooms when it starts refusing them.
 
-// startViewPoll is how often Start re-reads the fleet view while it waits to see itself in it.
+// startViewPoll is Start's first wait before it re-reads the fleet view to look for itself. Each
+// later wait doubles, up to AETHER_VIEW_REFRESH, so a node booting into a store that answers reads
+// but refuses its Register costs the store a dozen Scans over the whole bound, not one per poll.
 const startViewPoll = 20 * time.Millisecond
 
 // startViewBound is how long Start waits for this node to appear in its own fleet view before it
@@ -53,19 +55,21 @@ func (n *Node) awaitSelfInView(ctx context.Context, bound time.Duration) error {
 	loc := n.locator
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	poll := time.NewTicker(min(n.cfg.ViewRefresh, startViewPoll))
-	defer poll.Stop()
+	wait := min(n.cfg.ViewRefresh, startViewPoll)
 	for {
 		if inView(loc.PlacementView(), n.self.ID) {
 			return nil
 		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return fmt.Errorf("node %s did not see itself in its fleet view within %v "+
 				"(the membership store is unreachable, or this node's clock is far off the store's): %w",
 				n.self.ID, bound, ctx.Err())
-		case <-poll.C:
+		case <-t.C:
 		}
+		wait = min(2*wait, n.cfg.ViewRefresh)
 		// Pull instead of waiting for RunPlacement's next tick: its first read usually ran before
 		// the heartbeat's first Register landed.
 		rctx, rcancel := context.WithTimeout(ctx, n.cfg.ViewRefresh)
