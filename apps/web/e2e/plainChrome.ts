@@ -27,7 +27,10 @@ export class PlainChrome {
   ) {
     ws.onmessage = (m: MessageEvent<string>) => {
       const { id, result } = JSON.parse(m.data) as { id?: number; result?: unknown };
-      if (id !== undefined) this.waiting.get(id)?.(result);
+      if (id === undefined) return; // an event, not an answer
+      const answer = this.waiting.get(id);
+      this.waiting.delete(id);
+      if (typeof answer === 'function') answer(result);
     };
   }
 
