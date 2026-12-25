@@ -354,6 +354,24 @@ func TestMaxAttemptsCapsTransactionRetries(t *testing.T) {
 	}
 }
 
+// A throttling answer that reaches the store (the SDK's own retries spent, here none) is
+// ErrUnavailable for every kind of request — not a plain error, which the owner RPC would report
+// as INTERNAL — and not a sentinel. (TestPersistentThrottlingFailsBounded mostly ends on the call
+// timeout while the SDK is still backing off, so it does not pin this classification.)
+func TestThrottleAnswerIsUnavailable(t *testing.T) {
+	t.Parallel()
+	noSDKRetry := []func(*dynamodb.Options){func(o *dynamodb.Options) { o.RetryMaxAttempts = 1 }}
+	rig := newFaultRig(t, noSDKRetry, dynamolog.WithCallTimeout(15*time.Second))
+	for _, flt := range []*synthetic{throughputExceeded, throttling, requestLimit} {
+		rig.fh.setPlan(func(string, int, []byte) fault { return fault{respond: flt} })
+		for name, call := range everyCall(rig) {
+			wantUnavailable(t, call(bg(t)), name+" answered "+flt.typ)
+		}
+	}
+	rig.fh.setPlan(nil)
+	rig.assertHead(t, "r", 0)
+}
+
 // A plain Fence that meets an Append's transaction on META is answered
 // TransactionConflictException, which the SDK's retryer does not retry. The store retries it within
 // the call budget and the fence lands. Still conflicting after every attempt, it is ErrUnavailable
