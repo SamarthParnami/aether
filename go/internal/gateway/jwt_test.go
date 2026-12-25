@@ -585,28 +585,39 @@ func TestJWTClaimShapes(t *testing.T) {
 		return a.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(mut)))
 	}
 	for name, mut := range map[string]func(jwt.MapClaims){
-		"blank sub":           func(c jwt.MapClaims) { c["sub"] = " \t " },
-		"numeric sub":         func(c jwt.MapClaims) { c["sub"] = 42 },
-		"257-byte sub":        func(c jwt.MapClaims) { c["sub"] = strings.Repeat("s", 257) },
-		"tutor with *":        func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", "*"} },
-		"tutor junk then *":   func(c jwt.MapClaims) { c["rooms"] = []any{nil, "", "*"} },
-		"student with *":      func(c jwt.MapClaims) { c["role"], c["rooms"] = "student", []any{"*"} },
-		"no role (student) *": func(c jwt.MapClaims) { delete(c, "role"); c["rooms"] = []any{"*"} },
-		"numeric room":        func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", 7} },
-		"nested room":         func(c jwt.MapClaims) { c["rooms"] = []any{[]any{"class-a"}} },
-		"numeric name":        func(c jwt.MapClaims) { c["name"] = 1 },
-		"room with a space":   func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", "class b"} },
-		"room with a tab":     func(c jwt.MapClaims) { c["rooms"] = []any{"class\tb"} },
-		"room with a newline": func(c jwt.MapClaims) { c["rooms"] = []any{"class-a\n"} },
-		"room with NUL":       func(c jwt.MapClaims) { c["rooms"] = []any{"class-a\x00"} },
-		"room with ESC":       func(c jwt.MapClaims) { c["rooms"] = []any{"class\x1ba"} },
-		"room with DEL":       func(c jwt.MapClaims) { c["rooms"] = []any{"class\x7fa"} },
-		"room with NBSP":      func(c jwt.MapClaims) { c["rooms"] = []any{"class\u00a0a"} },
-		"room with U+2028":    func(c jwt.MapClaims) { c["rooms"] = []any{"class\u2028a"} },
-		"room with U+FFFD":    func(c jwt.MapClaims) { c["rooms"] = []any{"class\ufffda"} },
-		"room invalid UTF-8":  func(c jwt.MapClaims) { c["rooms"] = []any{"class\xffa"} }, // json writes U+FFFD
-		"whitespace room":     func(c jwt.MapClaims) { c["rooms"] = []any{" "} },
-		"129-byte room":       func(c jwt.MapClaims) { c["rooms"] = []any{strings.Repeat("r", 129)} },
+		"blank sub":             func(c jwt.MapClaims) { c["sub"] = " \t " },
+		"numeric sub":           func(c jwt.MapClaims) { c["sub"] = 42 },
+		"257-byte sub":          func(c jwt.MapClaims) { c["sub"] = strings.Repeat("s", 257) },
+		"tutor with *":          func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", "*"} },
+		"tutor junk then *":     func(c jwt.MapClaims) { c["rooms"] = []any{nil, "", "*"} },
+		"student with *":        func(c jwt.MapClaims) { c["role"], c["rooms"] = "student", []any{"*"} },
+		"no role (student) *":   func(c jwt.MapClaims) { delete(c, "role"); c["rooms"] = []any{"*"} },
+		"numeric room":          func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", 7} },
+		"nested room":           func(c jwt.MapClaims) { c["rooms"] = []any{[]any{"class-a"}} },
+		"numeric name":          func(c jwt.MapClaims) { c["name"] = 1 },
+		"role Admin":            func(c jwt.MapClaims) { c["role"] = "Admin" },
+		"role ADMIN":            func(c jwt.MapClaims) { c["role"] = "ADMIN" },
+		"role admin+space":      func(c jwt.MapClaims) { c["role"] = "admin " },
+		"role space+admin":      func(c jwt.MapClaims) { c["role"] = " admin" },
+		"role Tutor":            func(c jwt.MapClaims) { c["role"] = "Tutor" },
+		"role Admin, rooms all": func(c jwt.MapClaims) { c["role"], c["rooms"] = "Admin", []any{"*"} },
+		"role ADMIN, rooms all": func(c jwt.MapClaims) { c["role"], c["rooms"] = "ADMIN", []any{"*"} },
+		"role admin+space, all": func(c jwt.MapClaims) { c["role"], c["rooms"] = "admin ", []any{"*"} },
+		"room with ZWSP":        func(c jwt.MapClaims) { c["rooms"] = []any{"class\u200ba"} },
+		"room with RLO":         func(c jwt.MapClaims) { c["rooms"] = []any{"class\u202ea"} },
+		"room private use":      func(c jwt.MapClaims) { c["rooms"] = []any{"class\ue000a"} },
+		"room with a space":     func(c jwt.MapClaims) { c["rooms"] = []any{"class-a", "class b"} },
+		"room with a tab":       func(c jwt.MapClaims) { c["rooms"] = []any{"class\tb"} },
+		"room with a newline":   func(c jwt.MapClaims) { c["rooms"] = []any{"class-a\n"} },
+		"room with NUL":         func(c jwt.MapClaims) { c["rooms"] = []any{"class-a\x00"} },
+		"room with ESC":         func(c jwt.MapClaims) { c["rooms"] = []any{"class\x1ba"} },
+		"room with DEL":         func(c jwt.MapClaims) { c["rooms"] = []any{"class\x7fa"} },
+		"room with NBSP":        func(c jwt.MapClaims) { c["rooms"] = []any{"class\u00a0a"} },
+		"room with U+2028":      func(c jwt.MapClaims) { c["rooms"] = []any{"class\u2028a"} },
+		"room with U+FFFD":      func(c jwt.MapClaims) { c["rooms"] = []any{"class\ufffda"} },
+		"room invalid UTF-8":    func(c jwt.MapClaims) { c["rooms"] = []any{"class\xffa"} }, // json writes U+FFFD
+		"whitespace room":       func(c jwt.MapClaims) { c["rooms"] = []any{" "} },
+		"129-byte room":         func(c jwt.MapClaims) { c["rooms"] = []any{strings.Repeat("r", 129)} },
 	} {
 		p, err := verify(mut)
 		if !errors.Is(err, gateway.ErrUnauthenticated) {
@@ -654,7 +665,7 @@ func TestJWTClaimShapes(t *testing.T) {
 // sign-in mint: printable, no whitespace, at most 128 bytes, valid UTF-8, never "*" (that is the
 // AllRooms grant, not a room).
 func TestValidRoomID(t *testing.T) {
-	for _, id := range []string{"class-a", "a", strings.Repeat("r", 128), "कक्षा-७", "class_a.b:c", "Physics101", "x/y#z"} {
+	for _, id := range []string{"class-a", "a", strings.Repeat("r", 128), "कक्षा-७", "class_a.b:c", "Physics101", "x/y#z", "x\ufdcfy", "x\ufdf0y"} {
 		if !gateway.ValidRoomID(id) {
 			t.Errorf("ValidRoomID(%q) = false, want true", id)
 		}
@@ -663,6 +674,13 @@ func TestValidRoomID(t *testing.T) {
 		"", gateway.AllRooms, strings.Repeat("r", 129), strings.Repeat("क", 43), // 129 bytes
 		"Physics 101", " class-a", "class-a ", "class\tb", "class\nb", "class\rb", "class\x00b", "class\x1bb",
 		"class\x7fb", "class\u0085b", "class\u00a0b", "class\u2028b", "class\u3000b", "class\ufffdb", "class\xffb", "\xc0\x80",
+		// Format characters (Cf): zero-width space, ZWNJ, ZWJ, word joiner, BOM, soft hyphen, RLO,
+		// LRI, PDI, Arabic letter mark, invisible plus.
+		"class\u200bb", "class\u200cb", "class\u200db", "class\u2060b", "\ufeffclass", "class\u00adb",
+		"class\u202eb", "class\u2066b", "class\u2069b", "class\u061cb", "class\u2064b",
+		// Private use (Co) and noncharacters.
+		"class\ue000b", "class\uf8ffb", "class\U000f0000b", "class\U0010fffdb",
+		"class\ufdd0b", "class\ufdefb", "class\ufffeb", "class\uffffb", "class\U0001fffeb", "class\U0010ffffb",
 	} {
 		if gateway.ValidRoomID(id) {
 			t.Errorf("ValidRoomID(%q) = true, want false", id)
@@ -929,10 +947,12 @@ func TestDevAuthenticatorRoleHeader(t *testing.T) {
 // derived client_id is the same one a DevAuthenticator principal with ID == sub gets: identity
 // comes from `sub` alone.
 //
-// Real sockets on a loaded machine: every dial gets its own generous budget (one shared deadline
-// let a slow early step starve the later ones), and the locators get a generous owner-call timeout.
+// Real sockets on a loaded machine: every socket gets its own 10s budget (one shared deadline let a
+// slow early step starve the later ones; the slowest step measured 0.45s). The refusals need no
+// socket: they are served to an httptest.ResponseRecorder, which also shows that nothing is
+// upgraded.
 func TestJWTWebSocketHandshake(t *testing.T) {
-	const budget = 2 * time.Minute
+	const budget = 10 * time.Second
 	fresh := func() context.Context {
 		ctx, cancel := context.WithTimeout(context.Background(), budget)
 		t.Cleanup(cancel)
@@ -951,10 +971,10 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 		t.Fatalf("seed: applied=%v err=%v", applied, err)
 	}
 	secret := gateway.WithClientIDSecret([]byte("test-cluster-secret"))
-	callTimeout := gateway.WithOwnerCallTimeout(budget)
-	jwtGW := httptest.NewServer(gateway.NewServer(auth, gateway.NewOwnerLocator(co, callTimeout), secret))
+	jwtSrv := gateway.NewServer(auth, gateway.NewOwnerLocator(co), secret)
+	jwtGW := httptest.NewServer(jwtSrv)
 	defer jwtGW.Close()
-	devGW := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader}, gateway.NewOwnerLocator(co, callTimeout), secret))
+	devGW := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader}, gateway.NewOwnerLocator(co), secret))
 	defer devGW.Close()
 
 	now := time.Now()
@@ -1064,21 +1084,29 @@ func TestJWTWebSocketHandshake(t *testing.T) {
 		"none":           "",
 	}
 	for name, tok := range refused {
-		ws, status, err := dialToken(fresh(), tok)
-		if err == nil {
-			_ = ws.Close(websocket.StatusNormalClosure, "")
-			t.Fatalf("%s: handshake accepted", name)
+		u := "/"
+		if tok != "" {
+			u += "?access_token=" + url.QueryEscape(tok)
 		}
-		if status != http.StatusUnauthorized {
-			t.Fatalf("%s: status = %d, want 401", name, status)
+		r := httptest.NewRequest(http.MethodGet, u, nil)
+		r.Header.Set("Connection", "Upgrade")
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Sec-WebSocket-Version", "13")
+		r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+		rec := httptest.NewRecorder()
+		jwtSrv.ServeHTTP(rec, r)
+		if rec.Code != http.StatusUnauthorized || rec.Header().Get("Upgrade") != "" {
+			t.Fatalf("%s: status = %d (Upgrade %q), want 401 and no upgrade", name, rec.Code, rec.Header().Get("Upgrade"))
 		}
 	}
+	// Two wildcard refusals within a minute: one line (the log is sampled per server, so a replayed
+	// token cannot flood it), with the fixed text.
 	got := logs.String()
-	if n := strings.Count(got, "gateway: handshake refused: "+gateway.ErrWildcardNotAdmin.Error()+"\n"); n != 2 {
-		t.Fatalf("wildcard refusals logged %d times, want 2 (student *, tutor *):\n%s", n, got)
+	if n := strings.Count(got, "gateway: handshake refused: "+gateway.ErrWildcardNotAdmin.Error()+"\n"); n != 1 {
+		t.Fatalf("wildcard refusals logged %d times, want 1 (student * and tutor *, sampled):\n%s", n, got)
 	}
-	if n := strings.Count(got, "handshake refused"); n != 2 {
-		t.Fatalf("%d handshake refusals logged, want only the 2 wildcard ones:\n%s", n, got)
+	if n := strings.Count(got, "handshake refused"); n != 1 {
+		t.Fatalf("%d handshake refusal lines logged, want only the 1 wildcard one:\n%s", n, got)
 	}
 	for name, tok := range refused {
 		if tok != "" && strings.Contains(got, tok) {

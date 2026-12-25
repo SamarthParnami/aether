@@ -399,7 +399,8 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 	}
 	role, err := ParseRole(roleClaim)
 	if err != nil {
-		return Principal{}, fmt.Errorf("token role %q is not student, tutor or admin", roleClaim)
+		// The claim's value is not echoed: it is the issuer's (or an attacker's) free text.
+		return Principal{}, errors.New("token role is not student, tutor or admin (exact spelling)")
 	}
 
 	name := ""
@@ -442,7 +443,11 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 
 // ValidRoomID reports whether id is shaped like a room id: not empty, not the AllRooms wildcard, at
 // most 128 bytes, valid UTF-8 with no U+FFFD (encoding/json turns invalid UTF-8 into it), and no
-// whitespace or control characters ("Physics 101" is not a room id; "physics-101" is). Room ids
+// whitespace or control characters ("Physics 101" is not a room id; "physics-101" is). Invisible
+// and private characters are refused too: format characters (Unicode Cf: zero-width space and
+// joiners, word joiner, BOM, soft hyphen, the bidi embeddings, overrides and isolates), private-use
+// characters (Co) and noncharacters (U+FDD0–U+FDEF and every U+xxFFFE/U+xxFFFF). They would let
+// two room ids look identical, or reorder the text of a log line that prints one. Room ids
 // become store keys and channel names and are matched byte for byte. A token's rooms claim must
 // follow it (a malformed entry refuses the token: it is an issuer bug), and so should anything that
 // mints a token or picks a room id.
@@ -451,11 +456,18 @@ func ValidRoomID(id string) bool {
 		return false
 	}
 	for _, c := range id {
-		if c == utf8.RuneError || unicode.IsSpace(c) || unicode.IsControl(c) {
+		if c == utf8.RuneError || unicode.IsSpace(c) || unicode.IsControl(c) ||
+			unicode.Is(unicode.Cf, c) || unicode.Is(unicode.Co, c) || isNoncharacter(c) {
 			return false
 		}
 	}
 	return true
+}
+
+// isNoncharacter reports the 66 Unicode noncharacters: U+FDD0–U+FDEF and the last two code points
+// of every plane.
+func isNoncharacter(c rune) bool {
+	return (c >= 0xFDD0 && c <= 0xFDEF) || c&0xFFFE == 0xFFFE
 }
 
 // sanitizeName drops control characters and invalid UTF-8 from a display name and cuts it to

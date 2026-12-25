@@ -53,6 +53,8 @@ type Server struct {
 	locator *OwnerLocator
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
+
+	wildcardLog sampledLog // the "*"-without-admin refusal line, at most once per refusalLogEvery
 }
 
 // jitterRand is the randomness the relay backoff jitter draws from. Production uses the global
@@ -109,8 +111,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ErrWildcardNotAdmin) {
 			// A correctly signed token that its issuer should never have minted: worth an operator's
 			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
-			// sentinel's text is fixed: no token, sub or room reaches the log.
-			log.Printf("gateway: handshake refused: %v", ErrWildcardNotAdmin)
+			// sentinel's text is fixed: no token, sub or room reaches the log. A replayed token must
+			// not flood the log either, so this is at most one line per refusalLogEvery.
+			s.wildcardLog.event(time.Now(), "gateway: handshake refused: "+ErrWildcardNotAdmin.Error())
 		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
