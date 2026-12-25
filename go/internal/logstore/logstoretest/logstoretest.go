@@ -17,6 +17,11 @@
 //     logstore.ErrFenced (preferred over ErrConflict), a successful write raises the epoch, a
 //     rejected write changes nothing, and epochs recorded along a log never decrease. In
 //     particular, once a new owner's Fence returns the old owner cannot write even head+1.
+//   - Compaction (compaction.go): snapshots kept one per room_seq and walked newest-first, blobs of
+//     any size never seen torn, PruneSnapshots keeping exactly the newest N, a floor that never
+//     rises above the newest snapshot and turns reads below it into logstore.ErrTooOld, a head that
+//     compaction never moves, a room recoverable after any interrupted snapshot → prune → compact,
+//     and the same fencing as Append.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
 //     that wraps the context's error, is never a lost-ownership error, and writes nothing — even
@@ -102,6 +107,7 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 		{"ConcurrentRoomsDoNotInterfere", plain(testConcurrentRooms)},
 	}
 	cases = append(cases, fencingCases()...)
+	cases = append(cases, compactionCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
