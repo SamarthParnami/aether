@@ -97,6 +97,11 @@ count: 11.2, 24.1 and 29.4 at the three scales (was 3.0, 6.0 and 19.5).
   connections**. That is 9.4× fewer than 8,000.
 - This assumes one Graviton3 vCPU does the work of one vCPU of the x86 VM measured. A c7g vCPU is a
   whole core and the VM's is likely a hyperthread, but nothing here measured Graviton.
+- **27.3 is CPU-bound, and an upper bound until the Runtime's lock is per room.** The Runtime holds
+  one node-wide mutex across the lease `Claim` and the log `Append` (Broadcast holds it across its
+  `Claim`). So a node's rate across all its rooms is capped near 1 / (DynamoDB latency × calls under
+  the lock), whatever the CPU. The runs had 1–5 ms store latency, and nothing was measured at real
+  DynamoDB latency ([10](10-capacity.md) §8).
 - **9.4× is an upper bound for today's per-connection streaming.** Today the owner runs one Tail
   and one Connect stream per member, gzips every streamed message, and the gateway relays each one
   to that member (10 §5). The **per-(gateway, room) fan-out** (§5 #2) does the owner and RPC part

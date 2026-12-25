@@ -44,10 +44,19 @@ the ladder [`scripts/capacity-check.sh`](../scripts/capacity-check.sh), and the 
     $4,827 (09 §0).
   - 9.4× is an **upper bound for today's per-connection streaming**. The per-(gateway, room)
     fan-out is the lever (§5).
+  - In the other direction, 27 classes per node is an **upper bound until the Runtime's
+    node-wide mutex becomes per room**. It is CPU-bound at 1–5 ms store latency and was not
+    measured at real DynamoDB latency (§8).
 - **A cheap lever found on the way:** the owner gzips every streamed message. With gzip off, CPU
   per message fell **35–40%** in an A/B (on a loaded box, §5).
 - **Memory never binds:** 138–166 KiB per connection at 500–5,000 connections, ≈ 4.2–5 MiB per class
   of 31.
+- **The long class (§7)** was 1 h 43 min, one room of 30, on a busy machine:
+  - The memory node's RSS rose 2.5 MiB after warm-up, and its goroutines held at 313–316. It
+    acked every commit.
+  - The DynamoDB node ran flat in its second half. It Nacked 1,047 commits, all of them at load1 ≥
+    40, so they are not counted until a quiet rerun.
+  - The log audit passed on both.
 - **DynamoDB (§6):** with DynamoDB behind it, the node made **one strongly consistent Query per
   connection per commit**, plus a lease write and an owner lookup per message. That confirms 09's
   per-stream read model. At the same load it cost the node 25–60% more CPU per message than the
@@ -260,26 +269,44 @@ in-region DynamoDB, so **latency figures with DynamoDB are not production figure
 
 ## 7. The long class (soak)
 
-*Running at the time of writing; the final figures, the growth slopes and the log audit replace
-this paragraph when the runs end at ≈ 08:08.* Two soaks run side by side, each one room of 30. They
-are light (no lock), started 06:24–06:25 for 1 h 43 min:
-- **memory store**, node `1c2c979`;
-- **DynamoDB Local**, node `fbb60b0`.
+Two soaks ran side by side, 06:24:36–08:07:57, each one room of 30 for 1 h 43 min:
+- the **memory store**, node `1c2c979`;
+- **DynamoDB Local**, the DynamoDB-wired node from #152 (`fbb60b0`).
 
-The rates are 2 commits/s, 10 cursor ephemerals/s and a presence beat per client every 30 s:
-4 × 09's commit rate and 2 × its ephemeral rate. A row is written every 10 s with RSS, Go heap,
-CPU, latency, load1 and whether the heavy lock was held. Other sessions' heavy runs share the
-machine during the soak (load1 up to ≈ 105, the lock held 84% of the time in the first 20 min), so
-delay is read per load band.
+The rates were 2 commits/s, 10 cursor ephemerals/s and a presence beat per client every 30 s:
+4 × 09's commit rate and 2 × its ephemeral rate. They were light (≈ 0.3 cores each, no lock). A row
+was written every 10 s.
 
-First 20 minutes, memory store:
-- RSS 82–90 MiB, Go heap 41–47 MiB, 0.14–0.31 cores (71–156 ms of CPU per commit).
-- At load1 < 24: p50 commit→ack 10 ms, p99 ≤ 810 ms. At load1 ≥ 24: p50 32 ms, p99 up to 4.2 s.
-- No Nacks.
+**Not quiet.** Other sessions' heavy runs and crash tests shared the machine for most of the soak.
+load1 averaged 6–66 per 20 minutes, and some process held the heavy lock 78% of the time while
+load1 was ≥ 24. So delay is read per load band, and the memory figures are the reliable part.
 
-First 20 minutes, DynamoDB Local: p50 commit→ack 73 ms at load1 < 24, and up to 5 s at load1 ≥ 60.
-530 commits were Nacked `UNAVAILABLE` while load1 was 64–106. A Nack under that load is not counted
-as a failure unless a quiet rerun repeats it.
+| | Memory store | DynamoDB Local |
+|---|---|---|
+| Commits | 12,360, all acked | 12,360: 11,316 acked, 1,047 Nacked `UNAVAILABLE` |
+| RSS after warm-up (10 min) | 90.0 → 92.5 MiB; peak 112 MiB | 45.4 → 96.0 MiB; peak 114 MiB |
+| RSS slope after warm-up (whole; first half, second half) | 9.1 MiB/h (3.0; 15.8) | 3.4 MiB/h (25.4; −3.4) |
+| Go heap slope (whole; halves) | 5.2 MiB/h (2.7; 6.9) | 0.7 MiB/h (14.8; −0.9) |
+| Goroutines | 313–316 the whole run | 334–373 |
+| Node CPU | 0.21 cores; 104 ms per commit; **0.53 ms per message** (0.40–0.72 per 20 min) | 0.32 cores; 161 ms per commit; **0.98 ms per message** (0.74–1.18) |
+| commit→ack p50 by load1 band: < 8 / 8–24 / ≥ 24 | **7 / 10 / 26 ms** | **49 / 73 / 285 ms** |
+| commit→ack p99 (worst 10 s interval) by band | 307 ms / 810 ms / 4.2 s | 1.5 s / 2.3 s / 12.6 s |
+| Gap check and log audit | **pass**: 12,360 in the log, each acked commit once | **pass**: 11,357 in the log, all 11,316 acked commits once; 41 Nacked commits landed (allowed for a timeout Nack) |
+
+**Memory: no leak signal over 1.5 h.** The memory node's RSS rose 2.5 MiB in 1.5 h. Its heap
+held at 41–55 MiB, and its goroutines never moved from 313–316. The heap's slope grew from 2.7 to
+6.9 MiB/h between the halves, so the memory store is not proved flat. It does keep the whole log in
+memory: 12,360 events of ≈ 300 B is ≈ 4 MiB, about the rise measured. The DynamoDB node holds no
+log. Its RSS climbed back after early swapping (45 MiB at warm-up end), then went flat: −3.4 MiB/h
+in the second half.
+
+**Delay depends on the load.** At load1 < 8 the memory node acked a commit in 7 ms at p50. The
+DynamoDB node took 49 ms, with DynamoDB Local's JVM on the same box.
+
+**The DynamoDB Nacks are not counted as a failure yet.** Every one of the 1,047 came in a 10 s
+interval with load1 ≥ 40: 06:31–07:04 and 07:45–07:55, during other sessions' heavy slots. There
+were none at load1 < 24. A quiet rerun has to repeat them before they count. The audit found no
+lost or doubled commit.
 
 ## 8. Derived figures and sizing (extrapolation)
 
@@ -304,6 +331,14 @@ Notes:
 - **The latency limit (§3) may bind before 60% CPU** on a bigger node. The runs met the p99 limit
   at 5,173 messages/s (many-40, ≈ 32 classes of 31) and broke it at 5,942 (steady-1000). 27.3
   classes is ≈ 4,400 messages/s.
+- **27.3 is CPU-bound, and an upper bound for today's code on real DynamoDB.** The Runtime holds
+  one node-wide mutex across the lease `Claim` and the log `Append`, and Broadcast holds it across
+  its `Claim` too. That caps a node's rate across all its rooms near 1 / (store latency × calls
+  under the lock), whatever the CPU. These runs had store latency of about 1–5 ms (memory, and
+  DynamoDB Local on the same box). At 27.3 classes the lock is taken ≈ 140 times a second (≈ 137
+  Broadcasts and 4.6 commits, each with a conditional write under it), so at a few ms per real
+  DynamoDB call it would be busy most of the time (*extrapolation*). The figure holds only once
+  the lock is per room, and it has not been measured at real DynamoDB latency.
 - **The ephemeral tier is 97% of the messages** (155 of 160). Capping r_e at 2/s (09 §4 #14) cuts
   the CPU per class by ≈ 58%, and the node count with it.
 
