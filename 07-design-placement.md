@@ -314,6 +314,12 @@ that lease as expired, sees only its own registration as live (the others expire
 it places every room its clients touch on itself and takes each over. The second bound still holds:
 the deposed owner's next acquire is refused and its next append conflicts, so the room never has
 two owners writing and no committed event is lost. The cost is a needless takeover per room touched.
+**How often:** only when a node's clock is ahead of the owner's by more than the lease's remaining
+time (up to the 10s TTL), so never on NTP-synced nodes (well under 100ms apart). **What it costs
+when it happens:** one in-flight write from the deposed owner can still land before its next append
+conflicts, and the log stays linear (one writer per `room_seq`); the deposed owner's watchers keep
+reading off the shared log on its 3s poll until they reconnect; and rooms pile onto the skewed
+node, so if it then dies they freeze for TTL plus the skew before anyone may take them.
 `TestKnownLimitCoLocatedFastNodeTakesALiveRoom` pins this as a known limit. The fix belongs in
 `coord.Claim`: take a lease over only once it has been expired for longer than the maximum
 inter-node skew, on the claimant's clock. That costs the same margin on every real failover, so it

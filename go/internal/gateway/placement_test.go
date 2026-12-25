@@ -532,5 +532,17 @@ func TestFleetExpiredEmptiesTheViewAtOnce(t *testing.T) {
 		if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); !errors.Is(err, gateway.ErrNoPlacement) {
 			t.Fatalf("after the fleet expired OwnerOrPlace = %q, %v; want ErrNoPlacement at once", addr, err)
 		}
+
+		// Recovery: the node registers again (a new epoch; a lapsed one cannot be heartbeated back)
+		// and the next refresh places on it.
+		if _, err := reg.Register(t.Context(), n, time.Now(), time.Hour); err != nil {
+			t.Fatal(err)
+		}
+		if err := loc.RefreshView(t.Context()); err != nil {
+			t.Fatalf("RefreshView after the node re-registered = %v, want nil", err)
+		}
+		if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); err != nil || addr != n.Addr {
+			t.Fatalf("after the fleet came back OwnerOrPlace = %q, %v; want %q", addr, err, n.Addr)
+		}
 	})
 }
