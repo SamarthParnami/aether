@@ -35,6 +35,8 @@ Use the Taskfile from the repo root:
 ```bash
 task build          # buf generate → go build ./...
 task test           # buf generate → go test -race ./...   (the default confidence gate)
+task test:all       # EVERYTHING CI runs, against real DynamoDB Local + Redis (scripts/test-all.sh;
+                    #   -- --quick: Go+proto only; -- --keep-services; BUF_GEN_TEMPLATE=… for local plugins)
 task services:start # DynamoDB Local :8000 + Redis :6379 for integration tests (scripts/dev-services.sh;
                     #   eval "$(scripts/dev-services.sh env)" exports AETHER_TEST_*; services:stop)
 task lint           # golangci-lint run
