@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -427,6 +428,14 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.waiters = kept
 }
 
+// Skip moves the clock without firing any timer: an expiry timer whose goroutine runs late (a stalled
+// runner), so the serving paths' own checks are what is tested. Advance(0) fires the due timers.
+func (c *fakeClock) Skip(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
 func (c *fakeClock) pending() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -465,6 +474,154 @@ func TestAuthzExpiryCloseUsesInjectedClock(t *testing.T) {
 		_, _, err = ws.Read(ctx)
 	}
 	wantTokenExpiredClose(t, err)
+}
+
+// expiryFixture joins class-a with a token that expires 10 minutes into a fake clock (leeway off) and
+// returns once the connection has armed its expiry timer.
+func expiryFixture(ctx context.Context, t *testing.T, opts ...gateway.ServerOption) (*authzFixture, *fakeClock, *websocket.Conn) {
+	t.Helper()
+	clk := &fakeClock{now: time.Unix(1_900_000_000, 0)}
+	f := newAuthzFixtureAt(ctx, t, -1, clk.Now, append(opts, gateway.WithExpiryClock(clk))...)
+	ws := f.dial(f.tokenAt(clk.Now(), "student-1", "student", []string{"class-a"}, 10*time.Minute))
+	writeFrame(ctx, t, ws, joinMsg("class-a", "n"))
+	if readFrame(ctx, t, ws).GetJoined() == nil {
+		t.Fatal("expected Joined")
+	}
+	for clk.pending() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("expiry timer never armed")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return f, clk, ws
+}
+
+// readUntilClose reads until the socket closes and returns the close error; an Event on the way
+// fails the test unless allow(origin_client_seq) holds.
+func readUntilClose(ctx context.Context, t *testing.T, ws *websocket.Conn, allow func(seq uint64) bool) error {
+	t.Helper()
+	for {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			return err
+		}
+		var m aetherv1.ServerMessage
+		if err := proto.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		if ev := m.GetEvent(); ev != nil && !allow(ev.GetOriginClientSeq()) {
+			t.Fatalf("commit %d was served under an expired credential: %v", ev.GetOriginClientSeq(), ev)
+		}
+	}
+}
+
+// A frame read at or after ExpiresAt is never served, even when the expiry timer runs late: the read
+// loop checks each frame's arrival against the clock, refuses it unanswered and closes 4401 (the
+// client re-sends the commit under a fresh token). The #98 review found the gap: the close handshake
+// blocks before teardown, and the read loop kept serving while it ran.
+func TestAuthzFrameReadAfterExpiryNeverServed(t *testing.T) {
+	for _, late := range []time.Duration{0, time.Millisecond, time.Hour} {
+		t.Run(late.String(), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
+			defer cancel()
+			f, clk, ws := expiryFixture(ctx, t)
+			head := f.head("class-a")
+
+			clk.Skip(10*time.Minute + late) // at or past exp; the timer has not fired
+			writeFrame(ctx, t, ws, commitMsg("class-a", 1, "late"))
+			writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: "late"}}})
+			err := readUntilClose(ctx, t, ws, func(uint64) bool { return false })
+			wantTokenExpiredClose(t, err)
+			if got := f.head("class-a"); got != head {
+				t.Fatalf("class-a head moved %d → %d: a commit read after exp was applied", head, got)
+			}
+		})
+	}
+}
+
+// gateAuthorizer is the room-scope rule, but it holds the commit whose value is "gate" until
+// release is closed, and records every commit value it is asked about.
+type gateAuthorizer struct {
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	commits []string
+}
+
+func (g *gateAuthorizer) Authorize(ctx context.Context, p gateway.Principal, room string, a gateway.Action, body proto.Message) error {
+	if a == gateway.ActionCommit {
+		v := string(body.(*aetherv1.EventBody).GetKvSet().GetValue())
+		g.mu.Lock()
+		g.commits = append(g.commits, v)
+		g.mu.Unlock()
+		if v == "gate" {
+			close(g.entered)
+			<-g.release
+		}
+	}
+	return gateway.RoomScopeAuthorizer{}.Authorize(ctx, p, room, a, body)
+}
+
+// A frame READ before ExpiresAt but still queued when the clock reaches ExpiresAt+1s (here: behind
+// a commit stuck in a slow authorizer) is dropped, not served; one dispatched just inside the grace
+// is served. The commit already being served when the clock moves completes either way.
+func TestAuthzQueuedFrameBoundedByExpiryGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		skew   time.Duration // clock position past exp when the queue drains
+		served bool          // whether the queued commit is served
+	}{
+		{"1ms inside the grace", time.Second - time.Millisecond, true},
+		{"at the grace", time.Second, false},
+		{"long past", time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), authzBudget)
+			defer cancel()
+			g := &gateAuthorizer{entered: make(chan struct{}), release: make(chan struct{})}
+			f, clk, ws := expiryFixture(ctx, t, gateway.WithAuthorizer(g))
+			head := f.head("class-a")
+
+			writeFrame(ctx, t, ws, commitMsg("class-a", 1, "gate"))
+			select {
+			case <-g.entered: // the ops worker is now held inside commit 1
+			case <-ctx.Done():
+				t.Fatal("commit 1 never reached the authorizer")
+			}
+			writeFrame(ctx, t, ws, commitMsg("class-a", 2, "queued"))
+			// Pongs are answered on the read loop in order, so this proves commit 2 was read (before
+			// exp) and queued.
+			writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: "q"}}})
+			if readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetPong() != nil }).GetPong().GetId() != "q" {
+				t.Fatal("no pong")
+			}
+
+			clk.Skip(10*time.Minute + tc.skew) // the timer has not fired
+			close(g.release)
+			if tc.served {
+				got := readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetEvent().GetOriginClientSeq() == 2 })
+				if string(got.GetEvent().GetBody().GetKvSet().GetValue()) != "queued" {
+					t.Fatalf("event = %v", got)
+				}
+				clk.Advance(0) // now let the expiry timer fire
+			}
+			err := readUntilClose(ctx, t, ws, func(seq uint64) bool { return seq == 1 || tc.served })
+			wantTokenExpiredClose(t, err)
+
+			want := head + 1 // commit 1 was being served before the clock moved
+			if tc.served {
+				want++
+			}
+			if got := f.head("class-a"); got != want {
+				t.Fatalf("class-a head = %d, want %d", got, want)
+			}
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if wantCommits := map[bool]string{true: "gate,queued", false: "gate"}[tc.served]; strings.Join(g.commits, ",") != wantCommits {
+				t.Fatalf("authorizer saw commits %v, want %s", g.commits, wantCommits)
+			}
+		})
+	}
 }
 
 // Browser pages on another origin are refused (403) unless allowed with WithOriginPatterns.

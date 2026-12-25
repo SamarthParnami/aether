@@ -180,6 +180,8 @@ type conn struct {
 
 	wg    sync.WaitGroup                // writeLoop + pingLoop + opsLoop + per-room relays
 	rooms map[string]context.CancelFunc // joined room -> its relay's cancel (ops-worker goroutine only)
+
+	expireOnce sync.Once // the credential-expiry close runs once (authz.go: expire)
 }
 
 func (c *conn) run(ctx context.Context) {
@@ -215,6 +217,10 @@ func (c *conn) readLoop(ctx context.Context) {
 				continue
 			}
 			return // normal close, transport error, or ctx cancelled — tear down
+		}
+		if c.expiredAt(c.srv.clock.Now()) {
+			c.expire() // read under an expired credential: never served (authz.go: expire)
+			continue
 		}
 		var m aetherv1.ClientMessage
 		if err := proto.Unmarshal(data, &m); err != nil {
@@ -265,6 +271,10 @@ func (c *conn) opsLoop(ctx context.Context) {
 // dispatch serves one room frame on the ops worker. Ping is handled inline on the read loop, so it
 // does not appear here. The ephemeral Broadcast tier is UNIMPLEMENTED until its gateway PR (G8c).
 func (c *conn) dispatch(ctx context.Context, m *aetherv1.ClientMessage) {
+	if c.pastExpiryGrace(c.srv.clock.Now()) {
+		c.expire() // read before expiry, but queued past the grace: not served (authz.go: expire)
+		return
+	}
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ClientMessage_Join:
 		c.handleJoin(ctx, b.Join)
