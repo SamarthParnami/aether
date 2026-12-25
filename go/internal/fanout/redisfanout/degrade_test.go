@@ -208,8 +208,13 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 	wakeB.upTo(t, "B wake-only reader (catch-up)", 1, waitFor)
 	pollB.upTo(t, "B polling reader (catch-up)", 1, waitFor)
 	ephAtB := startEphTail(ctx, t, bWake, room, "b")
-	if err := bWake.Release(ctx, room); err != nil {
-		t.Fatal(err)
+	// Node B runs two Runtimes here (one per reader), and each renews the lease of a room IT holds
+	// on every poll tick, so both must release: a release by bWake alone let bPoll's 20 ms tick
+	// re-claim the room for B before A's first commit (seen once in 20 runs under load).
+	for _, rt := range []*roomruntime.Runtime{bPoll, bWake} {
+		if err := rt.Release(ctx, room); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	// A takes over. Its own readers are the owner's local streams.
