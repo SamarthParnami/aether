@@ -247,6 +247,11 @@ func (r *Runtime) commitLocked(
 	if !ok {
 		return nil, false, nil // duplicate — already applied
 	}
+	// roomcore is room-agnostic, so the Event it builds has no room_id. Stamp it here, before the
+	// append, so the stored event — and therefore every replay, Tail and client delivery — names its
+	// room. A connection may join several rooms; a client must not have to guess. (~room-id bytes
+	// per stored event; negligible next to the 1 KB write-unit rounding.)
+	ev.RoomId = roomID
 
 	// Ack-after-persist: the event is real only once the durable, conditional append wins.
 	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), ev); err != nil {
@@ -267,7 +272,9 @@ func (r *Runtime) commitLocked(
 // quiet (unowned) room can briefly bounce ownership — each re-claims, the loser gets
 // ErrNotOwner and retries. Acceptable for Phase 1; the gateway's owner-routing makes it a
 // non-issue in practice.
-func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, error) {
+//
+// With ForClient, the result also carries that client's dedup mark (Joined.LastClientSeq).
+func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (*aetherv1.Joined, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -282,12 +289,32 @@ func (r *Runtime) Join(ctx context.Context, roomID string) (*aetherv1.Joined, er
 	// Commit's fold would race (fatal concurrent map read/write) a caller still reading it, and
 	// the snapshot wouldn't actually be pinned at CurrentSeq.
 	snap := room.Snapshot()
-	return &aetherv1.Joined{
+	joined := &aetherv1.Joined{
 		RoomId:     roomID,
 		CurrentSeq: snap.RoomSeq,
 		Snapshot:   &aetherv1.Snapshot{RoomSeq: snap.RoomSeq, State: snap.State},
-	}, nil
+	}
+	var jo joinOptions
+	for _, opt := range opts {
+		opt(&jo)
+	}
+	if jo.clientID != "" {
+		// Read from the SAME snapshot as the state, under r.mu (held across Apply+Append), so the
+		// mark counts exactly the commits folded into snap.RoomSeq.
+		joined.LastClientSeq = snap.Dedup[jo.clientID]
+	}
+	return joined, nil
 }
+
+// JoinOption configures a single Join.
+type JoinOption func(*joinOptions)
+
+type joinOptions struct{ clientID string }
+
+// ForClient makes Join report clientID's dedup high-water mark as of the snapshot. The caller must
+// pass an id it derived itself (the gateway's HMAC id), never one a client supplied: the mark tells
+// the client which of its commits are already durable. An empty id reports 0.
+func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.clientID = clientID } }
 
 // SetDraining marks this node as accepting no NEW rooms (or clears that). Rooms already owned are
 // unaffected and keep being served until Released, so a drain is a handover rather than a cut.

@@ -17,10 +17,10 @@
  *  - **Reconnect (S4a):** a dropped socket → re-dial with backoff → re-Join from the cursor → resend.
  *  - **In-place (S4b):** the socket stays up but the room's owner failed over — surfaced as
  *    `RoomStatus` FROZEN→LIVE. Un-acked commits are re-driven by a retry timer that fires regardless
- *    of FROZEN/LIVE. That "don't gate resends on LIVE" rule is load-bearing: the gateway relay only
- *    signals LIVE after it sees an event past the cursor, and that event may be our own commit — so
+ *    of FROZEN/LIVE. That "don't gate resends on LIVE" rule is load-bearing: an owner too old to send
+ *    a ready marker brings LIVE only with its next event, and that event may be our own commit — so
  *    waiting for LIVE before resending would deadlock (the property the Go DST commit-chaos gate
- *    proves). The timer breaks it. Only an explicit `close()` stops recovery and rejects what's live.
+ *    proves). The timer breaks it. Only `close()`, or a Join or sign-in refused for good, stops recovery.
  *  - **Failed Join:** the gateway can reject a Join with an `Error` frame while leaving the socket
  *    OPEN (its no-owner path), so no drop is observed. A transient code re-dials through the backoff;
  *    `INVALID` and `PERMISSION_DENIED` are terminal and fail `connect()`.
@@ -30,9 +30,10 @@
  *    {@link Room.checkConnection} runs the same probe at once, for "the laptop just woke" signals.
  *
  * Commits go out strictly ONE AT A TIME (see `sendHead`) — the owner's per-client high-water dedup
- * makes an out-of-order arrival unrecoverable, so a queue is the only safe shape. A commit that can
- * never be acked (already deduped by the owner, so never re-fanned) fails with
- * {@link CommitUnconfirmedError} rather than retrying forever.
+ * makes an out-of-order arrival unrecoverable, so a queue is the only safe shape. A commit already
+ * inside the snapshot we rejoined with is never re-fanned; `Joined.last_client_seq` acks it. With a
+ * server that does not send that, it fails with {@link CommitUnconfirmedError} rather than retrying
+ * forever.
  */
 import {
   classroomFromRoomState,
@@ -41,8 +42,10 @@ import {
   emptyClassroom,
   emptyState,
   type EphemeralBody,
+  EphemeralBodySchema,
   type Event,
   type EventBody,
+  EventBodySchema,
   fold,
   foldClassroom,
   type Joined,
@@ -53,10 +56,11 @@ import {
   RoomStatus_Status,
   type ServerMessage,
 } from '@aether/protocol';
+import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
-import type { Dialer, Transport } from './transport.js';
+import { type Dialer, isSignInRefused, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
 type ClientBody = NonNullable<MessageInitShape<typeof ClientMessageSchema>['body']>;
@@ -69,6 +73,7 @@ export interface RoomOptions {
   /**
    * A stable per-session value the SDK persists across reconnects; the gateway derives a stable
    * client_id from it, so recovery re-attaches to the same identity. Generated once if omitted.
+   * Only one open Room at a time may use a nonce: with two, one's write can be taken for the other's.
    */
   sessionNonce?: string;
   /** Invoked on a server Error frame, or when a room_seq gap is detected (code `seq_gap`). */
@@ -117,10 +122,10 @@ export type StateListener = () => void;
  *  - `connecting` — first dial + Join still under way; there is no state to show.
  *  - `live` — joined; events are flowing.
  *  - `frozen` — connected, but the room lost its owner. What is on screen may lag, and a write waits
- *    until there is an owner again. Keep accepting writes: a quiet room can stay `frozen` after the
- *    failover is over, until the next event, and that event may be the user's own write.
+ *    until there is an owner again. Keep accepting writes: with an older server a quiet room can stay
+ *    `frozen` after the failover is over, until the next event, and that event may be the user's own write.
  *  - `reconnecting` — was joined, lost the connection, and is getting it back on its own.
- *  - `closed` — terminal: `close()`, or a Join the server refused for good ({@link Room.closeError}).
+ *  - `closed` — terminal: `close()`, or a Join or sign-in refused for good ({@link Room.closeError}).
  */
 export type ConnectionStatus =
   | 'idle'
@@ -141,6 +146,27 @@ export class NackError extends Error {
   }
 }
 
+/**
+ * The largest event or broadcast body the SDK sends. The gateway hangs up on a frame over 1 MiB, and
+ * a commit is re-sent after every reconnect, so one such write would keep a client reconnecting for
+ * good. This is lower because the durable log has its own limit (400 KB per DynamoDB item) and every
+ * body is delivered to everyone in the room. Store big content elsewhere and commit its address.
+ */
+export const MAX_BODY_BYTES = 256 * 1024;
+
+/** Encode a body, or throw if it can never be delivered: too large, or not encodable at all. */
+function encodeBody<S extends DescMessage>(schema: S, body: MessageShape<S>): Uint8Array {
+  let bytes: Uint8Array;
+  try {
+    bytes = toBinary(schema, body);
+  } catch (cause) {
+    throw new TypeError('body cannot be encoded', { cause });
+  }
+  if (bytes.length > MAX_BODY_BYTES)
+    throw new RangeError(`body is ${bytes.length} bytes; the limit is ${MAX_BODY_BYTES}`);
+  return bytes;
+}
+
 interface Waiter {
   resolve: () => void;
   reject: (err: Error) => void;
@@ -149,6 +175,7 @@ interface Waiter {
 interface Outstanding extends Waiter {
   body: EventBody; // retained so recovery can re-send it
   attempts: number; // sends a live server ignored, so an unackable commit fails instead of looping
+  sent: boolean; // at least once
 }
 
 /**
@@ -317,7 +344,7 @@ export class Room {
     return this.outstanding.size;
   }
 
-  /** Why the server refused this Room for good; undefined unless that is what closed it. */
+  /** Why the server or the sign-in refused this Room for good; undefined unless that is what closed it. */
   closeError(): Error | undefined {
     return this.closeErrorValue;
   }
@@ -345,7 +372,8 @@ export class Room {
   /**
    * Commit a durable event. Resolves when the committed Event fans back to us (fan-out is the ack);
    * rejects with a {@link NackError} if the server refuses it (except `UNAVAILABLE`, which is
-   * transient — the commit stays buffered and is re-driven by recovery). Assigns the next per-client
+   * transient — the commit stays buffered and is re-driven by recovery), or at once if the body is
+   * over {@link MAX_BODY_BYTES}. Assigns the next per-client
    * `client_seq`, which together with `client_id` is the server's exactly-once dedup key.
    */
   commit(body: EventBody): Promise<void> {
@@ -354,18 +382,34 @@ export class Room {
     // before burning a client_seq. Note `closedByUser` is also set by a terminal INVALID Join, so
     // this covers an app whose connect() failed and which never called close() itself.
     if (this.closedByUser) return Promise.reject(new Error('room closed'));
+    // Also before burning a client_seq: once queued, it would block every later commit.
+    // Queue a copy: the caller may change its object before this is sent, or re-sent.
+    let copy: EventBody;
+    try {
+      copy = fromBinary(EventBodySchema, encodeBody(EventBodySchema, body));
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
     this.clientSeq += 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
-      this.outstanding.set(seq, { body, resolve, reject, attempts: 0 });
+      this.outstanding.set(seq, { body: copy, resolve, reject, attempts: 0, sent: false });
       this.sendHead(); // queued behind any earlier un-acked commit — see sendHead
       this.armRetry();
       this.connectionListeners.emit();
     });
   }
 
-  /** Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. */
+  /**
+   * Fire-and-forget an ephemeral broadcast (cursors, presence): lossy, unordered, never acked. One
+   * over {@link MAX_BODY_BYTES} is dropped and reported to `onError`.
+   */
   broadcast(body: EphemeralBody): void {
+    try {
+      encodeBody(EphemeralBodySchema, body);
+    } catch (error) {
+      return this.reportError('bad_broadcast', (error as Error).message);
+    }
     this.send({ case: 'broadcast', value: { roomId: this.roomId, body } });
   }
 
@@ -415,7 +459,13 @@ export class Room {
     this.shutDown(new Error('room closed'));
   }
 
-  /** The one way to `closed`: here, and when a Join is refused for good. */
+  /** The server or the sign-in said no for good. */
+  private refuse(err: Error): void {
+    this.closeErrorValue = err;
+    this.shutDown(err);
+  }
+
+  /** The one way to `closed`. */
   private shutDown(err: Error): void {
     if (this.closedByUser) return;
     this.closedByUser = true;
@@ -462,8 +512,9 @@ export class Room {
         },
       });
       if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
-    } catch {
+    } catch (err) {
       if (t && !isCurrent()) return;
+      if (isSignInRefused(err)) return this.refuse(err);
       this.dropTransport(); // a failed dial must not leave a dead transport behind
       this.scheduleReconnect();
     }
@@ -648,8 +699,7 @@ export class Room {
 
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       // Terminal: this session can never join.
-      this.closeErrorValue = new Error(`join rejected: ${code}: ${message}`);
-      this.shutDown(this.closeErrorValue);
+      this.refuse(new Error(`join rejected: ${code}: ${message}`));
       return;
     }
 
@@ -661,6 +711,7 @@ export class Room {
   }
 
   private onJoined(j: Joined): void {
+    if (this.clientIdValue === undefined) this.countOnFrom(j.lastClientSeq); // before anything is sent
     this.clientIdValue = j.clientId;
     this.joinPending = false;
     this.joined = true;
@@ -689,11 +740,13 @@ export class Room {
     this.bump();
     this.joinWaiter?.resolve(); // resolves the first connect(); a no-op on later reconnects
     this.joinWaiter = undefined;
+    if (j.snapshot) this.settleUpTo(j.lastClientSeq);
     this.resendOutstanding(); // re-drive un-acked commits through the (re)connected owner
   }
 
   private onEvent(e: Event): void {
-    if (e.roomId !== this.roomId) return;
+    // The owner leaves room_id empty on events. No ambiguity: each Room has a socket of its own.
+    if (e.roomId !== '' && e.roomId !== this.roomId) return;
     // Fan-out is the ack: our own committed event returning resolves the outstanding commit. This runs
     // BEFORE the replay/gap gates below on purpose — the ack signals DURABILITY (the commit is in the
     // log), not local materialization. So an already-applied commit replayed during recovery still
@@ -759,6 +812,37 @@ export class Room {
     if (live) this.resendOutstanding();
   }
 
+  /**
+   * An app that sets its own `sessionNonce` can open a new Room as a client the server already knows.
+   * Our numbers must then go on where that client's stopped, or the owner takes new writes for old.
+   */
+  private countOnFrom(mark: bigint): void {
+    if (mark === 0n) return;
+    const queued = [...this.outstanding];
+    this.outstanding.clear();
+    for (const [seq, o] of queued) this.outstanding.set(seq + mark, o);
+    this.clientSeq += mark;
+  }
+
+  /**
+   * Commits that a snapshot already contains: their events come before it, so no replay will ever ack
+   * them. `mark` is our highest client_seq in the snapshot. 0 is "none, or a server that does not
+   * say"; then they are resent, and fail with {@link CommitUnconfirmedError} in the end.
+   */
+  private settleUpTo(mark: bigint): void {
+    let settled = false;
+    for (const [seq, o] of this.outstanding) {
+      // In commit order. One never sent is not ours in there: another Room has the same nonce.
+      if (seq > mark || !o.sent) break;
+      this.outstanding.delete(seq);
+      o.resolve();
+      settled = true;
+    }
+    if (!settled) return;
+    this.stopRetryIfDrained();
+    this.connectionListeners.emit();
+  }
+
   private ackCommit(clientSeq: bigint): void {
     const o = this.outstanding.get(clientSeq);
     if (o) {
@@ -804,6 +888,7 @@ export class Room {
       return;
     }
 
+    o.sent = true;
     this.inFlight = seq;
     this.commitPing = undefined;
     this.commitRead = false;
@@ -842,7 +927,7 @@ export class Room {
       }
       if (!this.commitRead) return;
       const head = this.outstanding.get(this.inFlight);
-      // Counted even while FROZEN. In a quiet room the gateway reports LIVE only once an event flows,
+      // Counted even while FROZEN. In a quiet room, LIVE may come only once an event flows (see top),
       // and that event may be the commit queued behind this one: waiting for LIVE would deadlock.
       if (head) head.attempts += 1;
     }

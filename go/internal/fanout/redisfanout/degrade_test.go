@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+	"google.golang.org/protobuf/proto"
+
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
@@ -17,7 +20,7 @@ import (
 // the real roomruntime, against a real Redis, under every way the owner↔Redis link can fail:
 //
 //	(a) with Redis up, a commit on node A wakes a Tail on node B through Redis, far inside the tail
-//	    poll interval (the poll is set to a minute, so only a Redis wake can deliver in time);
+//	    poll interval (the poll is set to an hour, so only a Redis wake can deliver in time);
 //	(b) with Redis down, A's own streams keep receiving every commit and broadcast at once (direct
 //	    push), commits never block, and B's reader still converges through the log poll;
 //	(c) when Redis returns, both nodes recover on their own — no restart — and B's wake-only reader
@@ -38,6 +41,12 @@ type fault struct {
 	optsA, optsB []Option
 	down, up     func(t *testing.T, env faultEnv)
 	check        func(t *testing.T, env faultEnv)
+
+	// ownerBreakerOpens: the owner's publish breaker must open during the fault. The scenario
+	// waits for it (up to noticeWithin) before healing, so a breaker that never opens fails it.
+	// Healthy() alone cannot prove that: it also goes false when the subscription drops.
+	ownerBreakerOpens bool
+	noticeWithin      time.Duration // bound on noticing the fault and on the breaker opening (default waitFor)
 }
 
 type faultEnv struct {
@@ -125,9 +134,42 @@ func degradeOptions() []Option {
 	return []Option{WithBreakerCooldown(10*time.Millisecond, 100*time.Millisecond)}
 }
 
-// wakeWithin is the bound on a Redis-delivered wake. The tail poll in these tests is a minute, so
-// meeting this bound is only possible through Redis.
-const wakeWithin = time.Second
+// wakeWithin is the bound on a Redis-delivered wake. The wake-only readers' tail poll is
+// wakeOnlyPoll, so meeting this bound is only possible through Redis (or, for the owner's own
+// readers, through direct push). It sits far above CPU starvation on a loaded runner: 1 s was
+// enough at a load average of 100, not at 140 under nice 10.
+const wakeWithin = waitFor
+
+// wakeOnlyPoll is the tail poll of the readers that only a wake can feed in time: far longer than
+// any scenario runs, so a poll never stands in for a lost wake.
+const wakeOnlyPoll = time.Hour
+
+// callBound is how long one commit or broadcast may take. A correct one takes microseconds; the
+// bound only has to sit far above CPU starvation on a loaded runner (seconds were seen at a load
+// average of 100, more at 140 under nice 10) and far below the Redis timeouts of a scenario in
+// which a hung Redis must not reach the commit path (slowRedis: 40 s), so that a commit path
+// waiting on Redis still fails.
+const callBound = 15 * time.Second
+
+// slowRedis gives a node Redis timeouts far above callBound, for the faults where Redis hangs
+// rather than refuses: a commit path that waited on Redis would wait the full 40 s.
+func slowRedis() []Option {
+	const d = 40 * time.Second
+	return []Option{WithCommandTimeout(d), WithRedisOptions(func(o *redis.Options) {
+		o.DialTimeout, o.ReadTimeout, o.WriteTimeout = d, d, d
+	})}
+}
+
+func eventuallyWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v waiting for %s", d, what)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
 
 // runOutageScenario drives two nodes through healthy → fault → recovered. addrA/addrB are the
 // Redis addresses each node dials (a per-node proxy lets a fault cut off just one of them).
@@ -143,8 +185,8 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 			roomruntime.WithNodeID(node), roomruntime.WithCoordinator(co),
 			roomruntime.WithEphemeralFanout(c.Ephemerals()), roomruntime.WithTailPollInterval(poll))
 	}
-	a := mk("A", ca, time.Minute)
-	bWake := mk("B", cb, time.Minute)         // a reader only Redis wakes can feed in time
+	a := mk("A", ca, wakeOnlyPoll)
+	bWake := mk("B", cb, wakeOnlyPoll)        // a reader only Redis wakes can feed in time
 	bPoll := mk("B", cb, 20*time.Millisecond) // the same node's reader with a short log poll
 	room := uniqueRoom(t)
 	env := faultEnv{a: ca, b: cb, room: room}
@@ -154,7 +196,7 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 		if _, applied, err := rt.Commit(ctx, room, client, seq, kv(seq)); err != nil || !applied {
 			t.Fatalf("commit %d: applied=%v err=%v", seq, applied, err)
 		}
-		if d := time.Since(t0); d > time.Second {
+		if d := time.Since(t0); d > callBound {
 			t.Fatalf("commit %d took %v: the commit path waited on Redis", seq, d)
 		}
 	}
@@ -188,9 +230,13 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 	}
 
 	// (b) The fault.
+	notice := f.noticeWithin
+	if notice == 0 {
+		notice = waitFor
+	}
 	f.down(t, env)
 	if f.noticed != nil {
-		eventually(t, "the cut-off node(s) to notice Redis is gone", func() bool { return f.noticed(ca, cb) })
+		eventuallyWithin(t, notice, "the cut-off node(s) to notice Redis is gone", func() bool { return f.noticed(ca, cb) })
 	}
 	const during = 50
 	for i := 0; i < during; i++ {
@@ -209,9 +255,17 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 		wakeB.upTo(t, "B wake-only reader through a fault that must not stop wakes", seq, wakeWithin)
 	}
 
+	if f.ownerBreakerOpens {
+		eventuallyWithin(t, notice, "the owner's publish breaker to open", func() bool { return ca.Stats().BreakerOpens >= 1 })
+	}
+
 	// (c) Recovery, without restarting anything.
 	f.up(t, env)
 	waitHealthy(t, ca, cb)
+	// Healthy means the subscription connection is up, not that Redis has confirmed every channel
+	// on it again; a wake or echo published before that is lost (correctly), which is not what the
+	// recovery checks below test.
+	waitSubscribed(t, ca, cb)
 	seq++
 	commit(a, "a", seq-1)
 	wakeB.upTo(t, "B wake-only reader after recovery (catches up everything it missed)", seq, wakeWithin)
@@ -219,8 +273,11 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 	localA.upTo(t, "A local reader after recovery", seq, wakeWithin)
 	// B may still receive stale ephemerals from the fault window (a thawed connection flushes what
 	// it held), and the lossy tier may drop any one message; what must hold is that new ones flow
-	// again — so keep broadcasting until one arrives.
-	echoes := ca.Stats().Echoes
+	// again — so keep broadcasting until one arrives. A raw subscriber sees exactly what A put on
+	// the wire, in Redis's order.
+	admin := adminClient(t, addrA)
+	raw := rawSubscribe(t, admin, ca, ephemeralChannel(room))
+	before := ca.Stats()
 	var sent []int
 	eventually(t, "B to receive a new ephemeral after recovery", func() bool {
 		v := 1000 + len(sent)
@@ -231,9 +288,39 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 
 	// (d) No duplicate local delivery: once A's own echoes of those broadcasts have come back from
 	// Redis (and been dropped), A's local ephemeral stream holds each exactly once, in order.
-	eventually(t, "A's echoes of its own broadcasts to come back from Redis", func() bool {
-		return ca.Stats().Echoes >= echoes+uint64(len(sent))
+	// Synchronise on A's subscription connection: once Redis has taken the last broadcast (the
+	// raw subscriber has it), a marker from another origin follows it, and A receives the marker
+	// only after the echoes of every broadcast before it (one connection, one dispatcher, in order).
+	last := fmt.Sprint(sent[len(sent)-1])
+	for {
+		m := rawReceive(t, raw)
+		if _, body, err := decodeFrame([]byte(m.Payload)); err == nil {
+			var e aetherv1.Ephemeral
+			if proto.Unmarshal(body, &e) == nil && e.GetOriginClientId() == "a" && ephValue(&e) == last {
+				break
+			}
+		}
+	}
+	marker, err := proto.Marshal(&aetherv1.Ephemeral{RoomId: room, OriginClientId: "marker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := encodeFrame(ca.cfg.origin+1, marker)
+	if mustSharded(t, ca) {
+		err = admin.SPublish(ctx, ephemeralChannel(room), frame).Err()
+	} else {
+		err = admin.Publish(ctx, ephemeralChannel(room), frame).Err()
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "A to receive the marker behind its own echoes", func() bool {
+		return ca.Stats().Received > before.Received
 	})
+	if st := ca.Stats(); st.Echoes-before.Echoes < uint64(len(sent)) {
+		t.Fatalf("A counted %d echoes of its %d broadcasts (stats before %+v, now %+v); every one comes back and is dropped",
+			st.Echoes-before.Echoes, len(sent), before, st)
+	}
 	for _, want := range sent {
 		if got := ephValue(recvEph(t, ephAtA, "A's local ephemeral")); got != fmt.Sprint(want) {
 			t.Fatalf("A's local ephemeral = %q, want %d (sent %v)", got, want, sent)
@@ -323,7 +410,7 @@ func broadcast(ctx context.Context, t *testing.T, rt *roomruntime.Runtime, room 
 	if err := rt.Broadcast(ctx, room, "a", ephBody(i)); err != nil {
 		t.Fatalf("broadcast %d: %v", i, err)
 	}
-	if d := time.Since(t0); d > time.Second {
+	if d := time.Since(t0); d > callBound {
 		t.Fatalf("broadcast %d took %v: the broadcast path waited on Redis", i, d)
 	}
 }
@@ -346,7 +433,7 @@ func TestRedisOutageThroughRuntime(t *testing.T) {
 	t.Run("redis killed then back (both nodes)", func(t *testing.T) {
 		pa, pb := newChaosProxy(t, addr), newChaosProxy(t, addr)
 		runOutageScenario(t, pa.addr, pb.addr, fault{
-			name: "kill", wakesStop: true, noticed: bothDown,
+			name: "kill", wakesStop: true, noticed: bothDown, ownerBreakerOpens: true,
 			down: func(*testing.T, faultEnv) { pa.Kill(); pb.Kill() },
 			up:   func(*testing.T, faultEnv) { pa.Heal(); pb.Heal() },
 		})
@@ -354,7 +441,10 @@ func TestRedisOutageThroughRuntime(t *testing.T) {
 	t.Run("redis hung (blackhole) then back", func(t *testing.T) {
 		pa, pb := newChaosProxy(t, addr), newChaosProxy(t, addr)
 		runOutageScenario(t, pa.addr, pb.addr, fault{
-			name: "freeze", wakesStop: true, noticed: bothDown,
+			name: "freeze", wakesStop: true, noticed: bothDown, ownerBreakerOpens: true,
+			// Redis hangs here, so the nodes get Redis timeouts far above callBound: a commit or
+			// broadcast that waited on Redis would take 40 s and fail. Noticing takes a timeout.
+			optsA: slowRedis(), optsB: slowRedis(), noticeWithin: 4 * waitFor,
 			down: func(*testing.T, faultEnv) { pa.Freeze(); pb.Freeze() },
 			up:   func(*testing.T, faultEnv) { pa.Thaw(); pb.Thaw() },
 		})
@@ -362,7 +452,7 @@ func TestRedisOutageThroughRuntime(t *testing.T) {
 	t.Run("owner partitioned from redis, reader node still connected", func(t *testing.T) {
 		pa := newChaosProxy(t, addr)
 		runOutageScenario(t, pa.addr, addr, fault{
-			name: "partition-owner", wakesStop: true, noticed: aDown,
+			name: "partition-owner", wakesStop: true, noticed: aDown, ownerBreakerOpens: true,
 			down: func(*testing.T, faultEnv) { pa.Kill() },
 			up:   func(*testing.T, faultEnv) { pa.Heal() },
 		})
@@ -407,8 +497,10 @@ func TestRedisOutageThroughRuntime(t *testing.T) {
 		pb := newChaosProxy(t, addr)
 		runOutageScenario(t, addr, pb.addr, fault{
 			name: "partition-reader", wakesStop: true, noticed: bDown,
-			down: func(*testing.T, faultEnv) { pb.Freeze() },
-			up:   func(*testing.T, faultEnv) { pb.Thaw() },
+			// B notices the freeze only by a timed-out ping, so B gets short timeouts.
+			optsB: fastDetect(),
+			down:  func(*testing.T, faultEnv) { pb.Freeze() },
+			up:    func(*testing.T, faultEnv) { pb.Thaw() },
 		})
 	})
 }

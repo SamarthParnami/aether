@@ -3,6 +3,7 @@ package redisfanout
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -40,8 +41,8 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 		return roomruntime.New(log, n.ev, roomruntime.WithNodeID(id), roomruntime.WithCoordinator(co),
 			roomruntime.WithEphemeralFanout(n.eph), roomruntime.WithTailPollInterval(poll))
 	}
-	a := mk("A", nodeA, time.Minute)
-	bWake := mk("B", nodeB, time.Minute)
+	a := mk("A", nodeA, wakeOnlyPoll)
+	bWake := mk("B", nodeB, wakeOnlyPoll)
 	bPoll := mk("B", nodeB, 20*time.Millisecond)
 	const room = "room"
 	commit := func(rt *roomruntime.Runtime, client string, cseq uint64) {
@@ -90,7 +91,10 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 
 	// The stream stranded on B converges through the log poll alone.
 	pollB.upTo(t, "B polling reader (log poll, no Redis)", final, waitFor)
-	t.Logf("without Redis, B's wake-only reader (1 min poll) is still at room_seq %d — its next poll "+
-		"or a re-subscribe to the owner catches it up", len(wakeB.seqs.snapshot()))
-	checkGapFree(t, "B wake-only reader", wakeB.seqs.snapshot())
+	// The documented lag, which is exactly what Redis (or ending stranded streams) buys: B's
+	// wake-only reader is woken only by B's own bus, which no commit fires any more, and its poll
+	// is an hour away — so it still holds only what it had when the room moved.
+	if got := wakeB.seqs.snapshot(); !slices.Equal(got, []uint64{1}) {
+		t.Fatalf("B's wake-only reader has %v without Redis; want exactly [1] (no wake reaches it)", got)
+	}
 }
