@@ -51,9 +51,12 @@ import (
 // DefaultPrincipalHeader carries the (unverified) principal id, like the gateway's DevAuthenticator.
 const DefaultPrincipalHeader = "X-Aether-Principal"
 
+// MaxFrameBytes is the largest client frame the fake gateway reads, the same per-frame cap as the
+// real gateway today: a bigger one closes the connection with 1009 (message too big).
+const MaxFrameBytes = 1 << 20
+
 const (
 	defaultOutQueue = 1024
-	maxFrameBytes   = 1 << 20 // same per-frame cap as the real gateway
 	writeTimeout    = 10 * time.Second
 )
 
@@ -423,7 +426,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	ws.SetReadLimit(maxFrameBytes)
+	ws.SetReadLimit(MaxFrameBytes)
 	ctx, cancel := context.WithCancel(r.Context())
 	c := &conn{srv: s, ws: ws, principal: principal, allowed: allowed, out: make(chan []byte, s.outQ), cancel: cancel, rooms: map[string]string{}}
 	s.mu.Lock()

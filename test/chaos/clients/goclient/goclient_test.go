@@ -80,11 +80,12 @@ func tryCommitN(c *goclient.Client, prefix string, n int) error {
 // a snapshot. A commit whose ack is lost at cursor 0 is the snapshot's business: settled by
 // Joined.last_client_seq (TestLostAckOnEmptyCursorSettledByLastClientSeq), or unconfirmable on a
 // gateway from before #86 (TestLostAckOnEmptyCursorIsUnconfirmable, worst case W28).
-func seedRoom(t *testing.T, url string) {
+// It returns the seeding client's history ("seed"), for a judge that wants every writer recorded.
+func seedRoom(t *testing.T, url string) history.Client {
 	t.Helper()
 	s := newClient(t, "seed", 1000, []string{url}, nil)
 	commitN(t, s, "seed", 1)
-	s.Close()
+	return s.Close()
 }
 
 func TestJoinCommitConfirm(t *testing.T) {
@@ -118,7 +119,7 @@ func TestJoinCommitConfirm(t *testing.T) {
 func TestPing(t *testing.T) {
 	_, url := gateway(t, fakegw.Options{})
 	c := newClient(t, "a", 1, []string{url}, nil)
-	waitFor(t, c.Connected)
+	waitFor(t, c, c.Connected)
 	if err := c.Ping(ctxT(t, 5*time.Second), "p1"); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestLostAckConfirmedByResumeReplay(t *testing.T) {
 	gw, url := gateway(t, fakegw.Options{})
 	seedRoom(t, url)
 	c := newClient(t, "a", 1, []string{url}, nil)
-	waitFor(t, c.Connected)
+	waitFor(t, c, c.Connected)
 	gw.SetMutations(fakegw.Mutations{DropOriginBeforeAck: 1})
 	commitN(t, c, "k", 3)
 	h := c.Close()
@@ -424,7 +425,7 @@ func TestGapTriggersResume(t *testing.T) {
 		cfg.CommitRetry = 20 * time.Millisecond
 		cfg.ResumeAfterResends = 2
 	})
-	waitFor(t, reader.Connected)
+	waitFor(t, reader, reader.Connected)
 	commitN(t, writer, "w", 12)
 	// A skipped LAST event leaves no later event to reveal the gap; one more, fanned out, does.
 	gw.SetMutations(fakegw.Mutations{})
@@ -449,7 +450,7 @@ func TestFrozenNackResendOnLive(t *testing.T) {
 	commitN(t, c, "warm", 1)
 	gw.Freeze(room)
 	seq := c.Commit(drivertest.KV("k", "frozen"))
-	waitFor(t, func() bool { return drivertest.Count(c.History(), history.Nack) > 0 })
+	waitFor(t, c, func() bool { return drivertest.Count(c.History(), history.Nack) > 0 })
 	gw.Unfreeze(room)
 	if _, err := c.WaitConfirmed(ctxT(t, 5*time.Second), seq); err != nil {
 		t.Fatal(err)
@@ -478,7 +479,7 @@ func TestSlowReaderCatchesUp(t *testing.T) {
 	gw, url := gateway(t, fakegw.Options{})
 	const delay, n = 2 * time.Millisecond, 60
 	slow := newClient(t, "slow", 1, []string{url}, func(cfg *goclient.Config) { cfg.SlowRead = delay })
-	waitFor(t, slow.Connected)
+	waitFor(t, slow, slow.Connected)
 	writers := make([]*goclient.Client, 3)
 	for i := range writers {
 		writers[i] = newClient(t, fmt.Sprintf("w%d", i), uint64(10+i), []string{url}, nil)
@@ -504,6 +505,11 @@ func TestSlowReaderCatchesUp(t *testing.T) {
 
 // Malformed and non-binary frames draw an INVALID Error on a connection that stays usable; an
 // oversized frame gets the connection closed (1009), and the driver reconnects and resumes.
+//
+// The oversized frame is one byte over the cap. The gateway reads up to the cap and stops, so a
+// bigger frame leaves the driver's writer blocked on bytes nobody reads; its answer to the 1009
+// close then waits out the websocket library's 5 s close timeouts, and the test timed out under
+// load (B1). One byte over is refused just the same and leaves nothing unread that matters.
 func TestBrokenAndOversizedFrames(t *testing.T) {
 	drivertest.NoLeak(t)
 	gw, url := gateway(t, fakegw.Options{})
@@ -515,15 +521,15 @@ func TestBrokenAndOversizedFrames(t *testing.T) {
 	if err := c.SendRaw([]byte("hello"), false); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return drivertest.Count(c.History(), history.Error) >= 2 })
+	waitFor(t, c, func() bool { return drivertest.Count(c.History(), history.Error) >= 2 })
 	commitN(t, c, "k", 1)
 	if got := c.Stats().Reconnects; got != 0 {
 		t.Fatalf("reconnects after malformed frames = %d, want 0 (connection should survive)", got)
 	}
-	if err := c.SendOversized(2 << 20); err != nil {
+	if err := c.SendOversized(fakegw.MaxFrameBytes + 1); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return c.Stats().Reconnects >= 1 && c.Connected() })
+	waitFor(t, c, func() bool { return c.Stats().Reconnects >= 1 && c.Connected() })
 	commitN(t, c, "k", 1)
 	h := c.Close()
 	drivertest.Check(t, h, gw.Log(room))
@@ -554,7 +560,7 @@ func TestUnauthenticatedHandshakeIsRecorded(t *testing.T) {
 		"revoked": {"Authorization": {"Bearer " + revoked}},
 	} {
 		c := newClient(t, name, 1, []string{url}, func(cfg *goclient.Config) { cfg.Header = hdr })
-		waitFor(t, func() bool { return c.Stats().DialFailure >= 2 })
+		waitFor(t, c, func() bool { return c.Stats().DialFailure >= 2 })
 		if de := c.LastDialError(); de == nil || de.Status != http.StatusUnauthorized {
 			t.Fatalf("%s: LastDialError = %v, want status 401", name, de)
 		}
@@ -602,14 +608,14 @@ func TestCommitToForbiddenRoomIsNacked(t *testing.T) {
 	c := newClient(t, "a", 1, []string{url}, func(cfg *goclient.Config) {
 		cfg.Header = http.Header{"Authorization": {"Bearer " + tok}}
 	})
-	waitFor(t, c.Connected)
+	waitFor(t, c, c.Connected)
 	err := c.SendMessage(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
 		RoomId: "forbidden", ClientSeq: 1, Body: drivertest.KV("k", "v"),
 	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
+	waitFor(t, c, func() bool {
 		for _, r := range c.History().Records {
 			if r.Kind == history.Nack && r.Room == "forbidden" && r.Reason == aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED.String() {
 				return true
@@ -648,7 +654,7 @@ func TestTokenExpiryReconnectsWithFreshToken(t *testing.T) {
 	})
 	commitN(t, c, "k", 2)
 	gw.ExpireSession("alice")
-	waitFor(t, func() bool { return c.Stats().Reconnects >= 1 && c.Connected() })
+	waitFor(t, c, func() bool { return c.Stats().Reconnects >= 1 && c.Connected() })
 	commitN(t, c, "k", 2)
 	h := c.Close()
 	drivertest.Check(t, h, gw.Log(room))
@@ -673,9 +679,9 @@ func TestReconnectRotatesURLs(t *testing.T) {
 	url2 := gw.Start()
 	c := newClient(t, "a", 7, []string{url1, url2}, nil)
 	for i := range 8 {
-		waitFor(t, func() bool { return c.Connected() && c.Stats().Reconnects >= i })
+		waitFor(t, c, func() bool { return c.Connected() && c.Stats().Reconnects >= i })
 		gw.DropAll()
-		waitFor(t, func() bool { return c.Stats().Reconnects > i })
+		waitFor(t, c, func() bool { return c.Stats().Reconnects > i })
 	}
 	h := c.Close()
 	used := map[string]bool{}
@@ -702,18 +708,25 @@ func TestConcurrentClientsConverge(t *testing.T) {
 		cs[i] = newClient(t, fmt.Sprintf("c%d", i), uint64(i+1), []string{url}, nil)
 	}
 	for _, c := range cs {
-		waitFor(t, c.Connected)
+		waitFor(t, c, c.Connected)
 	}
-	stop := make(chan struct{})
+	// Crash the gateway after every dropEvery commits reach the log, not on a timer: each crash
+	// follows real progress however slow the machine is, and the run always sees the same number of
+	// crashes (a 40 ms timer either starved the clients or never fired — B1).
+	// The loop ends by itself after the last crash point the run reaches (head 100 of 101), so the
+	// count never depends on who wins a race with the end of the run.
+	const dropEvery = 9
+	chaosCtx := ctxT(t, 60*time.Second)
+	drops := 0
 	var chaos sync.WaitGroup
 	chaos.Go(func() {
-		for {
-			select {
-			case <-stop:
+		for head := uint64(1 + dropEvery); head <= n*per+1; head += dropEvery {
+			if err := gw.WaitHead(chaosCtx, room, head); err != nil {
+				t.Error(err)
 				return
-			case <-time.After(40 * time.Millisecond):
-				gw.DropAll()
 			}
+			gw.DropAll()
+			drops++
 		}
 	})
 	var wg sync.WaitGroup
@@ -725,11 +738,13 @@ func TestConcurrentClientsConverge(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	close(stop)
 	chaos.Wait()
 	head := gw.Head(room)
 	if head != n*per+1 {
 		t.Fatalf("log head = %d, want %d", head, n*per+1)
+	}
+	if want := int(n*per) / dropEvery; drops != want {
+		t.Fatalf("gateway crashed %d times, want %d (one per %d commits)", drops, want, dropEvery)
 	}
 	log := gw.Log(room)
 	if d := drivertest.ExactlyOnce(log); len(d) > 0 {
@@ -779,13 +794,14 @@ func TestMutationsBite(t *testing.T) {
 	})
 }
 
-func waitFor(t *testing.T, cond func() bool) {
+// waitFor blocks until cond holds. It is event-driven: cond is re-checked on every change c makes
+// (a frame handled, a record, a connection up or down), never on a timer, so a slow machine only
+// makes it later, not wrong. The bound turns a hang into a failure that shows c's history.
+func waitFor(t *testing.T, c *goclient.Client, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatal("condition not reached in 10s")
-		}
-		time.Sleep(5 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if err := c.Wait(ctx, cond); err != nil {
+		t.Fatalf("%v\n%s", err, drivertest.Dump(c.History()))
 	}
 }
