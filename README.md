@@ -17,6 +17,9 @@ This folder holds the design and planning docs for the build.
 | [03-brief-leadership.md](03-brief-leadership.md) | PM / Leadership | Plain-language: the problem, why we're rebuilding, the phased plan, risk & SLA posture. |
 | [04-phase1-implementation-plan.md](04-phase1-implementation-plan.md) | Engineering | **The build plan:** stack decisions (Go backend · React frontend · Protobuf/Buf contract), tooling/testing/workflow grounded in current best practices, and the **incremental PR-by-PR sequence** for Phase 1. |
 | [docs/09-cost.md](docs/09-cost.md) | Engineering / Leadership | **Running cost:** the workload model, the monthly cost of each component at 200 / 1,000 / 5,000 concurrent classes, and the cheaper-by-default decisions with what any extra spend buys. |
+| [docs/TESTING.md](docs/TESTING.md) | Engineering | **Testing:** every test layer (unit, DST, integration, chaos, soak, flaky, mutation, security), what each proves, how to run it locally and where CI runs it. |
+| [docs/DEBUGGING.md](docs/DEBUGGING.md) | Engineering | **Debugging:** reproducing a CI failure (seeds, shuffle, services), the race detector, hangs, pprof/metrics, chaos violations, gotchas. |
+| [docs/RELEASING.md](docs/RELEASING.md) | Engineering | **Releasing:** versioning, the pre-tag checks, tagging, the changelog from Conventional Commits, the aether-node image. |
 
 ## Stack (decided)
 
