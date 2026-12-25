@@ -673,6 +673,7 @@ type placedRun struct {
 	limit     uint64   // the presenter commits client_seq 1..limit
 	primaries []string // the room's expected primary after each fleet change, oldest first
 	divergent bool     // a non-primary may be ASKED to claim (and must be refused)
+	believers bool     // two nodes both believe they own the room: only the log's guard holds (see I4)
 }
 
 func (r *placedRun) upTo(cl *dstClient) uint64 {
@@ -942,6 +943,21 @@ func (r *placedRun) check(committed map[*dstClient]uint64) {
 		if len(runs) == 0 || runs[len(runs)-1] != w {
 			runs = append(runs, w)
 		}
+	}
+	if r.believers {
+		// With the soft guard broken on purpose, two nodes DO write by turns. What must hold is the
+		// hard guard: it refused the stale writer at least once (so it was exercised, not bypassed),
+		// and everything above (contiguous log, exactly once, one order for every client) held.
+		c.appends.mu.Lock()
+		total := 0
+		for _, n := range c.appends.refused {
+			total += n
+		}
+		c.appends.mu.Unlock()
+		if total == 0 || len(runs) < 2 {
+			t.Fatalf("two believers wrote in runs %v with %d appends refused: the hard guard never ran", runs, total)
+		}
+		return
 	}
 	if sorted := slices.Sorted(slices.Values(runs)); len(slices.Compact(sorted)) != len(runs) {
 		t.Fatalf("writers by room_seq run %v: a node wrote again after another took over (refused appends %s)", runs, refused)
@@ -1310,5 +1326,127 @@ func TestDirectoryBrownoutFreezesAndNeverPlaces(t *testing.T) {
 		}
 		stopGW()
 		synctest.Wait()
+	})
+}
+
+// rogueCoord is a node's lease view gone wrong: every claim it makes is granted, whatever the store
+// says, so the node believes it owns any room it is asked to serve.
+type rogueCoord struct{ coord.Coordinator }
+
+func (r rogueCoord) Claim(
+	ctx context.Context, roomID, owner, addr string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	l, ok, err := r.Coordinator.Claim(ctx, roomID, owner, addr, now, ttl)
+	if err != nil || ok {
+		return l, ok, err
+	}
+	return coord.Lease{Owner: owner, Addr: addr, Expiry: now.Add(ttl), Token: l.Token}, true, nil
+}
+
+// rogueDir is a gateway's directory gone wrong: it names one node as every room's owner.
+type rogueDir struct {
+	coord.Coordinator
+	node string
+}
+
+func (d rogueDir) Current(_ context.Context, _ string, now time.Time) (coord.Lease, bool, error) {
+	return coord.Lease{Owner: d.node, Addr: d.node, Expiry: now.Add(time.Hour)}, true, nil
+}
+
+// W14 with the soft guard broken (X13a): two nodes both believe they own the room, and both are
+// sent writes. "rogue" is granted every claim it makes whatever the store says, and gw-1's directory
+// names it as the owner, so gw-1's presenter writes through it while gw-0's presenter writes through
+// the real owner. Only the log's conditional Append stands between them. The run must still
+// converge with every commit in the log exactly once, a contiguous log, and every client applying
+// the same order by resume alone; and the guard must have refused a stale append at least once.
+func TestDST_PlacementTwoBelieversTheLogStillFences(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			room := fmt.Sprintf("class-%d", seed)
+			store := coord.NewMemory()
+			c := &placedCluster{
+				t: t, store: store, claims: &claimRecorder{Coordinator: store, log: map[string][]claimRecord{}},
+				log:     logstore.NewMemory(),
+				appends: &appendRecorder{writers: map[string]map[uint64]string{}, refused: map[string]int{}},
+				reg:     membership.NewMemory(), net: newPartNet(),
+			}
+			for _, id := range []string{"real", "rogue"} {
+				var co coord.Coordinator = c.claims
+				if id == "rogue" {
+					co = rogueCoord{Coordinator: c.claims}
+				}
+				rt := roomruntime.New(&writerLog{LogStore: c.log, node: id, rec: c.appends}, fanout.NewMemory(),
+					roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(co))
+				c.owners = append(c.owners, &placedOwner{id: id, rt: rt, stop: c.net.serve(id, rt), stopBeat: func() {}})
+			}
+			// The real owner holds the room's lease before the class starts.
+			if _, _, err := c.owner("real").rt.Commit(ctx, room, "opener", 1, eventBody("k", "0")); err != nil {
+				t.Fatal(err)
+			}
+			for i, dir := range []coord.Coordinator{store, rogueDir{Coordinator: store, node: "rogue"}} {
+				loc := NewOwnerLocator(dir, WithLocatorHTTPClient(c.net.client(fmt.Sprintf("gw-%d", i))))
+				srv := NewServer(DevAuthenticator{Header: "X"}, loc, WithRand(newLockedRand(seed^uint64(i)+1)))
+				c.gws = append(c.gws, &placedGateway{name: fmt.Sprintf("gw-%d", i), srv: srv, stop: func() {}})
+			}
+			defer c.shutdown()
+
+			r := &placedRun{
+				t: t, ctx: ctx, c: c, rng: mathrand.New(mathrand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+				room: room, divergent: true, believers: true, primaries: []string{"real"},
+			}
+			p0, p1 := newDSTClient("presenter-0", room), newDSTClient("presenter-1", room)
+			r.clients = []*dstClient{p0, p1}
+			for i := range 2 + int(r.rng.Int64N(3)) {
+				r.clients = append(r.clients, newDSTClient(fmt.Sprintf("watcher-%d", i), room))
+			}
+			// Each client stays on its gateway: a reconnect must not move presenter-1 off the rogue.
+			for i, cl := range r.clients {
+				cl.connect(ctx, c.gws[i%2].srv, i%2)
+			}
+			n := uint64(3 + r.rng.Int64N(4)) // each presenter's commits; tick hands the limit over under the lock
+			upTo := func(cl *dstClient) uint64 {
+				if cl == p0 || cl == p1 {
+					return n
+				}
+				return 0
+			}
+			converged := func() bool {
+				if p0.numAcked() < int(n) || p1.numAcked() < int(n) {
+					return false
+				}
+				head := c.head(room)
+				for _, cl := range r.clients {
+					if cl.at() != head {
+						return false
+					}
+				}
+				return true
+			}
+			done := false
+			for deadline := time.Now().Add(placedBudget); !done && time.Now().Before(deadline); {
+				synctest.Wait()
+				if done = converged(); done {
+					break
+				}
+				for _, cl := range r.clients {
+					if !cl.connected() {
+						cl.connect(ctx, c.gws[cl.gw].srv, cl.gw)
+					}
+					cl.tick(ctx, upTo(cl))
+				}
+				time.Sleep(placedTick)
+			}
+			if !done {
+				t.Fatalf("seed %d did not converge: acked %d and %d of %d, head %d, cursors %v",
+					seed, p0.numAcked(), p1.numAcked(), n, c.head(room), cursors(r.clients))
+			}
+			for _, cl := range r.clients {
+				cl.disconnect()
+			}
+			synctest.Wait()
+			r.check(map[*dstClient]uint64{p0: n, p1: n})
+		})
 	})
 }
