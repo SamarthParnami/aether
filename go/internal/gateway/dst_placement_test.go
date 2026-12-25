@@ -437,7 +437,8 @@ type dstClient struct {
 	limit      uint64          // highest client_seq this client has been told to commit
 	resend     []uint64        // un-acked commits to re-send at once, queued by a Joined
 	lives      int             // RoomStatus LIVE frames received
-	frozen     bool            // the last RoomStatus was FROZEN
+	freezes    int             // RoomStatus FROZEN frames received
+	frozen     bool            // the last RoomStatus on this connection was FROZEN (a Joined resets it)
 	loseAcks   bool            // fault: the socket dies as each own event arrives, once per commit
 	lostAck    map[uint64]bool // client_seqs whose ack has been lost once
 	dropConn   bool            // set by apply: close this connection once the frame is handled
@@ -506,6 +507,14 @@ func (cl *dstClient) connected() bool {
 	return cl.pipe != nil
 }
 
+// live reports whether the client is connected, Joined, and its room's feed is not FROZEN: what the
+// SDK shows as a live class.
+func (cl *dstClient) live() bool {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return cl.pipe != nil && cl.state == joinJoined && !cl.frozen
+}
+
 // write sends one frame; a write to a connection the gateway has closed drops the connection, and
 // the next tick reconnects.
 func (cl *dstClient) write(ctx context.Context, m *aetherv1.ClientMessage) {
@@ -567,6 +576,9 @@ func (cl *dstClient) apply(m *aetherv1.ServerMessage) {
 	case m.GetJoined() != nil:
 		j := m.GetJoined()
 		cl.id, cl.state = j.GetClientId(), joinJoined
+		// A Joined starts a fresh relay, which is live until it reports otherwise: a FROZEN seen on
+		// an earlier connection says nothing about this one (and no LIVE will ever answer it here).
+		cl.frozen = false
 		switch {
 		case cl.cursor == 0 && len(cl.applied) == 0:
 			// A fresh join (the first, or a rejoin before any event): the snapshot is the state.
@@ -594,7 +606,9 @@ func (cl *dstClient) apply(m *aetherv1.ServerMessage) {
 		delete(cl.sentAt, m.GetNack().GetClientSeq()) // answered: re-send on the next tick
 	case m.GetRoomStatus() != nil:
 		cl.frozen = m.GetRoomStatus().GetStatus() == aetherv1.RoomStatus_STATUS_FROZEN
-		if !cl.frozen {
+		if cl.frozen {
+			cl.freezes++
+		} else {
 			cl.lives++
 		}
 	case m.GetEvent() != nil:
@@ -680,6 +694,7 @@ type placedRun struct {
 	primaries []string // the room's expected primary after each fleet change, oldest first
 	divergent bool     // a non-primary may be ASKED to claim (and must be refused)
 	believers bool     // two nodes both believe they own the room: only the log's guard holds (see I4)
+	faults    int      // owner-side faults injected (owner kill, gateway kill, drain, split): bounds LIVE
 }
 
 func (r *placedRun) upTo(cl *dstClient) uint64 {
@@ -730,6 +745,7 @@ func (r *placedRun) killOwner() string {
 		r.t.Fatal("room has no owner to kill")
 	}
 	r.c.kill(o)
+	r.faults++
 	r.primaries = append(r.primaries, r.c.primary(r.room))
 	return o
 }
@@ -739,6 +755,7 @@ func (r *placedRun) killOwner() string {
 func (r *placedRun) killGateway(g int) {
 	r.c.gws[g].dead = true
 	r.c.gws[g].stop()
+	r.faults++
 	for _, cl := range r.clients {
 		if cl.gw == g {
 			cl.disconnect()
@@ -752,6 +769,7 @@ func (r *placedRun) killGateway(g int) {
 func (r *placedRun) drain(grace time.Duration) (string, time.Time) {
 	id := r.c.ownerOf(r.room)
 	o := r.c.owner(id)
+	r.faults++
 	o.stopBeat()
 	if err := r.c.reg.Deregister(r.ctx, id, o.epoch, time.Now()); err != nil {
 		r.t.Fatal(err)
@@ -845,22 +863,25 @@ func placedScenario(t *testing.T, seed uint64, cfg placedConfig, fault func(r *p
 			}
 			head := c.head(r.room)
 			for _, cl := range r.clients {
-				if cl.at() != head {
+				// Every client ends LIVE, not just caught up: a relay left FROZEN after the fault is
+				// a class whose screen says "reconnecting" over a feed that works (the #79 bug in W21).
+				if cl.at() != head || !cl.live() {
 					return false
 				}
 			}
 			return true
 		}
 		if !r.step(placedBudget, converged) {
-			t.Fatalf("seed %d did not converge in %v: presenter acked %d/%d, head %d, cursors %v, owner %q, claimants %v",
+			t.Fatalf("seed %d did not converge in %v: presenter acked %d/%d, head %d, cursors %v, live %v, owner %q, claimants %v",
 				seed, placedBudget, r.presenter.numAcked(), n2, c.head(r.room), cursors(r.clients),
-				c.ownerOf(r.room), c.claims.claimants(r.room, false))
+				lives(r.clients), c.ownerOf(r.room), c.claims.claimants(r.room, false))
 		}
 		for _, cl := range r.clients {
 			cl.disconnect()
 		}
 		synctest.Wait()
 		r.check(map[*dstClient]uint64{r.presenter: n2})
+		r.checkLiveBounded()
 		t.Logf("LIVE frames per client %v, ends frozen %v, reconnects %v",
 			r.count(func(cl *dstClient) int { return cl.lives }),
 			r.count(func(cl *dstClient) int { return map[bool]int{true: 1}[cl.frozen] }),
@@ -874,6 +895,37 @@ func (r *placedRun) count(f func(*dstClient) int) []int {
 		cl.mu.Lock()
 		out[i] = f(cl)
 		cl.mu.Unlock()
+	}
+	return out
+}
+
+// checkLiveBounded fails the run if any client saw more LIVE frames than it had reasons to. A LIVE
+// ends a freeze, and a relay freezes only when a connection's first resolve finds nowhere to go, or
+// when a stream the owner had confirmed ends. So a client sees at most one LIVE per connection
+// (1 + reconnects) plus one per owner-side fault the scenario injected. The relay that signalled
+// LIVE whenever Subscribe returned (before #79) flapped FROZEN→LIVE on every refused attempt: about
+// 60 LIVE frames per client in W1, 150 on the cut-off gateway in W5, against a bound of 2–4 here.
+// It also checks the pairing: every LIVE answers a FROZEN.
+func (r *placedRun) checkLiveBounded() {
+	r.t.Helper()
+	for _, cl := range r.clients {
+		cl.mu.Lock()
+		lives, freezes, reconnects := cl.lives, cl.freezes, cl.reconnects
+		cl.mu.Unlock()
+		if bound := 1 + reconnects + r.faults; lives > bound {
+			r.t.Errorf("%s got %d LIVE frames (%d FROZEN), want at most %d (1 + %d reconnects + %d faults): the relay flaps",
+				cl.name, lives, freezes, bound, reconnects, r.faults)
+		}
+		if lives > freezes {
+			r.t.Errorf("%s got %d LIVE frames for %d FROZEN: a LIVE with no freeze to end", cl.name, lives, freezes)
+		}
+	}
+}
+
+func lives(clients []*dstClient) []bool {
+	out := make([]bool, len(clients))
+	for i, cl := range clients {
+		out[i] = cl.live()
 	}
 	return out
 }
@@ -1061,6 +1113,7 @@ func TestDST_PlacementSplitHidesTheOwnerDoesNotPlace(t *testing.T) {
 		placedScenario(t, seed, placedConfig{owners: 3, gateways: 2}, func(r *placedRun) {
 			owner := r.c.ownerOf(r.room)
 			r.c.net.partition(r.c.gws[0].name, owner)
+			r.faults++
 			r.idle(time.Duration(5+r.rng.Int64N(20)) * time.Second)
 			r.c.net.heal(r.c.gws[0].name, owner)
 		})
