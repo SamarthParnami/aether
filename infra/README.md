@@ -114,7 +114,13 @@ For both:
   `auth_token_update_strategy = ROTATE`, the previous token **stays valid until the next
   rotation**: ElastiCache keeps the two most recent, so pods still on the old value keep working
   while they roll. To retire a leaked token, rotate twice, letting the pods roll in between. Never
-  edit the secret by hand: the pods would read a value the cache was never given. The secret has no
+  edit the secret by hand: the pods would read a value the cache was never given. **A failed
+  rotation**: the AWS provider (SDKv2) saves the new `auth_token_wo_version` to state even when
+  the cache update fails, so the next plan shows no change and the cache keeps the old token while
+  the secret holds the new one. Pods that read the new value then fail AUTH and run without the
+  cache (direct push; no state is lost, only the accelerator). Recover by bumping
+  `redis_auth_token_version` again once the cause is fixed: that writes a new secret version, whose
+  derived version differs, so the token is re-sent. Do not hand-edit state. The secret has no
   recovery window, so turning the cache off and on again does not hit a reserved name. The node
   role may `GetSecretValue`/`DescribeSecret` on that one secret, for the pod itself or a Secrets
   Store CSI / External Secrets sync acting as the pod; the node then dials
@@ -194,6 +200,10 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
   scale-up land in the two survivors. With `minDomains: 3`, or the default taint policy, the dead
   AZ counted as an empty domain and held every new pod Pending — the outage would have blocked its
   own recovery. Karpenter balances new nodes over its NodePool's zones without `minDomains`.
+  Pods tolerate the `NoExecute` not-ready/unreachable taints for **30 s** instead of the default
+  300 s, so a dead AZ's pods are evicted and replaced about 4.5 minutes sooner (rooms re-home on
+  lease expiry either way; this is about capacity). Cost: a node unreachable for 30-300 s now
+  loses its pod, i.e. one pod start; `policy_check.py` requires 10-60 s.
   *Not tested against a real scheduler here* (no cluster on this machine); `policy_check.py`
   enforces the fields.
 - **Clean drain, no preStop.** The binary drains on SIGTERM (deregister → `/readyz` false → wait
@@ -252,8 +262,14 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
   (each AZ gets a third of the connections); an empty one drops out of the NLB's DNS, so its
   clients reconnect elsewhere (resume, no lost state, but a blip). **Mitigation: the descheduler
   add-on** (`k8s/addons/descheduler`, a cluster add-on): every 2 minutes it evicts pods that
-  violate the hard zone spread in the `aether` namespace, through the Eviction API (so the PDB
-  still allows one re-home at a time), and the replacement lands in the thin AZ. It costs
+  violate the hard zone spread in the `aether` namespace, through the Eviction API (the PDB is
+  honoured for Ready pods), and the replacement lands in the thin AZ. **`nodeFit` and
+  `topologyBalanceNodeFit` are off**: prod runs one pod per node and Karpenter removes empty
+  nodes, so no existing node in the thin zone ever has room, and with either fit check on it would
+  never evict. Off, the evicted pod goes Pending in the thin zone and Karpenter adds a node there
+  (one c7g.large, ≈ $0.05/h, replacing the node the pod left). **At most one eviction per run**
+  (`maxNoOfPodsToEvictPerNode/PerNamespace/Total: 1`, `concurrencyPolicy: Forbid`), because
+  the PDB's `unhealthyPodEvictionPolicy: AlwaysAllow` does not limit not-ready pods. It costs
   ≈ $0.1/mo; each correction is one extra re-home. Rejected: cross-zone **on** (no skew problem,
   but ≈ 2/3 of the NLB's bytes cross AZs at $0.01/GB each way: ≈ +$55 / +$276 / +$1,380 a month
   at 200 / 1,000 / 5,000 classes on docs/09-cost.md's 20.7 TB/mo at 1,000), and one Deployment
@@ -393,9 +409,11 @@ offline, with AWS credentials stripped from the environment:
    that fails on the network is retried, a manifest that fails validation never is), and
    `policy_check.py` on each rendering: the rules in the section above, one line per violation.
 5. `kubectl kustomize` of `addons/descheduler` and `kubeconform -strict`, plus a check that its
-   policy re-balances the hard zone spread in `aether`, may evict the emptyDir pods, and is mounted.
-6. `policy_check_test.py`: the prod rendering passes, and 17 + 29 in-memory mutations (one
-   guarantee each; the 29 come from the #104 review's mutants) each make the matching rule fire —
+   policy re-balances the hard zone spread in `aether`, may evict the emptyDir pods, evicts with
+   no existing fit (`nodeFit`/`topologyBalanceNodeFit` false), evicts at most one pod per run, and
+   is mounted (`k8s/descheduler_check.py`).
+6. `policy_check_test.py`: the prod rendering passes, and 17 + 33 in-memory mutations (one
+   guarantee each; 29 come from the #104 review's mutants, 4 from the delta review's toleration) each make the matching rule fire —
    so a rule that silently stopped checking fails CI. A Pod Identity ServiceAccount (no IRSA
    annotation, declared with `aether.example.com/aws-auth: pod-identity`) passes.
 

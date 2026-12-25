@@ -103,23 +103,7 @@ for v in $K8S_VERSIONS; do
   kconform -kubernetes-version "$v" "$rendered/descheduler.yaml"
 done
 echo "== descheduler policy re-balances the aether zone spread"
-python3 -I -B - "$rendered/descheduler.yaml" <<'PY'
-import sys, yaml
-docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
-cm = next(d for d in docs if d["kind"] == "ConfigMap")
-pol = yaml.safe_load(cm["data"]["policy.yaml"])
-prof = pol["profiles"][0]
-args = {c["name"]: c.get("args", {}) for c in prof["pluginConfig"]}
-ts = args["RemovePodsViolatingTopologySpreadConstraint"]
-assert pol["apiVersion"] == "descheduler/v1alpha2", pol["apiVersion"]
-assert "RemovePodsViolatingTopologySpreadConstraint" in prof["plugins"]["balance"]["enabled"]
-assert ts["constraints"] == ["DoNotSchedule"] and ts["namespaces"]["include"] == ["aether"], ts
-assert "PodsWithLocalStorage" in args["DefaultEvictor"]["podProtections"]["defaultDisabled"]
-cj = next(d for d in docs if d["kind"] == "CronJob")
-vol = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]["volumes"][0]["configMap"]["name"]
-assert vol == cm["metadata"]["name"], (vol, cm["metadata"]["name"])
-print("descheduler: zone spread re-balanced in namespace aether, emptyDir pods evictable, policy mounted")
-PY
+python3 -I -B k8s/descheduler_check.py "$rendered/descheduler.yaml"
 
 echo "== policy_check_test.py (the policy check can fail)"
 python3 -I -B k8s/policy_check_test.py "$rendered/prod.yaml"

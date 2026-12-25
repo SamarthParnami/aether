@@ -305,6 +305,9 @@ run "existing_dynamodb_endpoint_is_reused" {
 run "existing_endpoint_for_another_service_is_rejected" {
   command = plan
 
+  # All three private route tables, the right VPC and type: only the service is wrong. (With one
+  # route table this run also failed the coverage check, which hid a missing service check.)
+
   variables {
     existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
   }
@@ -316,7 +319,7 @@ run "existing_endpoint_for_another_service_is_rejected" {
       vpc_endpoint_type = "Gateway"
       service_name      = "com.amazonaws.ap-south-1.s3"
       vpc_id            = "vpc-0123456789abcdef0"
-      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1", "rtb-0bbbbbbbbbbbbbbb2", "rtb-0ccccccccccccccc3"]
     }
   }
 
@@ -434,6 +437,8 @@ run "existing_gateway_endpoint_without_route_tables_is_rejected" {
 run "existing_endpoint_in_another_vpc_is_rejected" {
   command = plan
 
+  # All three private route tables, the right service and type: only the VPC is wrong.
+
   variables {
     existing_dynamodb_vpc_endpoint_id = "vpce-0e1157140000000ab"
   }
@@ -445,7 +450,7 @@ run "existing_endpoint_in_another_vpc_is_rejected" {
       vpc_endpoint_type = "Gateway"
       service_name      = "com.amazonaws.ap-south-1.dynamodb"
       vpc_id            = "vpc-0fedcba9876543210"
-      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1"]
+      route_table_ids   = ["rtb-0aaaaaaaaaaaaaaa1", "rtb-0bbbbbbbbbbbbbbb2", "rtb-0ccccccccccccccc3"]
     }
   }
 

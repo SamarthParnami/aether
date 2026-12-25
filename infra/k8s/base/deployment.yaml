@@ -76,6 +76,20 @@ spec:
               app.kubernetes.io/name: aether-node
           matchLabelKeys:
             - pod-template-hash
+      # A dead or partitioned node's pods are evicted after 30 s instead of the default 300 s, so
+      # Karpenter starts replacement capacity about 4.5 minutes sooner when an AZ dies. Rooms do
+      # not wait for this (their leases expire within AETHER_LEASE_TTL and re-home), only capacity
+      # does. Cost: a node that is unreachable for 30-300 s now loses its pod; the replacement is
+      # one pod start, and the node itself, if it comes back empty, is removed by Karpenter (≈ $0).
+      tolerations:
+        - key: node.kubernetes.io/not-ready
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
+        - key: node.kubernetes.io/unreachable
+          operator: Exists
+          effect: NoExecute
+          tolerationSeconds: 30
       # One node's death should cost one owner. Preferred, not required, so a short node supply
       # delays nothing; the zone spread above is the hard rule.
       affinity:

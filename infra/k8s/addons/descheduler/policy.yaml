@@ -1,8 +1,21 @@
 # descheduler v0.37 policy: only the zone spread, only in the aether namespace. Each eviction goes
-# through the Eviction API, so the aether-node PDB (maxUnavailable 1) still allows one re-home at a
-# time, and the replacement pod is placed by the same hard zone spread, i.e. into the thin AZ.
+# through the Eviction API, so the aether-node PDB (maxUnavailable 1) is honoured for Ready pods,
+# and the replacement pod is placed by the same hard zone spread, i.e. into the thin AZ.
+#
+# nodeFit is OFF on purpose. Prod runs one pod per c7g.large and Karpenter removes empty nodes, so
+# there is never an existing node with room in the thin zone. With nodeFit on, the descheduler
+# would never evict and the skew would stay. With it off, the evicted pod goes Pending in the thin
+# zone and Karpenter provisions a node there: one c7g.large, ≈ $0.05/hour, which replaces the node
+# the evicted pod leaves empty.
+#
+# Caps: at most one eviction per run (every 2 minutes), per node, per namespace and in total. The
+# PDB alone is not a cap here: `unhealthyPodEvictionPolicy: AlwaysAllow` lets not-ready pods
+# through it, and a run could otherwise evict several of them at once.
 apiVersion: descheduler/v1alpha2
 kind: DeschedulerPolicy
+maxNoOfPodsToEvictPerNode: 1
+maxNoOfPodsToEvictPerNamespace: 1
+maxNoOfPodsToEvictTotal: 1
 profiles:
   - name: aether-zone-balance
     pluginConfig:
@@ -12,13 +25,15 @@ profiles:
           podProtections:
             defaultDisabled:
               - PodsWithLocalStorage
-          # Evict only when the pod fits on another node, so an eviction never strands it Pending.
-          nodeFit: true
+          # Off: see the header. The evicted pod is meant to go Pending so Karpenter adds a node.
+          nodeFit: false
       - name: RemovePodsViolatingTopologySpreadConstraint
         args:
           # The hard zone spread only; the hostname spread is a preference.
           constraints:
             - DoNotSchedule
+          # Off for the same reason as nodeFit: the thin zone has no existing node with room.
+          topologyBalanceNodeFit: false
           namespaces:
             include:
               - aether

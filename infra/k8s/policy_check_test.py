@@ -71,6 +71,14 @@ def env_entry(docs: list[dict], name: str) -> dict:
 
 # More guarantees, from the #104 review's mutants: (rule that must fire, what breaks, mutation).
 MORE_MUTATIONS = [
+    ("taint-eviction", "default 300 s eviction after a node dies",
+     lambda d: pod(d).update(tolerations=[t for t in pod(d)["tolerations"] if t["key"] != "node.kubernetes.io/unreachable"])),
+    ("taint-eviction", "not-ready pods kept 300 s",
+     lambda d: next(t for t in pod(d)["tolerations"] if t["key"] == "node.kubernetes.io/not-ready").update(tolerationSeconds=300)),
+    ("taint-eviction", "evicted on any blip (0 s)",
+     lambda d: next(t for t in pod(d)["tolerations"] if t["key"] == "node.kubernetes.io/unreachable").update(tolerationSeconds=0)),
+    ("taint-eviction", "unreachable pods kept forever (no tolerationSeconds)",
+     lambda d: next(t for t in pod(d)["tolerations"] if t["key"] == "node.kubernetes.io/unreachable").pop("tolerationSeconds")),
     ("az-spread", "minDomains back (an AZ outage blocks recovery)",
      lambda d: pod(d)["topologySpreadConstraints"][0].update(minDomains=3)),
     ("az-spread", "taints ignored (a dead AZ stays a domain)",
