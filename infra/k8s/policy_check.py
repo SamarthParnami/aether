@@ -46,7 +46,7 @@ REQUIRED_ENV = {
 JWT_KEY_SOURCES = ("AETHER_JWT_HS256_SECRET_FILE", "AETHER_JWT_PUBLIC_KEY_FILE", "AETHER_JWT_JWKS_URL")
 
 DURATION = re.compile(r"^(\d+)(ms|s|m)$")
-# Memory in Mi/Gi only, whole numbers: Devtron and Helm values like "1.5G" or "512M" are decimal
+# Memory in Mi/Gi only, whole numbers: chart values like "1.5G" or "512M" are decimal
 # units (or fractional) and have caused silent mis-sizing (design §6.5).
 MEMORY = re.compile(r"^[1-9][0-9]*(Mi|Gi)$")
 CPU = re.compile(r"^([1-9][0-9]*m|[1-9][0-9]*)$")
@@ -341,7 +341,7 @@ class Checker:
         spec = pdbs[0]["spec"]
         if spec.get("selector", {}).get("matchLabels") != SELECTOR:
             self.fail("pdb", "PDB must select the aether-node pods")
-        # The Devtron trap: minAvailable "" (or any non-integer) silently disables the budget.
+        # The chart trap: minAvailable "" (or any non-integer) silently disables the budget.
         mu, ma = spec.get("maxUnavailable"), spec.get("minAvailable")
         if (mu is None) == (ma is None):
             self.fail("pdb", "set exactly one of maxUnavailable / minAvailable")

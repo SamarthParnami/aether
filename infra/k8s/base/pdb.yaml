@@ -1,6 +1,6 @@
-# A real budget (design §6.5 warns that Devtron's minAvailable: "" silently disables PDBs). One
-# voluntary disruption at a time: every eviction re-homes that pod's rooms, so drains and Karpenter
-# consolidation proceed one owner at a time. Cost: none directly; node drains take a little longer.
+# A real budget (design §6.5 warns that a chart default of minAvailable: "" silently disables
+# PDBs). One voluntary disruption at a time: every eviction re-homes that pod's rooms, so drains
+# and Karpenter consolidation proceed one owner at a time. Cost: none directly; node drains take a little longer.
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

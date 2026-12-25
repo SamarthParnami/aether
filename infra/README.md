@@ -184,7 +184,7 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
 - **Rolling deploy mid-class:** `maxSurge: 1`, `maxUnavailable: 0`, `minReadySeconds: 20`: one
   pod's rooms re-home at a time and settle before the next pod drains. In prod, load-balancer pod
   readiness gates (namespace label) make "ready" mean "healthy in the NLB target group".
-- **A real PodDisruptionBudget:** `maxUnavailable: 1` (an integer, see the Devtron trap below) and
+- **A real PodDisruptionBudget:** `maxUnavailable: 1` (an integer; see the chart trap under "Mapping onto a GitOps CD tool") and
   `unhealthyPodEvictionPolicy: AlwaysAllow`.
 - **No Spot for owners** (docs/09-cost.md §4 #11): required node affinity `NotIn` Spot for both
   Karpenter (`karpenter.sh/capacity-type`) and EKS managed node groups
@@ -201,10 +201,11 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
 - **`AETHER_ZONE`:** the downward API cannot read node labels. The Deployment reads
   `metadata.labels['topology.kubernetes.io/zone']`, which is the AZ where the cluster copies node
   topology labels onto pods (KEP-4742, `PodTopologyLabelsAdmission`), and `""` elsewhere. NODE-CONTRACT
-  allows `""`: the zone is a placement and chaos hint, never a correctness input. If an exact zone
-  is needed before that admission plugin is on, the binary can read it from IMDS
-  (`placement/availability-zone`) itself; an init container would need a shell image and IMDS
-  hop limit 2.
+  allows `""`: the zone is a placement and chaos hint, never a correctness input. The fallback,
+  on the follow-ups list below: the downward API value starts working by itself once the
+  cluster enables KEP-4742; until then the binary can read the AZ from IMDS
+  (`placement/availability-zone`, IMDSv2, hop limit 2 for pods) when `AETHER_ZONE` is empty. An
+  init container would need a shell image, so it is not used.
 - **Services:** `aether-node` (ClusterIP, port 80 → http) for in-cluster use; `aether-node-rpc`
   (headless, `publishNotReadyAddresses`, 9090) because a draining owner still serves RPC for its
   rooms until it releases their leases. Gateways dial the pod IP from the lease, not the Service.
@@ -231,7 +232,7 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
 | HPA ceiling | 24 pods | ≤ $430 if pinned all month | covers the cost model's 6-node peak at 1,000 classes with a third to spare; it is the spend ceiling — raise it, never the floor, before a bigger launch |
 | dev | 3 × 250m / 512Mi | $13 | one pod per AZ, the minimum that survives an AZ |
 | On-demand, no Spot | — | +$42 at 1,000 classes (+$381 at 5,000) | no reclaim-driven owner failovers at peak (§4 #11) |
-| Graviton (arm64) | c7g | −45% vs c7i | the cheapest compute that keeps the k8s/Devtron platform (§4 #10) |
+| Graviton (arm64) | c7g | −45% vs c7i | the cheapest compute that keeps the Kubernetes platform (§4 #10) |
 | 3 AZs + N−1 headroom | — | +$248 at 1,000 classes | an AZ loss freezes ~1/3 of rooms briefly instead of a total outage (§4 #8) |
 | NLB, TLS listener, cross-zone off | — | $54 / $157 / $672 at 200 / 1,000 / 5,000 classes | an ALB would be +$43 at 1,000 with no use for L7; no cross-AZ LB data charges (§4 #9) |
 | PDB `maxUnavailable: 1` | — | $0 (node drains take a little longer) | voluntary disruptions re-home one owner at a time |
@@ -250,28 +251,30 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
 - **The DynamoDB gateway endpoint** on the private route tables (Terraform, above).
 - Optional, not done: an S3 gateway endpoint (also free) takes ECR image-layer pulls off NAT.
 
-### Devtron mapping
+### Mapping onto a GitOps CD tool
 
-Devtron deploys one app from a chart; map the manifests onto it like this (key names vary by
-chart version, so check the chart's values schema):
+The manifests map onto any GitOps / chart-based CD tool (Argo CD, Flux, Devtron, a plain Helm
+chart): one app, deployed from these files or from a chart rendered to the same objects. Key
+names vary by chart and version, so check the chart's values schema; what must survive the
+mapping:
 
-| here | Devtron deployment template |
+| here | in the chart / app config |
 | --- | --- |
-| one Deployment, worker-shaped rolling update (`maxSurge: 1`, `maxUnavailable: 0`, `minReadySeconds: 20`) | one app, rolling strategy with the same values; no blue-green (it would double-own rooms during the switch) |
-| `replicas: 3` (dev) / the HPA (prod, min 6, max 24, CPU 60%, the scale-down behaviour) | replica count / autoscaling block |
-| PDB `maxUnavailable: 1` | the PDB block with a **real integer**: Devtron's default `minAvailable: ""` renders a budget that protects nothing (design §6.5) |
-| requests/limits in `Mi`/`Gi` | resources: never `1.5G` or `512M` (decimal units, or fractional) |
-| `terminationGracePeriodSeconds: 40`, no preStop | the grace-period key; leave any default preStop sleep unset or subtract it from the grace |
-| probes `/readyz` (readiness) and `/healthz` (liveness, startup) | the probe blocks, port 8080 |
-| topology spread + anti-affinity + node affinity (no Spot, arm64 in prod) | the scheduling / affinity blocks (or raw YAML overrides) |
-| `node.env` ConfigMap | environment config (ConfigMap); secrets as a Secret mounted at `/etc/aether/secrets` |
-| ServiceAccount + IRSA annotation | service account name + annotations |
-| `aether-node-public` NLB Service | a LoadBalancer service with the same annotations; not the shared public ALB ingress |
-| headless `aether-node-rpc` | an extra service (ClusterIP `None`, `publishNotReadyAddresses: true`) |
-| NetworkPolicy | raw YAML (most charts have no block for it) |
+| one Deployment, rolling update `maxSurge: 1`, `maxUnavailable: 0`, `minReadySeconds: 20` | one app with a rolling strategy and the same values; no blue-green (both colours would own rooms during the switch) |
+| `replicas: 3` (dev) / the HPA (prod, min 6, max 24, CPU 60%, the scale-down behaviour) | the replica count / autoscaling values |
+| PDB `maxUnavailable: 1` | a **real integer**: a chart default such as `minAvailable: ""` renders a budget that protects nothing (design §6.5) |
+| requests/limits in `Mi`/`Gi` | never `1.5G` or `512M` (decimal units, or fractional) |
+| `terminationGracePeriodSeconds: 40`, no preStop | the grace-period value; leave a chart's default preStop sleep unset, or add it to the grace |
+| probes `/readyz` (readiness) and `/healthz` (liveness, startup) | the probe values, port 8080 |
+| topology spread + anti-affinity + node affinity (no Spot, arm64 in prod) | the scheduling / affinity values (or raw YAML) |
+| `node.env` ConfigMap | the app's environment config; secrets as a Secret mounted at `/etc/aether/secrets`, synced from a secret store |
+| ServiceAccount + IRSA annotation | the service account name and annotations |
+| `aether-node-public` NLB Service | a dedicated LoadBalancer Service with the same annotations |
+| headless `aether-node-rpc` | an extra Service (`clusterIP: None`, `publishNotReadyAddresses: true`) |
+| NetworkPolicy | raw YAML (most charts have no value for it) |
 
-Check with `policy_check.py` on the chart's rendered output (`helm template …`) before the first
-deploy: it catches the Devtron traps above.
+Run `policy_check.py` on the chart's rendered output (`helm template …`, or the tool's manifest
+preview) before the first deploy: it catches the traps above.
 
 ## How it maps to the design
 
@@ -348,6 +351,24 @@ offline, with AWS credentials stripped from the environment:
 
 CI runs the same script in the `infra` job (informational, not a required check).
 
+## Follow-ups
+
+Not done here, each owned elsewhere or waiting on a decision:
+
+1. **Multi-arch image** (release / binary lane): prod runs on Graviton, so the image must be
+   published for `linux/arm64` (and `linux/amd64` for x86 dev clusters). See the contract gaps
+   below.
+2. **`AETHER_ZONE`**: `""` until the cluster enables KEP-4742 (`PodTopologyLabelsAdmission`), then
+   the existing downward-API env carries the AZ with no change here. Before that, the binary can
+   fall back to IMDS (`placement/availability-zone`) when the variable is empty.
+3. **Redis TLS/AUTH env** in the binary (`AETHER_REDIS_TLS`, `AETHER_REDIS_PASSWORD_FILE`,
+   proposed) before `redis_enabled = true` is useful.
+4. **Capacity number**: replace the cost model's 8,000-connections-per-c7g.xlarge assumption with
+   the capacity test's result and re-derive the HPA ceiling.
+5. **Log retention** (`AETHER_LOG_RETENTION`, the inert `expires_at` TTL): a product decision.
+6. **Alarms** (cache evictions/memory/connections, DynamoDB throttles and system errors) and an
+   optional S3 gateway endpoint for image pulls.
+
 ## Before the first apply (owner only)
 
 None of this has been done; each step needs the owner's AWS access.
@@ -380,6 +401,9 @@ secret>`. Until it has them, run with `AETHER_REDIS_ADDR` empty (direct push + l
 contract already supports and the cost model recommends.
 
 The prod overlay runs on Graviton, so the release must publish a `linux/arm64` (ideally
-multi-arch) image. The Dockerfile (`go/cmd/aether-node`) builds for the build host's architecture
-(`GOOS=linux`, no `GOARCH`), so it needs `docker buildx build --platform linux/arm64,linux/amd64`
-(or `GOARCH=$TARGETARCH` with a `--platform=$BUILDPLATFORM` build stage) in the pipeline.
+multi-arch) image. The Dockerfile (`go/cmd/aether-node`, from the binary lane's PR) builds for the
+build host's architecture (`GOOS=linux`, no `GOARCH`). The fix belongs with it: a
+`FROM --platform=$BUILDPLATFORM golang:… AS build` stage, `ARG TARGETOS TARGETARCH`,
+`GOOS=$TARGETOS GOARCH=$TARGETARCH go build`, and
+`docker buildx build --platform linux/arm64,linux/amd64` in the pipeline (CI can build both without
+pushing anywhere).
