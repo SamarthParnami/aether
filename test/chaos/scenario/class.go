@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -69,6 +70,7 @@ type Class struct {
 	mu       sync.Mutex
 	commits  map[*goclient.Client][]uint64 // client_seqs each student committed
 	extra    []history.Client              // histories of drivers that left early
+	watched  []func() history.Client       // other drivers' live histories, for the artifacts
 	nodeLogs map[string][]byte             // output of nodes that already exited
 }
 
@@ -374,10 +376,26 @@ func (c *Class) dumpArtifacts() {
 		_ = history.WriteJSONL(&b, h.Records)
 		_ = os.WriteFile(filepath.Join(dir, h.Name+".jsonl"), b.Bytes(), 0o644)
 	}
+	c.mu.Lock()
+	watched := slices.Clone(c.watched)
+	c.mu.Unlock()
+	for _, f := range watched {
+		h := f()
+		var b bytes.Buffer
+		_ = history.WriteJSONL(&b, h.Records)
+		_ = os.WriteFile(filepath.Join(dir, h.Name+".jsonl"), b.Bytes(), 0o644)
+	}
 	if c.Node != nil {
 		_ = os.WriteFile(filepath.Join(dir, c.Node.Name()+".log"), []byte(c.Node.Output()), 0o644)
 	}
 	c.t.Logf("artifacts in %s", dir)
+}
+
+// Watch adds a driver the class did not start (a TS or old-SDK client) to the failure artifacts.
+func (c *Class) Watch(h func() history.Client) {
+	c.mu.Lock()
+	c.watched = append(c.watched, h)
+	c.mu.Unlock()
 }
 
 func (c *Class) close() {
