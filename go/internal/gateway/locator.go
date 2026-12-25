@@ -214,6 +214,23 @@ func (l *OwnerLocator) readBound() time.Duration {
 	return DefaultOwnerCallTimeout
 }
 
+type lookupOnlyKey struct{}
+
+func withLookupOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, lookupOnlyKey{}, true)
+}
+
+// LookupOnly reports whether an owner lookup's ctx forbids placing an unowned room. The gateway
+// sets it for the ephemeral Broadcast path (07-design-placement §2, §3.3: Join, the relay and Commit
+// may place; Broadcast may not). A directory that claims a room on a miss — the node binary's
+// local placement, until aether-node adopts WithPlacement — must check it and answer "no owner"
+// instead. The gateway's own placement needs no such flag: Broadcast resolves with Owner, never
+// OwnerOrPlace.
+func LookupOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(lookupOnlyKey{}).(bool)
+	return v
+}
+
 // Invalidate drops the pooled client for an owner address — the invalidation half of the pool the
 // design specifies (§2: "invalidated on failover / dial errors"). The gateway calls it after a
 // dial/RPC transport failure to that owner (the pod is gone, or the room re-homed), so the next
