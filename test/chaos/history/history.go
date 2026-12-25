@@ -15,10 +15,12 @@ package history
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 )
 
 // Kind classifies a [Record].
@@ -76,6 +78,41 @@ const (
 	// Note is free-form driver commentary (Note).
 	Note Kind = "note"
 )
+
+// Kinds lists every record kind. A kind is matched exactly: "Event" is not "event".
+var Kinds = []Kind{
+	Dial, Drop, Join, Joined, Event, Commit, Resend, Confirm, Unconfirmed, Fatal, Nack, Status, Error,
+	Gap, Ephemeral, Final, Note,
+}
+
+// Valid reports whether k is one of [Kinds].
+func (k Kind) Valid() bool { return slices.Contains(Kinds, k) }
+
+// RoomScoped reports whether a record of kind k must name its room. Transport records (Dial,
+// Drop), Note, Error (a server Error frame carries no room) and Fatal (a client may stop as a
+// whole) may omit it; everything else happens in one room.
+func (k Kind) RoomScoped() bool {
+	switch k {
+	case Dial, Drop, Note, Error, Fatal:
+		return false
+	}
+	return k.Valid()
+}
+
+// Validate reports why r is not a well-formed record, or nil. The checker judges only valid
+// records: a misspelt kind or a room-scoped record without its room is a harness bug that would
+// otherwise be skipped silently (a "fatl" would hide a terminal failure, a "rejoin" a reload).
+func (r *Record) Validate() error {
+	switch {
+	case r.Kind == "":
+		return errors.New(`record has no "k" (kind)`)
+	case !r.Kind.Valid():
+		return fmt.Errorf("unknown record kind %q", r.Kind)
+	case r.Room == "" && r.Kind.RoomScoped():
+		return fmt.Errorf("%s record has no room", r.Kind)
+	}
+	return nil
+}
 
 // Record is one entry of a client history.
 type Record struct {
@@ -144,14 +181,22 @@ func ReadJSONL(r io.Reader) ([]Record, error) {
 	return out, sc.Err()
 }
 
-// ParseRecord decodes one JSON record and rejects one with no kind.
+// ParseRecord decodes one JSON record strictly: an unknown field, trailing data after the object
+// or a record [Record.Validate] rejects (no kind, an unknown or capitalised kind, a room-scoped
+// kind without a room) is an error. A driver that writes a field the checker does not read has
+// drifted from this format, and drift must fail loudly rather than be judged as something else.
 func ParseRecord(line []byte) (Record, error) {
 	var rec Record
-	if err := json.Unmarshal(line, &rec); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rec); err != nil {
 		return Record{}, err
 	}
-	if rec.Kind == "" {
-		return Record{}, errors.New(`record has no "k" (kind)`)
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Record{}, errors.New("trailing data after the record")
+	}
+	if err := rec.Validate(); err != nil {
+		return Record{}, err
 	}
 	return rec, nil
 }

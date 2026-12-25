@@ -26,10 +26,12 @@ func TestDynamoReader(t *testing.T) {
 	t.Run("corrupt rows", func(t *testing.T) { testCorruptRows(t, ep) })
 }
 
-// newTestReader returns a reader on a fresh, uniquely named log table.
+// newTestReader returns a reader on a fresh, uniquely named log table. Its context is only a
+// safety net against a wedged DynamoDB Local, never what decides the test: every step is bounded
+// by the work it does (a handful of rows), so a slow, loaded machine just takes longer.
 func newTestReader(t *testing.T, ep string) (*DynamoReader, context.Context) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	t.Cleanup(cancel)
 	table := fmt.Sprintf("chaos-log-%s-%d", strings.NewReplacer("/", "-", " ", "-").Replace(t.Name()), time.Now().UnixNano())
 	r, err := NewDynamoReader(ctx, ep, WithTable(table))
@@ -88,13 +90,16 @@ func batchPut(ctx context.Context, t *testing.T, r *DynamoReader, entries []LogE
 	}
 }
 
-// Round-trip through a real DynamoDB Local: more than one page of rows (1200 × ~1 KiB exceeds a
-// Query page's 1 MB), a META row that must be skipped, the conditional put refusing a taken seq,
-// and a checker verdict over what was read back.
+// Round-trip through a real DynamoDB Local: rows big enough that a room's log spans more than one
+// Query page (4 × ~350 KB > the 1 MB page; the reader must follow LastEvaluatedKey), a META row
+// that must be skipped, the conditional put refusing a taken seq, optional writer attributes, and
+// a checker verdict over what was read back. Few rows, so the cost is bounded by work, not time.
 func testRoundTrip(t *testing.T, ep string) {
 	r, ctx := newTestReader(t, ep)
-	const n = 1200
-	value := strings.Repeat("v", 1024)
+	pages := map[string]int{}
+	r.onPage = func(op string) { pages[op]++ }
+	const big, n = 4, 8 // rows 1..big are large; big+1..n small, written through PutEntry
+	value := strings.Repeat("v", 350<<10)
 
 	putRaw(ctx, t, r, map[string]types.AttributeValue{
 		attrRoom: &types.AttributeValueMemberS{Value: "big"}, attrSeq: seqAttr(0),
@@ -102,7 +107,11 @@ func testRoundTrip(t *testing.T, ep string) {
 	})
 	var written []LogEntry
 	for seq := uint64(1); seq <= n; seq++ {
-		e := entry("big", seq, 1+seq/400, fmt.Sprintf("c%d", seq%7), seq, kv(fmt.Sprintf("k%d", seq%13), value+strconv.FormatUint(seq, 10)))
+		v := "small" + strconv.FormatUint(seq, 10)
+		if seq <= big {
+			v = value + strconv.FormatUint(seq, 10)
+		}
+		e := entry("big", seq, 1+seq/3, fmt.Sprintf("c%d", seq%3), seq, kv(fmt.Sprintf("k%d", seq%5), v))
 		if seq%2 == 0 {
 			e.Event.RoomId = "big"
 		}
@@ -111,9 +120,8 @@ func testRoundTrip(t *testing.T, ep string) {
 		}
 		written = append(written, e)
 	}
-	// The bulk goes in batches; a few rows go through PutEntry's conditional put.
-	batchPut(ctx, t, r, written[:n-5])
-	for _, e := range written[n-5:] {
+	batchPut(ctx, t, r, written[:big])
+	for _, e := range written[big:] {
 		if err := r.PutEntry(ctx, e); err != nil {
 			t.Fatalf("put %d: %v", e.Seq, err)
 		}
@@ -137,28 +145,39 @@ func testRoundTrip(t *testing.T, ep string) {
 	if strings.Join(rooms, ",") != "big,small" {
 		t.Fatalf("rooms = %v", rooms)
 	}
-	all, err := r.All(ctx)
+	clear(pages)
+	got, err := r.Log(ctx, "big")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := all["big"]
+	if pages["query"] < 2 {
+		t.Fatalf("read %d rows of ~%d KB in %d Query page(s): the reader's pagination went unexercised", len(got), len(value)>>10, pages["query"])
+	}
 	if len(got) != n {
 		t.Fatalf("read %d entries, wrote %d", len(got), n)
 	}
 	for i, e := range got {
 		w := written[i]
 		if e.Seq != w.Seq || e.Epoch != w.Epoch || !e.HasEpoch || e.Writer != w.Writer || e.Problem != "" || !proto.Equal(e.Event, w.Event) {
-			t.Fatalf("entry %d: got %+v, want %+v", i, e, w)
+			t.Fatalf("entry %d: got seq=%d epoch=%d writer=%q problem=%q, want seq=%d epoch=%d writer=%q", i, e.Seq, e.Epoch, e.Writer, e.Problem, w.Seq, w.Epoch, w.Writer)
 		}
+	}
+	all, err := r.All(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all["big"]) != n {
+		t.Fatalf("All read %d big entries, want %d", len(all["big"]), n)
 	}
 	if s := all["small"]; len(s) != 1 || s[0].HasEpoch || !proto.Equal(s[0].Event, small.Event) {
 		t.Fatalf("small room: %+v", s)
 	}
 
-	// The checker accepts what was read back, and a client that followed the small room.
+	// The checker accepts what was read back (the small room's row predates epochs), and a client
+	// that followed the small room.
 	c := newRec("c", "small", all).dial().join(0).joinedSnap("c1", 0, 0, nil).
 		commit(1, kv("a", "1")).event(1, true).confirm(1, 1).final(1, st("a", "1"))
-	if err := Check(Input{Logs: all, Clients: []history.Client{c.c}}).Err(); err != nil {
+	if err := Check(Input{Logs: all, Clients: []history.Client{c.c}, Options: Options{AllowMissingEpoch: true}}).Err(); err != nil {
 		t.Fatal(err)
 	}
 }

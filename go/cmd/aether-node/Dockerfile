@@ -6,9 +6,19 @@
 #   docker build -f go/cmd/aether-node/Dockerfile -t aether-node:dev .
 #
 # Optional: --build-arg VERSION=v1.2.3 stamps buildinfo.Version.
+#
+# Multi-arch (the prod manifests run on Graviton arm64):
+#
+#   docker buildx build --platform linux/amd64,linux/arm64 -f go/cmd/aether-node/Dockerfile .
+#
+# The build stage runs on the BUILD machine's platform, so buf, the protoc plugins and the Go
+# compiler run natively (no qemu), and Go cross-compiles the binary for TARGETOS/TARGETARCH. The
+# binary is static (CGO_ENABLED=0), so cross-compiling needs nothing else. The final stage is a
+# multi-arch distroless image and picks the target's variant by itself.
 
 ARG GO_VERSION=1.26
-FROM golang:${GO_VERSION}-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-bookworm AS build
+ARG TARGETOS TARGETARCH
 
 # Code generation with local plugins at the versions buf.gen.yaml pins — no BSR access needed.
 ARG BUF_VERSION=v1.76.0
@@ -33,14 +43,14 @@ RUN buf generate --template go/cmd/aether-node/buf.gen.go.yaml
 ARG VERSION=0.0.0-dev
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/go/pkg/mod \
-    cd go && CGO_ENABLED=0 GOOS=linux go build -trimpath \
+    cd go && CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
       -ldflags "-s -w -X github.com/SamarthParnami/aether/go/internal/buildinfo.Version=${VERSION}" \
       -o /out/aether-node ./cmd/aether-node
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/aether-node /aether-node
-# Client WebSocket + health + metrics, and the owner RPC. The admin listener (pprof) stays on
-# loopback unless AETHER_ADMIN_ADDR says otherwise.
-EXPOSE 8080 9090
+# Client WebSocket + health, the owner RPC, and /metrics. The admin listener (pprof, /node) stays
+# on loopback unless AETHER_ADMIN_ADDR says otherwise.
+EXPOSE 8080 9090 9091
 USER nonroot:nonroot
 ENTRYPOINT ["/aether-node"]

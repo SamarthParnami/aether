@@ -4,14 +4,27 @@
 //
 // Its recovery behaviour mirrors the TypeScript SDK (packages/client/src/room.ts):
 //   - Join with from_seq = cursor and a stable session_nonce; adopt a snapshot when Joined has one.
-//   - Apply an Event iff room_seq == cursor+1; ignore (record Applied=false) one at or below the
-//     cursor — an idempotent replay.
+//   - Apply an Event iff room_seq == cursor+1, folding it with the harness reducer (the classroom
+//     fields included); ignore (record Applied=false) one at or below the cursor — an idempotent
+//     replay.
 //   - Commits go out strictly one at a time with a monotonic client_seq; a commit is confirmed when
 //     its own Event fans back (origin_client_id/origin_client_seq). The head commit is re-sent on a
 //     retry timer, on RoomStatus LIVE and after every (re)Join. Nack UNAVAILABLE / NOT_JOINED keep
 //     it buffered; any other Nack (e.g. PERMISSION_DENIED) is terminal for that commit. A commit
 //     sent CommitMaxAttempts times without a confirmation is given up as Unconfirmed, like the
 //     SDK's CommitUnconfirmedError.
+//   - Joined.last_client_seq (#86), in the SDK's two steps (room.ts countOnFrom and settleUpTo):
+//     on the FIRST Joined the client_seq counter is raised past the mark and every queued commit
+//     (none has been sent yet) is renumbered above it, so a reused session_nonce does not have its
+//     new commits deduped away; on every snapshot Joined each commit already SENT with client_seq
+//     <= the mark is settled as confirmed (room_seq unknown, recorded as Confirm seq 0) — the
+//     snapshot holds it, so its Event will never come and a resend is a silent dedup no-op. A
+//     commit never sent is never settled against the mark.
+//
+// Sends are accounted when a frame is handed to the socket, never when it is queued: the Commit
+// record (first copy) or Resend record (later copies), CommitMaxAttempts and "sent" all count
+// copies the connection's writer actually wrote, so a copy stranded in a dead connection's queue
+// counts for nothing.
 //   - A dropped transport re-dials (rotating through the configured gateway URLs, with seeded,
 //     jittered backoff), fetching fresh handshake headers (e.g. a new token after a 4401 "token
 //     expired" close) on every dial, and resumes from the cursor.
@@ -41,6 +54,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/test/chaos/history"
+	"github.com/SamarthParnami/aether/test/chaos/reducer"
 )
 
 // Config configures a Client.
@@ -76,7 +90,7 @@ type Config struct {
 	SlowRead time.Duration
 	// ReadLimit caps a received frame. Default 16 MiB (snapshots can be large).
 	ReadLimit int64
-	// DialTimeout bounds one handshake. Default 5s.
+	// DialTimeout bounds one handshake. Default (0) 5s; negative means unbounded.
 	DialTimeout time.Duration
 	// ResumeAfterResends, if > 0, resumes (reconnects and re-Joins from the cursor) when the head
 	// commit has been re-sent this many times on one connection without a confirmation. A commit
@@ -91,6 +105,7 @@ var (
 	ErrRejected     = errors.New("goclient: commit rejected")
 	ErrUnconfirmed  = errors.New("goclient: commit given up unconfirmed (durability unknown)")
 	ErrJoinRejected = errors.New("goclient: join rejected")
+	ErrNoURLs       = errors.New("goclient: no gateway URLs configured")
 )
 
 // DialError is a failed WebSocket handshake.
@@ -115,17 +130,19 @@ type Client struct {
 	header    http.Header
 	hist      history.Client
 	cursor    uint64
-	state     map[string][]byte
+	state     *aetherv1.RoomState // the materialized state, folded with the harness reducer
 	clientID  string
-	clientSeq uint64
+	clientSeq uint64               // the last client_seq assigned
+	lastID    uint64               // the last commit handle Commit returned
 	queue     []*pending           // unconfirmed commits, client_seq order
 	inFlight  uint64               // the client_seq currently on the wire (0 = none)
-	outcome   map[uint64]error     // terminal commit outcomes (nil = confirmed)
-	confirmAt map[uint64]uint64    // client_seq → room_seq it was confirmed at
+	outcome   map[uint64]error     // commit handle → terminal outcome (nil = confirmed)
+	confirmAt map[uint64]uint64    // commit handle → room_seq it was confirmed at (0 = unknown)
 	pings     map[string]chan bool // ping id → waiter
 	sess      *session             // the live connection, nil while disconnected
 	joined    bool                 // the current session has its Joined
 	joinErr   *aetherv1.Error      // the terminal Join refusal, if any: stop reconnecting
+	stopped   error                // why the driver stopped for good (join refused, no URLs)
 	lastDial  *DialError
 	changed   chan struct{} // closed and replaced on every state change
 	dials     int           // handshake attempts
@@ -140,15 +157,25 @@ type Client struct {
 }
 
 type pending struct {
-	seq      uint64
-	body     *aetherv1.EventBody
-	sends    int // sends in total
-	sessSend int // sends on the current connection
+	id   uint64 // the handle Commit returned; outcome and confirmAt are keyed by it
+	seq  uint64 // the client_seq on the wire: id, unless the first Joined renumbered it
+	body *aetherv1.EventBody
+	// sent is set once a copy has been handed to a socket: only then may Joined.last_client_seq
+	// settle it.
+	sent      bool
+	sends     int  // copies handed to a socket, in total
+	sessSend  int  // copies handed to the current connection's socket
+	unwritten bool // a copy waits in the current connection's queue, not yet written
+	done      bool // confirmed, settled, refused or given up: a leftover copy is not written
 }
 
 type frame struct {
 	typ  websocket.MessageType
 	data []byte
+	// commit is the commit this frame carries a copy of: accounted when it is written.
+	commit *pending
+	// rec, if set, is recorded when the frame is written (raw sends).
+	rec *history.Record
 }
 
 type session struct {
@@ -171,14 +198,14 @@ func New(cfg Config) *Client {
 	if cfg.ReadLimit <= 0 {
 		cfg.ReadLimit = 16 << 20
 	}
-	if cfg.DialTimeout <= 0 {
+	if cfg.DialTimeout == 0 {
 		cfg.DialTimeout = 5 * time.Second
 	}
 	c := &Client{
 		cfg:       cfg,
 		rng:       cfg.Rand,
 		header:    cfg.Header.Clone(),
-		state:     map[string][]byte{},
+		state:     reducer.Empty(),
 		outcome:   map[uint64]error{},
 		confirmAt: map[uint64]uint64{},
 		pings:     map[string]chan bool{},
@@ -226,22 +253,23 @@ func (c *Client) SetHeader(h http.Header) {
 	c.header = h.Clone()
 }
 
-// Commit enqueues a durable commit and returns its client_seq. It does not block; see
-// WaitConfirmed.
+// Commit enqueues a durable commit and returns its handle for WaitConfirmed. It does not block.
+// The handle is the commit's client_seq unless the first Joined renumbered the queue (a reused
+// session_nonce whose client_id already has commits; see Joined.last_client_seq): the history
+// always records the client_seq actually sent.
 func (c *Client) Commit(body *aetherv1.EventBody) uint64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.lastID++
 	c.clientSeq++
-	seq := c.clientSeq
-	b, _ := proto.Marshal(body)
-	c.record(history.Record{Kind: history.Commit, ClientSeq: seq, Body: b})
-	if c.joinErr != nil {
-		c.giveUp(&pending{seq: seq}, ErrJoinRejected)
-		return seq
+	p := &pending{id: c.lastID, seq: c.clientSeq, body: body}
+	if c.stopped != nil {
+		c.giveUp(p, c.stopped)
+		return p.id
 	}
-	c.queue = append(c.queue, &pending{seq: seq, body: body})
+	c.queue = append(c.queue, p)
 	c.sendHead()
-	return seq
+	return p.id
 }
 
 // Broadcast sends an ephemeral (lossy, unacked) message if connected; it reports whether it was
@@ -280,29 +308,47 @@ func (c *Client) Ping(ctx context.Context, id string) error {
 	}
 }
 
-// SendRaw writes an arbitrary frame on the current connection (broken-frame scenarios).
+// SendRaw writes an arbitrary frame on the current connection (broken-frame scenarios). It is
+// recorded as a Note when written.
 func (c *Client) SendRaw(data []byte, binary bool) error {
 	typ := websocket.MessageText
 	if binary {
 		typ = websocket.MessageBinary
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.sess == nil {
-		return errors.New("goclient: not connected")
-	}
-	c.record(history.Record{Kind: history.Note, Note: fmt.Sprintf("send raw %d bytes binary=%v", len(data), binary)})
-	return c.push(frame{typ: typ, data: data})
+	return c.sendRaw(frame{typ: typ, data: data, rec: &history.Record{
+		Kind: history.Note, Note: fmt.Sprintf("send raw %d bytes binary=%v", len(data), binary),
+	}})
 }
 
 // SendMessage marshals and writes an arbitrary ClientMessage on the current connection (e.g. a
-// Commit to a room the driver did not join).
+// Commit to a room the driver did not join). What it sends is recorded when written, as the
+// driver's own frames are: a Commit as a Commit record (of the room it names), a Join as a Join
+// record, anything else as a Note. The driver's own commit bookkeeping does not see it.
 func (c *Client) SendMessage(m *aetherv1.ClientMessage) error {
 	data, err := proto.Marshal(m)
 	if err != nil {
 		return err
 	}
-	return c.SendRaw(data, true)
+	rec := &history.Record{Kind: history.Note, Note: fmt.Sprintf("send message %T", m.GetBody())}
+	switch b := m.GetBody().(type) {
+	case *aetherv1.ClientMessage_Commit:
+		body, _ := proto.Marshal(b.Commit.GetBody())
+		// A Commit naming no room is recorded under the driver's own room, which is where the
+		// gateway's answer (if any) is judged.
+		rec = &history.Record{Kind: history.Commit, Room: b.Commit.GetRoomId(), ClientSeq: b.Commit.GetClientSeq(), Body: body}
+	case *aetherv1.ClientMessage_Join:
+		rec = &history.Record{Kind: history.Join, Room: b.Join.GetRoomId(), Seq: b.Join.GetFromSeq()}
+	}
+	return c.sendRaw(frame{typ: websocket.MessageBinary, data: data, rec: rec})
+}
+
+func (c *Client) sendRaw(f frame) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess == nil {
+		return errors.New("goclient: not connected")
+	}
+	return c.push(f)
 }
 
 // SendOversized writes one binary frame of n bytes (oversized-frame scenarios).
@@ -328,11 +374,45 @@ func (c *Client) ClientID() string {
 	return c.clientID
 }
 
-// State is a copy of the materialized state.
+// State is a copy of the materialized key/value entries.
 func (c *Client) State() map[string][]byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return maps.Clone(c.state)
+	return maps.Clone(c.state.GetEntries())
+}
+
+// RoomState is a copy of the whole materialized state, classroom fields included.
+func (c *Client) RoomState() *aetherv1.RoomState {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return reducer.Clone(c.state)
+}
+
+// Err is why the driver stopped for good — a terminal Join refusal (wrapping ErrJoinRejected) or
+// no gateway URLs (ErrNoURLs) — or nil while it is still running or recovering.
+func (c *Client) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stopped
+}
+
+// Wait blocks until cond reports true or ctx is done. cond runs without the driver's lock (it may
+// call the Client's accessors) and is re-evaluated after every change the driver makes: a frame
+// handled, a record appended, a connection up or down. It never polls.
+func (c *Client) Wait(ctx context.Context, cond func() bool) error {
+	for {
+		c.mu.Lock()
+		ch := c.changed
+		c.mu.Unlock()
+		if cond() {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return fmt.Errorf("goclient %s: %w", c.cfg.Name, ctx.Err())
+		}
+	}
 }
 
 // Outstanding is the number of unconfirmed commits.
@@ -386,8 +466,10 @@ func (c *Client) Stats() Stats {
 	return Stats{Dials: c.dials, DialFailure: c.dialFails, Reconnects: max(0, c.sessions-1)}
 }
 
-// WaitConfirmed blocks until commit seq is confirmed (returns its room_seq), terminally failed
-// (ErrRejected, ErrUnconfirmed, ErrJoinRejected), the client closes (ErrClosed) or ctx is done.
+// WaitConfirmed blocks until the commit whose handle Commit returned is confirmed (returns its
+// room_seq, or 0 when Joined.last_client_seq settled it and the room_seq is unknown), terminally
+// failed (ErrRejected, ErrUnconfirmed, ErrJoinRejected, ErrNoURLs), the client closes (ErrClosed)
+// or ctx is done.
 func (c *Client) WaitConfirmed(ctx context.Context, seq uint64) (uint64, error) {
 	for {
 		c.mu.Lock()
@@ -452,7 +534,8 @@ func (c *Client) Close() history.Client {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.record(history.Record{Kind: history.Final, Seq: c.cursor, State: maps.Clone(c.state)})
+	rs, _ := proto.Marshal(c.state)
+	c.record(history.Record{Kind: history.Final, Seq: c.cursor, State: maps.Clone(c.state.GetEntries()), RoomState: rs})
 	h := history.Client{Name: c.hist.Name, Records: append([]history.Record(nil), c.hist.Records...)}
 	c.final = &h
 	return h
@@ -461,9 +544,17 @@ func (c *Client) Close() history.Client {
 // ===== connection lifecycle =====
 
 func (c *Client) runLoop(ctx context.Context) {
+	c.mu.Lock()
+	if len(c.cfg.URLs) == 0 {
+		c.stop(ErrNoURLs)
+		c.record(history.Record{Kind: history.Fatal, Msg: ErrNoURLs.Error()})
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
 	for attempt := 0; ; {
 		c.mu.Lock()
-		if c.joinErr != nil {
+		if c.stopped != nil {
 			c.mu.Unlock()
 			return
 		}
@@ -503,7 +594,10 @@ func (c *Client) runLoop(ctx context.Context) {
 
 // connect runs one connection to completion and reports whether it got a Joined.
 func (c *Client) connect(ctx context.Context, url string, header http.Header) bool {
-	dctx, dcancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
+	dctx, dcancel := context.WithCancel(ctx)
+	if c.cfg.DialTimeout > 0 {
+		dctx, dcancel = context.WithTimeout(ctx, c.cfg.DialTimeout)
+	}
 	ws, resp, err := websocket.Dial(dctx, url, &websocket.DialOptions{HTTPHeader: header, Subprotocols: c.cfg.Subprotocols})
 	dcancel()
 	if resp != nil && resp.Body != nil {
@@ -556,9 +650,7 @@ func (c *Client) connect(ctx context.Context, url string, header http.Header) bo
 	wg.Wait()
 
 	c.mu.Lock()
-	if c.sess == s {
-		c.sess, c.joined, c.inFlight = nil, false, 0
-	}
+	c.detach(s)
 	if s.closedBy == "" && ctx.Err() == nil {
 		rec := history.Record{Kind: history.Drop, Note: "closed"}
 		if readErr != nil {
@@ -577,12 +669,27 @@ func (c *Client) connect(ctx context.Context, url string, header http.Header) bo
 	return gotJoined
 }
 
+// detach forgets s as the current connection (c.mu held). A copy of a commit still in its queue
+// died with it, unwritten.
+func (c *Client) detach(s *session) {
+	if c.sess != s {
+		return
+	}
+	c.sess, c.joined, c.inFlight = nil, false, 0
+	for _, p := range c.queue {
+		p.unwritten = false
+	}
+}
+
 func (c *Client) writeLoop(ctx context.Context, s *session) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case f := <-s.out:
+			if !c.beginWrite(ctx, s, f) {
+				continue
+			}
 			wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			err := s.ws.Write(wctx, f.typ, f.data)
 			cancel()
@@ -592,6 +699,35 @@ func (c *Client) writeLoop(ctx context.Context, s *session) {
 			}
 		}
 	}
+}
+
+// beginWrite accounts for a frame the writer is about to hand to the socket, and reports whether
+// to write it at all: not once the session is over, nor a leftover copy of a resolved commit.
+func (c *Client) beginWrite(ctx context.Context, s *session, f frame) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess != s || ctx.Err() != nil {
+		return false
+	}
+	if p := f.commit; p != nil {
+		p.unwritten = false
+		if p.done {
+			return false
+		}
+		if p.sends == 0 {
+			body, _ := proto.Marshal(p.body)
+			c.record(history.Record{Kind: history.Commit, ClientSeq: p.seq, Body: body})
+		} else {
+			c.record(history.Record{Kind: history.Resend, ClientSeq: p.seq})
+		}
+		p.sent = true
+		p.sends++
+		p.sessSend++
+	}
+	if f.rec != nil {
+		c.record(*f.rec)
+	}
+	return true
 }
 
 func (c *Client) readLoop(ctx context.Context, s *session) (gotJoined bool, err error) {
@@ -692,21 +828,29 @@ func (c *Client) handle(s *session, m *aetherv1.ServerMessage) bool {
 }
 
 func (c *Client) onJoined(j *aetherv1.Joined) {
+	mark := j.GetLastClientSeq()
 	rec := history.Record{Kind: history.Joined, ClientID: j.GetClientId(), Head: j.GetCurrentSeq()}
-	if c.clientID != "" && j.GetClientId() != c.clientID {
+	if mark > 0 {
+		rec.Note = fmt.Sprintf("last_client_seq=%d", mark)
+	}
+	if c.clientID == "" {
+		c.countOnFrom(mark) // the first Joined: nothing has been sent yet
+	} else if j.GetClientId() != c.clientID {
 		c.record(history.Record{Kind: history.Note, Note: fmt.Sprintf("client_id changed %s -> %s", c.clientID, j.GetClientId())})
 	}
 	c.clientID = j.GetClientId()
-	if snap := j.GetSnapshot(); snap != nil {
-		rec.Snapshot, rec.Seq = true, snap.GetRoomSeq()
-		rec.State = maps.Clone(snap.GetState().GetEntries())
-		c.state = maps.Clone(snap.GetState().GetEntries())
-		if c.state == nil {
-			c.state = map[string][]byte{}
-		}
+	snap := j.GetSnapshot()
+	if snap != nil {
+		c.state = reducer.Clone(snap.GetState())
 		c.cursor = snap.GetRoomSeq()
+		rec.Snapshot, rec.Seq = true, snap.GetRoomSeq()
+		rec.State = maps.Clone(c.state.GetEntries())
+		rec.RoomState, _ = proto.Marshal(c.state)
 	}
 	c.record(rec)
+	if snap != nil {
+		c.settleUpTo(mark)
+	}
 	c.joined = true
 	c.inFlight = 0
 	for _, p := range c.queue {
@@ -726,8 +870,10 @@ func (c *Client) onEvent(s *session, e *aetherv1.Event) {
 	gap := false
 	switch {
 	case e.GetRoomSeq() == expected:
-		if kv := e.GetBody().GetKvSet(); kv != nil {
-			c.state[kv.GetKey()] = append([]byte{}, kv.GetValue()...)
+		if err := reducer.Fold(c.state, e.GetBody()); err != nil {
+			// Applied all the same (the cursor must move), but the state cannot follow: a harness
+			// reducer gap the checker reports on its own fold of the log.
+			c.record(history.Record{Kind: history.Note, Seq: e.GetRoomSeq(), Note: "cannot fold: " + err.Error()})
 		}
 		c.cursor = e.GetRoomSeq()
 		rec.Applied = true
@@ -757,11 +903,50 @@ func (c *Client) confirm(cseq, roomSeq uint64) {
 		if c.inFlight == cseq {
 			c.inFlight = 0
 		}
-		c.outcome[cseq] = nil
-		c.confirmAt[cseq] = roomSeq
+		p.done = true
+		c.outcome[p.id] = nil
+		c.confirmAt[p.id] = roomSeq
 		c.record(history.Record{Kind: history.Confirm, ClientSeq: cseq, Seq: roomSeq})
 		c.sendHead()
 		return
+	}
+}
+
+// countOnFrom is step 1 of Joined.last_client_seq, on the first Joined only: raise the client_seq
+// counter past mark and renumber every queued commit above it. Nothing has been sent before the
+// first Joined, so no client_seq on the wire changes; a reused session_nonce whose client_id
+// already committed up to mark would otherwise have these commits deduped away.
+func (c *Client) countOnFrom(mark uint64) {
+	if mark == 0 {
+		return
+	}
+	for _, p := range c.queue {
+		p.seq += mark
+	}
+	c.clientSeq += mark
+	c.record(history.Record{Kind: history.Note, Note: fmt.Sprintf(
+		"first Joined has last_client_seq=%d: client_seq counter raised to %d, %d queued commits renumbered", mark, c.clientSeq, len(c.queue))})
+}
+
+// settleUpTo is step 2 of Joined.last_client_seq, on every snapshot Joined: the snapshot holds
+// this client's commits up to mark, so their Events (the acks) will never come and a resend is a
+// silent dedup no-op. Settle, in commit order, each SENT commit with client_seq <= mark as
+// confirmed at an unknown room_seq; stop at the first one above mark or never sent (that one is
+// not ours in there).
+func (c *Client) settleUpTo(mark uint64) {
+	for len(c.queue) > 0 {
+		p := c.queue[0]
+		if p.seq > mark || !p.sent {
+			return
+		}
+		c.queue = c.queue[1:]
+		if c.inFlight == p.seq {
+			c.inFlight = 0
+		}
+		p.done = true
+		c.outcome[p.id] = nil
+		c.confirmAt[p.id] = 0
+		c.record(history.Record{Kind: history.Confirm, ClientSeq: p.seq, Note: fmt.Sprintf("settled by Joined.last_client_seq=%d", mark)})
 	}
 }
 
@@ -780,7 +965,8 @@ func (c *Client) onNack(n *aetherv1.Nack) {
 	for i, p := range c.queue {
 		if p.seq == n.GetClientSeq() {
 			c.queue = append(c.queue[:i], c.queue[i+1:]...)
-			c.outcome[p.seq] = fmt.Errorf("%w: %s", ErrRejected, n.GetReason())
+			p.done = true
+			c.outcome[p.id] = fmt.Errorf("%w: %s", ErrRejected, n.GetReason())
 			break
 		}
 	}
@@ -804,17 +990,30 @@ func (c *Client) onError(s *session, e *aetherv1.Error) {
 	}
 	c.joinErr = e
 	c.record(history.Record{Kind: history.Fatal, Code: e.GetCode(), Msg: "join rejected: " + e.GetMessage()})
+	c.stop(fmt.Errorf("%w: %s", ErrJoinRejected, e.GetCode()))
+}
+
+// stop ends the driver for good: every outstanding commit is given up with why, and so is every
+// later Commit.
+func (c *Client) stop(why error) {
+	c.stopped = why
 	for _, p := range c.queue {
-		c.giveUp(p, fmt.Errorf("%w: %s", ErrJoinRejected, e.GetCode()))
+		c.giveUp(p, why)
 	}
 	c.queue, c.inFlight = nil, 0
 	c.notify()
 }
 
-// giveUp ends a commit without a confirmation: its durability is unknown to the driver.
+// giveUp ends a commit without a confirmation: its durability is unknown to the driver (or, for
+// one never sent, it is known not to be durable — recorded all the same, the app saw it fail).
 func (c *Client) giveUp(p *pending, why error) {
-	c.outcome[p.seq] = why
-	c.record(history.Record{Kind: history.Unconfirmed, ClientSeq: p.seq, Note: why.Error()})
+	p.done = true
+	c.outcome[p.id] = why
+	note := why.Error()
+	if !p.sent {
+		note += " (never sent)"
+	}
+	c.record(history.Record{Kind: history.Unconfirmed, ClientSeq: p.seq, Note: note})
 }
 
 // sendHead sends the lowest unconfirmed commit — and only that one — once the current connection
@@ -834,15 +1033,16 @@ func (c *Client) sendHead() {
 			c.sess.cancel()
 			return
 		}
-		if p.sends > 0 {
-			c.record(history.Record{Kind: history.Resend, ClientSeq: p.seq})
-		}
-		p.sends++
-		p.sessSend++
 		c.inFlight = p.seq
-		c.sendMsg(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
+		if p.unwritten {
+			return // a copy still waits for the writer: one is enough
+		}
+		data, err := proto.Marshal(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
 			RoomId: c.cfg.Room, ClientSeq: p.seq, Body: p.body,
 		}}})
+		if err == nil && c.push(frame{typ: websocket.MessageBinary, data: data, commit: p}) == nil {
+			p.unwritten = true
+		}
 		return
 	}
 }
@@ -887,6 +1087,7 @@ func (c *Client) record(r history.Record) {
 		r.At = int64(time.Since(c.start))
 	}
 	c.hist.Append(r)
+	c.notify()
 }
 
 func (c *Client) notify() {

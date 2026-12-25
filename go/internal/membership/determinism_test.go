@@ -146,3 +146,20 @@ func TestRankAgreesOnAddrAcrossInputOrders(t *testing.T) {
 		}
 	}
 }
+
+// Zone is part of Node, so it is part of the total order too: two rows agreeing on (ID, Addr) and
+// differing only in Zone must still resolve to the same survivor whatever order they arrive in.
+// Without the Zone tie-break the comparator calls them equal and the survivor is input-order
+// dependent again — the original defect, one field over.
+func TestNewViewDuplicateZoneIsResolvedBySetNotOrder(t *testing.T) {
+	zHi := membership.Node{ID: "dup", Addr: "10.0.0.1:7001", Zone: "az-9"}
+	zLo := membership.Node{ID: "dup", Addr: "10.0.0.1:7001", Zone: "az-1"}
+	for _, dup := range [][]membership.Node{{zHi, zLo}, {zLo, zHi}} {
+		for _, node := range membership.NewView(buildFleet(64, dup...)).Nodes() {
+			if node.ID == "dup" && node.Zone != zLo.Zone {
+				t.Errorf("input order [%s %s]: duplicate kept Zone %q, want %q (the lowest)",
+					dup[0].Zone, dup[1].Zone, node.Zone, zLo.Zone)
+			}
+		}
+	}
+}

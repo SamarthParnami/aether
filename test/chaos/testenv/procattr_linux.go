@@ -40,8 +40,8 @@ func listensOn(pid, port int) (bool, error) {
 				continue
 			}
 			i := strings.LastIndexByte(f[1], ':')
-			p, err := strconv.ParseUint(f[1][i+1:], 16, 32)
-			if err != nil || int(p) != port {
+			p, err := strconv.ParseUint(f[1][i+1:], 16, 16)
+			if err != nil || port < 0 || p != uint64(port) {
 				continue
 			}
 			inodes["socket:["+f[9]+"]"] = true

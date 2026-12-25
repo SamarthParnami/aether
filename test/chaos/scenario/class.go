@@ -347,6 +347,9 @@ func (c *Class) Verify(opts check.Options) check.Report {
 		if truth, err = witnessLog(c.cfg.Room, witness); err != nil {
 			c.t.Fatal(err)
 		}
+		// Events carry no fencing epoch, so a witness's log has none: I4 (one writing owner) is
+		// judged only against the DynamoDB log.
+		opts.AllowMissingEpoch = true
 	}
 	rep := check.Check(check.Input{Logs: truth, Clients: clients, NodeLogs: logs, Options: opts})
 	c.t.Logf("checker (truth: %s): %d violations; stats %+v", c.TruthKind(), len(rep.Violations), rep.Stats)

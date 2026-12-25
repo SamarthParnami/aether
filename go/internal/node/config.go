@@ -46,7 +46,10 @@ const (
 type Config struct {
 	Dev bool // -dev / AETHER_DEV=1: single node, in-memory store, dev auth, loopback listeners
 
-	NodeID string // lease owner id and membership id
+	// NodeID is the configured name: AETHER_NODE_ID, else POD_NAME, else the hostname. Start
+	// appends a per-start suffix to it (processNodeID); that full id is the lease owner and the
+	// membership id.
+	NodeID string
 	Zone   string // availability-zone label (topology only)
 
 	HTTPAddr    string // client WebSocket + /healthz /readyz (the only listener the client LB targets)
@@ -63,7 +66,9 @@ type Config struct {
 	AWS      AWSConfig
 	DynamoDB DynamoDBConfig
 
-	RedisAddr string // "" = no Redis: local direct push + log poll only
+	RedisAddr     string // host:port; "" = no Redis (the default): local direct push + log poll only
+	RedisTLS      bool   // rediss:// instead of redis://
+	RedisAuthFile string // file holding the Redis AUTH token; read at Start, never logged
 
 	AuthMode           string
 	AllowDevAuth       bool
@@ -242,6 +247,8 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 		MembershipTable: p.str("AETHER_DYNAMODB_MEMBERSHIP_TABLE", "aether-members"),
 	}
 	c.RedisAddr = p.str("AETHER_REDIS_ADDR", "")
+	c.RedisTLS = p.boolean("AETHER_REDIS_TLS", false)
+	c.RedisAuthFile = p.str("AETHER_REDIS_PASSWORD_FILE", "")
 
 	c.AuthMode = strings.ToLower(p.str("AETHER_AUTH_MODE", devOr(AuthDev, AuthJWT)))
 	allowDevAuth := p.boolean("AETHER_ALLOW_DEV_AUTH", false) // parsed even under -dev
@@ -350,6 +357,13 @@ func (c *Config) validate() []error {
 		if _, _, err := net.SplitHostPort(c.RedisAddr); err != nil {
 			bad("AETHER_REDIS_ADDR", "%q is not host:port: %v", c.RedisAddr, err)
 		}
+	} else {
+		if c.RedisTLS {
+			bad("AETHER_REDIS_TLS", "set without AETHER_REDIS_ADDR")
+		}
+		if c.RedisAuthFile != "" {
+			bad("AETHER_REDIS_PASSWORD_FILE", "set without AETHER_REDIS_ADDR")
+		}
 	}
 
 	switch c.AuthMode {
@@ -453,7 +467,7 @@ func (c *Config) minLeaseTTL() time.Duration {
 func checkBindAddr(addr string) error {
 	_, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("%q is not host:port: %v", addr, err)
+		return fmt.Errorf("%q is not host:port: %w", addr, err)
 	}
 	if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
 		return fmt.Errorf("%q: invalid port %q", addr, port)

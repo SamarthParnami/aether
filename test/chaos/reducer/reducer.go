@@ -10,6 +10,7 @@
 package reducer
 
 import (
+	"fmt"
 	"slices"
 
 	"google.golang.org/protobuf/proto"
@@ -33,19 +34,34 @@ func Clone(s *aetherv1.RoomState) *aetherv1.RoomState {
 	return out
 }
 
-// Replay folds bodies in order on top of a copy of snapshot (nil = genesis).
-func Replay(snapshot *aetherv1.RoomState, bodies ...*aetherv1.EventBody) *aetherv1.RoomState {
+// Replay folds bodies in order on top of a copy of snapshot (nil = genesis). It stops at the first
+// body [Fold] cannot fold and returns the state folded so far with that error.
+func Replay(snapshot *aetherv1.RoomState, bodies ...*aetherv1.EventBody) (*aetherv1.RoomState, error) {
 	st := Clone(snapshot)
-	for _, b := range bodies {
-		Fold(st, b)
+	for i, b := range bodies {
+		if err := Fold(st, b); err != nil {
+			return st, fmt.Errorf("body %d: %w", i, err)
+		}
 	}
-	return st
+	return st, nil
 }
 
-// Fold applies one event body to state, mutating it. An unknown kind, an unset oneof or a missing
-// submessage changes nothing; everything stored is copied.
-func Fold(state *aetherv1.RoomState, body *aetherv1.EventBody) {
+// Fold applies one event body to state, mutating it; everything stored is copied. A nil body, an
+// unset oneof or a missing submessage changes nothing, as in roomcore.
+//
+// A oneof member this copy does not handle — a kind added to events.proto without extending this
+// reducer — is an error, and so is a body carrying fields this build does not know: either way the
+// harness cannot fold it the way roomcore does, and a checker that silently skipped it would judge
+// every client against the wrong truth. The error leaves state unchanged.
+func Fold(state *aetherv1.RoomState, body *aetherv1.EventBody) error {
+	if body == nil {
+		return nil
+	}
+	if len(body.ProtoReflect().GetUnknown()) > 0 {
+		return fmt.Errorf("reducer: event body has fields unknown to this build: %v", body)
+	}
 	switch k := body.GetKind().(type) {
+	case nil:
 	case *aetherv1.EventBody_KvSet:
 		foldKV(state, k.KvSet)
 	case *aetherv1.EventBody_SlideSet:
@@ -57,8 +73,11 @@ func Fold(state *aetherv1.RoomState, body *aetherv1.EventBody) {
 	case *aetherv1.EventBody_HandRaise:
 		foldHand(state, k.HandRaise)
 	case *aetherv1.EventBody_AdminOverride:
-		foldOverride(state, k.AdminOverride)
+		return foldOverride(state, k.AdminOverride)
+	default:
+		return fmt.Errorf("reducer: event body kind %T is not handled by the harness reducer", k)
 	}
+	return nil
 }
 
 func foldKV(state *aetherv1.RoomState, kv *aetherv1.KeyValueSet) {
@@ -97,17 +116,18 @@ func foldHand(state *aetherv1.RoomState, h *aetherv1.HandRaise) {
 	}
 }
 
-func foldOverride(state *aetherv1.RoomState, o *aetherv1.AdminOverride) {
+func foldOverride(state *aetherv1.RoomState, o *aetherv1.AdminOverride) error {
 	switch a := o.GetAction().(type) {
+	case nil:
 	case *aetherv1.AdminOverride_Slide:
 		if a.Slide == nil {
-			return
+			return nil
 		}
 		overrides(state).Slide = &aetherv1.SlideOverride{Slide: copySlide(a.Slide), Reason: o.GetReason()}
 	case *aetherv1.AdminOverride_Mute:
 		id := a.Mute.GetParticipantId()
 		if id == "" {
-			return
+			return nil
 		}
 		pins := overrides(state)
 		if pins.Mutes == nil {
@@ -115,23 +135,29 @@ func foldOverride(state *aetherv1.RoomState, o *aetherv1.AdminOverride) {
 		}
 		pins.Mutes[id] = &aetherv1.MuteOverride{Muted: a.Mute.GetMuted(), Reason: o.GetReason()}
 	case *aetherv1.AdminOverride_Release:
-		foldRelease(state, a.Release)
+		return foldRelease(state, a.Release)
+	default:
+		return fmt.Errorf("reducer: admin override action %T is not handled by the harness reducer", a)
 	}
+	return nil
 }
 
-func foldRelease(state *aetherv1.RoomState, r *aetherv1.OverrideRelease) {
-	if state.Overrides == nil {
-		return
-	}
+func foldRelease(state *aetherv1.RoomState, r *aetherv1.OverrideRelease) error {
 	switch t := r.GetTarget().(type) {
+	case nil:
 	case *aetherv1.OverrideRelease_Slide:
-		if t.Slide {
+		if t.Slide && state.Overrides != nil {
 			state.Overrides.Slide = nil
 		}
 	case *aetherv1.OverrideRelease_MuteParticipantId:
-		delete(state.Overrides.Mutes, t.MuteParticipantId)
+		if state.Overrides != nil {
+			delete(state.Overrides.Mutes, t.MuteParticipantId)
+		}
+	default:
+		return fmt.Errorf("reducer: override release target %T is not handled by the harness reducer", t)
 	}
 	dropEmptyOverrides(state)
+	return nil
 }
 
 func overrides(state *aetherv1.RoomState) *aetherv1.Overrides {

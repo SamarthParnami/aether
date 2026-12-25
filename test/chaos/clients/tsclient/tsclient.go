@@ -44,8 +44,6 @@ type Config struct {
 	Header http.Header
 	Room   string
 	Name   string
-	// SessionNonce is the SDK's per-session nonce. Default: derived from Name and Seed.
-	SessionNonce string
 	// Seed drives the driver's URL rotation and reconnect jitter.
 	Seed uint64
 	// CommitRetry is the SDK's commitRetryMs. Default 500ms.
@@ -139,15 +137,11 @@ func Start(ctx context.Context, cfg Config) (*Client, error) {
 	if cfg.ReconnectMax <= 0 {
 		cfg.ReconnectMax = 2 * time.Second
 	}
-	if cfg.SessionNonce == "" {
-		cfg.SessionNonce = fmt.Sprintf("%s-%d", cfg.Name, cfg.Seed)
-	}
 	args := []string{
 		DriverPath(),
 		"--sdk", cfg.SDKRoot,
 		"--room", cfg.Room,
 		"--name", cfg.Name,
-		"--nonce", cfg.SessionNonce,
 		"--seed", strconv.FormatUint(cfg.Seed, 10),
 		"--commit-retry-ms", strconv.FormatInt(cfg.CommitRetry.Milliseconds(), 10),
 		"--commit-max-attempts", strconv.Itoa(cfg.CommitMaxAttempts),

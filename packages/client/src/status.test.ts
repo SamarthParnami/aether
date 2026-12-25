@@ -63,7 +63,7 @@ function ackEvent(roomSeq: bigint, originSeq: bigint, key: string, value: string
 /** A single, never-dropped transport — so recovery must happen in-place (FROZEN/LIVE), not by reconnect. */
 async function joinedRoom(opts: Partial<RoomOptions>): Promise<{ room: Room; server: ServerEnd }> {
   const { transport, server } = memoryTransportPair();
-  const room = new Room({ dial: () => transport, roomId: 'r', sessionNonce: 'n', ...opts });
+  const room = new Room({ dial: () => transport, roomId: 'r', ...opts });
   const connected = room.connect();
   await recvClient(server);
   sendServer(server, joinedFresh(2n));
