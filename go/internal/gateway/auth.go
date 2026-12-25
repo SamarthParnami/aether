@@ -11,6 +11,12 @@ import (
 // ErrUnauthenticated is returned by an Authenticator when a handshake carries no valid identity.
 var ErrUnauthenticated = errors.New("gateway: unauthenticated")
 
+// ErrWildcardNotAdmin is why JWTAuthenticator refuses a token whose rooms claim holds AllRooms when
+// its role is not admin: a mis-minted student or tutor token must not open every room. It arrives
+// wrapped in ErrUnauthenticated (the handshake gets 401); errors.Is tells it apart for a log line
+// or a metric. Like every authentication error, it never contains the token.
+var ErrWildcardNotAdmin = errors.New(`token rooms "*" requires role admin`)
+
 // Roles a principal may hold (the JWT `role` claim). Role-based write rules (e.g. only a tutor may
 // move the slide) are app semantics layered on top; the gateway only carries the role through.
 const (
@@ -19,7 +25,10 @@ const (
 	RoleAdmin   = "admin"
 )
 
-// AllRooms is the Rooms entry that grants access to every room (an admin's scope).
+// AllRooms is the Rooms entry that grants access to every room (an admin's scope). Only an admin
+// token may carry it: JWTAuthenticator refuses it for any other role (ErrWildcardNotAdmin), and the
+// classroom policy denies it to non-admins on its own. Principal.MayAccess honours it for any
+// principal, so in-process and DevAuthenticator principals keep working.
 const AllRooms = "*"
 
 // Principal is the authenticated identity behind a connection. ID is the stable basis from which a
@@ -60,8 +69,11 @@ type Authenticator interface {
 }
 
 // DevAuthenticator is the dev/test stub: it trusts a principal id passed in a request header. It
-// does NO signature verification and must never be used in production. Its principals may access
-// every room (Rooms = [AllRooms]) and never expire.
+// does NO signature verification and must never be used in production. It is a total bypass:
+// any caller can be any principal. Its principals hold every room (Rooms = [AllRooms]) whatever
+// their role, and never expire. Holding AllRooms back from a non-admin would add nothing to a stub
+// that already lets the caller pick the identity, so the admin-only rule for "*" is enforced where
+// identities are real: in JWTAuthenticator and in the classroom policy.
 type DevAuthenticator struct {
 	Header string // request header carrying the principal id (e.g. "X-Aether-Principal")
 	// RoleHeader, if set, names a request header carrying the principal's role (validated by

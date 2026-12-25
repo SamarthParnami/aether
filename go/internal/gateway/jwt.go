@@ -45,7 +45,7 @@ const (
 	maxTokenBytes       = 8 << 10 // a compact JWS this big is abuse; checked before any parsing
 	maxSubjectBytes     = 256
 	maxNameBytes        = 256
-	maxRoomClaimBytes   = 128
+	maxRoomIDBytes      = 128
 	minHS256SecretBytes = 32   // RFC 7518 §3.2: key ≥ hash size
 	minRSABits          = 2048 // smallest accepted RSA modulus
 	// accessTokenParam is the query parameter carrying the token for browser WebSockets, which cannot
@@ -230,8 +230,8 @@ type JWTConfig struct {
 //   - sub (string, required, not blank, ≤ 256 bytes) → Principal.ID
 //   - role (string; absent → student; else student|tutor|admin) → Principal.Role
 //   - name (string, optional; control characters stripped, cut to 256 bytes) → Principal.Name
-//   - rooms (array of strings, optional; null and "" entries dropped; "*" only with role admin;
-//     an entry with whitespace, a control character, U+FFFD or over 128 bytes refuses the token) →
+//   - rooms (array of strings, optional; null and "" entries dropped; "*" only with role admin, else
+//     ErrWildcardNotAdmin; any other entry must pass ValidRoomID, else the token is refused) →
 //     Principal.Rooms (empty when absent: no rooms)
 //   - exp + Leeway → Principal.ExpiresAt
 type JWTAuthenticator struct {
@@ -423,10 +423,11 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 				if r == "" {
 					continue
 				}
-				if r == AllRooms && role != RoleAdmin {
-					return Principal{}, errors.New(`token rooms "*" requires role admin`)
-				}
-				if !validRoomClaim(r) {
+				if r == AllRooms {
+					if role != RoleAdmin {
+						return Principal{}, ErrWildcardNotAdmin
+					}
+				} else if !ValidRoomID(r) {
 					return Principal{}, errors.New("token rooms has a malformed entry")
 				}
 				rooms = append(rooms, r)
@@ -439,15 +440,17 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 	return Principal{ID: sub, Name: name, Role: role, Rooms: rooms, ExpiresAt: exp.Add(a.leeway)}, nil
 }
 
-// validRoomClaim reports whether a rooms entry is shaped like a room id: at most maxRoomClaimBytes,
-// valid UTF-8 with no U+FFFD (encoding/json turns invalid UTF-8 into it), and no whitespace or
-// control characters. A malformed entry is an issuer bug; it refuses the token rather than being
-// matched (or not) against a room id byte-for-byte.
-func validRoomClaim(r string) bool {
-	if len(r) > maxRoomClaimBytes || !utf8.ValidString(r) {
+// ValidRoomID reports whether id is shaped like a room id: not empty, not the AllRooms wildcard, at
+// most 128 bytes, valid UTF-8 with no U+FFFD (encoding/json turns invalid UTF-8 into it), and no
+// whitespace or control characters ("Physics 101" is not a room id; "physics-101" is). Room ids
+// become store keys and channel names and are matched byte for byte. A token's rooms claim must
+// follow it (a malformed entry refuses the token: it is an issuer bug), and so should anything that
+// mints a token or picks a room id.
+func ValidRoomID(id string) bool {
+	if id == "" || id == AllRooms || len(id) > maxRoomIDBytes || !utf8.ValidString(id) {
 		return false
 	}
-	for _, c := range r {
+	for _, c := range id {
 		if c == utf8.RuneError || unicode.IsSpace(c) || unicode.IsControl(c) {
 			return false
 		}
