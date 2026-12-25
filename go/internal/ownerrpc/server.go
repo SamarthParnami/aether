@@ -112,14 +112,27 @@ func (s *Server) GetSnapshot(
 }
 
 // Subscribe streams a room's events (catch-up then live) by piping Runtime.Tail to the stream.
+//
+// With want_ready it first sends one SubscribeResponse{ready: true}, from inside Tail once the room
+// is held, subscribed, and read from from_seq — never on a refusal or a failed first read. That
+// first send also flushes the response headers, so the caller's Subscribe returns, and learns the
+// subscription is real, even for a quiet room.
+// Without want_ready (an older gateway) no marker is ever sent: such a gateway would forward its
+// nil Event to the client and take room_seq 0 as its cursor.
 func (s *Server) Subscribe(
 	ctx context.Context, req *connect.Request[aetherv1.SubscribeRequest],
 	stream *connect.ServerStream[aetherv1.SubscribeResponse],
 ) error {
 	m := req.Msg
+	var opts []roomruntime.TailOption
+	if m.GetWantReady() {
+		opts = append(opts, roomruntime.WithTailReady(func() error {
+			return stream.Send(&aetherv1.SubscribeResponse{Ready: true})
+		}))
+	}
 	err := s.rt.Tail(ctx, m.GetRoomId(), m.GetFromSeq(), func(ev *aetherv1.Event) error {
 		return stream.Send(&aetherv1.SubscribeResponse{Event: ev})
-	})
+	}, opts...)
 
 	// A cancelled context means the client (or the server) is gone — a clean end, regardless of
 	// whether the cancel surfaced from Tail's own select or as a stream.Send failure mid-disconnect.
