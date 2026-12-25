@@ -1,6 +1,7 @@
 package node
 
 import (
+	"crypto/tls"
 	"errors"
 	"io"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
 
 // prodEnv is the smallest valid production environment: JWT auth with one key source and a
@@ -315,7 +318,6 @@ func TestParseFlags(t *testing.T) {
 // told to use DynamoDB that quietly ran in memory would lose every event on restart.
 func TestUnwiredBackendsFailStartup(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
-		"redis": {"AETHER_REDIS_ADDR": "127.0.0.1:6379"},
 		// JWT is wired (signin_test.go); its JWKS key source is not yet.
 		"jwt jwks": {
 			"AETHER_AUTH_MODE": "jwt", "AETHER_JWT_ISSUER": "https://issuer.example.com", "AETHER_JWT_AUDIENCE": "aether",
@@ -436,8 +438,11 @@ func TestMainExitsTwoForConfigProblemsFoundAtStart(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
 		"short secret":   {"AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 16)},
 		"missing secret": {"AETHER_CLIENT_ID_SECRET_FILE": filepath.Join(t.TempDir(), "absent")},
-		"unwired redis":  {"AETHER_REDIS_ADDR": "127.0.0.1:6379"},
-		"bad port":       {"AETHER_HTTP_ADDR": "127.0.0.1:99999"},
+		"unwired jwks": {
+			"AETHER_AUTH_MODE": "jwt", "AETHER_JWT_ISSUER": "https://issuer.example.com", "AETHER_JWT_AUDIENCE": "aether",
+			"AETHER_JWT_JWKS_URL": "https://issuer.example.com/jwks", "AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 32),
+		},
+		"bad port": {"AETHER_HTTP_ADDR": "127.0.0.1:99999"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out strings.Builder
@@ -465,22 +470,39 @@ func TestRedisSettingsNeedAnAddress(t *testing.T) {
 	}
 }
 
-func TestRedisURL(t *testing.T) {
+// S4 (#74 review): the Redis password reaches the client as redis.Options.Password, read from the
+// file once, and never as part of a URL or any string the node prints.
+func TestRedisOptions(t *testing.T) {
 	pw := filepath.Join(t.TempDir(), "redis")
 	if err := os.WriteFile(pw, []byte("s3cr:et/@\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		cfg  Config
-		want string
+		cfg     Config
+		pw      string
+		tlsHost string // "" = no TLS
 	}{
-		{Config{RedisAddr: "redis.internal:6379"}, "redis://redis.internal:6379"},
-		{Config{RedisAddr: "redis.internal:6379", RedisTLS: true}, "rediss://redis.internal:6379"},
-		{Config{RedisAddr: "10.0.0.9:6380", RedisTLS: true, RedisAuthFile: pw}, "rediss://:s3cr%3Aet%2F%40@10.0.0.9:6380"},
+		{Config{RedisAddr: "redis.internal:6379"}, "", ""},
+		{Config{RedisAddr: "redis.internal:6379", RedisTLS: true}, "", "redis.internal"},
+		{Config{RedisAddr: "10.0.0.9:6380", RedisTLS: true, RedisAuthFile: pw}, "s3cr:et/@", "10.0.0.9"},
 	} {
-		got, err := redisURL(tc.cfg)
-		if err != nil || got != tc.want {
-			t.Errorf("redisURL(%+v) = %q, %v; want %q", tc.cfg, got, err, tc.want)
+		apply, err := redisOptions(tc.cfg)
+		if err != nil {
+			t.Fatalf("redisOptions(%+v): %v", tc.cfg, err)
+		}
+		o := redis.Options{Addr: tc.cfg.RedisAddr}
+		apply(&o)
+		if o.Password != tc.pw || o.Username != "" {
+			t.Errorf("%+v: user %q password %q; want password %q", tc.cfg, o.Username, o.Password, tc.pw)
+		}
+		switch {
+		case tc.tlsHost == "" && o.TLSConfig != nil:
+			t.Errorf("%+v: TLS on", tc.cfg)
+		case tc.tlsHost != "" && (o.TLSConfig == nil || o.TLSConfig.ServerName != tc.tlsHost || o.TLSConfig.MinVersion < tls.VersionTLS12):
+			t.Errorf("%+v: TLS %+v, want ServerName %q and at least TLS 1.2", tc.cfg, o.TLSConfig, tc.tlsHost)
+		}
+		if o.Addr != tc.cfg.RedisAddr {
+			t.Errorf("%+v: the address became %q", tc.cfg, o.Addr)
 		}
 	}
 	empty := filepath.Join(t.TempDir(), "empty")

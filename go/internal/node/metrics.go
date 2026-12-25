@@ -21,6 +21,7 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/buildinfo"
 	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/fanout/redisfanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
 
@@ -65,7 +66,8 @@ type metrics struct {
 	heartbeatErrors atomic.Uint64
 	registrations   atomic.Uint64
 
-	redisEnabled bool // set once at Start
+	redisEnabled bool                // set once at Start
+	redis        *redisfanout.Client // nil without Redis; set once at Start
 
 	rpcActiveStreams atomic.Int64
 
@@ -215,6 +217,16 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		m.registrations.Load())
 	gauge("aether_redis_enabled", "1 when the Redis fan-out is configured (AETHER_REDIS_ADDR); 0 = direct push only.",
 		boolGauge(m.redisEnabled))
+	if m.redis != nil {
+		st := m.redis.Stats()
+		gauge("aether_redis_up", "1 while the Redis subscription connection is up (cross-node wake-ups flowing). Alert on it, never gate on it.",
+			boolGauge(m.redis.Healthy()))
+		counter("aether_redis_published_total", "Fan-out messages Redis accepted.", st.Published)
+		counter("aether_redis_publish_dropped_total", "Fan-out messages never sent to Redis (queue full, too big, Redis error).", st.PublishDropped)
+		counter("aether_redis_event_publish_dropped_total", "Durable wake-ups among aether_redis_publish_dropped_total.", st.EventPublishDropped)
+		counter("aether_redis_received_total", "Fan-out messages from other nodes delivered here.", st.Received)
+		counter("aether_redis_sessions_total", "Redis subscription connections that came up (1 + reconnects).", st.Sessions)
+	}
 
 	gauge("aether_rpc_streams_active", "Owner RPC server streams (Subscribe, SubscribeEphemeral) in flight.",
 		float64(m.rpcActiveStreams.Load()))

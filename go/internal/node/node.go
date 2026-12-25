@@ -133,6 +133,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	n := &Node{cfg: cfg, configuredID: configuredID, log: log, now: now, b: b, serveErr: make(chan error, 3)}
 	n.m = newMetrics(cfg.NodeID, now)
 	n.m.redisEnabled = cfg.RedisAddr != ""
+	n.m.redis = b.Redis
 
 	// Bind every listener before wiring anything that publishes an address: the advertised RPC
 	// address goes into every lease this node claims, so it has to be known — and, with port 0,
