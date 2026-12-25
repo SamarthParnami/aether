@@ -141,3 +141,34 @@ func TestReconstructsFromLogOnAnotherRuntime(t *testing.T) {
 		t.Fatal("rebuilt runtime re-applied an already-committed commit")
 	}
 }
+
+// Every committed Event names its room — on the Commit result, in the fan-out, and in the durable
+// log (so Tail replays and other nodes' rebuilds carry it too). roomcore builds the Event without a
+// room; the runtime stamps it before the append.
+func TestCommittedEventNamesItsRoom(t *testing.T) {
+	ctx := context.Background()
+	log := logstore.NewMemory()
+	fo := fanout.NewMemory()
+	rt := roomruntime.New(log, fo)
+
+	var fanned *aetherv1.Event
+	fo.Subscribe("room-a", func(e *aetherv1.Event) { fanned = e })
+
+	ev, applied, err := rt.Commit(ctx, "room-a", "A", 1, kvBody("slide", "7"))
+	if err != nil || !applied {
+		t.Fatalf("commit: applied=%v err=%v", applied, err)
+	}
+	if ev.GetRoomId() != "room-a" {
+		t.Errorf("Commit result room_id = %q, want room-a", ev.GetRoomId())
+	}
+	if fanned.GetRoomId() != "room-a" {
+		t.Errorf("fanned-out room_id = %q, want room-a", fanned.GetRoomId())
+	}
+	stored, err := log.Read(ctx, "room-a", 0)
+	if err != nil || len(stored) != 1 {
+		t.Fatalf("log read: %d events, err=%v", len(stored), err)
+	}
+	if stored[0].GetRoomId() != "room-a" {
+		t.Errorf("stored room_id = %q, want room-a", stored[0].GetRoomId())
+	}
+}

@@ -396,7 +396,7 @@ describe('Room recovery', () => {
 
   it('gives up on a commit the owner can never re-fan, with an explicit unconfirmed outcome', async () => {
     // A commit subsumed by a reconnect's snapshot is deduped by the owner and never re-fanned, so
-    // fan-out-is-the-ack has no path. Joined carries no per-client dedup high-water, so the SDK
+    // fan-out-is-the-ack has no path. Against a server that does not report last_client_seq, the SDK
     // cannot tell "already durable" from "never applied" — it must stop and say so.
     const { dial, servers } = harness();
     const room = new Room({
@@ -434,11 +434,129 @@ describe('Room recovery', () => {
     room.close();
   });
 
+  describe('writes already inside the snapshot we rejoin with', () => {
+    /** Three commits on a room we joined empty; the first reaches the server, then the link drops. */
+    async function rejoin(reply: { roomSeq: bigint; lastClientSeq: bigint; snapshot?: boolean }) {
+      const { dial, servers } = harness();
+      const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+      const connected = room.connect();
+      await waitForServer(servers, 1);
+      await recvClient(serverAt(servers, 0));
+      sendServer(serverAt(servers, 0), joinedSnapshot(0n, {}));
+      await connected;
+
+      const settled: string[] = [];
+      for (const v of ['1', '2', '3'])
+        room.commit(kvBody('slide', v)).then(
+          () => settled.push(v),
+          () => settled.push(`${v} failed`),
+        );
+      expect(commitSeqOf(await recvClient(serverAt(servers, 0)))).toBe(1n);
+      let shown = 3; // what a page that re-reads on every notice displays
+      serverAt(servers, 0).close(new Error('drop'));
+      await waitForServer(servers, 2);
+      await recvClient(serverAt(servers, 1)); // the Join
+      room.subscribeConnection(() => (shown = room.pendingCommits()));
+      const joined = joinedSnapshot(reply.roomSeq, { slide: String(reply.roomSeq) });
+      if (joined.body.case !== 'joined') throw new Error('not a Joined');
+      joined.body.value.lastClientSeq = reply.lastClientSeq;
+      if (reply.snapshot === false) joined.body.value.snapshot = undefined;
+      sendServer(serverAt(servers, 1), joined);
+      const next = commitSeqOf(await recvClient(serverAt(servers, 1)));
+      return { room, settled, next, shown, server: serverAt(servers, 1) };
+    }
+
+    it('are confirmed by last_client_seq, and the next one goes out', async () => {
+      const { room, settled, next, shown, server } = await rejoin({
+        roomSeq: 1n,
+        lastClientSeq: 1n,
+      });
+      expect(settled).toEqual(['1']);
+      expect(next).toBe(2n);
+      expect(room.pendingCommits()).toBe(2);
+      expect(shown).toBe(2);
+      sendServer(server, ackEvent(2n, 2n, 'slide', '2'));
+      expect(commitSeqOf(await recvClient(server))).toBe(3n);
+      expect(settled).toEqual(['1', '2']);
+      room.close();
+    });
+
+    /** A new Room with the nonce of a session that has already written `mark` events. */
+    async function reopened(mark: bigint, onLive?: (room: Room) => void) {
+      const { dial, servers } = harness();
+      const room: Room = new Room({
+        dial,
+        roomId: 'r',
+        sessionNonce: 'n',
+        onStatus: (live) => live && onLive?.(room),
+      });
+      const settled: string[] = [];
+      const write = (v: string): void =>
+        void room.commit(kvBody('slide', v)).then(
+          () => settled.push(v),
+          () => undefined,
+        );
+      write('a'); // before the first Join
+      const connected = room.connect();
+      await waitForServer(servers, 1);
+      await recvClient(serverAt(servers, 0));
+      const joined = joinedSnapshot(5n, { slide: 'x' });
+      if (joined.body.case !== 'joined') throw new Error('not a Joined');
+      joined.body.value.lastClientSeq = mark;
+      sendServer(serverAt(servers, 0), joined);
+      await connected;
+      return { room, settled, write, server: serverAt(servers, 0) };
+    }
+
+    it('a new Room with an old nonce goes on counting, and takes no new write for a saved one', async () => {
+      const { room, settled, write, server } = await reopened(2n);
+      expect(commitSeqOf(await recvClient(server))).toBe(3n);
+      expect(settled).toEqual([]);
+      sendServer(server, ackEvent(6n, 3n, 'slide', 'a'));
+      write('b');
+      expect(commitSeqOf(await recvClient(server))).toBe(4n);
+      expect(settled).toEqual(['a']);
+      room.close();
+    });
+
+    it('counts on before the app hears of the Join, and may write at once', async () => {
+      const { room, server } = await reopened(2n, (r) => {
+        r.commit(kvBody('slide', 'b')).catch(() => undefined);
+      });
+      expect(commitSeqOf(await recvClient(server))).toBe(3n);
+      expect(commitSeqOf(await recvClient(server))).toBe(3n); // sent again after the Join; harmless
+      sendServer(server, ackEvent(6n, 3n, 'slide', 'a'));
+      expect(commitSeqOf(await recvClient(server))).toBe(4n);
+      room.close();
+    });
+
+    it('a write never sent is not confirmed, even if another Room with our nonce got that far', async () => {
+      const { room, settled } = await rejoin({ roomSeq: 9n, lastClientSeq: 9n });
+      expect(settled).toEqual(['1']); // the only one that ever left
+      room.close();
+    });
+
+    it('stay queued when the mark is 0: nothing of ours, or an older server', async () => {
+      const { room, settled, next } = await rejoin({ roomSeq: 1n, lastClientSeq: 0n });
+      expect(settled).toEqual([]);
+      expect(next).toBe(1n);
+      room.close();
+    });
+
+    it('a mark without a snapshot confirms nothing: the replay will', async () => {
+      const reply = { roomSeq: 1n, lastClientSeq: 3n, snapshot: false };
+      const { room, settled, next } = await rejoin(reply);
+      expect(settled).toEqual([]);
+      expect(next).toBe(1n);
+      room.close();
+    });
+  });
+
   // NOTE: this pins the SDK's ack-before-gate rule — an Event whose room_seq is already ≤ our cursor
   // still acks — for the case where an owner DOES re-fan a subsumed commit. It is not a claim that
   // the Go owner guarantees that: roomruntime.Tail streams strictly room_seq > from_seq, so a commit
   // subsumed by the Join snapshot is normally never re-delivered. That path is the preceding
-  // CommitUnconfirmedError test.
+  // tests.
   it('resolves an outstanding commit subsumed by a deep-resume snapshot, if the owner re-fans it', async () => {
     const { dial, servers } = harness();
     const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
