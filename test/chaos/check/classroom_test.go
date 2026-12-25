@@ -61,7 +61,7 @@ func classroomBaseline() Input {
 		log = append(log, entry("c1", uint64(i+1), 1, "T", uint64(i+1), b))
 	}
 	logs := map[string][]LogEntry{"c1": log}
-	at := func(seq int) *aetherv1.RoomState { return reducer.Replay(nil, bodies[:seq]...) }
+	at := func(seq int) *aetherv1.RoomState { return replay(nil, bodies[:seq]...) }
 	final := at(len(bodies))
 
 	t := newRec("ts-teacher", "c1", logs).dial().join(0).joinedSnap("T", 0, 0, nil)
@@ -116,7 +116,7 @@ func TestClassroomMutationsAreCaught(t *testing.T) {
 	}{
 		{"end on the wrong slide", StateDivergence, "slide", func(in *Input) {
 			f := lastFinal(clientNamed(in, "ts-teacher"))
-			s := reducer.Replay(nil, slide("deck", 2))
+			s := replay(nil, slide("deck", 2))
 			wrong := FoldLog(in.Logs["c1"], 8)
 			wrong.Slide = s.GetSlide()
 			f.RoomState = encState(wrong)
@@ -177,15 +177,24 @@ func TestClassroomMutationsAreCaught(t *testing.T) {
 func TestFoldMemoIsOrderIndependent(t *testing.T) {
 	in := classroomBaseline()
 	c := &checker{rooms: map[string]*roomLog{}}
-	rl := c.indexLog("c1", in.Logs["c1"], false)
+	rl := c.indexLog("c1", in.Logs["c1"])
 	var bodies []*aetherv1.EventBody
 	for _, e := range in.Logs["c1"] {
 		bodies = append(bodies, e.Event.GetBody())
 	}
 	for _, upTo := range []uint64{8, 3, 5, 0, 7, 1, 6, 2, 4, 8, 0} {
-		want := reducer.Replay(nil, bodies[:upTo]...)
+		want := replay(nil, bodies[:upTo]...)
 		if d := roomStateDiff(rl.fold(upTo), want); d != "" {
 			t.Fatalf("fold(%d): %s", upTo, d)
 		}
 	}
+}
+
+// replay folds bodies with the harness reducer; the fixtures here only use kinds it handles.
+func replay(snapshot *aetherv1.RoomState, bodies ...*aetherv1.EventBody) *aetherv1.RoomState {
+	st, err := reducer.Replay(snapshot, bodies...)
+	if err != nil {
+		panic(err)
+	}
+	return st
 }

@@ -13,16 +13,21 @@
 package testenv
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -34,9 +39,11 @@ const (
 	envRequire     = "AETHER_REQUIRE_INTEGRATION"
 	envDynamoDBDir = "AETHER_DYNAMODB_LOCAL_DIR"
 
-	// startTimeout bounds one start attempt. DynamoDB Local's JVM takes 12–60s to listen on a
-	// loaded machine; a shorter bound turned slow starts into spurious failures.
-	startTimeout = 120 * time.Second
+	// startTimeout bounds one start attempt, to serving. DynamoDB Local's JVM takes 15s to serve
+	// on an idle machine and was measured at 104s at a load average of 134 on 8 cores; a shorter
+	// bound turned slow starts into spurious failures. Only a lost port race is retried, so this
+	// is also the worst case of a start that never comes up.
+	startTimeout = 180 * time.Second
 )
 
 // Required reports whether real services are mandatory (CI) rather than optional.
@@ -58,6 +65,9 @@ func DynamoDB(tb testing.TB) string {
 		if err := waitTCP(u.Host, 2*time.Second); err != nil {
 			unavailable(tb, fmt.Sprintf("%s=%s is not reachable: %v", envDynamoDB, ep, err))
 		}
+		if err := retryFor(configuredServeTimeout, func() error { return dynamoServes(u.Host) }); err != nil {
+			unavailable(tb, fmt.Sprintf("%s=%s does not serve DynamoDB calls: %v", envDynamoDB, ep, err))
+		}
 		return ep
 	}
 	dir := os.Getenv(envDynamoDBDir)
@@ -74,10 +84,38 @@ func DynamoDB(tb testing.TB) string {
 		unavailable(tb, envDynamoDB+" is not set and java is not on PATH")
 	}
 	work := tb.TempDir()
-	addr := startOnFreePort(tb, "dynamodb-local", func(port int) *exec.Cmd {
-		return DynamoDBLocalCommand(java, dir, work, port)
+	addr := startOnFreePort(tb, "dynamodb-local", dynamoServes, func(port int) *exec.Cmd {
+		cmd := DynamoDBLocalCommand(java, dir, work, port)
+		if err := checkOffline(cmd); err != nil {
+			// Never start a DynamoDB Local that could phone home, whatever edited the builder.
+			tb.Fatalf("testenv: refusing to start DynamoDB Local: %v", err)
+		}
+		return cmd
 	})
 	return "http://" + addr
+}
+
+// checkOffline verifies a DynamoDB Local command carries both telemetry guards. It fails closed: the
+// environment must be explicit (a nil Env inherits the parent's) and hold exactly one
+// DDB_LOCAL_TELEMETRY entry, equal to 0 — os/exec passes the last of duplicate entries, so a later
+// =1 would otherwise win.
+func checkOffline(cmd *exec.Cmd) error {
+	if !slices.Contains(cmd.Args, "-disableTelemetry") {
+		return errors.New("command line lacks -disableTelemetry")
+	}
+	if cmd.Env == nil {
+		return errors.New("environment is inherited, not set: DDB_LOCAL_TELEMETRY=0 cannot be guaranteed")
+	}
+	var guards []string
+	for _, kv := range cmd.Env {
+		if strings.HasPrefix(kv, "DDB_LOCAL_TELEMETRY=") {
+			guards = append(guards, kv)
+		}
+	}
+	if len(guards) != 1 || guards[0] != "DDB_LOCAL_TELEMETRY=0" {
+		return fmt.Errorf("environment must set DDB_LOCAL_TELEMETRY=0 exactly once, has %q", guards)
+	}
+	return nil
 }
 
 // DynamoDBLocalCommand is the one way the harness starts DynamoDB Local (java at javaPath, jar in
@@ -90,12 +128,18 @@ func DynamoDB(tb testing.TB) string {
 //     AWS, and nothing in this harness may talk to anything outside the machine.
 //   - workDir: it writes dynamodb-local-metadata.json into its working directory; a scratch dir
 //     keeps that out of the repo and out of the shared SDK directory.
+//
+// DynamoDB Local has no listen-address flag: it binds every interface (*:port), so while a test
+// runs its empty in-memory database is reachable from the local network too. Redis, which can,
+// binds 127.0.0.1 only.
 func DynamoDBLocalCommand(javaPath, dir, workDir string, port int) *exec.Cmd {
 	cmd := exec.Command(javaPath, "-Djava.library.path="+filepath.Join(dir, "DynamoDBLocal_lib"),
 		"-jar", filepath.Join(dir, "DynamoDBLocal.jar"),
 		"-inMemory", "-sharedDb", "-disableTelemetry", "-port", strconv.Itoa(port))
 	cmd.Dir = workDir
-	cmd.Env = append(os.Environ(), "DDB_LOCAL_TELEMETRY=0")
+	// An inherited DDB_LOCAL_TELEMETRY never overrides the guard: drop it, then set the guard.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "DDB_LOCAL_TELEMETRY=") })
+	cmd.Env = append(cmd.Env, "DDB_LOCAL_TELEMETRY=0")
 	return cmd
 }
 
@@ -107,6 +151,9 @@ func Redis(tb testing.TB) string {
 		if err := waitTCP(addr, 2*time.Second); err != nil {
 			unavailable(tb, fmt.Sprintf("%s=%s is not reachable: %v", envRedis, addr, err))
 		}
+		if err := retryFor(configuredServeTimeout, func() error { return redisServes(addr) }); err != nil {
+			unavailable(tb, fmt.Sprintf("%s=%s does not answer PING: %v", envRedis, addr, err))
+		}
 		return addr
 	}
 	bin, err := exec.LookPath("redis-server")
@@ -114,7 +161,7 @@ func Redis(tb testing.TB) string {
 		unavailable(tb, envRedis+" is not set and redis-server is not on PATH")
 	}
 	work := tb.TempDir()
-	return startOnFreePort(tb, "redis-server", func(port int) *exec.Cmd {
+	return startOnFreePort(tb, "redis-server", redisServes, func(port int) *exec.Cmd {
 		cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1",
 			"--save", "", "--appendonly", "no", "--protected-mode", "no")
 		cmd.Dir = work
@@ -134,11 +181,13 @@ func FreePort(tb testing.TB) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-// startOnFreePort starts the command build(port) makes and waits until it accepts TCP on port,
-// retrying on a fresh port if another process won the race for it. The process is killed (and
+// startOnFreePort starts the command build(port) makes and waits until it accepts TCP on port and
+// serves (serves(addr) succeeds), retrying on a fresh port if another process won the race for it. The process is killed (and
 // reaped) when the test ends.
-func startOnFreePort(tb testing.TB, name string, build func(port int) *exec.Cmd) string {
+func startOnFreePort(tb testing.TB, name string, serves func(addr string) error, build func(port int) *exec.Cmd) string {
 	tb.Helper()
+	// Only a lost port race is retried (someone else bound the port first, or our process died
+	// failing to bind it); a start that times out does not get three more minutes.
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		port := FreePort(tb)
@@ -156,10 +205,13 @@ func startOnFreePort(tb testing.TB, name string, build func(port int) *exec.Cmd)
 			_ = cmd.Process.Kill()
 			<-exited
 		}
-		if err := waitReady(addr, cmd.Process.Pid, port, exited); err != nil {
+		if err := waitReady(addr, cmd.Process.Pid, port, exited, serves); err != nil {
 			stop()
 			lastErr = fmt.Errorf("%w; output: %s", err, out.String())
-			continue
+			if errors.Is(err, errPortTaken) || errors.Is(err, errExitedEarly) {
+				continue
+			}
+			break
 		}
 		tb.Cleanup(stop)
 		return addr
@@ -171,19 +223,33 @@ func startOnFreePort(tb testing.TB, name string, build func(port int) *exec.Cmd)
 // errPortTaken means another process is listening on the port picked for a service we started.
 var errPortTaken = errors.New("port taken by another process")
 
+// errExitedEarly means the started process died before listening (e.g. it lost the bind).
+var errExitedEarly = errors.New("exited before listening")
+
 // waitReady waits until process pid accepts connections on addr (port). A connect that succeeds
 // while pid is not the listener means someone else took the port between FreePort and our bind:
 // that is reported as errPortTaken (the caller retries on a new port), never as ready — or the
 // test would talk to a stranger's server.
-func waitReady(addr string, pid, port int, exited <-chan error) error {
+//
+// Then it waits until the service serves: an open port is not a ready service. DynamoDB Local's
+// Jetty accepts connections well before the DynamoDB handler answers, and a first call in that
+// window hangs or is reset — which, on a loaded machine, failed tests that had just been told the
+// service was up.
+func waitReady(addr string, pid, port int, exited <-chan error, serves func(addr string) error) error {
 	deadline := time.Now().Add(startTimeout)
+	listening := false
+	var lastErr error
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-exited:
-			return fmt.Errorf("exited early: %w", err)
+			return fmt.Errorf("%w: %w", errExitedEarly, err)
 		default:
 		}
-		if waitTCP(addr, 200*time.Millisecond) == nil {
+		if !listening {
+			if waitTCP(addr, 200*time.Millisecond) != nil {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
 			ours, err := listensOn(pid, port)
 			switch {
 			case err != nil:
@@ -191,11 +257,79 @@ func waitReady(addr string, pid, port int, exited <-chan error) error {
 			case !ours:
 				return fmt.Errorf("%s: %w", addr, errPortTaken)
 			}
+			listening = true
+		}
+		if lastErr = serves(addr); lastErr == nil {
 			return nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
+	}
+	if listening {
+		return fmt.Errorf("listening on %s but not serving after %s: %w", addr, startTimeout, lastErr)
 	}
 	return fmt.Errorf("not accepting connections on %s after %s", addr, startTimeout)
+}
+
+// configuredServeTimeout bounds the wait for a configured (already running) service to serve.
+const configuredServeTimeout = 60 * time.Second
+
+// retryFor calls f until it succeeds or d has passed, returning its last error.
+func retryFor(d time.Duration, f func() error) error {
+	deadline := time.Now().Add(d)
+	for {
+		err := f()
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// dynamoServes makes one ListTables call to the DynamoDB (Local) at addr and requires a 200.
+// DynamoDB Local takes the access key from the credential scope and does not check the
+// signature, so a fixed Authorization header is enough; with -sharedDb the key does not matter
+// either, and against a configured instance this lists the tables of key "testenv" — a read.
+func dynamoServes(addr string) error {
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/", strings.NewReader("{}"))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Amz-Target", "DynamoDB_20120810.ListTables")
+	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential=testenv/20260101/ap-south-1/dynamodb/aws4_request, SignedHeaders=host, Signature=00")
+	tr := &http.Transport{Proxy: nil, DisableKeepAlives: true}
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr, Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("ListTables answered %d: %s", resp.StatusCode, body)
+	}
+	return nil
+}
+
+// redisServes sends PING to the redis at addr and requires +PONG.
+func redisServes(addr string) error {
+	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte("PING\r\n")); err != nil {
+		return err
+	}
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(line) != "+PONG" {
+		return fmt.Errorf("PING answered %q", strings.TrimSpace(line))
+	}
+	return nil
 }
 
 func waitTCP(addr string, timeout time.Duration) error {

@@ -78,6 +78,18 @@ message Joined {
   string client_id = 2; // server-assigned, stable across reconnects of this session
   uint64 current_seq = 3; // client is "live" once it has applied up to here
   Snapshot snapshot = 4; // present on fresh join or deep resume
+  // last_client_seq is the owner's dedup high-water mark for THIS connection's client_id as of
+  // snapshot.room_seq: the highest client_seq of this client's commits folded into the snapshot.
+  // Set only when snapshot is present. 0 means none or unknown (no commits yet, or an older
+  // server), and the client behaves as before. It exists because the relay streams only events
+  // after snapshot.room_seq: a commit the snapshot already holds never gets its Event (the ack),
+  // and a resend of it is a silent dedup no-op. A client
+  // settles as durable only commits it has actually SENT with client_seq <= last_client_seq, never
+  // an unsent one. The mark does not say which of two Rooms a commit came from, so a session_nonce
+  // must never be reused by another Room: the owner would take one's commits for the other's.
+  // Only the client's own mark is ever reported: the gateway looks it up by the client_id it
+  // derived, never by an id the client supplied.
+  uint64 last_client_seq = 5;
 }
 
 message Event {

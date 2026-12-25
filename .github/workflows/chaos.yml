@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - "test/chaos/**"
+      - "testdata/**" # the golden vectors pin the checker's reducer copy
       - "go/**"
       - "proto/**"
       - "packages/client/**"
@@ -20,9 +21,11 @@ on:
     - cron: "41 20 * * *" # 02:11 IST
   workflow_dispatch:
 
+# The event is part of the group, so a push to main never cancels (or is cancelled by) the nightly
+# run on the same ref; only a newer push to the same PR cancels that PR's smoke run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,17 +38,19 @@ jobs:
     timeout-minutes: 30
     # Real services. The harness finds them through AETHER_TEST_*; AETHER_REQUIRE_INTEGRATION
     # turns "service missing" into a failure, so a broken container can't make this green.
-    # This DynamoDB Local container runs without -sharedDb (a service container's command can't be
-    # changed): every client in one test must sign with the same access key and region, which the
-    # harness does. Telemetry is off through DDB_LOCAL_TELEMETRY.
+    # This DynamoDB Local container runs the image's own command, so without -sharedDb and without
+    # -disableTelemetry (a service container's command can't be changed): every client in one test
+    # must sign with the same access key and region, which the harness does, and telemetry is off
+    # through DDB_LOCAL_TELEMETRY alone. testenv adds -disableTelemetry only to the DynamoDB Local
+    # it starts itself, which it never does here (AETHER_TEST_DYNAMODB_ENDPOINT is set).
     services:
       dynamodb:
-        image: amazon/dynamodb-local:latest
+        image: amazon/dynamodb-local:3.3.2 # the version ci.yml pins
         ports: ["8000:8000"]
         env:
-          DDB_LOCAL_TELEMETRY: "0" # nothing leaves the machine (testenv also passes -disableTelemetry)
+          DDB_LOCAL_TELEMETRY: "0" # the only telemetry guard a service container can take
       redis:
-        image: redis:7
+        image: redis:7.4.2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -58,14 +63,13 @@ jobs:
       AETHER_REQUIRE_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
       - uses: bufbuild/buf-setup-action@v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -83,7 +87,7 @@ jobs:
           yarn build
       - name: Wait for DynamoDB Local
         run: |
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             curl -s -o /dev/null http://localhost:8000 && exit 0
             sleep 1
           done
@@ -108,12 +112,12 @@ jobs:
     timeout-minutes: 120
     services:
       dynamodb:
-        image: amazon/dynamodb-local:latest
+        image: amazon/dynamodb-local:3.3.2 # the version ci.yml pins
         ports: ["8000:8000"]
         env:
-          DDB_LOCAL_TELEMETRY: "0" # nothing leaves the machine (testenv also passes -disableTelemetry)
+          DDB_LOCAL_TELEMETRY: "0" # the only telemetry guard a service container can take
       redis:
-        image: redis:7
+        image: redis:7.4.2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -126,14 +130,13 @@ jobs:
       AETHER_REQUIRE_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
       - uses: bufbuild/buf-setup-action@v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -151,7 +154,7 @@ jobs:
           yarn build
       - name: Wait for DynamoDB Local
         run: |
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             curl -s -o /dev/null http://localhost:8000 && exit 0
             sleep 1
           done

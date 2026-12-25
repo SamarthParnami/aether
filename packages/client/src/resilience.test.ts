@@ -11,8 +11,8 @@ import {
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CommitUnconfirmedError, Room, type RoomOptions } from './room.js';
-import type { Transport, TransportHandlers } from './transport.js';
+import { CommitUnconfirmedError, NackError, Room, type RoomOptions } from './room.js';
+import { SignInRefusedError, type Transport, type TransportHandlers } from './transport.js';
 
 // The failures that produce NO event: a socket that hangs, goes silent, or settles late. The
 // in-memory pair always behaves, so these run on a transport whose every callback is fired by hand,
@@ -66,8 +66,8 @@ class ManualTransport implements Transport {
     this.settle?.resolve();
     await vi.advanceTimersByTimeAsync(0);
   }
-  async refuse(): Promise<void> {
-    this.settle?.reject(new Error('refused'));
+  async refuse(err = new Error('refused')): Promise<void> {
+    this.settle?.reject(err);
     await vi.advanceTimersByTimeAsync(0);
   }
   deliver(body: NonNullable<Parameters<typeof frame>[0]>): void {
@@ -111,7 +111,6 @@ function setup(opts: Partial<RoomOptions> = {}) {
       return t;
     },
     roomId: 'r',
-    sessionNonce: 'n',
     reconnectDelayMs: () => 100,
     onError: (code) => errors.push(code),
     ...opts,
@@ -189,6 +188,52 @@ describe('Room under failures that raise no event', () => {
     room.close();
   });
 
+  it('stops for good when the first sign-in is refused', async () => {
+    const { room, dials, at } = setup();
+    const connected = room.connect();
+    // As thrown by the other build of this package (ESM or CommonJS): not the same class.
+    const refused = Object.assign(new Error('no'), { name: SignInRefusedError.name });
+    void at(0).refuse(refused);
+    await expect(connected).rejects.toBe(refused);
+    expect(room.status()).toBe('closed');
+    expect(room.closeError()).toBe(refused);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(dials).toHaveLength(1);
+  });
+
+  it('stops for good, and says so to unsent writes, when a later sign-in is refused', async () => {
+    const { room, dials, at } = await live();
+    let changes = 0;
+    room.subscribeConnection(() => changes++);
+    at(0).handlers?.onClose();
+    const write = room.commit(kvBody('a', '1'));
+    await vi.advanceTimersByTimeAsync(100);
+    await at(1).refuse(); // no network: that may pass
+    expect(room.status()).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(100);
+    const before = changes;
+    const refused = new SignInRefusedError('signed out');
+    void at(2).refuse(refused);
+    await expect(write).rejects.toBe(refused);
+    expect(room.closeError()).toBe(refused);
+    expect(room.pendingCommits()).toBe(0);
+    expect(changes).toBeGreaterThan(before);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(dials).toHaveLength(3);
+  });
+
+  it('ignores a refusal of a dial it has already given up on', async () => {
+    const { room, at } = setup({ responseTimeoutMs: 1000 });
+    const connected = room.connect();
+    await vi.advanceTimersByTimeAsync(1100); // the first dial hung; the second is out
+    await at(0).refuse(new SignInRefusedError());
+    await at(1).accept();
+    at(1).joined(0n);
+    await connected;
+    expect(room.status()).toBe('live');
+    room.close();
+  });
+
   it('still gives up on a commit that a live server keeps ignoring', async () => {
     const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
     at(0).answersPings = true;
@@ -199,6 +244,63 @@ describe('Room under failures that raise no event', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(outcome).toBe(CommitUnconfirmedError.name);
     expect(at(0).closed).toBe(false);
+    room.close();
+  });
+
+  // Ten minutes of replay, far beyond 3 × 1s. Our event comes after it, so the silence means nothing.
+  it('a long replay does not use up the attempts of a commit made during it', async () => {
+    const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
+    at(0).handlers?.onClose();
+    await vi.advanceTimersByTimeAsync(100);
+    await at(1).accept();
+    at(1).answersPings = true;
+    at(1).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1', currentSeq: 0n } });
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).then(
+      () => (outcome = 'saved'),
+      (e: unknown) => (outcome = (e as Error).name),
+    );
+    for (let seq = 1n; seq <= 600n; seq++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      at(1).event(seq, 'other', seq);
+    }
+    expect(outcome).toBe('pending');
+    at(1).event(601n, 'c1', 1n);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome).toBe('saved');
+
+    // Caught up: from here on, silence counts.
+    void room.commit(kvBody('a', '2')).catch((e: unknown) => (outcome = (e as Error).name));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(outcome).toBe(CommitUnconfirmedError.name);
+    room.close();
+  });
+
+  it('a commit the server refuses as invalid is rejected and does not block the next', async () => {
+    const { room, at } = await live();
+    const refused = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(NackError);
+    const next = room.commit(kvBody('a', '2'));
+    at(0).deliver({
+      case: 'nack',
+      value: { roomId: 'r', clientSeq: 1n, reason: NackReason.INVALID },
+    });
+    await refused;
+    expect(at(0).of('commit').at(-1)?.body.value).toMatchObject({ clientSeq: 2n });
+    at(0).event(1n, 'c1', 2n);
+    await next;
+    room.close();
+  });
+
+  it('an ignored commit fails in a busy room too, once there are enough quiet moments', async () => {
+    const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
+    at(0).answersPings = true;
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
+    for (let seq = 3n; seq <= 22n; seq++) {
+      await vi.advanceTimersByTimeAsync(2000);
+      at(0).event(seq, 'other', seq);
+    }
+    expect(outcome).toBe(CommitUnconfirmedError.name);
     room.close();
   });
 
