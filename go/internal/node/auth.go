@@ -9,7 +9,10 @@ import (
 	"os"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/SamarthParnami/aether/go/internal/gateway"
+	"github.com/SamarthParnami/aether/go/internal/policy/classroom"
 )
 
 // Dev-auth handshake inputs. Browsers cannot set headers on a WebSocket handshake, so the local
@@ -79,6 +82,30 @@ func buildAuth(cfg Config, now func() time.Time) (gateway.Authenticator, []byte,
 	default:
 		return nil, nil, fmt.Errorf("AETHER_AUTH_MODE: unknown mode %q", cfg.AuthMode)
 	}
+}
+
+// authorizerFor is the per-room permission check for the auth mode. Signed-in principals (jwt) get
+// the classroom policy: deny by default, role- and room-scoped (policy/classroom). Dev principals
+// keep the gateway's RoomScopeAuthorizer: they name their own identity and carry no role, which the
+// classroom policy would deny everything, and a dev node is already open to whoever connects.
+func authorizerFor(cfg Config) gateway.Authorizer {
+	if cfg.AuthMode == AuthJWT {
+		return classroomAuthorizer{}
+	}
+	return nil // the gateway's default, gateway.RoomScopeAuthorizer
+}
+
+// classroomAuthorizer applies policy/classroom to every Join, Commit and Broadcast. A denial is a
+// gateway.ErrForbidden carrying the policy's reason (logged, sent as PERMISSION_DENIED). The policy
+// is pure and in memory: no running cost.
+type classroomAuthorizer struct{}
+
+func (classroomAuthorizer) Authorize(_ context.Context, p gateway.Principal, roomID string, a gateway.Action, body proto.Message) error {
+	s := classroom.Subject{ID: p.ID, Role: p.Role, Rooms: p.Rooms}
+	if d := classroom.Decide(s, roomID, classroom.Action(a), body); !d.Allow {
+		return fmt.Errorf("%w: %s", gateway.ErrForbidden, d.Reason)
+	}
+	return nil
 }
 
 // jwtKeys loads the one verification key Config.Validate allows. The key is read once, here: a
