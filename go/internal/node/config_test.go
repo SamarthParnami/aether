@@ -179,6 +179,14 @@ func TestAdvertiseRPC(t *testing.T) {
 			t.Errorf("%q: error %q does not name the variable", raw, err)
 		}
 	}
+
+	// A URL with credentials is refused without echoing its password into the startup error.
+	const withSecret = "http://ops:s3cr3t-pw@10.0.0.7:9090"
+	if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_ADVERTISE_RPC_URL": withSecret}))); err == nil {
+		t.Errorf("%q accepted, want an error", withSecret)
+	} else if strings.Contains(err.Error(), "s3cr3t-pw") {
+		t.Errorf("the error echoes the URL's password: %v", err)
+	}
 }
 
 func TestAdvertiseFromPodIP(t *testing.T) {

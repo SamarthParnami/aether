@@ -514,8 +514,11 @@ func TestBroadcastNeverPlacesARoom(t *testing.T) {
 	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_LEASE_TTL": "300ms"}), WithBackends(b))
 	c := dialNode(ctx, t, n, "alice")
 	c.join(ctx, "room-1", "n", 0)
-	c.mustRecv(ctx)
-	eventually(t, 2*time.Second, "the lease to lapse", func() bool {
+	joined := c.mustRecv(ctx).GetJoined()
+	if joined == nil {
+		t.Fatal("no Joined")
+	}
+	eventually(t, 5*time.Second, "the lease to lapse", func() bool {
 		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
 		return err == nil && !held
 	})
@@ -530,12 +533,18 @@ func TestBroadcastNeverPlacesARoom(t *testing.T) {
 	if _, held, _ := b.Coord.Current(ctx, "room-1", time.Now()); held || n.m.claimsWon.Load() != won {
 		t.Fatalf("a Broadcast placed the room: held=%v, claims won %d → %d", held, won, n.m.claimsWon.Load())
 	}
-	// A Commit does place it.
+	// A Commit does place it. Its ack proves it: the owner appends only under a lease it holds.
+	// Polling for the lease instead watched a 300ms window, which a loaded machine can miss.
 	c.commit(ctx, "room-1", 1, "k", "v")
-	eventually(t, 2*time.Second, "the commit to place the room", func() bool {
-		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
-		return err == nil && held
-	})
+	for {
+		ev := c.mustRecv(ctx).GetEvent()
+		if ev.GetOriginClientSeq() == 1 && ev.GetOriginClientId() == joined.GetClientId() {
+			break
+		}
+	}
+	if n.m.claimsWon.Load() == won {
+		t.Fatalf("the commit was acked but no claim was won (claims won %d)", won)
+	}
 }
 
 // wedgedRegistry stalls membership calls the way a wedged store client can: ignoring their context.
@@ -758,8 +767,9 @@ func inViewAt(t *testing.T, reg membership.Registry, id string, now time.Time) b
 
 // A Register whose write landed after the loop gave up on it leaves the node registered under an
 // epoch the loop never learned, and Deregister of the old epoch is refused. The drain has then NOT
-// happened; it must Register once more and drain the epoch that returns (membership.Registry type
-// doc), or the exiting node stays placeable for a whole membership TTL.
+// happened; it must follow the refusal (the SupersededError names the epoch now registered at its
+// own address) and drain that epoch, never Register again (deregisterOwn), or the exiting node
+// stays placeable for a whole membership TTL.
 func TestDrainDeregistersAnEpochItNeverLearned(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
