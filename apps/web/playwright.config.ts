@@ -1,5 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
+// The last one needs no browser at all.
+const CHROMIUM_ONLY = ['**/hidden.spec.ts', '**/leak.spec.ts', '**/nonce.spec.ts'];
+
 export default defineConfig({
   testDir: 'e2e',
   // Each worker has a server of its own, so a test may kill it.
@@ -13,7 +16,7 @@ export default defineConfig({
   use: { trace: 'off' },
   projects: [
     { name: 'chromium', use: devices['Desktop Chrome'] },
-    { name: 'firefox', use: devices['Desktop Firefox'] },
-    { name: 'webkit', use: devices['Desktop Safari'] },
+    { name: 'firefox', use: devices['Desktop Firefox'], testIgnore: CHROMIUM_ONLY },
+    { name: 'webkit', use: devices['Desktop Safari'], testIgnore: CHROMIUM_ONLY },
   ],
 });
