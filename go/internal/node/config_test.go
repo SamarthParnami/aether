@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -54,7 +55,7 @@ func TestLoadProductionDefaults(t *testing.T) {
 		DrainCloseSpread: 5 * time.Second, RPCTimeout: 5 * time.Second, RPCMaxStreams: defaultRPCMaxStreams,
 		LogLevel: "info", LogFormat: "json",
 	}
-	if cfg != want {
+	if !reflect.DeepEqual(cfg, want) { // Config holds a slice (AllowedOrigins): not comparable with !=
 		t.Fatalf("defaults:\n got %+v\nwant %+v", cfg, want)
 	}
 }
@@ -291,9 +292,10 @@ func TestUnwiredBackendsFailStartup(t *testing.T) {
 	for name, extra := range map[string]map[string]string{
 		"dynamodb": {"AETHER_STORE": "dynamodb"},
 		"redis":    {"AETHER_REDIS_ADDR": "127.0.0.1:6379"},
-		"jwt": {
+		// JWT is wired (signin_test.go); its JWKS key source is not yet.
+		"jwt jwks": {
 			"AETHER_AUTH_MODE": "jwt", "AETHER_JWT_ISSUER": "https://issuer.example.com", "AETHER_JWT_AUDIENCE": "aether",
-			"AETHER_JWT_HS256_SECRET_FILE": "/x", "AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 32),
+			"AETHER_JWT_JWKS_URL": "https://issuer.example.com/jwks", "AETHER_CLIENT_ID_SECRET_FILE": writeSecret(t, 32),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
