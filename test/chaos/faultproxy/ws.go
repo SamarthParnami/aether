@@ -48,7 +48,12 @@ type FrameFaults struct {
 
 func (f FrameFaults) any() bool { return f.Drop > 0 || f.Duplicate > 0 || f.Delay > 0 || f.Reorder > 0 }
 
-// WSDirStats counts frame outcomes in one direction.
+// WSDirStats counts frame outcomes in one direction. Frames are those read from the sender;
+// Duplicated of them were sent twice. Every copy ends either Delivered or Dropped: Dropped counts
+// copies a Drop fault discarded and copies lost because their session ended first (still queued,
+// held for reordering, waiting out a Delay, or mid-write: a write the session's end cut short
+// counts as Dropped though the peer may have received it), so once a session is over,
+// Frames + Duplicated == Delivered + Dropped.
 type WSDirStats struct {
 	Frames, Delivered, Dropped, Duplicated, Delayed, Reordered int64
 }
@@ -72,6 +77,11 @@ type WSStats struct {
 //
 // A gateway's refusal of the upgrade (e.g. 401 for a bad token) is passed back to the client
 // with its status, so sign-in scenarios behave the same through the proxy.
+//
+// Replay: each session's decisions come from a stream named after the client's [StreamHeader]
+// (and how many sessions that key has opened before), so a seed replays the same faults for the
+// same client however its connects interleave with other clients'. A session without the header
+// is named by accept order, which replays only when clients connect in the same order.
 type WSProxy struct {
 	name      string
 	ln        net.Listener
@@ -88,6 +98,7 @@ type WSProxy struct {
 	refuse   bool
 	sessions map[*wsSession]struct{}
 	nextID   uint64
+	keyUses  map[string]int // StreamHeader value → sessions opened with it
 	closed   bool
 
 	nSessions, nRefused, nCut atomic.Int64
@@ -97,6 +108,10 @@ type WSProxy struct {
 }
 
 type dirCounters struct{ frames, delivered, dropped, duplicated, delayed, reordered atomic.Int64 }
+
+// StreamHeader names a client's fault-decision stream (e.g. the driver's name). The proxy consumes
+// it: it is not forwarded to the gateway.
+const StreamHeader = "X-Chaos-Stream"
 
 // DefaultWSReadLimit is the largest message a WSProxy relays. It is far above the gateway's own
 // cap so that oversized-message scenarios are judged by the gateway, not by the proxy.
@@ -125,6 +140,7 @@ func NewWS(name, listen, upstream string, rng *Rand) (*WSProxy, error) {
 		done:      make(chan struct{}),
 		upstream:  strings.TrimSuffix(upstream, "/"),
 		sessions:  map[*wsSession]struct{}{},
+		keyUses:   map[string]int{},
 	}
 	p.srv = &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second}
 	p.dialer = &http.Client{Transport: &http.Transport{
@@ -258,7 +274,7 @@ func (p *WSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	hdr := http.Header{}
 	for k, vs := range r.Header {
-		if !wsOwnHeaders[http.CanonicalHeaderKey(k)] {
+		if ck := http.CanonicalHeaderKey(k); !wsOwnHeaders[ck] && ck != StreamHeader {
 			hdr[k] = vs
 		}
 	}
@@ -301,8 +317,13 @@ func (p *WSProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.nextID++
+	label := fmt.Sprintf("s%d", p.nextID)
+	if key := r.Header.Get(StreamHeader); key != "" {
+		label = fmt.Sprintf("k:%s#%d", key, p.keyUses[key])
+		p.keyUses[key]++
+	}
 	sctx, scancel := context.WithCancel(context.Background())
-	s := &wsSession{p: p, id: p.nextID, client: client, up: up, ctx: sctx, cancel: scancel}
+	s := &wsSession{p: p, id: p.nextID, label: label, client: client, up: up, ctx: sctx, cancel: scancel}
 	p.sessions[s] = struct{}{}
 	p.wg.Add(1)
 	p.mu.Unlock()
@@ -338,11 +359,15 @@ func relayRefusal(w http.ResponseWriter, resp *http.Response) {
 type wsSession struct {
 	p          *WSProxy
 	id         uint64
+	label      string // names the session's decision streams (see StreamHeader)
 	client, up *websocket.Conn
 	ctx        context.Context
 	cancel     context.CancelFunc
 	once       sync.Once
 }
+
+// delayedFrame is one Delay copy waiting for its timer.
+type delayedFrame struct{ t *time.Timer }
 
 type wsFrame struct {
 	typ   websocket.MessageType
@@ -383,15 +408,44 @@ func (s *wsSession) faults(d Direction) FrameFaults {
 // pump relays src → dst for direction d: a reader that applies the frame faults and a writer that
 // delivers in queue order. Partitions act beneath both, on the gated connections.
 func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
-	rng := s.p.rng.Derive(fmt.Sprintf("s%d/%s", s.id, d))
+	rng := s.p.rng.Derive(fmt.Sprintf("%s/%s", s.label, d))
 	cnt := &s.p.dir[d]
 	out := make(chan wsFrame, wsQueue)
 	enqueue := func(f wsFrame) {
+		lost := func() {
+			if f.close == nil {
+				cnt.dropped.Add(1) // the session ended first
+			}
+		}
+		if s.ctx.Err() != nil { // checked first: a select would pick a free queue slot half the time
+			lost()
+			return
+		}
 		select {
 		case out <- f:
 		case <-s.ctx.Done():
+			lost()
 		}
 	}
+	// cbs counts timer callbacks (a Delay copy, the Reorder flush) that may still enqueue: one
+	// that fired as the session ended could otherwise enqueue after the drain below and never be
+	// counted.
+	var cbs sync.WaitGroup
+	// Frames still queued when the writer stops were never delivered. This runs after the writer
+	// has stopped, so the session is over and every callback still running returns at once.
+	defer func() {
+		cbs.Wait()
+		for {
+			select {
+			case f := <-out:
+				if f.close == nil {
+					cnt.dropped.Add(1)
+				}
+			default:
+				return
+			}
+		}
+	}()
 
 	var writer sync.WaitGroup
 	writer.Add(1)
@@ -414,6 +468,7 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 				return
 			}
 			if err := dst.Write(s.ctx, f.typ, f.data); err != nil {
+				cnt.dropped.Add(1) // not known to have arrived (the session ended under it)
 				s.abort()
 				return
 			}
@@ -425,9 +480,10 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 	// held is the frame waiting to be overtaken (Reorder); its timer flushes it if no successor
 	// comes. mu orders the reader's and the timer's enqueues.
 	var (
-		mu    sync.Mutex
-		held  *wsFrame
-		timer *time.Timer
+		mu      sync.Mutex
+		held    *wsFrame
+		timer   *time.Timer
+		delayed = map[*delayedFrame]struct{}{} // Delay copies not yet due
 	)
 	flushHeld := func() {
 		mu.Lock()
@@ -439,17 +495,33 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 	}
 	defer func() {
 		mu.Lock()
-		if timer != nil {
-			timer.Stop()
+		defer mu.Unlock()
+		// A frame held for reordering or waiting out its delay when the session ends is lost; a
+		// timer that already fired has enqueued (and counted) its frame itself.
+		if timer != nil && timer.Stop() { // a pending flush always has a held frame
+			cbs.Done()
+			cnt.dropped.Add(1)
 		}
-		mu.Unlock()
+		for d := range delayed {
+			if d.t.Stop() {
+				cbs.Done()
+				cnt.dropped.Add(1)
+			}
+		}
 	}()
 
 	for {
 		typ, data, err := src.Read(s.ctx)
 		if err != nil {
+			// A close frame is relayed as the same close frame. That includes one with no status
+			// code at all (what a browser's or Node's ws.close() sends), which reads as
+			// StatusNoStatusRcvd (1005): coder/websocket's Close(1005, "") writes exactly that
+			// empty close payload, so the other side sees 1005 too, as it would directly.
 			var ce websocket.CloseError
-			if errors.As(err, &ce) && ce.Code != websocket.StatusNoStatusRcvd {
+			if errors.As(err, &ce) {
+				if ce.Code == websocket.StatusNoStatusRcvd {
+					ce.Reason = ""
+				}
 				flushHeld()
 				enqueue(wsFrame{close: &ce})
 			} else {
@@ -463,7 +535,9 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 		if !ff.any() {
 			mu.Lock()
 			if held != nil { // a frame still waiting to be overtaken: this one goes first
-				timer.Stop()
+				if timer.Stop() {
+					cbs.Done()
+				}
 				enqueue(f)
 				enqueue(*held)
 				held = nil
@@ -485,15 +559,28 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 		if rng.Chance(ff.Delay) {
 			cnt.delayed.Add(int64(copies))
 			delay := rng.Between(ff.MinDelay, ff.MaxDelay)
+			mu.Lock()
 			for range copies {
-				time.AfterFunc(delay, func() { enqueue(f) })
+				d := &delayedFrame{}
+				cbs.Add(1)
+				d.t = time.AfterFunc(delay, func() {
+					defer cbs.Done()
+					mu.Lock()
+					delete(delayed, d)
+					mu.Unlock()
+					enqueue(f)
+				})
+				delayed[d] = struct{}{}
 			}
+			mu.Unlock()
 			continue
 		}
 		reorder := rng.Chance(ff.Reorder)
 		mu.Lock()
 		if held != nil {
-			timer.Stop()
+			if timer.Stop() {
+				cbs.Done()
+			}
 			for range copies {
 				enqueue(f)
 			}
@@ -513,7 +600,8 @@ func (s *wsSession) pump(d Direction, src, dst *websocket.Conn) {
 			if window <= 0 {
 				window = defaultWindow
 			}
-			timer = time.AfterFunc(window, flushHeld)
+			cbs.Add(1)
+			timer = time.AfterFunc(window, func() { defer cbs.Done(); flushHeld() })
 			mu.Unlock()
 			continue
 		}
