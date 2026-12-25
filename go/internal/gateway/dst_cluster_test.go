@@ -35,13 +35,12 @@ func (n *dstNet) serve(addr string, rt *roomruntime.Runtime) func() {
 	ln := newMemListener()
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	stop := serveMem(ln, mux)
 
 	n.mu.Lock()
 	n.listeners[addr] = ln
 	n.mu.Unlock()
-	return func() { _ = srv.Close(); _ = ln.Close() }
+	return stop
 }
 
 // httpClient returns the transport the gateway locator dials owners through; DialContext routes the

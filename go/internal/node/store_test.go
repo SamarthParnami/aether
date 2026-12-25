@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -73,7 +74,7 @@ func newDDBStore(t *testing.T) *ddbStore {
 		"AETHER_DYNAMODB_MEMBERSHIP_TABLE": s.members,
 		"AETHER_ALLOW_DEV_AUTH":            "1", // -dev alone no longer allows dev auth on a durable store (#74 S5)
 		// testEnv's 50ms heartbeat bounds each membership call by 50ms: fine in memory, shorter than
-		// one DynamoDB Local round trip on a busy machine. These are still 4× faster than production.
+		// one DynamoDB Local round trip on a busy machine. These are still 2× faster than production (2s/6s).
 		"AETHER_HEARTBEAT_INTERVAL": "1s", // each heartbeat call gets 1s, as in production (adapter bound)
 		"AETHER_MEMBERSHIP_TTL":     "3s",
 		"AETHER_VIEW_REFRESH":       "250ms",
@@ -466,9 +467,15 @@ func TestProcessDynamoDBMissingTablesExitOne(t *testing.T) {
 				if !strings.Contains(out, table) {
 					t.Errorf("output does not name %q:\n%s", table, out)
 				}
-				// A missing table is final at once: the probe retries only what might still answer.
-				if n := asked(table); n != 1 {
-					t.Errorf("table %s was asked %d times, want once", table, n)
+				// A missing table is final at once: once the node has been told the table does not
+				// exist it never asks again. (Asks before that may repeat: an answer that comes after
+				// the adapter's call bound is a timeout to the node, and that is retried.)
+				c := asked(table)
+				if c.asked == 0 || !c.missingRelayed {
+					t.Errorf("table %s: asked %d times, ResourceNotFound relayed %v; want it asked and told", table, c.asked, c.missingRelayed)
+				}
+				if c.afterMissing != 0 {
+					t.Errorf("table %s was asked %d more times after the node was told it does not exist", table, c.afterMissing)
 				}
 			}
 			if !strings.Contains(out, "store not reachable") {
@@ -481,32 +488,115 @@ func TestProcessDynamoDBMissingTablesExitOne(t *testing.T) {
 	}
 }
 
-// countingProxy forwards to the DynamoDB endpoint and counts requests per TableName.
-func countingProxy(t *testing.T, endpoint string) (string, func(table string) int) {
+// tableAsks is what countingProxy saw for one table.
+type tableAsks struct {
+	asked          int  // requests naming the table
+	missingRelayed bool // a ResourceNotFoundException for it reached the node (not an abandoned request)
+	afterMissing   int  // requests naming it that arrived after that
+}
+
+type missingKey struct{}
+
+// countingProxy forwards to the DynamoDB endpoint and records, per TableName, the requests and
+// whether the node was told the table does not exist (and asked again after that).
+func countingProxy(t *testing.T, endpoint string) (string, func(table string) tableAsks) {
 	t.Helper()
 	target, err := url.Parse(endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var mu sync.Mutex
-	counts := map[string]int{}
+	asks := map[string]tableAsks{}
 	rp := httputil.NewSingleHostReverseProxy(target)
+	rp.ModifyResponse = func(resp *http.Response) error {
+		if resp.StatusCode != http.StatusBadRequest {
+			return nil
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(b))
+		if strings.Contains(resp.Header.Get("X-Amzn-ErrorType"), "ResourceNotFoundException") ||
+			bytes.Contains(b, []byte("ResourceNotFoundException")) {
+			if m, ok := resp.Request.Context().Value(missingKey{}).(*atomic.Bool); ok {
+				m.Store(true)
+			}
+		}
+		return nil
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		var req struct{ TableName string }
 		_ = json.Unmarshal(body, &req)
 		mu.Lock()
-		counts[req.TableName]++
+		a := asks[req.TableName]
+		a.asked++
+		if a.missingRelayed {
+			a.afterMissing++
+		}
+		asks[req.TableName] = a
 		mu.Unlock()
+		var missing atomic.Bool
+		r = r.WithContext(context.WithValue(r.Context(), missingKey{}, &missing))
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		rp.ServeHTTP(w, r)
+		// The answer is flushed when this handler returns, so the node cannot have sent its next
+		// request yet. A request the node already abandoned (its context ended) is not "told".
+		if missing.Load() && r.Context().Err() == nil {
+			mu.Lock()
+			a := asks[req.TableName]
+			a.missingRelayed = true
+			asks[req.TableName] = a
+			mu.Unlock()
+		}
 	}))
 	t.Cleanup(srv.Close)
-	return srv.URL, func(table string) int {
+	return srv.URL, func(table string) tableAsks {
 		mu.Lock()
 		defer mu.Unlock()
-		return counts[table]
+		return asks[table]
 	}
+}
+
+// probeRead retries only what may still answer: a missing table is final on the first answer, a
+// timeout or a refused connection is asked again until the probe's bound ends. No store, no clock
+// beyond probeRetryEvery.
+func TestProbeReadRetriesOnlyWhatMayStillAnswer(t *testing.T) {
+	t.Run("missing table", func(t *testing.T) {
+		calls := 0
+		err := probeRead(context.Background(), func(context.Context) error {
+			calls++
+			return fmt.Errorf("lease: %w", &types.ResourceNotFoundException{Message: aws.String("no such table")})
+		})
+		var missing *types.ResourceNotFoundException
+		if !errors.As(err, &missing) || calls != 1 {
+			t.Fatalf("missing table: err %v after %d calls, want ResourceNotFoundException after 1", err, calls)
+		}
+	})
+	t.Run("slow store", func(t *testing.T) {
+		calls := 0
+		err := probeRead(context.Background(), func(context.Context) error {
+			if calls++; calls < 3 {
+				return fmt.Errorf("log head: %w", context.DeadlineExceeded)
+			}
+			return nil
+		})
+		if err != nil || calls != 3 {
+			t.Fatalf("slow store: err %v after %d calls, want nil after 3", err, calls)
+		}
+	})
+	t.Run("bound ends", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*probeRetryEvery+probeRetryEvery/2)
+		defer cancel()
+		calls := 0
+		refused := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
+		err := probeRead(ctx, func(context.Context) error { calls++; return refused })
+		if !errors.Is(err, refused) || calls < 2 {
+			t.Fatalf("bound ends: err %v after %d calls, want the read's own error after ≥ 2", err, calls)
+		}
+	})
 }
 
 // A store that is slow at first — DynamoDB Local's JVM warming up on a loaded machine, each of its
