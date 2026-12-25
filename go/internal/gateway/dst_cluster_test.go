@@ -117,7 +117,7 @@ func (c *dstCluster) dial(ctx context.Context, g *Server, principalID string) (*
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		newConn(g, Principal{ID: principalID}, server).run(connCtx)
+		newConn(g, Principal{ID: principalID, Rooms: []string{AllRooms}}, server).run(connCtx)
 	}()
 	return client, func() { cancel(); <-done }
 }
