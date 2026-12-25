@@ -253,6 +253,27 @@ func TestProcessDynamoDBStoreOutlivesTheProcess(t *testing.T) {
 	if owner, _, ok := s.lease(ctx, t, "room"); ok {
 		t.Fatalf("lease still held by %s after a clean drain (Release did not reach DynamoDB)", owner)
 	}
+	// The drain also deregistered it: its membership row is marked drained at once (no waiting for
+	// the TTL), so no gateway places a room on it.
+	v, err := membershipdynamo.New(s.client(), s.members).View(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range v.Nodes() {
+		if n.ID == firstID {
+			t.Fatalf("the drained node %s is still in the DynamoDB membership view", firstID)
+		}
+	}
+	row, err := s.client().GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: aws.String(s.members), ConsistentRead: aws.Bool(true),
+		Key: map[string]types.AttributeValue{"node_id": &types.AttributeValueMemberS{Value: firstID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := row.Item["drained"].(*types.AttributeValueMemberBOOL); !ok || !d.Value {
+		t.Fatalf("the drained node's membership row is %v, want drained=true", row.Item)
+	}
 
 	second := spawnDDB(t, s.with(nil), "-dev")
 	if id := nodeID(t, second); id == firstID {
@@ -484,12 +505,16 @@ func TestProcessDynamoDBUnreachableExitsOne(t *testing.T) {
 	}
 }
 
-// -create-tables never runs against real AWS: without an endpoint override (or with the memory
-// store) it exits 2 before building a client.
+// -create-tables never runs against real AWS: without an endpoint on this machine (none, an AWS
+// one, a VPC one) or with the memory store it exits 2 before building a client.
 func TestCreateTablesRefusesWithoutLocalEndpoint(t *testing.T) {
 	for name, env := range map[string]map[string]string{
 		"no endpoint":  {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1"},
 		"memory store": {"AETHER_STORE": "memory", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:1"},
+		"an AWS endpoint": {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
+			"AETHER_DYNAMODB_ENDPOINT": "https://dynamodb.ap-south-1.amazonaws.com"},
+		"a VPC endpoint": {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
+			"AETHER_DYNAMODB_ENDPOINT": "https://vpce-0abc.dynamodb.ap-south-1.vpce.amazonaws.com"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			code, out := runToExit(t, testEnv("create", env), "-dev", "-create-tables")
@@ -548,10 +573,19 @@ func TestDynamoDBCredentialSource(t *testing.T) {
 			t.Fatalf("got %q (%v), want the environment's key", c.AccessKeyID, err)
 		}
 	})
-	t.Run("no endpoint: the default chain, never the local key", func(t *testing.T) {
-		c, err := retrieve(t, "")
-		if err == nil || c.AccessKeyID == localAccessKey {
-			t.Fatalf("got %q (err %v); want the default chain, which is empty here and fails", c.AccessKeyID, err)
-		}
-	})
+	for _, ep := range []string{"", "https://vpce-0abc.dynamodb.ap-south-1.vpce.amazonaws.com", "http://10.0.0.5:8000"} {
+		t.Run("endpoint "+ep+": the default chain (IRSA), never the local key", func(t *testing.T) {
+			c, err := retrieve(t, ep)
+			if err == nil || c.AccessKeyID == localAccessKey {
+				t.Fatalf("got %q (err %v); want the default chain, which is empty here and fails", c.AccessKeyID, err)
+			}
+		})
+	}
+	for _, ep := range []string{"http://localhost:8000", "http://[::1]:8000", "http://ddb.localhost:8000"} {
+		t.Run("endpoint "+ep+": local", func(t *testing.T) {
+			if c, err := retrieve(t, ep); err != nil || c.AccessKeyID != localAccessKey {
+				t.Fatalf("got %q (%v), want the static %q", c.AccessKeyID, err, localAccessKey)
+			}
+		})
+	}
 }
