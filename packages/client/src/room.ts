@@ -93,8 +93,8 @@ export interface RoomOptions {
    * How many times a single commit may be sent before it is rejected with a
    * {@link CommitUnconfirmedError}. Default 10; 0 means never give up (the pre-1.0 behaviour, which
    * can loop forever against a commit the owner has already deduped). A send counts only when the
-   * gateway demonstrably read it and no ack followed. Time offline, sends into a dead socket and the
-   * replay after a reconnect do not count, and an `UNAVAILABLE` Nack starts the count again. The one
+   * gateway demonstrably read it and neither an ack nor any other event followed. Time offline and
+   * sends into a dead socket do not count, and an `UNAVAILABLE` Nack starts the count again. The one
    * failure this cannot tell apart is an owner that hangs without the gateway saying so.
    */
   commitMaxAttempts?: number;
@@ -181,7 +181,7 @@ interface Outstanding extends Waiter {
 /**
  * A commit a live server ignored {@link RoomOptions.commitMaxAttempts} times without ever acking it.
  *
- * It happens when the owner has already deduped the commit, so it never fans the event out, and no
+ * Usually the owner has already deduped the commit, so it never fans the event out, and no
  * `Joined.last_client_seq` says that the commit is in (a server that does not send it, or a second
  * Room with the same nonce). The SDK then cannot tell "already durable" from "never applied".
  * The write is in an UNKNOWN state — the app must reconcile against room state, not retry blindly.
@@ -233,7 +233,7 @@ export class Room {
   private state: MaterializedState = emptyState();
   private classroom: ClassroomState = emptyClassroom();
   private cursor = 0n; // highest applied room_seq — the resume point
-  private headAtJoin = 0n; // the log's last room_seq when we joined: below it, events are replay
+  private cursorAtSend = 0n; // the cursor when the head commit was last sent
   private version = 0; // bumped on every state change — the useSyncExternalStore snapshot (S5)
   private clientIdValue: string | undefined;
   private clientSeq = 0n; // last assigned per-client commit sequence
@@ -715,7 +715,6 @@ export class Room {
     this.clientIdValue = j.clientId;
     this.joinPending = false;
     this.joined = true;
-    this.headAtJoin = j.currentSeq;
     this.clearTimer('handshakeTimer');
     this.armKeepAlive();
     // A successful join resets backoff, unless each join only leads to another gap.
@@ -890,6 +889,7 @@ export class Room {
     }
 
     o.sent = true;
+    this.cursorAtSend = this.cursor;
     this.inFlight = seq;
     this.commitPing = undefined;
     this.commitRead = false;
@@ -930,8 +930,8 @@ export class Room {
       const head = this.outstanding.get(this.inFlight);
       // Counted even while FROZEN. In a quiet room, LIVE may come only once an event flows (see top),
       // and that event may be the commit queued behind this one: waiting for LIVE would deadlock.
-      // Not during the replay, though: events come in order, so our ack waits behind all of it.
-      if (head && this.cursor >= this.headAtJoin) head.attempts += 1;
+      // Not while events arrive, though: they come in order, so our ack may wait behind a backlog.
+      if (head && this.cursor === this.cursorAtSend) head.attempts += 1;
     }
     this.resendOutstanding();
     if (this.inFlight !== undefined) this.commitPing = this.probe(this.responseTimeoutMs);

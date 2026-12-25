@@ -255,7 +255,7 @@ describe('Room under failures that raise no event', () => {
     await vi.advanceTimersByTimeAsync(100);
     await at(1).accept();
     at(1).answersPings = true;
-    at(1).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1', currentSeq: 600n } });
+    at(1).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1', currentSeq: 0n } });
     let outcome = 'pending';
     void room.commit(kvBody('a', '1')).then(
       () => (outcome = 'saved'),
@@ -270,7 +270,7 @@ describe('Room under failures that raise no event', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(outcome).toBe('saved');
 
-    // Caught up: from here on, silence counts again.
+    // Caught up: from here on, silence counts.
     void room.commit(kvBody('a', '2')).catch((e: unknown) => (outcome = (e as Error).name));
     await vi.advanceTimersByTimeAsync(5000);
     expect(outcome).toBe(CommitUnconfirmedError.name);
@@ -286,8 +286,22 @@ describe('Room under failures that raise no event', () => {
       value: { roomId: 'r', clientSeq: 1n, reason: NackReason.INVALID },
     });
     await refused;
+    expect(at(0).of('commit').at(-1)?.body.value).toMatchObject({ clientSeq: 2n });
     at(0).event(1n, 'c1', 2n);
     await next;
+    room.close();
+  });
+
+  it('an ignored commit fails in a busy room too, once there are enough quiet moments', async () => {
+    const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
+    at(0).answersPings = true;
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).catch((e: unknown) => (outcome = (e as Error).name));
+    for (let seq = 1n; seq <= 20n; seq++) {
+      await vi.advanceTimersByTimeAsync(2000);
+      at(0).event(seq, 'other', seq);
+    }
+    expect(outcome).toBe(CommitUnconfirmedError.name);
     room.close();
   });
 
