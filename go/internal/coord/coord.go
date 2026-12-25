@@ -18,8 +18,9 @@
 // clock but evaluated by a survivor's on failover. Failover *timing* therefore assumes
 // TTL >> max inter-node clock skew. This is not a safety hole — the hard backstop above
 // (the room_seq conditional write today; the fencing token too once it is wired in) still
-// prevents a double-owner write; skew can only widen the failover-detection window. Lease *renewal scheduling* should read a monotonic
-// clock; only the expiry comparisons here use these wall-clock instants.
+// prevents a double-owner write; skew can only widen the failover-detection window. Lease
+// *renewal scheduling* should read a monotonic clock; only the expiry comparisons here use these
+// wall-clock instants.
 package coord
 
 import (
@@ -50,7 +51,7 @@ type Lease struct {
 // unanswered directory read must not be rendered as "unowned", because that reads as permission to
 // place) is this layer's own conclusion, not something §6.4 states.
 //
-// # Two requirements on any durable implementation
+// # Four requirements on any durable implementation
 //
 // 1. BOUND EVERY CALL, well under the lease TTL. Not a suggestion: roomruntime.acquire calls Claim
 // as the first thing inside the Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and
@@ -60,12 +61,16 @@ type Lease struct {
 // store brownout into a full node stall, and this layer's whole thesis is that ambiguity should
 // freeze rather than storm — which assumes the node can still answer in order to say "frozen".
 // Convoyed behind one mutex it cannot. The timeout belongs to the implementation; the requirement
-// belongs here, where the interface is set.
+// belongs here, where the interface is set. coordtest.Run cannot check it (it cannot stall a
+// store), so each durable adapter needs its own stalled-endpoint test.
 //
 // 2. HONOUR ctx. A cancelled context must produce an error, never a silent success. Memory checks
 // ctx for this reason even though an in-memory map cannot block: a cancelled context means the
 // caller has given up however fast the answer would have been, and a fake that ignored it would
-// leave the suite blind to callers passing an already-dead context.
+// leave the suite blind to callers passing an already-dead context. A call whose ctx is ALREADY
+// done when it is made must also not take effect: check ctx before touching the store. A ctx that
+// ends while the call is in flight is different. The write may have landed, which is why that
+// error means "outcome unknown".
 //
 // 3. The Expiry that CLAIM AND RENEW return is the caller's clock plus the requested ttl — never a
 // server-side timestamp. A claimant compares it against its own now to decide whether it still
@@ -79,6 +84,16 @@ type Lease struct {
 // lease lapses" is a natural question for a gateway to ask and is only answerable to within the
 // full inter-node skew. That is safe as a liveness test (see the package doc: skew widens the
 // failover window, it does not break the hard guard) and unsafe as arithmetic.
+//
+// 4. EACH STORE WRITE IS ONE ATOMIC CHECK-AND-SET. Every write that Claim, Renew and Release make
+// is decided by the store on the lease it holds at the moment that write lands (in DynamoDB, a
+// ConditionExpression on the holder and the expiry), never on a lease the adapter read a moment
+// earlier. A call may make more than one write (a Claim whose re-claim is refused, then a
+// takeover); each one is conditional on its own. A get-then-put lets
+// a holder that froze just before its lease lapsed wake up, read its own still-live lease, and
+// write it back after a survivor has taken the room over. Both nodes are then granted the room,
+// and the directory's token goes down. A get-then-update Release wipes the survivor's new lease
+// the same way.
 type Coordinator interface {
 	// Claim attempts to acquire roomID for owner, publishing owner's dialable RPC address (addr)
 	// atomically with the claim — so the directory never names an owner the gateway can't reach

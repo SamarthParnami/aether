@@ -65,9 +65,10 @@ var ErrUnavailable = errors.New("logstore: store unavailable")
 // epoch it was stored under, succeeds without writing anything (see Append).
 //
 // Every method honours ctx: a cancelled or expired context yields an error wrapping ctx.Err(),
-// never ErrConflict, ErrFenced or ErrUnavailable. An error from a write other than
-// ErrConflict/ErrFenced/ErrInvalidEvent means the outcome is unknown (the write may or may not
-// have landed); the log, re-read, is the answer. A store failure among those wraps ErrUnavailable.
+// never ErrConflict, ErrFenced or ErrUnavailable. ErrConflict, ErrFenced and ErrInvalidEvent are
+// definite: nothing was written. Any other error from a write means the outcome is unknown (the
+// write may or may not have landed); the log, re-read, is the answer. A store failure among those
+// wraps ErrUnavailable.
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
