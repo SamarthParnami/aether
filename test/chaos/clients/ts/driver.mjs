@@ -12,7 +12,7 @@
 //
 // Usage:
 //   node driver.mjs --sdk <root> --url ws://h:p/v1/ws [--url ...] --room R --name N
-//     [--nonce X] [--header 'K: V' ...] [--seed N] [--commit-retry-ms N]
+//     [--header 'K: V' ...] [--seed N] [--commit-retry-ms N]
 //     [--commit-max-attempts N] [--reconnect-base-ms N] [--reconnect-max-ms N]
 //
 // stdin commands (one JSON object per line):
@@ -54,7 +54,6 @@ const urls = args.url ?? [];
 if (urls.length === 0) die('at least one --url is required');
 const roomId = required(args, 'room');
 const name = required(args, 'name');
-const nonce = one(args, 'nonce') ?? `${name}-${Date.now()}`;
 const rand = mulberry32(Number(one(args, 'seed') ?? '1'));
 const commitRetryMs = num(args, 'commit-retry-ms', 500);
 const commitMaxAttempts = num(args, 'commit-max-attempts', 0);
@@ -253,7 +252,6 @@ function deliver(data, onMessage) {
 room = new client.Room({
   dial,
   roomId,
-  sessionNonce: nonce,
   commitRetryMs,
   commitMaxAttempts,
   reconnectDelayMs: (n) => {

@@ -58,3 +58,38 @@ func TestReadJSONLRejectsGarbage(t *testing.T) {
 		t.Fatal("a record without a kind must be rejected")
 	}
 }
+
+// ParseRecord fails closed: anything the checker would otherwise skip or misread is an error.
+func TestParseRecordIsStrict(t *testing.T) {
+	for name, line := range map[string]string{
+		"no kind":             `{"room":"r"}`,
+		"unknown kind":        `{"k":"bogus","room":"r"}`,
+		"misspelt kind":       `{"k":"fatl"}`,
+		"capitalised kind":    `{"k":"Event","room":"r","seq":1}`,
+		"unknown field":       `{"k":"event","room":"r","sequence":1}`,
+		"wrong type":          `{"k":"event","room":"r","seq":"1"}`,
+		"trailing data":       `{"k":"dial"} {"k":"dial"}`,
+		"truncated":           `{"k":"final","room":"r","se`,
+		"event without room":  `{"k":"event","seq":1}`,
+		"final without room":  `{"k":"final","seq":1}`,
+		"commit without room": `{"k":"commit","cseq":1}`,
+	} {
+		if rec, err := ParseRecord([]byte(line)); err == nil {
+			t.Errorf("%s: %s accepted as %+v", name, line, rec)
+		}
+	}
+	// The records that may legitimately omit their room.
+	for _, line := range []string{
+		`{"k":"dial","note":"ws://x"}`, `{"k":"drop","code":"1006"}`, `{"k":"note","note":"hi"}`,
+		`{"k":"error","code":"INVALID"}`, `{"k":"fatal","code":"INTERNAL","msg":"sdk closed"}`,
+	} {
+		if _, err := ParseRecord([]byte(line)); err != nil {
+			t.Errorf("%s rejected: %v", line, err)
+		}
+	}
+	for _, k := range Kinds {
+		if (&Record{Kind: k, Room: "r"}).Validate() != nil {
+			t.Errorf("kind %q with a room is not valid", k)
+		}
+	}
+}

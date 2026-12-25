@@ -16,18 +16,45 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/test/chaos/check"
 	"github.com/SamarthParnami/aether/test/chaos/history"
+	"github.com/SamarthParnami/aether/test/chaos/reducer"
 )
 
-// Fold is the last-write-wins KeyValueSet fold of a log (mirrors roomcore.fold).
-func Fold(log []*aetherv1.Event) map[string][]byte {
-	st := map[string][]byte{}
+// fold is the harness reducer's fold of a log's entries.
+func fold(log []*aetherv1.Event) map[string][]byte {
+	st := reducer.Empty()
 	for _, e := range log {
-		if kv := e.GetBody().GetKvSet(); kv != nil {
-			st[kv.GetKey()] = append([]byte{}, kv.GetValue()...)
-		}
+		_ = reducer.Fold(st, e.GetBody()) // an unfoldable body is check.Check's to report
 	}
-	return st
+	return st.GetEntries()
+}
+
+// LogEntries turns a fake-gateway log into the checker's input rows (no epochs: the fake gateway
+// has one owner, so judge it with Options.AllowMissingEpoch).
+func LogEntries(roomID string, log []*aetherv1.Event) []check.LogEntry {
+	out := make([]check.LogEntry, len(log))
+	for i, e := range log {
+		out[i] = check.LogEntry{Room: roomID, Seq: e.GetRoomSeq(), Event: e}
+	}
+	return out
+}
+
+// Judge runs the full cross-client checker (check.Check) over driver histories against one
+// fake-gateway room's log. opts.AllowMissingEpoch is forced on (see LogEntries).
+func Judge(roomID string, log []*aetherv1.Event, opts check.Options, hs ...history.Client) check.Report {
+	opts.AllowMissingEpoch = true
+	return check.Check(check.Input{Logs: map[string][]check.LogEntry{roomID: LogEntries(roomID, log)}, Clients: hs, Options: opts})
+}
+
+// Clean fails t unless Judge finds no violation.
+func Clean(t testing.TB, roomID string, log []*aetherv1.Event, hs ...history.Client) check.Report {
+	t.Helper()
+	rep := Judge(roomID, log, check.Options{}, hs...)
+	if err := rep.Err(); err != nil {
+		t.Fatalf("%v\n%s", err, rep.String())
+	}
+	return rep
 }
 
 // KV builds a KeyValueSet EventBody.
@@ -62,7 +89,7 @@ func Problems(h history.Client, log []*aetherv1.Event) []string {
 				}
 				if r.Seq > uint64(len(log)) {
 					add("record %d: snapshot at %d beyond log head %d", i, r.Seq, len(log))
-				} else if !SameState(r.State, Fold(log[:r.Seq])) {
+				} else if !SameState(r.State, fold(log[:r.Seq])) {
 					add("record %d: snapshot state != fold(log[:%d])", i, r.Seq)
 				}
 				cursor = r.Seq
@@ -105,7 +132,7 @@ func Problems(h history.Client, log []*aetherv1.Event) []string {
 			if r.Seq != uint64(len(log)) {
 				add("final seq %d != log head %d", r.Seq, len(log))
 			}
-			if !SameState(r.State, Fold(log)) {
+			if !SameState(r.State, fold(log)) {
 				add("final state != fold(log)")
 			}
 		}

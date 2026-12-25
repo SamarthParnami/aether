@@ -10,6 +10,13 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
+// TODO(#92): delete localPlacement when #92 lands. It is the withdrawn place-locally behaviour
+// (07 §11.1), and because the locator's Owner reads the same Current, a Broadcast lookup also
+// places through it unless LookupOnly is honoured. The node then builds
+// gateway.NewOwnerLocator(leaseCoord, gateway.WithPlacement(b.Members, cfg.ViewRefresh), ...) and
+// runs `go locator.RunPlacement(ctx)` on a context that lives through the drain; until P6, config
+// must refuse AETHER_MAX_ROOMS != 0 while placement is on, with exit 2 (#92 review S4).
+//
 // localPlacement is the directory the gateway resolves owners through until membership-based
 // placement (07-design-placement's OwnerOrPlace) lands: when a room has NO live lease, the
 // co-located runtime claims it, so the room is placed on whichever node first serves a client for

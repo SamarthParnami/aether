@@ -8,6 +8,7 @@ on:
   pull_request:
     paths:
       - "test/chaos/**"
+      - "testdata/**" # the golden vectors pin the checker's reducer copy
       - "go/**"
       - "proto/**"
       - "packages/client/**"
@@ -49,7 +50,7 @@ jobs:
         env:
           DDB_LOCAL_TELEMETRY: "0" # the only telemetry guard a service container can take
       redis:
-        image: redis:7
+        image: redis:7.4.2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -70,6 +71,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
       - uses: bufbuild/buf-setup-action@v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -117,7 +119,7 @@ jobs:
         env:
           DDB_LOCAL_TELEMETRY: "0" # the only telemetry guard a service container can take
       redis:
-        image: redis:7
+        image: redis:7.4.2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"
@@ -138,6 +140,7 @@ jobs:
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
       - uses: bufbuild/buf-setup-action@v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

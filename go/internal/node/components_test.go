@@ -137,24 +137,27 @@ type slowRegistry struct {
 	beats    atomic.Int32
 }
 
-func (s *slowRegistry) Heartbeat(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) error {
+func (s *slowRegistry) Heartbeat(ctx context.Context, id string, epoch uint64, now time.Time, ttl time.Duration) error {
 	s.inFlight.Add(1)
 	defer s.inFlight.Add(-1)
-	<-s.gate // ignores ctx on purpose: membership.Memory does, and so may a slow store
+	<-s.gate // ignores ctx on purpose: a wedged store client may
 	s.beats.Add(1)
-	return s.Registry.Heartbeat(ctx, n, now, ttl)
+	return s.Registry.Heartbeat(context.WithoutCancel(ctx), id, epoch, now, ttl)
 }
 
-// stop returns only once no heartbeat is in flight — so a Deregister issued after it can never be
-// overtaken by a beat that was already on the wire.
+func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+// stop waits for the heartbeat in flight, so a Deregister issued after it is never overtaken by a
+// beat already on the wire — and it waits only as long as its context allows, so a call that never
+// returns cannot hold the drain (or Close) hostage.
 func TestHeartbeatStopWaitsForTheBeatInFlight(t *testing.T) {
 	reg := &slowRegistry{Registry: membership.NewMemory(), gate: make(chan struct{})}
 	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Second,
-		time.Now, slog.New(slog.NewTextHandler(io.Discard, nil)), newMetrics("n", time.Now))
+		time.Now, discardLogger(), newMetrics("n", time.Now), nil)
 	eventually(t, 2*time.Second, "a heartbeat in flight", func() bool { return reg.inFlight.Load() == 1 })
 
 	stopped := make(chan struct{})
-	go func() { h.stop(); close(stopped) }()
+	go func() { _, _ = h.stop(context.Background()); close(stopped) }()
 	select {
 	case <-stopped:
 		t.Fatal("stop returned while a heartbeat was still in flight")
@@ -167,7 +170,103 @@ func TestHeartbeatStopWaitsForTheBeatInFlight(t *testing.T) {
 	if reg.beats.Load() != after {
 		t.Fatal("a heartbeat was sent after stop returned")
 	}
-	h.stop() // idempotent
+	if _, err := h.stop(context.Background()); err != nil { // idempotent
+		t.Fatalf("second stop: %v", err)
+	}
+}
+
+func TestHeartbeatStopIsBounded(t *testing.T) {
+	reg := &slowRegistry{Registry: membership.NewMemory(), gate: make(chan struct{})}
+	defer close(reg.gate)
+	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Second,
+		time.Now, discardLogger(), newMetrics("n", time.Now), nil)
+	eventually(t, 2*time.Second, "a heartbeat in flight", func() bool { return reg.inFlight.Load() == 1 })
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	epoch, err := h.stop(ctx)
+	if !errors.Is(err, errHeartbeatStuck) || time.Since(start) > time.Second {
+		t.Fatalf("stop on a wedged heartbeat: err=%v after %v, want errHeartbeatStuck at ~100ms", err, time.Since(start))
+	}
+	if epoch == 0 {
+		t.Fatal("stop lost the live epoch; the drain could not Deregister it")
+	}
+}
+
+// refusingRegistry fails every call while refusing is set: a store outage.
+type refusingRegistry struct {
+	membership.Registry
+	refusing atomic.Bool
+}
+
+var errStoreDown = errors.New("store unavailable")
+
+func (r *refusingRegistry) Register(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) (uint64, error) {
+	if r.refusing.Load() {
+		return 0, errStoreDown
+	}
+	return r.Registry.Register(ctx, n, now, ttl)
+}
+
+func (r *refusingRegistry) Heartbeat(ctx context.Context, id string, epoch uint64, now time.Time, ttl time.Duration) error {
+	if r.refusing.Load() {
+		return errStoreDown
+	}
+	return r.Registry.Heartbeat(ctx, id, epoch, now, ttl)
+}
+
+// W16: a store outage longer than the membership TTL lets the registration lapse; when the store
+// comes back the node must rejoin the fleet by itself, without a restart. Before the explicit
+// Register a lapsed heartbeat silently re-registered; now it is refused, and only the loop's own
+// re-Register brings the node back.
+func TestHeartbeatRejoinsAfterTheRegistrationLapses(t *testing.T) {
+	ctx := context.Background()
+	reg := &refusingRegistry{Registry: membership.NewMemory()}
+	m := newMetrics("n", time.Now)
+	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 20*time.Millisecond, 200*time.Millisecond,
+		time.Now, discardLogger(), m, nil)
+	defer func() { _, _ = h.stop(context.Background()) }()
+	inView := func() bool { v, err := reg.View(ctx, time.Now()); return err == nil && v.Len() == 1 }
+	// The row is in the view as soon as Register writes it, a moment before the loop records the
+	// epoch, so wait on the loop's own state, not only the view.
+	registered := func(n uint64) func() bool {
+		return func() bool { return m.registrations.Load() >= n && h.currentEpoch() != 0 && inView() }
+	}
+	eventually(t, 2*time.Second, "the node registered and in the view", registered(1))
+	first := h.currentEpoch()
+
+	reg.refusing.Store(true)
+	eventually(t, 2*time.Second, "the registration to lapse", func() bool { return !inView() })
+	time.Sleep(100 * time.Millisecond) // well past the TTL
+	reg.refusing.Store(false)
+
+	eventually(t, 2*time.Second, "the node registered again and back in the view", registered(2))
+	if e := h.currentEpoch(); e <= first {
+		t.Fatalf("epoch %d after rejoining, want a new one above %d", e, first)
+	}
+	if got := m.registrations.Load(); got != 2 {
+		t.Fatalf("registrations = %d, want 2 (start + rejoin)", got)
+	}
+}
+
+// A draining node stays out: once stop is called, the loop never registers again.
+func TestHeartbeatNeverRegistersAfterStop(t *testing.T) {
+	reg := &refusingRegistry{Registry: membership.NewMemory()}
+	m := newMetrics("n", time.Now)
+	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, 50*time.Millisecond,
+		time.Now, discardLogger(), m, nil)
+	eventually(t, 2*time.Second, "registered", func() bool { return m.registrations.Load() == 1 })
+	epoch, err := h.stop(context.Background())
+	if err != nil || epoch == 0 {
+		t.Fatalf("stop = %d, %v", epoch, err)
+	}
+	if err := reg.Deregister(context.Background(), "n", epoch, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond) // the registration has lapsed several times over
+	if v, _ := reg.View(context.Background(), time.Now()); v.Len() != 0 || m.registrations.Load() != 1 {
+		t.Fatalf("after stop: view %d nodes, %d registrations; want 0 and 1", v.Len(), m.registrations.Load())
+	}
 }
 
 // localPlacement places a room only on a DEFINITE "no live lease"; a directory read error freezes
@@ -286,5 +385,106 @@ func TestMetricsExposition(t *testing.T) {
 		if _, ok := got[name]; !ok {
 			t.Errorf("exposition is missing %s", name)
 		}
+	}
+}
+
+// blockedRegisterRegistry holds every Register until released, ignoring its context.
+type blockedRegisterRegistry struct {
+	membership.Registry
+	inFlight atomic.Int32
+	gate     chan struct{}
+}
+
+func (b *blockedRegisterRegistry) Register(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) (uint64, error) {
+	b.inFlight.Add(1)
+	<-b.gate
+	return b.Registry.Register(context.WithoutCancel(ctx), n, now, ttl)
+}
+
+// A Register the drain stopped waiting for can still land afterwards. It must not put the draining
+// node back into the fleet: the loop deregisters its own late registration.
+func TestALateRegisterDuringTheDrainIsUndone(t *testing.T) {
+	reg := &blockedRegisterRegistry{Registry: membership.NewMemory(), gate: make(chan struct{})}
+	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Hour,
+		time.Now, discardLogger(), newMetrics("n", time.Now), nil)
+	eventually(t, 2*time.Second, "a Register in flight", func() bool { return reg.inFlight.Load() == 1 })
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if epoch, err := h.stop(ctx); !errors.Is(err, errHeartbeatStuck) || epoch != 0 {
+		t.Fatalf("stop = %d, %v; want no epoch and errHeartbeatStuck", epoch, err)
+	}
+	close(reg.gate) // the Register lands after the drain moved on
+	if _, err := h.stop(context.Background()); err != nil {
+		t.Fatalf("waiting for the loop to exit: %v", err)
+	}
+	if v, err := reg.View(context.Background(), time.Now()); err != nil || v.Len() != 0 {
+		t.Fatalf("view after a late Register: %d nodes (%v), want the draining node out", v.Len(), err)
+	}
+}
+
+// Another process registered under this node id (a different address, live): the loop must leave
+// that registration alone — no Register, no Deregister — stop, and report it as fatal. Before
+// SupersededError it re-registered, took the row back, and the two processes flipped the published
+// address on every beat.
+func TestHeartbeatStopsWhenAnotherProcessHoldsTheID(t *testing.T) {
+	ctx := context.Background()
+	reg := membership.NewMemory()
+	m := newMetrics("n", time.Now)
+	fatal := make(chan error, 1)
+	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Second,
+		time.Now, discardLogger(), m, func(err error) { fatal <- err })
+	defer func() { _, _ = h.stop(context.Background()) }()
+	eventually(t, 2*time.Second, "registered", func() bool { return m.registrations.Load() == 1 && h.currentEpoch() != 0 })
+
+	other := membership.Node{ID: "n", Addr: "10.0.0.9:9090"}
+	if _, err := reg.Register(ctx, other, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-fatal:
+		if !errors.Is(err, membership.ErrSuperseded) {
+			t.Fatalf("fatal error = %v, want ErrSuperseded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the loop never reported the other process")
+	}
+	if _, err := h.stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.registrations.Load(); got != 1 {
+		t.Fatalf("registrations = %d, want 1: the loop re-registered over another process", got)
+	}
+	v, err := reg.View(ctx, time.Now())
+	if err != nil || v.Len() != 1 || v.Nodes()[0].Addr != other.Addr {
+		t.Fatalf("view = %v (%v), want only the other process at %s", v.Nodes(), err, other.Addr)
+	}
+}
+
+// Superseded by a registration at this node's OWN address — its own Register, landed after the
+// call gave up — the loop reclaims the id with a fresh Register and carries on.
+func TestHeartbeatReclaimsItsOwnLateRegister(t *testing.T) {
+	ctx := context.Background()
+	reg := membership.NewMemory()
+	m := newMetrics("n", time.Now)
+	self := membership.Node{ID: "n", Addr: "127.0.0.1:1"}
+	fatal := make(chan error, 1)
+	h := startHeartbeat(reg, self, 10*time.Millisecond, time.Second, time.Now, discardLogger(), m,
+		func(err error) { fatal <- err })
+	defer func() { _, _ = h.stop(context.Background()) }()
+	eventually(t, 2*time.Second, "registered", func() bool { return m.registrations.Load() == 1 && h.currentEpoch() != 0 })
+	first := h.currentEpoch()
+
+	late, err := reg.Register(ctx, self, time.Now(), time.Second) // the late write, at our own address
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 2*time.Second, "re-registered", func() bool { return m.registrations.Load() == 2 && h.currentEpoch() > late })
+	select {
+	case err := <-fatal:
+		t.Fatalf("reported fatal for its own late registration: %v", err)
+	default:
+	}
+	if h.currentEpoch() <= first {
+		t.Fatalf("epoch %d, want above %d", h.currentEpoch(), first)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"maps"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -191,9 +192,10 @@ func TestBaselineIsClean(t *testing.T) {
 		Applied: 15, Replays: 3, Confirms: 7, Unconfirmed: 0,
 		Resumes: 2, FreshJoins: 6, Snapshots: 7,
 		Dials: 7, Reconnects: 2, Gaps: 1,
+		Nacks:  map[string]int{"NACK_REASON_UNAVAILABLE": 1},
 		Epochs: 3, Takeovers: 1,
 	}
-	if s != want {
+	if !reflect.DeepEqual(s, want) {
 		t.Fatalf("stats\n got %+v\nwant %+v", s, want)
 	}
 	if !strings.Contains(rep.String(), "ok: no violations") {
@@ -353,12 +355,30 @@ func negativeCases() map[ViolationKind]func() Input {
 		},
 		NackedDurable: func() Input {
 			logs := two()
-			// client_seq 2 was refused on the merits, yet the owner persisted it anyway.
+			// client_seq 2 was refused on the merits (a refusal the scenario expects), yet the owner
+			// persisted it anyway.
 			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).
 				commit(1, kv("k", "1")).event(1, true).confirm(1, 1).
 				commit(2, kv("k", "2")).
 				add(history.Record{Kind: history.Nack, ClientSeq: 2, Reason: "NACK_REASON_PERMISSION_DENIED"}).
 				event(2, true).final(2, st("k", "2"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}, Options: Options{AllowNack: map[string]bool{"PERMISSION_DENIED": true}}}
+		},
+		DuplicateSeq: func() Input {
+			// Two writers both won the append at room_seq 2.
+			return Input{Logs: single(r, entry(r, 1, 1, "", 0, kv("k", "1")), entry(r, 2, 1, "", 0, kv("k", "2")), entry(r, 2, 1, "", 0, kv("k", "evil")))}
+		},
+		NeverJoined: func() Input {
+			logs := two()
+			logs["other"] = nil
+			// The scenario put the client in r; it joined only "other" and finished cleanly there.
+			c := newRec("c", "other", logs).dial().join(0).joinedSnap("A", 0, 0, nil).final(0, nil)
+			return Input{Logs: logs, Clients: []history.Client{c.c}, Options: Options{ExpectRooms: map[string][]string{"c": {r}}}}
+		},
+		HarnessError: func() Input {
+			logs := two()
+			// A misspelt kind: skipping it would hide a terminal failure.
+			c := clean2(logs).add(history.Record{Kind: "fatl", Code: "INTERNAL"}).final(2, st("k", "2"))
 			return Input{Logs: logs, Clients: []history.Client{c.c}}
 		},
 		EpochShared: func() Input {
@@ -424,7 +444,9 @@ func TestNackVariants(t *testing.T) {
 		}
 	}
 	for _, reason := range []string{"NACK_REASON_INVALID", "PERMISSION_DENIED", "4", "OVERRIDDEN"} {
-		rep := Check(mk(reason))
+		in := mk(reason)
+		in.AllowNack = map[string]bool{reason: true} // expected by the scenario: judged on durability alone
+		rep := Check(in)
 		if got := rep.Kinds(); !slices.Equal(got, []ViolationKind{NackedDurable}) {
 			t.Errorf("terminal reason %q: got %v, want [nacked-durable]", reason, got)
 		}
@@ -434,7 +456,8 @@ func TestNackVariants(t *testing.T) {
 	}
 }
 
-// A refused Join is fine when nothing leaks, and a later admission (fresh token) lifts the refusal.
+// A refused Join of a room never joined is fine when nothing leaks, and so is a refusal the
+// scenario asks for (Options.Denied) that a later admission (fresh token) lifts.
 func TestDeniedRoomIsNotAViolationByItself(t *testing.T) {
 	logs := single("r", entry("r", 1, 1, "T", 1, kv("k", "1")), entry("r", 2, 1, "T", 2, kv("k", "2")))
 	denied := newRec("denied", "r", logs).dial().join(0).
@@ -444,7 +467,10 @@ func TestDeniedRoomIsNotAViolationByItself(t *testing.T) {
 		add(history.Record{Kind: history.Drop, Note: "4401 token expired"}).
 		dial().join(1).add(history.Record{Kind: history.Error, Code: "PERMISSION_DENIED"}).
 		dial().join(1).joined("B", 2).event(2, true).final(2, st("k", "2"))
-	in := Input{Logs: logs, Clients: []history.Client{denied.c, readmitted.c}}
+	in := Input{
+		Logs: logs, Clients: []history.Client{denied.c, readmitted.c},
+		Options: Options{Denied: map[ClientRoom]bool{{"readmitted", "r"}: true}},
+	}
 	if err := Check(in).Err(); err != nil {
 		t.Fatal(err)
 	}
@@ -515,16 +541,23 @@ func TestEveryKindMapsToAnInvariant(t *testing.T) {
 	}
 }
 
-func TestRequireEpochFlagsMissingEpoch(t *testing.T) {
+// The log store writes the writer's epoch on every row (#61): a row without one is a violation
+// unless the scenario runs a build that predates it.
+func TestMissingEpochIsAViolationByDefault(t *testing.T) {
 	e := entry("r", 1, 0, "", 0, kv("k", "1"))
 	e.HasEpoch = false
 	in := Input{Logs: single("r", e)}
-	if err := Check(in).Err(); err != nil {
-		t.Fatalf("a missing epoch is not a violation by default: %v", err)
-	}
-	in.RequireEpoch = true
 	if got := Check(in).Kinds(); !slices.Equal(got, []ViolationKind{EpochRegression}) {
-		t.Fatalf("RequireEpoch: got %v, want [epoch-regression]", got)
+		t.Fatalf("got %v, want [epoch-regression]", got)
+	}
+	in.AllowMissingEpoch = true
+	if err := Check(in).Err(); err != nil {
+		t.Fatalf("AllowMissingEpoch: %v", err)
+	}
+	// Epoch 0 is an epoch (what the store writes before ownership wires its token).
+	z := entry("r", 1, 0, "", 0, kv("k", "1"))
+	if err := Check(Input{Logs: single("r", z)}).Err(); err != nil {
+		t.Fatalf("epoch 0: %v", err)
 	}
 }
 
@@ -685,9 +718,29 @@ func TestMutationsAreCaught(t *testing.T) {
 		{"two owners interleave", EpochRegression, func(in *Input) {
 			in.Logs["r1"][4].Epoch = 1
 		}},
-		{"require a missing epoch", EpochRegression, func(in *Input) {
+		{"write a row around the fence", EpochRegression, func(in *Input) {
 			in.Logs["r2"][0].HasEpoch = false
-			in.RequireEpoch = true
+		}},
+		{"two writers win one seq", DuplicateSeq, func(in *Input) {
+			in.Logs["r1"] = slices.Insert(in.Logs["r1"], 2, entry("r1", 2, 1, "B", 1, kv("y", "1")))
+		}},
+		{"a client never gets into its room", NeverJoined, func(in *Input) {
+			in.ExpectRooms = map[string][]string{"go-d": {"r2", "r1"}}
+		}},
+		{"a driver writes a kind the checker does not know", HarnessError, func(in *Input) {
+			d := clientNamed(in, "go-d")
+			d.Records = slices.Insert(d.Records, 1, history.Record{Kind: "rejoin", Room: "r2"})
+		}},
+		{"a member is locked out of a resume", TerminalError, func(in *Input) {
+			a := clientNamed(in, "go-a")
+			i := findRec(a, 0, func(r history.Record) bool { return r.Kind == history.Join && r.Seq == 2 })
+			a.Records = slices.Insert(a.Records, i+1, history.Record{Kind: history.Error, Room: "r1", Code: "PERMISSION_DENIED"})
+		}},
+		{"a write is refused unexpectedly", TerminalError, func(in *Input) {
+			d := clientNamed(in, "go-d")
+			d.Records = slices.Insert(d.Records, len(d.Records)-1,
+				history.Record{Kind: history.Commit, Room: "r2", ClientSeq: 2, Body: enc(kv("a", "9"))},
+				history.Record{Kind: history.Nack, Room: "r2", ClientSeq: 2, Reason: "NACK_REASON_RATE_LIMITED"})
 		}},
 		{"end in a different state", StateDivergence, func(in *Input) {
 			d := clientNamed(in, "go-d")
@@ -802,7 +855,56 @@ func TestEveryDetectionSiteFires(t *testing.T) {
 	}{
 		{"a room_seq stored twice", func() Input {
 			return Input{Logs: single(r, ok(1), ok(2), ok(2))}
-		}, []ViolationKind{LogCorrupt}, LogCorrupt, "more than once"},
+		}, []ViolationKind{DuplicateSeq}, DuplicateSeq, "written twice"},
+		{"a room_seq stored twice with different events", func() Input {
+			dup := ok(2)
+			dup.Event.Body = kv("k", "evil")
+			return Input{Logs: single(r, ok(1), ok(2), dup)}
+		}, []ViolationKind{DuplicateSeq}, DuplicateSeq, "different events"},
+		{"final claims head, last event received but not applied", func() Input {
+			logs := single(r, ok(1), ok(2), ok(3))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).
+				event(1, true).event(2, true).event(3, false). // seq 3 never applied…
+				final(3, st("k", "3"))                         // …yet the final claims head and its state
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{NotCaughtUp}, NotCaughtUp, "applied up to 2"},
+		{"a second, stale final", func() Input {
+			logs := single(r, ok(1), ok(2))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).
+				event(1, true).event(2, true).final(2, st("k", "2")).final(1, st("k", "1"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{NotCaughtUp}, NotCaughtUp, "final reports cursor 1"},
+		{"an earlier final with the wrong state", func() Input {
+			logs := single(r, ok(1), ok(2))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).
+				event(1, true).final(1, st("k", "9")).event(2, true).final(2, st("k", "2"))
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{StateDivergence}, StateDivergence, "folded to 1"},
+		{"a log body the harness reducer cannot fold", func() Input {
+			e := ok(1)
+			if err := proto.Unmarshal([]byte{0x9a, 0x06, 0x02, 0x08, 0x01}, e.Event.Body); err != nil { // field 99
+				panic(err)
+			}
+			return Input{Logs: single(r, e)}
+		}, []ViolationKind{HarnessError}, HarnessError, "cannot fold"},
+		{"a room-scoped record without its room", func() Input {
+			logs := single(r, ok(1))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).event(1, true).final(1, st("k", "1"))
+			c.c.Records = append(c.c.Records, history.Record{Kind: history.Unconfirmed, ClientSeq: 9})
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{HarnessError}, HarnessError, "has no room"},
+		{"a room-less fatal", func() Input {
+			logs := single(r, ok(1))
+			c := newRec("c", r, logs).dial().join(0).joinedSnap("A", 0, 0, nil).event(1, true).final(1, st("k", "1"))
+			c.c.Records = append(c.c.Records, history.Record{Kind: history.Fatal, Code: "INTERNAL", Msg: "sdk closed"})
+			return Input{Logs: logs, Clients: []history.Client{c.c}}
+		}, []ViolationKind{TerminalError}, TerminalError, "sdk closed"},
+		{"an ephemeral of a refused room", func() Input {
+			c := newRec("c", r, nil).dial().join(0).
+				add(history.Record{Kind: history.Error, Code: "PERMISSION_DENIED"}).
+				add(history.Record{Kind: history.Ephemeral, ClientID: "T"})
+			return Input{Clients: []history.Client{c.c}}
+		}, []ViolationKind{UnauthorizedDelivery}, UnauthorizedDelivery, "ephemeral"},
 		{"a row filed under another room", func() Input {
 			e := ok(1)
 			e.Room = "elsewhere"

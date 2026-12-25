@@ -1,7 +1,9 @@
 package node
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,6 +34,8 @@ const (
 	PathHealthz = "/healthz"
 	PathReadyz  = "/readyz"
 	PathMetrics = "/metrics"
+	// PathNode, on the admin listener, reports this process's identity as JSON (see Identity).
+	PathNode = "/node"
 )
 
 // Option customises Start (tests).
@@ -42,6 +46,9 @@ type options struct {
 	log      *slog.Logger
 	clock    func() time.Time
 	getenv   Getenv
+
+	onDrainClose func(paced bool) // test seam: called as the drain closes each client socket
+	reapEvery    time.Duration    // test seam: the in-memory registry's sweep interval (0 = default)
 }
 
 // WithBackends injects the store and buses instead of opening the configured ones. Several nodes
@@ -61,26 +68,27 @@ func WithGetenv(g Getenv) Option { return func(o *options) { o.getenv = g } }
 // Node is one running aether-node: gateway + owner + listeners. Build it with Start; end it with
 // Drain (graceful) or Close (abrupt).
 type Node struct {
-	cfg     Config
-	log     *slog.Logger
-	now     func() time.Time
-	self    membership.Node
-	m       *metrics
-	b       Backends
-	rt      *roomruntime.Runtime
-	ws      *wsTracker
-	hb      *heartbeater
-	httpSrv *http.Server
-	rpcSrv  *http.Server
-	metrics *http.Server
-	admin   *http.Server
+	cfg          Config // cfg.NodeID is this process's id: the configured name plus a per-start suffix
+	configuredID string
+	log          *slog.Logger
+	now          func() time.Time
+	self         membership.Node
+	m            *metrics
+	b            Backends
+	rt           *roomruntime.Runtime
+	ws           *wsTracker
+	hb           *heartbeater
+	httpSrv      *http.Server
+	rpcSrv       *http.Server
+	metrics      *http.Server
+	admin        *http.Server
 
 	rpcStreamsCancel context.CancelFunc // ends every owner RPC request context (streams included)
 	rpcStopping      atomic.Bool        // set by stopRPC: refuse new RPCs, even on open connections
 
 	httpAddr, rpcAddr, metricsAddr, adminAddr net.Addr
 
-	serveErr  chan error // first fatal listener error
+	serveErr  chan error // fatal errors: a listener failed, or another process holds this node id
 	drainOnce sync.Once
 	drainErr  error
 	closeOnce sync.Once
@@ -96,6 +104,10 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("%w:\n%w", ErrInvalidConfig, err)
 	}
+	// From here on cfg.NodeID is this process's own id, unique to this start (see processNodeID):
+	// every lease claim, the membership row, the logs and the metrics carry it.
+	configuredID := cfg.NodeID
+	cfg.NodeID = processNodeID(configuredID)
 	log := o.log.With("node_id", cfg.NodeID)
 
 	now, err := chaosClock(o.clock, o.getenv, log)
@@ -111,15 +123,16 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	var b Backends
 	if o.backends != nil {
 		b = *o.backends
-	} else if b, err = openBackends(ctx, cfg); err != nil {
+	} else if b, err = openBackends(ctx, cfg, cmp.Or(o.reapEvery, memoryReapInterval)); err != nil {
 		if errors.Is(err, errNotWired) {
 			err = fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
 		return nil, err
 	}
 
-	n := &Node{cfg: cfg, log: log, now: now, b: b, serveErr: make(chan error, 3)}
+	n := &Node{cfg: cfg, configuredID: configuredID, log: log, now: now, b: b, serveErr: make(chan error, 3)}
 	n.m = newMetrics(cfg.NodeID, now)
+	n.m.redisEnabled = cfg.RedisAddr != ""
 
 	// Bind every listener before wiring anything that publishes an address: the advertised RPC
 	// address goes into every lease this node claims, so it has to be known — and, with port 0,
@@ -210,6 +223,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
 	}
 	n.ws = newWSTracker(gateway.NewServer(auth, locator, gwOpts...), n.m)
+	n.ws.onDrainClose = o.onDrainClose
 
 	n.httpSrv = n.newHTTPServer()
 	n.rpcSrv = n.newRPCServer()
@@ -231,10 +245,10 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		n.serve("admin", n.admin, lnAdmin)
 	}
 
-	n.hb = startHeartbeat(b.Members, n.self, cfg.HeartbeatInterval, cfg.MembershipTTL, now, log, n.m)
+	n.hb = startHeartbeat(b.Members, n.self, cfg.HeartbeatInterval, cfg.MembershipTTL, now, log, n.m, n.fail)
 	n.m.ready.Store(true)
 
-	log.Info("aether-node serving",
+	log.Info("aether-node serving", "configured_id", configuredID,
 		"version", buildinfo.Version, "dev", cfg.Dev, "zone", cfg.Zone, "store", cfg.Store, "auth", cfg.AuthMode,
 		"http", n.httpAddr.String(), "rpc", n.rpcAddr.String(), "advertise_rpc", advertise,
 		"metrics", addrString(n.metricsAddr), "admin", addrString(n.adminAddr),
@@ -314,6 +328,7 @@ func (n *Node) newAdminServer() *http.Server {
 	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
 	mux.Handle(PathMetrics, n.m)
+	mux.HandleFunc(PathNode, n.serveIdentity)
 	registerChaosHandlers(mux, n.log)
 	return &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 }
@@ -322,7 +337,7 @@ func (n *Node) serve(name string, srv *http.Server, ln net.Listener) {
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			n.log.Error("listener failed", "listener", name, "err", err)
-			n.serveErr <- fmt.Errorf("%s listener: %w", name, err)
+			n.fail(fmt.Errorf("%s listener: %w", name, err))
 		}
 	}()
 }
@@ -345,15 +360,43 @@ func (n *Node) AdvertisedRPC() string { return n.self.Addr }
 // ID is the node id.
 func (n *Node) ID() string { return n.cfg.NodeID }
 
+// Identity is what GET PathNode on the admin listener returns: the chaos harness reads NodeID
+// there to match a process to the leases and membership rows it owns. It is not on the client
+// listener, for the same reason /metrics is not: it names the node.
+type Identity struct {
+	NodeID       string `json:"node_id"`       // the id this process claims leases and registers under
+	ConfiguredID string `json:"configured_id"` // AETHER_NODE_ID, else POD_NAME, else the hostname
+	AdvertiseRPC string `json:"advertise_rpc"` // host:port published in leases and membership
+	Zone         string `json:"zone"`
+	Version      string `json:"version"`
+}
+
+func (n *Node) serveIdentity(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(Identity{
+		NodeID: n.cfg.NodeID, ConfiguredID: n.configuredID, AdvertiseRPC: n.self.Addr,
+		Zone: n.cfg.Zone, Version: buildinfo.Version,
+	})
+}
+
 // Failed delivers the first fatal listener error.
 func (n *Node) Failed() <-chan error { return n.serveErr }
+
+// fail reports a fatal error on Failed without blocking; only the first few are kept, and Run
+// acts on the first.
+func (n *Node) fail(err error) {
+	select {
+	case n.serveErr <- err:
+	default:
+	}
+}
 
 // Close stops everything immediately without draining: no deregistration, no lease release — the
 // shape of a crash, for tests that want one. Idempotent.
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		n.m.ready.Store(false)
-		n.hb.stop()
+		_, _ = n.hb.stop(closedContext()) // abrupt: do not wait for a call in flight
 		n.rpcStopping.Store(true)
 		n.rpcStreamsCancel()
 		for _, srv := range []*http.Server{n.httpSrv, n.rpcSrv, n.metrics, n.admin} {

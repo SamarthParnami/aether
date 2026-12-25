@@ -424,3 +424,51 @@ func TestMainExitsTwoForConfigProblemsFoundAtStart(t *testing.T) {
 		})
 	}
 }
+
+func TestRedisSettingsNeedAnAddress(t *testing.T) {
+	for _, key := range []string{"AETHER_REDIS_TLS", "AETHER_REDIS_PASSWORD_FILE"} {
+		val := "1"
+		if key == "AETHER_REDIS_PASSWORD_FILE" {
+			val = "/var/run/secrets/redis"
+		}
+		// A Load error, so Main exits 2 (TestProcessRejectsBadConfig covers that path).
+		if _, err := Load(Flags{Dev: true}, MapEnv(testEnv("n", map[string]string{key: val}))); err == nil ||
+			!strings.Contains(err.Error(), key) {
+			t.Errorf("%s without AETHER_REDIS_ADDR: err = %v; want it refused, naming it", key, err)
+		}
+	}
+}
+
+func TestRedisURL(t *testing.T) {
+	pw := filepath.Join(t.TempDir(), "redis")
+	if err := os.WriteFile(pw, []byte("s3cr:et/@\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		cfg  Config
+		want string
+	}{
+		{Config{RedisAddr: "redis.internal:6379"}, "redis://redis.internal:6379"},
+		{Config{RedisAddr: "redis.internal:6379", RedisTLS: true}, "rediss://redis.internal:6379"},
+		{Config{RedisAddr: "10.0.0.9:6380", RedisTLS: true, RedisAuthFile: pw}, "rediss://:s3cr%3Aet%2F%40@10.0.0.9:6380"},
+	} {
+		got, err := redisURL(tc.cfg)
+		if err != nil || got != tc.want {
+			t.Errorf("redisURL(%+v) = %q, %v; want %q", tc.cfg, got, err, tc.want)
+		}
+	}
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.WriteFile(empty, []byte("\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{empty, filepath.Join(t.TempDir(), "absent")} {
+		var out strings.Builder
+		env := testEnv("n", map[string]string{"AETHER_REDIS_ADDR": "127.0.0.1:6379", "AETHER_REDIS_PASSWORD_FILE": path})
+		if code := Main([]string{"-dev"}, MapEnv(env), &out); code != 2 || !strings.Contains(out.String(), "AETHER_REDIS_PASSWORD_FILE") {
+			t.Errorf("password file %s: exit %d, output %q; want 2 naming it", path, code, out.String())
+		}
+		if strings.Contains(out.String(), "s3cr") {
+			t.Fatal("the password reached the output")
+		}
+	}
+}

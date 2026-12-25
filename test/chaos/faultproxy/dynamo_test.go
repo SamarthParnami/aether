@@ -162,9 +162,9 @@ func TestDynamoResetAndHang(t *testing.T) {
 	if _, _, err := rawCall(context.Background(), p.URL(), "PutItem"); err == nil {
 		t.Fatal("Reset: request succeeded")
 	}
+	start := time.Now() // before the deadline starts, so the lower bound below cannot undercount
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
-	start := time.Now()
 	if _, _, err := rawCall(ctx, p.URL(), "GetItem"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Hang: err = %v, want the client's deadline", err)
 	}

@@ -95,13 +95,25 @@ func DynamoDB(tb testing.TB) string {
 	return "http://" + addr
 }
 
-// checkOffline verifies a DynamoDB Local command carries both telemetry guards.
+// checkOffline verifies a DynamoDB Local command carries both telemetry guards. It fails closed: the
+// environment must be explicit (a nil Env inherits the parent's) and hold exactly one
+// DDB_LOCAL_TELEMETRY entry, equal to 0 — os/exec passes the last of duplicate entries, so a later
+// =1 would otherwise win.
 func checkOffline(cmd *exec.Cmd) error {
 	if !slices.Contains(cmd.Args, "-disableTelemetry") {
 		return errors.New("command line lacks -disableTelemetry")
 	}
-	if !slices.Contains(cmd.Env, "DDB_LOCAL_TELEMETRY=0") {
-		return errors.New("environment lacks DDB_LOCAL_TELEMETRY=0")
+	if cmd.Env == nil {
+		return errors.New("environment is inherited, not set: DDB_LOCAL_TELEMETRY=0 cannot be guaranteed")
+	}
+	var guards []string
+	for _, kv := range cmd.Env {
+		if strings.HasPrefix(kv, "DDB_LOCAL_TELEMETRY=") {
+			guards = append(guards, kv)
+		}
+	}
+	if len(guards) != 1 || guards[0] != "DDB_LOCAL_TELEMETRY=0" {
+		return fmt.Errorf("environment must set DDB_LOCAL_TELEMETRY=0 exactly once, has %q", guards)
 	}
 	return nil
 }
@@ -125,7 +137,9 @@ func DynamoDBLocalCommand(javaPath, dir, workDir string, port int) *exec.Cmd {
 		"-jar", filepath.Join(dir, "DynamoDBLocal.jar"),
 		"-inMemory", "-sharedDb", "-disableTelemetry", "-port", strconv.Itoa(port))
 	cmd.Dir = workDir
-	cmd.Env = append(os.Environ(), "DDB_LOCAL_TELEMETRY=0")
+	// An inherited DDB_LOCAL_TELEMETRY never overrides the guard: drop it, then set the guard.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "DDB_LOCAL_TELEMETRY=") })
+	cmd.Env = append(cmd.Env, "DDB_LOCAL_TELEMETRY=0")
 	return cmd
 }
 
