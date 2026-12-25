@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -301,26 +302,33 @@ func TestDrainingRefusesARoomWhoseLeaseLapsed(t *testing.T) {
 // traceable in a day), a node that accepts everything and dies of memory pressure with no
 // connection to the knob meant to prevent it.
 func TestMaxRoomsCountsRoomsHeldByReadersAlone(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Fake time, all of it. Leases are compared on the cluster's fake clock and renewal passes run
+	// when the test says (RenewOwned), so no renewal can be starved past the TTL. The synctest bubble
+	// makes every other timer and wait in the test fake too (the Tail poll, startReader's timeout),
+	// so a loaded machine cannot fire or time out either. This test was wall-clock timed and flaked
+	// under load (#90).
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	c := newCluster(coord.NewMemory())
-	rt := c.node("A", roomruntime.WithMaxRooms(2))
+		c := newCluster(coord.NewMemory())
+		rt := c.node("A", roomruntime.WithMaxRooms(2))
 
-	// Two rooms held by readers only — no commits after the seed, so nothing but the renewal passes
-	// (which renew rooms with live streams) keeps them.
-	for _, room := range []string{"room-1", "room-2"} {
-		mustCommit(t, rt, room, "x", 1)
-		startReader(ctx, t, rt, room)
-	}
+		// Two rooms held by readers only — no commits after the seed, so nothing but the renewal passes
+		// (which renew rooms with live streams) keeps them.
+		for _, room := range []string{"room-1", "room-2"} {
+			mustCommit(t, rt, room, "x", 1)
+			startReader(ctx, t, rt, room)
+		}
 
-	// Outlive the lease several times over, renewing as the background loop would.
-	c.passTime(ctx, 4*testTTL, rt)
+		// Outlive the lease several times over, renewing as the background loop would.
+		c.passTime(ctx, 4*testTTL, rt)
 
-	if _, _, err := rt.Commit(ctx, "room-3", "x", 1, kvBody("k", "v")); !errors.Is(err, roomruntime.ErrAtCapacity) {
-		t.Fatalf("third room while two are held by readers = %v, want ErrAtCapacity — the cap "+
-			"cannot see rooms this node is streaming, so it does not bound what the node holds", err)
-	}
+		if _, _, err := rt.Commit(ctx, "room-3", "x", 1, kvBody("k", "v")); !errors.Is(err, roomruntime.ErrAtCapacity) {
+			t.Fatalf("third room while two are held by readers = %v, want ErrAtCapacity — the cap "+
+				"cannot see rooms this node is streaming, so it does not bound what the node holds", err)
+		}
+	})
 }
 
 // startReader begins a Tail and returns only once the stream is ESTABLISHED — i.e. after its first
@@ -357,63 +365,77 @@ func startReader(ctx context.Context, t *testing.T, rt *roomruntime.Runtime, roo
 // to render an unanswered claim as ErrNotOwner — and reads come from the shared log, so they stay
 // correct while ownership is unknown.
 func TestCoordBrownoutDoesNotDisconnectEstablishedReaders(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Fake time, all of it. Leases are compared on the cluster's fake clock and renewal passes run
+	// when the test says (RenewOwned), so no renewal can be starved past the TTL. The synctest bubble
+	// makes every other timer and wait in the test fake too (the Tail poll, startReader's timeout),
+	// so a loaded machine cannot fire or time out either. This test was wall-clock timed and flaked
+	// under load (#90).
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	co := coordtest.New(coord.NewMemory())
-	c := newCluster(co)
-	ts := newTickers()
-	rt := c.node("A", ts.option())
-	mustCommit(t, rt, "room", "x", 1)
+		co := coordtest.New(coord.NewMemory())
+		c := newCluster(co)
+		ts := newTickers()
+		rt := c.node("A", ts.option())
+		mustCommit(t, rt, "room", "x", 1)
 
-	readers := make([]<-chan error, 8)
-	polls := make([]*fakeTicker, len(readers))
-	for i := range readers {
-		readers[i] = startReader(ctx, t, rt, "room")
-		polls[i] = ts.next(t)
-	}
-
-	co.FailAll(errors.New("dynamodb: throttled")) // a total brownout spanning several ticks
-	for range 3 {
-		c.clk.advance(testTTL / 3)
-		for _, p := range polls {
-			p.settle(t)
+		readers := make([]<-chan error, 8)
+		polls := make([]*fakeTicker, len(readers))
+		for i := range readers {
+			readers[i] = startReader(ctx, t, rt, "room")
+			polls[i] = ts.next(t)
 		}
-		rt.RenewOwned(ctx)
-	}
-	co.FailAll(nil)
 
-	for i, done := range readers {
-		stillStreaming(t, done, fmt.Sprintf("a transient coord brownout (reader %d)", i))
-	}
+		co.FailAll(errors.New("dynamodb: throttled")) // a total brownout spanning several ticks
+		for range 3 {
+			c.clk.advance(testTTL / 3)
+			for _, p := range polls {
+				p.settle(t)
+			}
+			rt.RenewOwned(ctx)
+		}
+		co.FailAll(nil)
+
+		for i, done := range readers {
+			stillStreaming(t, done, fmt.Sprintf("a transient coord brownout (reader %d)", i))
+		}
+	})
 }
 
 // preStop must not cut readers that are mid-stream. This is the promise gating admission-only was
 // made to keep — a drain migrates sessions, it does not drop them — and routing Tail's renewal
 // through those same gates would break it one poll interval after SetDraining.
 func TestDrainDoesNotCutEstablishedReaders(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	// Fake time, all of it. Leases are compared on the cluster's fake clock and renewal passes run
+	// when the test says (RenewOwned), so no renewal can be starved past the TTL. The synctest bubble
+	// makes every other timer and wait in the test fake too (the Tail poll, startReader's timeout),
+	// so a loaded machine cannot fire or time out either. This test was wall-clock timed and flaked
+	// under load (#90).
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
-	c := newCluster(coord.NewMemory())
-	ts := newTickers()
-	rt := c.node("A", ts.option())
-	mustCommit(t, rt, "room", "x", 1)
-	done := startReader(ctx, t, rt, "room")
-	poll := ts.next(t)
+		c := newCluster(coord.NewMemory())
+		ts := newTickers()
+		rt := c.node("A", ts.option())
+		mustCommit(t, rt, "room", "x", 1)
+		done := startReader(ctx, t, rt, "room")
+		poll := ts.next(t)
 
-	// The documented preStop sequence, which drops the room from owned.
-	rt.SetDraining(true)
-	if err := rt.Release(ctx, "room"); err != nil {
-		t.Fatalf("Release: %v", err)
-	}
-	for range 3 {
-		c.clk.advance(testTTL / 3)
-		poll.settle(t)
-		rt.RenewOwned(ctx)
-	}
+		// The documented preStop sequence, which drops the room from owned.
+		rt.SetDraining(true)
+		if err := rt.Release(ctx, "room"); err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		for range 3 {
+			c.clk.advance(testTTL / 3)
+			poll.settle(t)
+			rt.RenewOwned(ctx)
+		}
 
-	stillStreaming(t, done, "preStop")
+		stillStreaming(t, done, "preStop")
+	})
 }
 
 // A negative cap is unlimited, not "refuse everything" — the gate is n > 0. Pinned because a

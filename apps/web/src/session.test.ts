@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import type { Transport } from '@aether/client';
+import { SignInRefusedError, type Transport } from '@aether/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { createDialer, loadSession, saveSession, type Session } from './session.js';
@@ -78,9 +78,17 @@ it('gets a new token after a dial that failed, since the token may be why', asyn
   expect(tokens()).toEqual(['t1', 't2']);
 });
 
-it('a refused sign-in is a failed dial', async () => {
-  minted.mockResolvedValue(new Response('no', { status: 403 }));
-  await expect(open(createDialer(session))).rejects.toThrow('403');
+it.each([401, 403])('sign-in answered with %i is refused for good', async (status) => {
+  minted.mockResolvedValue(new Response('no', { status }));
+  await expect(open(createDialer(session))).rejects.toBeInstanceOf(SignInRefusedError);
+  expect(FakeWebSocket.urls).toHaveLength(0);
+});
+
+it.each([429, 500, 503])('sign-in answered with %i may work later', async (status) => {
+  minted.mockResolvedValue(new Response('no', { status }));
+  const failed = await open(createDialer(session)).catch((e: unknown) => e);
+  expect(failed).not.toBeInstanceOf(SignInRefusedError);
+  expect(String(failed)).toContain(String(status));
   expect(FakeWebSocket.urls).toHaveLength(0);
 });
 

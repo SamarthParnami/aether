@@ -16,6 +16,7 @@ This folder holds the design and planning docs for the build.
 | [02-brief-engineering.md](02-brief-engineering.md) | Engineering (skim) | One-page eng brief: the shape of the system, the headline decisions, what Phase 1 ships. |
 | [03-brief-leadership.md](03-brief-leadership.md) | PM / Leadership | Plain-language: the problem, why we're rebuilding, the phased plan, risk & SLA posture. |
 | [04-phase1-implementation-plan.md](04-phase1-implementation-plan.md) | Engineering | **The build plan:** stack decisions (Go backend · React frontend · Protobuf/Buf contract), tooling/testing/workflow grounded in current best practices, and the **incremental PR-by-PR sequence** for Phase 1. |
+| [docs/09-cost.md](docs/09-cost.md) | Engineering / Leadership | **Running cost:** the workload model, the monthly cost of each component at 200 / 1,000 / 5,000 concurrent classes, and the cheaper-by-default decisions with what any extra spend buys. |
 
 ## Stack (decided)
 
