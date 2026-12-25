@@ -618,7 +618,25 @@ func combine(fs ...func(*mxCluster)) func(*mxCluster) {
 // mxScenarios is the matrix: one scenario per worst case (named after it), each runnable alone, plus
 // combinations. teeth name counters that must be > 0 summed over a sweep — proof the faults fired —
 // or "counter>=N".
+// mxEventCapEnforced registers the over-cap scenario (W26-cap): commits over the 64 KiB event body
+// cap must be refused with Nack INVALID and never land. main has no cap yet (frames up to 1 MiB, no
+// event limit), so the scenario would fail there by design; flip this in the change that lands the
+// caps (#126). Proved both ways on a local merge: it passes on #126 and fails on main.
+const mxEventCapEnforced = false
+
 func mxScenarios() []mxScenario {
+	scs := mxBaseScenarios()
+	if mxEventCapEnforced {
+		scs = append(scs, mxScenario{
+			name: "oversized-commit", rows: "W26-cap", chaos: faultOwnerKillMidWrite,
+			cfg:   mxConfig{overCap: true},
+			teeth: []string{"client.overCapSent", "client.overCapRefused", "owner.kills"},
+		})
+	}
+	return scs
+}
+
+func mxBaseScenarios() []mxScenario {
 	return []mxScenario{
 		{
 			name: "owner-killed-mid-write", rows: "W1", chaos: faultOwnerKillMidWrite,
@@ -838,28 +856,51 @@ func TestDST_MatrixRegressions(t *testing.T) {
 }
 
 // TestDST_MatrixTraceIsDeterministic runs one seed of every scenario twice and compares the fault
-// traces: what was done, to whom, and when. The SCHEDULE (each fault loop's intervals and draws) is
-// a pure function of the seed. What a fault picks as its target can depend on cluster state (who
-// owns a room right now), and synctest does not pin the goroutine interleaving that state comes
-// from; so the test requires the two traces to be identical, and when they are not it prints where
-// they part.
+// traces. synctest pins time, not the goroutine interleaving within an instant, so the test checks
+// exactly what a seed fixes and reports the rest:
+//
+//   - the SCHEDULE (every fault loop's steps: when, what and to whom, including targets picked from
+//     cluster state such as the busy owner) must be identical, line for line;
+//   - TRIGGERED kills ("~ " lines: an armed kill fires at the target's next write or rebuild) may
+//     fire at a different moment, or not at all, from run to run. The test logs where they part.
+//
+// A failing seed therefore replays the same faults in the same order; an armed kill may land a few
+// writes earlier or later. The invariants must hold either way — that is what the sweep checks.
 func TestDST_MatrixTraceIsDeterministic(t *testing.T) {
 	for _, sc := range mxScenarios() {
 		if sc.cfg.chaos > 10*time.Minute {
-			continue // the 2-hour class: its trace is checked by the soak in the nightly
+			continue // the 2-hour class: too long to run twice here; the nightly soak runs it
 		}
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			a, b := runMX(t, sc, 1), runMX(t, sc, 1)
-			if d := firstDiff(a.trace, b.trace); d >= 0 {
-				t.Errorf("%s seed 1: the fault trace differs between two runs at line %d of %d/%d:\n  run 1: %s\n  run 2: %s",
-					sc.name, d+1, len(a.trace), len(b.trace), lineAt(a.trace, d), lineAt(b.trace, d))
+			sa, ta := splitTrace(a.trace)
+			sb, tb := splitTrace(b.trace)
+			if d := firstDiff(sa, sb); d >= 0 {
+				t.Errorf("%s seed 1: the fault SCHEDULE differs between two runs at line %d of %d/%d:\n  run 1: %s\n  run 2: %s",
+					sc.name, d+1, len(sa), len(sb), lineAt(sa, d), lineAt(sb, d))
 			}
-			if len(a.trace) == 0 && sc.chaos != nil {
-				t.Errorf("%s: empty fault trace", sc.name)
+			if sc.chaos != nil && len(sa) == 0 {
+				t.Errorf("%s: empty fault schedule", sc.name)
+			}
+			if d := firstDiff(ta, tb); d >= 0 {
+				t.Logf("%s seed 1: triggered kills part at %d of %d/%d (interleaving, not schedule):\n  run 1: %s\n  run 2: %s",
+					sc.name, d+1, len(ta), len(tb), lineAt(ta, d), lineAt(tb, d))
 			}
 		})
 	}
+}
+
+// splitTrace separates schedule lines from triggered ("~ ") lines.
+func splitTrace(trace []string) (schedule, triggered []string) {
+	for _, l := range trace {
+		if strings.HasPrefix(strings.TrimLeft(l, " 0123456789.s"), "~ ") {
+			triggered = append(triggered, l)
+		} else {
+			schedule = append(schedule, l)
+		}
+	}
+	return schedule, triggered
 }
 
 func firstDiff(a, b []string) int {

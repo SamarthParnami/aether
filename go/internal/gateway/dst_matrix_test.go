@@ -51,6 +51,7 @@ type mxConfig struct {
 	slowDelay               time.Duration
 	sockBuf                 int // frames the gateway-side socket buffer holds (default 256, about 50 KB)
 	ephemeral, malformed    bool
+	overCap                 bool // presenters also send commits over the event body cap
 }
 
 func (c mxConfig) withDefaults() mxConfig {
@@ -198,6 +199,10 @@ func (cl *mxCluster) count(name string) { cl.add(name, 1) }
 
 // tracef records one fault action with its fake time since the cluster started. Fault actions are
 // what a seed is supposed to pin; see TestDST_MatrixTraceIsDeterministic.
+// tracef records one fault action at the current fake time. A line whose text starts with "~ " is
+// a TRIGGERED action: a kill, which fires either from a timer or at the target's next write or
+// rebuild, so when (and whether) it happens depends on the goroutine interleaving. Every other line
+// is SCHEDULE: a fault loop's own step, at a time and with draws the seed alone fixes.
 func (cl *mxCluster) tracef(format string, args ...any) {
 	at := time.Since(cl.start)
 	line := fmt.Sprintf("%9.3fs ", at.Seconds()) + fmt.Sprintf(format, args...)
@@ -243,10 +248,21 @@ func (cl *mxCluster) startOwner(o *mxOwner) {
 		roomruntime.WithNodeID(o.node), roomruntime.WithAddr(o.addr),
 		roomruntime.WithCoordinator(o.co), roomruntime.WithEphemeralFanout(cl.efan),
 		roomruntime.WithClock(cl.clocks.Func(o.node)))
+	// A runtime with a lease-renewal loop (#101) runs it, as the binary does; on a runtime without
+	// one (main today: claim-on-serve only) this is a no-op.
+	if l, ok := any(o.rt).(renewalLoop); ok {
+		l.Start()
+	}
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(o.rt)))
 	o.stop = cl.net.Serve(o.addr, mux, o.gate)
 	o.alive, o.draining = true, false
+}
+
+// renewalLoop is the runtime's background lease renewal, where it has one.
+type renewalLoop interface {
+	Start()
+	Stop()
 }
 
 // killOwnerLocked is a hard crash: nothing the process does afterwards reaches the store or the
@@ -260,6 +276,12 @@ func (cl *mxCluster) killOwnerLocked(o *mxOwner, why string) {
 	o.log.Kill()
 	o.co.Kill()
 	o.stop()
+	if l, ok := any(o.rt).(renewalLoop); ok {
+		// Stop waits for an in-flight renewal pass, which can need the runtime mutex an armed kill
+		// is running under: stop the dead process's loop off this goroutine.
+		cl.wg.Add(1)
+		go func() { defer cl.wg.Done(); l.Stop() }()
+	}
 	switch why {
 	case "chaos":
 		cl.counters["owner.kills"]++
@@ -282,7 +304,7 @@ func (cl *mxCluster) killOwner(o *mxOwner, restartAfter time.Duration) {
 	node := o.node
 	cl.killOwnerLocked(o, why)
 	cl.mu.Unlock()
-	cl.tracef("kill owner %s (%s), restart in %v", node, why, restartAfter)
+	cl.tracef("~ kill owner %s (%s), restart in %v", node, why, restartAfter)
 	if late {
 		cl.reviveLate(func() {
 			if !o.alive {
@@ -418,7 +440,7 @@ func (cl *mxCluster) killGateway(g *mxGateway, restartAfter time.Duration) {
 	}
 	cl.killGatewayLocked(g, why)
 	cl.mu.Unlock()
-	cl.tracef("kill gateway %s (%s), restart in %v", g.id, why, restartAfter)
+	cl.tracef("~ kill gateway %s (%s), restart in %v", g.id, why, restartAfter)
 	if late {
 		cl.reviveLate(func() {
 			if !g.alive {
@@ -738,7 +760,7 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 		for p := 0; p < cfg.presenters; p++ {
 			c := newMXClient(cl, fmt.Sprintf("p%d", n), room, true)
 			c.quota, c.mintMin, c.mintMax = cfg.quota, cfg.mintMin, cfg.mintMax
-			c.ephemeral, c.malformed = cfg.ephemeral, cfg.malformed
+			c.ephemeral, c.malformed, c.overCap = cfg.ephemeral, cfg.malformed, cfg.overCap
 			cl.clients = append(cl.clients, c)
 			n++
 		}
