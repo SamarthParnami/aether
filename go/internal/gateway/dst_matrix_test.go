@@ -199,11 +199,14 @@ func newMXCluster(seed uint64, cfg mxConfig) *mxCluster {
 
 func (cl *mxCluster) count(name string) { cl.add(name, 1) }
 
-// tracef records one fault action at the current fake time. A line whose text starts with "~ " is a
-// TRIGGERED action: a kill, which fires either from a timer or at the target's next write or
-// rebuild, so when (and whether) it happens depends on the goroutine interleaving. Every other line
-// is SCHEDULE: a fault loop's own step, at a time and with draws the seed alone fixes (see
-// TestDST_MatrixTraceIsDeterministic).
+// tracef records one fault action at the current fake time. Three kinds of line:
+//   - "= " SCHEDULE: a fault loop's step, the storm's picks, the heal. Their times and order are a
+//     function of the seed alone.
+//   - "~ " TRIGGERED: a kill, which fires from a timer or at the target's next write or rebuild.
+//   - anything else: an ACTION a step took. What it does and to whom depend on the cluster's state
+//     at that moment (who owns the room, who is alive), so on the goroutine interleaving too.
+//
+// See TestDST_MatrixTraceIsDeterministic.
 func (cl *mxCluster) tracef(format string, args ...any) {
 	at := time.Since(cl.start)
 	line := fmt.Sprintf("%9.3fs ", at.Seconds()) + fmt.Sprintf(format, args...)
@@ -562,23 +565,13 @@ func (cl *mxCluster) placer() {
 	r := cl.root.Derive("placer")
 	for sleepCtx(cl.ctx, 250*time.Millisecond) {
 		for _, room := range cl.rooms {
+			// The candidates are read every tick, before knowing whether any room needs placing, as
+			// a health checker polls: so every drain window of a rolling deploy (>= 500 ms) holds a
+			// read of the draining flag, the read that once raced with the deploy's write.
+			cands := cl.placeCandidates()
 			if _, ok, _ := cl.co.Current(cl.ctx, room, cl.clocks.True()); ok {
 				continue
 			}
-			// Every field a restart replaces is read under cl.mu, the address included.
-			cl.mu.Lock()
-			var cands []string
-			for _, o := range cl.owners {
-				if o.alive && o.draining {
-					// The read the rolling deploy's write once raced with: a seed pinned for that race
-					// must reach it (mxRegressionSeeds requires this counter).
-					cl.counters["placer.sawDraining"]++
-				}
-				if o.alive && !o.draining && !o.gate.Frozen() {
-					cands = append(cands, o.addr)
-				}
-			}
-			cl.mu.Unlock()
 			if len(cands) == 0 {
 				continue
 			}
@@ -592,6 +585,23 @@ func (cl *mxCluster) placer() {
 			}
 		}
 	}
+}
+
+// placeCandidates is every live, unfrozen, non-draining owner's address. Every field a restart
+// replaces is read under cl.mu, the address included.
+func (cl *mxCluster) placeCandidates() []string {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	var cands []string
+	for _, o := range cl.owners {
+		if o.alive && o.draining {
+			cl.counters["placer.sawDraining"]++
+		}
+		if o.alive && !o.draining && !o.gate.Frozen() {
+			cands = append(cands, o.addr)
+		}
+	}
+	return cands
 }
 
 // after runs fn after d, unless the cluster has healed by then.
@@ -629,15 +639,20 @@ func (cl *mxCluster) stream(kind string) *chaostest.Rand {
 	return cl.root.Derive(fmt.Sprintf("fault/%d/%s", cl.loops, kind))
 }
 
-// loop runs fn at random intervals in [lo,hi] until the chaos phase ends. Each loop draws from its
-// own stream — its intervals and fn's choices — so another goroutine's draws never shift it.
+// loop runs fn at random intervals in [lo,hi] until the chaos phase ends. The intervals come from
+// the loop's own stream and nothing else draws from it, so the steps' times are a function of the
+// seed alone (each is traced as a "= " schedule line). Each step's fn gets a stream of its own,
+// forked once per step, so a step that does nothing (its target is down) draws nothing from a
+// stream a later step uses.
 func (cl *mxCluster) loop(lo, hi time.Duration, fn func(r *chaostest.Rand)) {
-	r := cl.stream("loop")
+	sched := cl.stream("loop")
+	id := cl.loops
+	act := sched.Derive("act")
 	cl.wg.Add(1)
 	go func() {
 		defer cl.wg.Done()
 		for {
-			if !sleepCtx(cl.ctx, r.Between(lo, hi)) {
+			if !sleepCtx(cl.ctx, sched.Between(lo, hi)) {
 				return
 			}
 			cl.chaosMu.Lock()
@@ -645,7 +660,8 @@ func (cl *mxCluster) loop(lo, hi time.Duration, fn func(r *chaostest.Rand)) {
 				cl.chaosMu.Unlock()
 				return
 			}
-			fn(r)
+			cl.tracef("= step %d", id)
+			fn(act.Fork())
 			cl.chaosMu.Unlock()
 		}
 	}()
@@ -659,7 +675,7 @@ func (cl *mxCluster) heal() {
 	cl.chaosOn.Store(false)
 	cl.healed = true
 	cl.healAt = time.Now()
-	cl.tracef("heal")
+	cl.tracef("= heal")
 	cl.prof.Heal()
 	cl.net.HealAll()
 	cl.net.DisarmAll()
