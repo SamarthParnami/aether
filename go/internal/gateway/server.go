@@ -59,6 +59,9 @@ var (
 // room protocol against owners resolved through the locator.
 type Server struct {
 	auth    Authenticator
+	authz   Authorizer // per-room Join/Commit/Broadcast permission (default RoomScopeAuthorizer)
+	clock   ExpiryClock
+	origins []string // extra browser Origin patterns allowed to open a socket (same-origin always is)
 	locator *OwnerLocator
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
@@ -86,6 +89,20 @@ type ServerOption func(*Server)
 // gateway. Defaults to a dev-only key.
 func WithClientIDSecret(secret []byte) ServerOption { return func(s *Server) { s.secret = secret } }
 
+// WithAuthorizer replaces the default RoomScopeAuthorizer (rooms named by the credentials).
+func WithAuthorizer(a Authorizer) ServerOption { return func(s *Server) { s.authz = a } }
+
+// WithExpiryClock sets the time source that closes connections at credential expiry (default: the
+// real clock). Tests inject a fake one.
+func WithExpiryClock(c ExpiryClock) ServerOption { return func(s *Server) { s.clock = c } }
+
+// WithOriginPatterns allows browser pages served from other origins (e.g. "localhost:5173",
+// "https://class.example.com") to open the WebSocket. Same-origin is always allowed; the patterns
+// use coder/websocket's AcceptOptions.OriginPatterns syntax.
+func WithOriginPatterns(patterns ...string) ServerOption {
+	return func(s *Server) { s.origins = append(s.origins, patterns...) }
+}
+
 // WithRand injects the source for the relay backoff jitter. Defaults to the global math/rand/v2
 // pool; DST passes a seeded source so relay retry timing is reproducible under a chaos seed.
 func WithRand(r jitterRand) ServerOption { return func(s *Server) { s.rng = r } }
@@ -99,6 +116,12 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 	}
 	if s.rng == nil {
 		s.rng = globalRand{}
+	}
+	if s.authz == nil {
+		s.authz = RoomScopeAuthorizer{}
+	}
+	if s.clock == nil {
+		s.clock = realClock{}
 	}
 	if s.secret == nil {
 		// Fail loud, not silent: a prod gateway that forgot WithClientIDSecret would otherwise
@@ -132,7 +155,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ws, err := websocket.Accept(w, r, nil)
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: s.origins})
 	if err != nil {
 		return // Accept already wrote the failure response
 	}
@@ -174,6 +197,8 @@ type conn struct {
 
 	wg    sync.WaitGroup                // writeLoop + pingLoop + opsLoop + per-room relays
 	rooms map[string]context.CancelFunc // joined room -> its relay's cancel (ops-worker goroutine only)
+
+	expireOnce sync.Once // the credential-expiry close runs once (authz.go: expire)
 }
 
 func (c *conn) run(parent context.Context) {
@@ -193,6 +218,10 @@ func (c *conn) run(parent context.Context) {
 	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer close(opsDone); c.opsLoop(opsCtx, ctx, readDone) }()
+	if !c.principal.ExpiresAt.IsZero() {
+		c.wg.Add(1)
+		go func() { defer c.wg.Done(); c.closeAtExpiry(ctx) }()
+	}
 
 	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled
 	cancel()        // stop the writer, the pinger and every relay: nothing more can reach the client
@@ -235,6 +264,10 @@ func (c *conn) readLoop(ctx context.Context) {
 				continue
 			}
 			return // normal close, transport error, or ctx cancelled — tear down
+		}
+		if c.expiredAt(c.srv.clock.Now()) {
+			c.expire() // read under an expired credential: never served (authz.go: expire)
+			continue
 		}
 		var m aetherv1.ClientMessage
 		if err := proto.Unmarshal(data, &m); err != nil {
@@ -301,8 +334,13 @@ func (c *conn) opsLoop(ctx, live context.Context, readDone <-chan struct{}) {
 }
 
 // dispatch serves one room frame on the ops worker. Ping is handled inline on the read loop, so it
-// does not appear here.
+// does not appear here. The expiry check comes first, so the drain after a hang-up (opsLoop) can't
+// serve a frame past the credential's grace either.
 func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
+	if c.pastExpiryGrace(c.srv.clock.Now()) {
+		c.expire() // read before expiry, but queued past the grace: not served (authz.go: expire)
+		return
+	}
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ClientMessage_Join:
 		c.handleJoin(ctx, live, b.Join)
@@ -330,6 +368,12 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
 // as the client is gone; a Join served while the queue drains starts none.
 func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
+	// Authorize first: a denied Join must not pin the connection's client_id, register the room (the
+	// drained-Join path below) or reach the owner.
+	if code := c.authorize(ctx, join.GetRoomId(), ActionJoin, nil); code != "" {
+		c.send(errorFrame(code, "join not permitted"))
+		return
+	}
 	if join.GetSessionNonce() == "" {
 		// Without a nonce, all of a principal's sessions collapse onto one client_id and their
 		// client_seq counters collide in the owner's dedup space — silently dropping commits. Make
@@ -599,6 +643,10 @@ func (c *conn) handleLeave(leave *aetherv1.Leave) {
 // failure produces a frame. A commit to a room the client hasn't joined is refused NOT_JOINED.
 func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	room := commit.GetRoomId()
+	if code := c.authorize(ctx, room, ActionCommit, commit.GetBody()); code != "" {
+		c.send(nackFrame(room, commit.GetClientSeq(), nackReasonFor(code)))
+		return
+	}
 	if _, joined := c.rooms[room]; !joined {
 		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_NOT_JOINED))
 		return
@@ -638,6 +686,12 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 // ephemeral relay (set up at Join), like any other subscriber.
 func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	room := b.GetRoomId()
+	if code := c.authorize(ctx, room, ActionBroadcast, b.GetBody()); code != "" {
+		if code == codePermissionDenied { // client_seq 0: a broadcast has none
+			c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED))
+		} // a transient authorization failure just drops the ephemeral (best-effort tier)
+		return
+	}
 	if _, joined := c.rooms[room]; !joined {
 		c.send(errorFrame("INVALID", "broadcast to a room the client has not joined"))
 		return

@@ -54,3 +54,8 @@ func (c *wsFrameConn) WriteFrame(ctx context.Context, data []byte) error {
 func (c *wsFrameConn) Ping(ctx context.Context) error { return c.ws.Ping(ctx) }
 
 func (c *wsFrameConn) Close() error { return c.ws.Close(websocket.StatusNormalClosure, "") }
+
+// closeWithStatus closes with a specific WebSocket status (implements statusCloser).
+func (c *wsFrameConn) closeWithStatus(code websocket.StatusCode, reason string) error {
+	return c.ws.Close(code, reason)
+}
