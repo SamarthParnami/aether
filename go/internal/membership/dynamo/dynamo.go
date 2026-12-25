@@ -23,6 +23,8 @@
 //     condition fails: no item is the documented no-op (unknown, or reaped), an item at another
 //     epoch is a *membership.SupersededError carrying that registration — the drain did not happen.
 //   - View is a paginated, strongly consistent Scan, filtered locally by membership.LiveView.
+//   - Sweep (not part of membership.Registry) is the sweeper: an eventually consistent Scan, then a
+//     DeleteItem per row past its retention, conditioned on `epoch = :seen AND expiry_ms <= :cutoff`.
 //
 // Every other failure is returned as an error. Nothing here ever turns a store failure into an
 // empty view or into ErrNotRegistered: an empty view reads as "no nodes" and ErrNotRegistered stops
@@ -31,17 +33,33 @@
 //
 // # Time
 //
-// Liveness is decided against the CALLER's now, never by DynamoDB's TTL sweeper, which deletes
+// Liveness is decided against the CALLER's now, never by DynamoDB's TTL deleter, which deletes
 // lapsed items when it gets round to it (typically within a few days) and so is garbage collection
 // only. expiry_ms is stored rounded up to the millisecond and compared as `expiry_ms > floor(now)`,
 // which for an integral expiry is exactly `now < expiry` — the half-open rule Memory uses.
 //
-// The converse matters as much: the caller's now never DELETES anything, and no operation reads
-// `ttl`. Reaping is the sweeper's, on AWS's clock (see "Reaping" on membership.Registry). A row
-// past its `ttl` that has not been swept yet is still a row: View counts it as lapsed, Heartbeat
-// refuses it as lapsed, Deregister drains it, Register continues its epoch. Treating it as absent
-// instead would let a reader whose clock runs a retention ahead make every live row vanish from
-// its view — silently, as (empty, nil) rather than ErrFleetExpired.
+// The converse matters as much: no Registry method DELETES anything, and none reads `ttl`.
+// Reaping is the sweeper's (see "Reaping" on membership.Registry): Sweep, which every node runs
+// about hourly and which judges expiry on DynamoDB's clock (see Sweep), and DynamoDB's TTL deleter,
+// also on AWS's clock, as the backstop. A
+// row past its retention that neither has reached yet is still a row: View counts it as lapsed,
+// Heartbeat refuses it as lapsed, Deregister drains it, Register continues its epoch. Treating it
+// as absent instead would let a reader whose clock runs a retention ahead make every live row
+// vanish from its view — silently, as (empty, nil) rather than ErrFleetExpired.
+//
+// # Why a sweeper as well as TTL
+//
+// DynamoDB's TTL deleter is free but lags: AWS deletes an expired item typically within a few
+// days. Until then every View Scan reads it, and node ids are new on every process start, so a
+// fleet that restarts often carries a tail of dead rows through every Scan. COST, at the prices in
+// "Timings, and what they cost" on membership.Registry: a fleet that restarts 100 pods a day
+// carries 200–500 such rows (two to five days of lag), 8–20 more RRU per Scan, which at one Scan
+// per gateway every 2s is about $1.30–$3.24 per gateway-month, or $26–$65/month for 20 gateways —
+// more than the ~$19/month the whole registry otherwise costs. Sweep removes the tail within about
+// an hour for cents: one eventually consistent Scan (half the RRU of View's) per node per hour,
+// about 730 Scans per node-month, well under $0.01; plus one 1-WRU DeleteItem per dead row
+// (a few thousand a month, under $0.01), and one more per lost race between two sweepers. TTL
+// stays enabled as the backstop: if every sweeper stops, dead rows still go, only later.
 //
 // The `ttl` value is never zero or the epoch: DynamoDB ignores TTL timestamps more than five years
 // in the past, so a row stamped 0 would never be reaped. It is always expiry (or the drain instant)
@@ -56,6 +74,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
@@ -63,9 +82,11 @@ import (
 )
 
 // API is the subset of *dynamodb.Client the registry uses. Tests wrap it to inject faults.
+// DeleteItem is used by Sweep only, so the members IAM role needs dynamodb:DeleteItem.
 type API interface {
 	UpdateItem(ctx context.Context, in *dynamodb.UpdateItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error)
 	Scan(ctx context.Context, in *dynamodb.ScanInput, optFns ...func(*dynamodb.Options)) (*dynamodb.ScanOutput, error)
+	DeleteItem(ctx context.Context, in *dynamodb.DeleteItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
 }
 
 const (
@@ -79,6 +100,12 @@ const (
 	// before DynamoDB may reap it. Same value and reasoning as membership.DefaultRetention: every
 	// retained row is read by every View's Scan until it is reaped, so an hour, not a day.
 	DefaultRetention = membership.DefaultRetention
+
+	// MaxSweepLead is how far a sweeper's clock may run ahead of DynamoDB's before Sweep refuses
+	// to delete anything and reports the skew instead (see Sweep). A minute is far above NTP
+	// error and the one-second resolution of the server's Date header, and far below any
+	// retention.
+	MaxSweepLead = time.Minute
 )
 
 // Attribute names. They go through ExpressionAttributeNames because TTL and ZONE are DynamoDB
@@ -114,11 +141,12 @@ func WithCallTimeout(d time.Duration) Option {
 	}
 }
 
-// WithRetention sets how long lapsed and drained rows are kept before DynamoDB's TTL may reap
-// them; non-positive values are ignored. Keep it far above any plausible clock skew: a reaped row
-// is recreated with an epoch seeded from the clock (see membership.EpochSeed), and the `ttl` is
-// written from the node's clock but enforced on AWS's, so a node running behind AWS by more than
-// about retention + TTL has its LIVE row deleted (16s at a 10s retention and a 6s TTL).
+// WithRetention sets how long lapsed and drained rows are kept before Sweep, or DynamoDB's TTL,
+// may delete them; non-positive values are ignored. Keep it far above any plausible clock skew: a
+// reaped row is recreated with an epoch seeded from the clock (see membership.EpochSeed), and a
+// row's expiry is written from its node's clock but judged on AWS's (by Sweep and by `ttl`), so a
+// node running behind AWS by more than about retention + TTL has its LIVE row deleted (16s at a
+// 10s retention and a 6s TTL). A sweeper running AHEAD deletes nothing early: see Sweep.
 func WithRetention(d time.Duration) Option {
 	return func(r *Registry) {
 		if d > 0 {
@@ -294,6 +322,121 @@ func (r *Registry) View(ctx context.Context, now time.Time) (membership.View, er
 		in.ExclusiveStartKey = out.LastEvaluatedKey
 	}
 	return membership.LiveView(rows, now)
+}
+
+// Sweep deletes every row whose registration lapsed, or was drained, at least the retention
+// before now — expiry + retention <= now, the rule membership.Memory.Reap applies — and returns
+// how many rows it deleted. It is the registry's sweeper (see "Why a sweeper as well as TTL").
+//
+// Expiry is judged on DynamoDB's clock, not only on now. Every node runs Sweep
+// (membership.RunSweeper does the loop), and a row's expiry is its own node's clock plus the TTL,
+// so judging it on the sweeper's clock alone would let ONE node whose clock led the fleet's by
+// retention + TTL (an hour and six seconds at the defaults) delete every other live row, every
+// sweep, while reporting success. So each Scan page's cutoff is min(now, the response's Date
+// header) minus the retention: the clock the TTL backstop uses, which the fleet must already stay
+// within retention + TTL of. If now leads the Date header by more than MaxSweepLead, Sweep deletes
+// nothing more and returns an error naming the lead, so a fast clock is reported (RunSweeper's
+// report) instead of acted on; the other nodes, and TTL, keep sweeping. A response without a Date
+// header is refused the same way. The header has one-second resolution and is stamped before the
+// deletes, so it can only make Sweep delete less, never more. Pass the process's real clock.
+//
+// Each delete is conditioned on the row still being past its retention, at the epoch the Scan
+// saw: `epoch = :seen AND expiry_ms <= :cutoff`. So a row that was registered again, heartbeated
+// or drained between the Scan and the delete is left alone, and so is a row another sweeper (or
+// the TTL deleter) removed first. Any number of nodes may sweep at once without an election: a
+// dead row is deleted once between them, and a lost race costs one refused conditional write.
+// That is also why the Scan may be eventually consistent (half the read units of View's): a stale
+// page can only offer a row the condition then refuses, or miss a row the next sweep deletes.
+//
+// Rows Sweep cannot decode are left to the TTL deleter. Each Scan page and each delete is bounded
+// by the call timeout, and the whole sweep by ctx. On the first error Sweep stops and returns what
+// it had deleted, with the error; the next sweep starts over, and nothing is lost by stopping.
+func (r *Registry) Sweep(ctx context.Context, now time.Time) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	in := &dynamodb.ScanInput{TableName: aws.String(r.table)}
+	if r.pageSize > 0 {
+		in.Limit = aws.Int32(r.pageSize)
+	}
+	deleted := 0
+	for {
+		out, err := r.scanPage(ctx, in)
+		if err != nil {
+			return deleted, fmt.Errorf("membership/dynamo: sweep: %w", err)
+		}
+		cutoff, err := sweepCutoff(out, now, r.retention)
+		if err != nil {
+			return deleted, err
+		}
+		for _, item := range out.Items {
+			row, ok := decode(item)
+			if !ok || row.Expiry.UnixMilli() > cutoff {
+				continue
+			}
+			gone, err := r.sweepRow(ctx, row, cutoff)
+			if err != nil {
+				return deleted, err
+			}
+			if gone {
+				deleted++
+			}
+		}
+		if len(out.LastEvaluatedKey) == 0 {
+			return deleted, nil
+		}
+		in.ExclusiveStartKey = out.LastEvaluatedKey
+	}
+}
+
+// sweepCutoff is the expiry_ms at or below which a row on this Scan page is past its retention:
+// min(now, DynamoDB's clock) - retention (see Sweep). expiry_ms is an integral count of ms, so
+// expiry_ms <= floor(at - retention) is exactly expiry + retention <= at.
+func sweepCutoff(out *dynamodb.ScanOutput, now time.Time, retention time.Duration) (int64, error) {
+	server, ok := awsmiddleware.GetServerTime(out.ResultMetadata)
+	if !ok {
+		return 0, errors.New("membership/dynamo: sweep: the Scan response has no Date header, " +
+			"so expiry cannot be judged on DynamoDB's clock; deleted nothing more")
+	}
+	if lead := now.Sub(server); lead > MaxSweepLead {
+		return 0, fmt.Errorf("membership/dynamo: sweep: this node's clock leads DynamoDB's by %s "+
+			"(more than %s); deleted nothing more", lead, MaxSweepLead)
+	}
+	at := now
+	if server.Before(at) {
+		at = server
+	}
+	return at.Add(-retention).UnixMilli(), nil
+}
+
+func (r *Registry) scanPage(ctx context.Context, in *dynamodb.ScanInput) (*dynamodb.ScanOutput, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	return r.api.Scan(ctx, in)
+}
+
+// sweepRow deletes row if it is still at the epoch the Scan saw and still past the cutoff. It
+// reports whether this call deleted it.
+func (r *Registry) sweepRow(ctx context.Context, row membership.Registration, cutoff int64) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	_, err := r.api.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName:                aws.String(r.table),
+		Key:                      key(row.Node.ID),
+		ConditionExpression:      aws.String("#epoch = :seen AND #exp <= :cutoff"),
+		ExpressionAttributeNames: map[string]string{"#epoch": attrEpoch, "#exp": attrExpiry},
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":seen":   numU(row.Epoch),
+			":cutoff": num(cutoff),
+		},
+	})
+	if _, ok := asConditionFailed(err); ok {
+		return false, nil // rewritten since the Scan, or already gone: not this sweep's to delete
+	}
+	if err != nil {
+		return false, fmt.Errorf("membership/dynamo: sweep %q: %w", row.Node.ID, err)
+	}
+	return true, nil
 }
 
 // decode turns one item into a Registration. It reports false for a row it cannot read — one
