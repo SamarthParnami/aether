@@ -1,0 +1,209 @@
+name: flaky
+
+# Flaky-test detection. A flake is a bug: nothing in this repo retries a test.
+#
+# - On a PR: every Go package the PR touches runs 20 times in a shuffled order under -race, so a
+#   test that fails even once in 20 fails the PR. The report artifact has the -shuffle seed to
+#   replay the exact order (docs: scripts/flaky.sh).
+# - Nightly: every package of the go module, 20 times (Saturdays 50), one job per package. The
+#   chaos module is left to its own nightly soak (chaos-nightly), which runs it in full.
+# - On demand (workflow_dispatch): any packages, any count.
+#
+# Cost: GitHub-hosted runners are free for a public repo, so $0/month. On a private repo the
+# nightly sweep would be roughly 13 jobs x 10-60 min = ~6 runner-hours a night (~$0.008/min on
+# Linux, so ~$80/month): if the repo goes private, make the nightly count 10 or the sweep weekly.
+#
+# Not a required check; it must stay that way while it can only run on GitHub-hosted runners.
+on:
+  pull_request:
+  schedule:
+    - cron: '17 21 * * 0-5' # nightly 21:17 UTC (02:47 IST), 20 runs per package
+    - cron: '17 21 * * 6' # Saturdays, 50 runs per package
+  workflow_dispatch:
+    inputs:
+      count:
+        description: Runs per package
+        default: '50'
+      packages:
+        description: Space-separated packages (e.g. go/internal/gateway); empty = all
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # a manual run never cuts a sweep short
+
+permissions:
+  contents: read
+
+env:
+  AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
+  AETHER_TEST_REDIS_ADDR: localhost:6379
+  AETHER_REQUIRE_INTEGRATION: '1'
+
+jobs:
+  packages:
+    name: packages
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: list
+        name: Packages to run
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT: ${{ github.event.inputs.packages }}
+        run: |
+          # Directories of Go packages with tests, as repo-relative paths (go/…, test/chaos/…).
+          with_tests() { find "$@" -name '*_test.go' -not -path '*/gen/*' -exec dirname {} \; 2>/dev/null | sort -u; }
+          if [ "$EVENT" = pull_request ]; then
+            # Packages whose .go files (or testdata) the PR changes, that still exist. HEAD is
+            # GitHub's merge of the PR into the current base, so HEAD^1..HEAD is exactly what the
+            # PR changes. (pull_request.base.sha can be older than the base the merge was made
+            # on, and then a diff from it also picks up everything main gained since.)
+            git diff --name-only --diff-filter=d HEAD^1 HEAD -- go test/chaos \
+              | grep -v '^go/gen/' | grep -E '\.go$|/testdata/' \
+              | sed -E 's#/testdata/.*##; s#/[^/]*\.go$##' | sort -u > changed.txt || true
+            with_tests go test/chaos | grep -Fxf changed.txt > pkgs.txt || true
+          elif [ -n "$INPUT" ]; then
+            # shellcheck disable=SC2086 # one line per space-separated package, on purpose
+            printf '%s\n' $INPUT > pkgs.txt
+          else
+            with_tests go > pkgs.txt
+          fi
+          echo "packages:"; sed 's/^/  /' pkgs.txt
+          echo "list=$(jq -Rnc '[inputs | select(length > 0)]' < pkgs.txt)" >> "$GITHUB_OUTPUT"
+
+  # PR: the changed packages together, 20 runs each.
+  changed:
+    name: flaky (changed packages, x20)
+    needs: packages
+    if: github.event_name == 'pull_request' && needs.packages.outputs.list != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    services: &services
+      dynamodb:
+        image: amazon/dynamodb-local:3.3.2
+        ports: ['8000:8000']
+      redis:
+        image: redis:7.4.2
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 1s
+          --health-timeout 3s
+          --health-retries 60
+    steps:
+      - &checkout
+        uses: actions/checkout@v4
+      - &setup-go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - &setup-node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - &setup-buf
+        uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - &generate
+        run: buf generate
+      - &wait-ddb
+        name: Wait for DynamoDB Local
+        run: |
+          for _ in $(seq 1 60); do
+            curl -s --max-time 2 -o /dev/null http://localhost:8000 && exit 0
+            sleep 1
+          done
+          echo "DynamoDB Local did not come up" >&2
+          exit 1
+      - name: Run changed packages 20x (-race -shuffle=on)
+        env:
+          PKGS: ${{ join(fromJSON(needs.packages.outputs.list), ' ') }}
+          FLAKY_OUT: ${{ runner.temp }}/flaky
+        run: |
+          read -ra pkgs <<< "$PKGS"
+          scripts/flaky.sh "${pkgs[@]}" 20
+      - &summary
+        name: Job summary
+        if: always()
+        run: cat "$RUNNER_TEMP/flaky/report.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flaky-report
+          path: ${{ runner.temp }}/flaky
+          if-no-files-found: ignore
+
+  # Nightly / manual: one job per package.
+  sweep:
+    name: flaky sweep ${{ matrix.pkg }}
+    needs: packages
+    if: github.event_name != 'pull_request' && needs.packages.outputs.list != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: ${{ fromJSON(needs.packages.outputs.list) }}
+    services: *services
+    steps:
+      - *checkout
+      - *setup-go
+      - *setup-node
+      - *setup-buf
+      - *generate
+      - *wait-ddb
+      - id: name
+        env:
+          PKG: ${{ matrix.pkg }}
+        run: echo "artifact=flaky-${PKG//\//_}" >> "$GITHUB_OUTPUT"
+      - name: Run ${{ matrix.pkg }} ${{ github.event.inputs.count || (github.event.schedule == '17 21 * * 6' && '50') || '20' }}x (-race -shuffle=on)
+        env:
+          PKG: ${{ matrix.pkg }}
+          COUNT: ${{ github.event.inputs.count || (github.event.schedule == '17 21 * * 6' && '50') || '20' }}
+          FLAKY_OUT: ${{ runner.temp }}/flaky
+          FLAKY_TIMEOUT: 220m
+        run: scripts/flaky.sh "$PKG" "$COUNT"
+      - *summary
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: ${{ runner.temp }}/flaky
+          if-no-files-found: ignore
+
+  # One report over every package of the sweep.
+  report:
+    name: flaky sweep report
+    needs: sweep
+    if: always() && needs.sweep.result != 'skipped'
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - *setup-node
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flaky-*
+          path: ${{ runner.temp }}/all
+      - name: Combined report
+        env:
+          COUNT: ${{ github.event.inputs.count || (github.event.schedule == '17 21 * * 6' && '50') || '20' }}
+        run: |
+          shopt -s globstar nullglob
+          files=("$RUNNER_TEMP"/all/**/run-*.jsonl)
+          if [ ${#files[@]} -eq 0 ]; then echo "no reports (every sweep job died early)" >&2; exit 1; fi
+          node scripts/flaky-report.mjs "${files[@]}" --count "$COUNT" --md "$RUNNER_TEMP/report.md" || rc=$?
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "${rc:-0}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flaky-sweep-report
+          path: ${{ runner.temp }}/report.md
+          if-no-files-found: ignore
