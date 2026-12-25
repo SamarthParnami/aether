@@ -17,10 +17,11 @@
 //   - Heartbeat is UpdateItem conditioned on `epoch = :e AND drained = false AND expiry_ms > :now`,
 //     so a heartbeat that lands after a Deregister, after a newer Register, or after its own
 //     registration lapsed is refused BY THE STORE — however late it arrives, whatever its timestamp.
-//     ConditionalCheckFailedException becomes membership.ErrNotRegistered.
+//     ConditionalCheckFailedException becomes membership.ErrNotRegistered — a *SupersededError,
+//     carrying the item's registration, when the item holds another epoch.
 //   - Deregister is UpdateItem conditioned on `epoch = :e`, returning the old item when the
 //     condition fails: no item is the documented no-op (unknown, or reaped), an item at another
-//     epoch is membership.ErrNotRegistered — the drain did not happen.
+//     epoch is a *membership.SupersededError carrying that registration — the drain did not happen.
 //   - View is a paginated, strongly consistent Scan, filtered locally by membership.LiveView.
 //
 // Every other failure is returned as an error. Nothing here ever turns a store failure into an
@@ -115,7 +116,9 @@ func WithCallTimeout(d time.Duration) Option {
 
 // WithRetention sets how long lapsed and drained rows are kept before DynamoDB's TTL may reap
 // them; non-positive values are ignored. Keep it far above any plausible clock skew: a reaped row
-// is recreated with an epoch seeded from the clock (see membership.EpochSeed).
+// is recreated with an epoch seeded from the clock (see membership.EpochSeed), and the `ttl` is
+// written from the node's clock but enforced on AWS's, so a node running behind AWS by more than
+// about retention + TTL has its LIVE row deleted (16s at a 10s retention and a 6s TTL).
 func WithRetention(d time.Duration) Option {
 	return func(r *Registry) {
 		if d > 0 {
@@ -180,7 +183,7 @@ func (r *Registry) Register(ctx context.Context, n membership.Node, now time.Tim
 	if err != nil {
 		return 0, fmt.Errorf("membership/dynamo: register %q: %w", n.ID, err)
 	}
-	epoch, ok := getUint(out.Attributes, attrEpoch)
+	epoch, ok := getEpoch(out.Attributes)
 	if !ok {
 		return 0, fmt.Errorf("membership/dynamo: register %q: no epoch in the response", n.ID)
 	}
@@ -215,8 +218,7 @@ func (r *Registry) Heartbeat(ctx context.Context, nodeID string, epoch uint64, n
 		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 	})
 	if ccf, ok := asConditionFailed(err); ok {
-		return fmt.Errorf("%w: node %q epoch %d: %s", membership.ErrNotRegistered, nodeID, epoch,
-			whyRefused(ccf.Item, epoch, now))
+		return refusal(ccf.Item, nodeID, epoch, now, "")
 	}
 	if err != nil {
 		return fmt.Errorf("membership/dynamo: heartbeat %q: %w", nodeID, err)
@@ -253,8 +255,7 @@ func (r *Registry) Deregister(ctx context.Context, nodeID string, epoch uint64, 
 		if len(ccf.Item) == 0 {
 			return nil // unknown, or reaped: nothing to drain, and the condition created no item
 		}
-		return fmt.Errorf("%w: node %q epoch %d: %s; this drain did not happen", membership.ErrNotRegistered,
-			nodeID, epoch, whyRefused(ccf.Item, epoch, now))
+		return refusal(ccf.Item, nodeID, epoch, now, "; this drain did not happen")
 	}
 	if err != nil {
 		return fmt.Errorf("membership/dynamo: deregister %q: %w", nodeID, err)
@@ -303,7 +304,7 @@ func decode(item map[string]types.AttributeValue) (membership.Registration, bool
 	id, ok1 := getString(item, attrNodeID)
 	addr, ok2 := getString(item, attrAddr)
 	expiry, ok3 := getInt(item, attrExpiry)
-	epoch, ok4 := getUint(item, attrEpoch)
+	epoch, ok4 := getEpoch(item)
 	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return membership.Registration{}, false
 	}
@@ -320,13 +321,26 @@ func decode(item map[string]types.AttributeValue) (membership.Registration, bool
 	}, true
 }
 
+// refusal is the error for a failed condition, from the item as it stood: a *SupersededError
+// carrying that registration when the item holds another epoch (so the caller can tell another
+// process from its own late Register), a plain ErrNotRegistered naming the reason otherwise.
+func refusal(item map[string]types.AttributeValue, nodeID string, epoch uint64, now time.Time, suffix string) error {
+	if cur, ok := getEpoch(item); ok && cur != epoch {
+		if row, ok := decode(item); ok {
+			return &membership.SupersededError{NodeID: nodeID, Epoch: epoch, Current: row}
+		}
+	}
+	return fmt.Errorf("%w: node %q epoch %d: %s%s", membership.ErrNotRegistered, nodeID, epoch,
+		whyRefused(item, epoch, now), suffix)
+}
+
 // whyRefused names the reason a heartbeat's or a drain's condition failed, from the item as it
 // stood.
 func whyRefused(item map[string]types.AttributeValue, epoch uint64, now time.Time) string {
 	if len(item) == 0 {
 		return "not registered"
 	}
-	cur, ok := getUint(item, attrEpoch)
+	cur, ok := getEpoch(item)
 	switch {
 	case !ok:
 		return "the row has no readable epoch"
@@ -379,8 +393,9 @@ func getInt(item map[string]types.AttributeValue, name string) (int64, bool) {
 	return v, err == nil
 }
 
-func getUint(item map[string]types.AttributeValue, name string) (uint64, bool) {
-	n, ok := item[name].(*types.AttributeValueMemberN)
+// getEpoch reads the epoch attribute, which is the one unsigned number a row holds.
+func getEpoch(item map[string]types.AttributeValue) (uint64, bool) {
+	n, ok := item[attrEpoch].(*types.AttributeValueMemberN)
 	if !ok {
 		return 0, false
 	}

@@ -652,8 +652,9 @@ func TestRefusedWritesLeaveTheTableUntouched(t *testing.T) {
 		t.Fatalf("Heartbeat of another epoch = %v, want ErrNotRegistered", err)
 	}
 	err = r.Deregister(ctx, nodeA.ID, epoch+1, t0.Add(time.Second))
-	if !errors.Is(err, membership.ErrNotRegistered) || !strings.Contains(err.Error(), "did not happen") {
-		t.Fatalf("Deregister of another epoch = %v, want ErrNotRegistered saying the drain did not happen", err)
+	var se *membership.SupersededError
+	if !errors.As(err, &se) || se.Current.Epoch != epoch || se.Current.Node != nodeA {
+		t.Fatalf("Deregister of another epoch = %v, want a *SupersededError carrying %+v at epoch %d", err, nodeA, epoch)
 	}
 	if after := e.rawItem(t, table, nodeA.ID); render(after) != render(before) {
 		t.Fatalf("a refused write changed the row:\n before %s\n after  %s", render(before), render(after))
@@ -681,8 +682,8 @@ func (l *lostResponse) UpdateItem(ctx context.Context, in *dynamodb.UpdateItemIn
 // its lifecycle re-registered — but that Register's response was lost, so the lifecycle still
 // holds the old epoch while the store holds a new, LIVE one. The drain then deregisters the old
 // epoch. That must fail loudly (ErrNotRegistered: the drain did not happen), not return nil while
-// the node stays placeable as it exits; and the documented recovery — Register to learn the epoch,
-// Deregister that — must then drain it.
+// the node stays placeable as it exits. The refusal carries the registration at this process's
+// own address, so the documented recovery — Deregister the epoch it names, no Register — drains it.
 func TestDrainLosingARaceWithALandedRegisterFailsLoudly(t *testing.T) {
 	e := newEnv(t)
 	table := e.newTable(t)
@@ -704,18 +705,15 @@ func TestDrainLosingARaceWithALandedRegisterFailsLoudly(t *testing.T) {
 	}
 
 	err = healthy.Deregister(t.Context(), nodeA.ID, old, lapsed.Add(time.Second))
-	if !errors.Is(err, membership.ErrNotRegistered) || !strings.Contains(err.Error(), "did not happen") {
-		t.Fatalf("Deregister of the epoch the lifecycle still holds = %v, want ErrNotRegistered (the drain did not happen)", err)
+	var se *membership.SupersededError
+	if !errors.As(err, &se) || se.Current.Node.Addr != nodeA.Addr || se.Current.Epoch <= old || !se.MayReclaim(nodeA.Addr, lapsed) {
+		t.Fatalf("Deregister of the epoch the lifecycle still holds = %v, want a *SupersededError naming this process's own landed epoch", err)
 	}
 	if v, err := healthy.View(t.Context(), lapsed.Add(time.Second)); err != nil || v.Len() != 1 {
 		t.Fatalf("after the refused drain: View = (%v, %v), want node-a still live (so the drain must not count as done)", v.Nodes(), err)
 	}
 
-	current, err := healthy.Register(t.Context(), nodeA, lapsed.Add(time.Second), ttl)
-	if err != nil {
-		t.Fatalf("recovery Register: %v", err)
-	}
-	if err := healthy.Deregister(t.Context(), nodeA.ID, current, lapsed.Add(time.Second)); err != nil {
+	if err := healthy.Deregister(t.Context(), nodeA.ID, se.Current.Epoch, lapsed.Add(time.Second)); err != nil {
 		t.Fatalf("recovery Deregister: %v", err)
 	}
 	if v, err := healthy.View(t.Context(), lapsed.Add(time.Second)); err != nil || v.Len() != 0 {
