@@ -202,7 +202,11 @@ type Runtime struct {
 // in-memory coordinator, node id "local", the wall clock, and defaultLeaseTTL.
 type Option func(*Runtime)
 
-// WithNodeID sets this node's lease-owner identity. Each node in a cluster needs a distinct id.
+// WithNodeID sets this node's lease-owner identity. Each node in a cluster needs a distinct id, and
+// so does each START of a process: the binary suffixes the pod name with a random per-start id.
+// Reusing an id across a restart defeats fencing. A holder's re-claim keeps the lease token, so the
+// restarted process would serve under its predecessor's token, and a predecessor that froze and then
+// woke up would write at an epoch the log still accepts (see coord's package doc).
 func WithNodeID(id string) Option { return func(r *Runtime) { r.nodeID = id } }
 
 // WithAddr sets this node's dialable RPC address, published into the lease on each claim so the
