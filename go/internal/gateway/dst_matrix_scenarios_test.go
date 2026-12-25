@@ -44,17 +44,15 @@ func mxSeeds(sc mxScenario) []uint64 {
 
 // mxRegressionSeeds are seeds that once found a bug. They run on every `go test`, forever, whatever
 // AETHER_DST_SEEDS says. Each entry names the scenario, the seed, what it found, and:
-//   - requires: a counter the seed's fault SCHEDULE fixes (so it is checked per seed, hard), which
-//     proves the seed still drives the faults that found the bug — a re-derivation of the streams
-//     must not quietly turn a regression seed into one that tests something else;
-//   - reaches: a counter of the code path the bug was on. It may depend on the goroutine
-//     interleaving (synctest pins time only), so it is summed over the finding's seeds and logged.
+//   - requires: a counter that proves the seed still drives the faults that found the bug (a
+//     re-derivation of the streams must not quietly turn a regression seed into one that tests
+//     something else). Checked per seed;
+//   - reaches: a counter of the code path the bug was on, summed over the finding's seeds and
+//     logged (it can depend on the goroutine interleaving: synctest pins time only).
 //
 // A DATA race is caught only in a run whose interleaving makes both racing accesses happen without
-// an ordering between them. A seed raises the odds; it cannot make it certain. Measured for the entry
-// below, with the race re-introduced (write moved back outside cl.mu), -race, one seed per process:
-// seeds 16 and 37 failed with the original DATA RACE report (placer read vs deploy write), 8, 53 and
-// 88 passed; the five together fail. The nightly's 3,200-seed -race sweep is the wide net.
+// an ordering between them. A seed cannot pin an interleaving, so the harness makes the racy access
+// happen every time instead (below), and the seeds fix the faults around it.
 var mxRegressionSeeds = []struct {
 	scenario string
 	seed     uint64
@@ -65,14 +63,15 @@ var mxRegressionSeeds = []struct {
 	// Found by the nightly's first PR run (CI shards 2, 5 and 13, -race): the rolling deploy wrote
 	// an owner's draining flag under chaosMu while the placer read it under cl.mu — a harness data
 	// race that failed every test running beside it. The flag is now written under cl.mu. The CI
-	// seeds do not carry over: the storm's family picks then came from a shared stream in goroutine
-	// order. These storm seeds (per-actor streams) pick the deploy family, and in a run without
-	// -race the placer read a draining owner in each of them, the read the race was on.
+	// seeds do not carry over (the storm's picks then came from a shared stream in goroutine order),
+	// and the placer then read the flag only while some room had no lease, which a drain window
+	// rarely overlapped. The placer now reads every owner's flag on every 250 ms tick, so every
+	// drain window (>= 500 ms) holds the racy read: each rolling deploy reaches it.
+	{"rolling-deploy-mid-class", 1, mxDrainRace, "deploy.ownerSteps", "placer.sawDraining"},
+	{"rolling-deploy-mid-class", 2, mxDrainRace, "deploy.ownerSteps", "placer.sawDraining"},
+	{"rolling-deploy-mid-class", 3, mxDrainRace, "deploy.ownerSteps", "placer.sawDraining"},
 	{"storm", 8, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
-	{"storm", 16, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
-	{"storm", 37, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
-	{"storm", 53, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
-	{"storm", 88, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
+	{"storm", 45, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
 }
 
 const mxDrainRace = "data race: rolling deploy vs placer on mxOwner.draining"
@@ -816,7 +815,7 @@ func mxStorm(cl *mxCluster) {
 	for i := 0; i < picked && len(names) > 0; i++ {
 		j := r.IntN(len(names))
 		cl.count("storm.family." + names[j])
-		cl.tracef("storm family %s", names[j])
+		cl.tracef("= storm family %s", names[j])
 		mxFamilies[names[j]](cl)
 		names = append(names[:j], names[j+1:]...)
 	}
@@ -868,16 +867,17 @@ func TestDST_MatrixRegressions(t *testing.T) {
 }
 
 // TestDST_MatrixTraceIsDeterministic runs one seed of every scenario twice and compares the fault
-// traces. synctest pins time, not the goroutine interleaving within an instant, so the test checks
-// exactly what a seed fixes and reports the rest:
+// traces (see tracef for the three kinds of line). synctest pins time, not the goroutine
+// interleaving within an instant, so the test checks exactly what a seed fixes and reports the rest:
 //
-//   - the SCHEDULE (every fault loop's steps: when, what and to whom, including targets picked from
-//     cluster state such as the busy owner) must be identical, line for line;
-//   - TRIGGERED kills ("~ " lines: an armed kill fires at the target's next write or rebuild) may
-//     fire at a different moment, or not at all, from run to run. The test logs where they part.
+//   - the SCHEDULE ("= " lines: every loop step's time, the storm's picks, the heal) must be
+//     identical, line for line;
+//   - ACTIONS and TRIGGERED kills may differ: a step whose target is down does nothing, and an armed
+//     kill fires at the target's next write. The test logs where they part, and whether the whole
+//     trace matched.
 //
-// A failing seed therefore replays the same faults in the same order; an armed kill may land a few
-// writes earlier or later. The invariants must hold either way — that is what the sweep checks.
+// A failing seed therefore replays the same fault steps at the same times; what a step hits can
+// differ with the interleaving. The invariants must hold either way: that is what the sweep checks.
 func TestDST_MatrixTraceIsDeterministic(t *testing.T) {
 	for _, sc := range mxScenarios() {
 		if sc.cfg.chaos > 10*time.Minute {
@@ -886,33 +886,35 @@ func TestDST_MatrixTraceIsDeterministic(t *testing.T) {
 		t.Run(sc.name, func(t *testing.T) {
 			t.Parallel()
 			a, b := runMX(t, sc, 1), runMX(t, sc, 1)
-			sa, ta := splitTrace(a.trace)
-			sb, tb := splitTrace(b.trace)
+			sa, xa := splitTrace(a.trace)
+			sb, xb := splitTrace(b.trace)
 			if d := firstDiff(sa, sb); d >= 0 {
 				t.Errorf("%s seed 1: the fault SCHEDULE differs between two runs at line %d of %d/%d:\n  run 1: %s\n  run 2: %s",
 					sc.name, d+1, len(sa), len(sb), lineAt(sa, d), lineAt(sb, d))
 			}
-			if sc.chaos != nil && len(sa) == 0 {
-				t.Errorf("%s: empty fault schedule", sc.name)
+			if len(sa) == 0 { // the heal at least; profile-only families (throttle, delays) add no steps
+				t.Errorf("%s: no fault schedule traced", sc.name)
 			}
-			if d := firstDiff(ta, tb); d >= 0 {
-				t.Logf("%s seed 1: triggered kills part at %d of %d/%d (interleaving, not schedule):\n  run 1: %s\n  run 2: %s",
-					sc.name, d+1, len(ta), len(tb), lineAt(ta, d), lineAt(tb, d))
+			if d := firstDiff(xa, xb); d >= 0 {
+				t.Logf("%s seed 1: actions part at %d of %d/%d (cluster state, not schedule):\n  run 1: %s\n  run 2: %s",
+					sc.name, d+1, len(xa), len(xb), lineAt(xa, d), lineAt(xb, d))
+			} else {
+				t.Logf("%s seed 1: the whole trace matched (%d schedule, %d action lines)", sc.name, len(sa), len(xa))
 			}
 		})
 	}
 }
 
-// splitTrace separates schedule lines from triggered ("~ ") lines.
-func splitTrace(trace []string) (schedule, triggered []string) {
+// splitTrace separates schedule ("= ") lines from action and triggered lines.
+func splitTrace(trace []string) (schedule, actions []string) {
 	for _, l := range trace {
-		if strings.HasPrefix(strings.TrimLeft(l, " 0123456789.s"), "~ ") {
-			triggered = append(triggered, l)
-		} else {
+		if strings.HasPrefix(strings.TrimLeft(l, " 0123456789."), "s = ") {
 			schedule = append(schedule, l)
+		} else {
+			actions = append(actions, l)
 		}
 	}
-	return schedule, triggered
+	return schedule, actions
 }
 
 func firstDiff(a, b []string) int {
