@@ -195,6 +195,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		roomruntime.WithClock(now),
 		roomruntime.WithLeaseTTL(cfg.LeaseTTL),
 		roomruntime.WithMaxRooms(cfg.MaxRooms),
+		roomruntime.WithLogger(log),
 		// Tail's log poll keeps roomruntime's default (3s) and is deliberately not tightened. It runs
 		// per SUBSCRIBER stream, so against DynamoDB it is the largest read cost in the system: a
 		// quiet room's subscriber issues one Query (≥0.5 RCU) per poll, so 1,000 rooms × 30 watchers
@@ -206,6 +207,12 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		rtOpts = append(rtOpts, roomruntime.WithEphemeralFanout(b.Ephemeral))
 	}
 	n.rt = roomruntime.New(countingLog{LogStore: b.Log, m: n.m}, b.Fanout, rtOpts...)
+	// The per-room lease renewal loop: without it a room that only readers hold lapses one lease TTL
+	// after its last write while this node keeps streaming it. The drain's rt.Shutdown stops it, and
+	// Close (the crash shape) stops it without releasing anything. /readyz is false while it is not
+	// running, and aether_lease_renewal_loop_running says so.
+	n.rt.Start()
+	n.m.renewal = func() (bool, roomruntime.RenewCounters) { return n.rt.RenewalRunning(), n.rt.RenewCounters() }
 
 	// The gateway. Its directory is the lease directory with local placement until
 	// gateway.WithPlacement lands (see localPlacement).
@@ -282,6 +289,12 @@ func (n *Node) newHTTPServer() *http.Server {
 	mux.HandleFunc(PathReadyz, func(w http.ResponseWriter, _ *http.Request) {
 		if !n.m.ready.Load() {
 			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+		if !n.m.renewalRunning() {
+			// A node that serves readers without renewing their rooms loses each one a lease TTL
+			// after its last write, to whichever node is asked next: keep clients off it.
+			http.Error(w, "lease renewal loop not running", http.StatusServiceUnavailable)
 			return
 		}
 		_, _ = w.Write([]byte("ready\n"))
@@ -396,6 +409,7 @@ func (n *Node) fail(err error) {
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		n.m.ready.Store(false)
+		n.rt.Stop()                       // a crashed node renews nothing; its leases lapse on their TTL
 		_, _ = n.hb.stop(closedContext()) // abrupt: do not wait for a call in flight
 		n.rpcStopping.Store(true)
 		n.rpcStreamsCancel()
