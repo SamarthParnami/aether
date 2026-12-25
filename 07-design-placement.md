@@ -956,7 +956,8 @@ mutation the suite must catch, listed in #53's description. [#53]
   - The lease numbers are a 3s renewal and a 10s TTL, against 01 §6.4's ~2s and ~6s. TTL minus two
     renewal intervals leaves 4s of absolute slack against 2s, and that is what matters, because GC
     pauses and skew consume absolute time. The renew-to-expiry ratio (0.30 against 0.33) is not what
-    does the work.
+    does the work. *[#74](https://github.com/SamarthParnami/aether/pull/74) defaults `AETHER_LEASE_TTL` to 6s, and [#70](https://github.com/SamarthParnami/aether/pull/70)'s cost model settles on a
+    6s TTL with a 2s renewal, which is 01 §6.4's pair (§11.3, point 2).* [#70, #74]
 
 ### 11.7 Open question: §4.2 against §5 and §10
 
@@ -1000,7 +1001,7 @@ Points for whoever decides:
 | 9 | **A renewal failure cannot be observed** | `TODO(observability)` in `tail.go` [#53] | The package has no logger or metrics. A renewal that never succeeds silently returns the node to under-counting. The same holds for `View`'s "no rows" against "all expired". | A counter once observability lands; the renewal loop gives it one home (§11.3). | Nothing |
 | 10 | **`Tail`'s poll cannot be driven by the simulator** | `tail.go` [#53] | `time.NewTicker` ignores `WithClock`, so the renewal tests sleep through real intervals. | Build the seam with the renewal loop, as a channel plus a stop func (§11.6). | The renewal loop; P7 |
 | 11 | **Coord calls run inside the Runtime-wide mutex** | the `Coordinator` doc [code]; `Runtime` | A brownout stalls the whole node, and `pruneOwnedLocked` is O(n) in the same critical section. | Rule 1 (bounded calls) now; the loop's `Renew` outside the lock (§11.3, point 4); per-room locking later. | P10 |
-| 12 | **The lease numbers differ from 01 §6.4** | `defaultLeaseTTL` [#53] | 3s and 10s against ~2s and ~6s. | Documented at the constant; revisit with P9's configuration. | Nothing |
+| 12 | **The lease numbers differ from 01 §6.4** | `defaultLeaseTTL` [#53] | 3s and 10s against ~2s and ~6s. | Documented at the constant; revisit with P9's configuration. *[#74](https://github.com/SamarthParnami/aether/pull/74) defaults to a 6s TTL, and [#70](https://github.com/SamarthParnami/aether/pull/70) settles on 6s/2s (§11.3, point 2).* | Nothing |
 
 Items 2, 3–4 (one retention decision), 6, 7 and §11.7 are design calls that the review threads handed
 back to the repo owner. P9 and P10 cannot finish without the relevant ones. [#52, #53]
@@ -1017,7 +1018,9 @@ Connect reports both with the same code. In connect-go v1.20.0, the version `go/
 failed `http.Client.Do` (connection refused, reset, TLS failure) is wrapped as
 `connect.NewError(CodeUnavailable, err)` in `duplex_http_call.go`. Errors decoded from a Connect
 error payload are built with `NewWireError` (`protocol_connect.go` lines 1239–1246); everything the
-client synthesizes uses `NewError`. So at call setup, for unary and server-streaming calls alike,
+client synthesizes uses `NewError`. The one exception is a `304 Not Modified` on a GET, which the
+client builds as `NewWireError(CodeUnknown)` (lines 1370–1371). It cannot arise here, because
+nothing sets `WithHTTPGet`. So at call setup, for unary and server-streaming calls alike,
 **`connect.IsWireError(err)` is the discriminator P6 needs.** The gateway talks to the owner over
 the Connect protocol (nothing in `gateway` sets `WithGRPC`), so only the Connect code path applies.
 [code: connect-go v1.20.0, `duplex_http_call.go`, `error.go`, `protocol_connect.go`, `envelope.go`;
@@ -1037,9 +1040,12 @@ It has two gaps. [code: connect-go v1.20.0]
 - **Mid-stream transport loss is not `UNAVAILABLE`.** Once a server stream is running, a lost
   connection surfaces with one of three codes, depending on where the stream was when it went:
   - a drop *between* messages (a FIN or an RST while the stream is idle) gives `INVALID_ARGUMENT`,
-    "protocol error: incomplete envelope" (`envelope.go` lines 316–340);
+    "protocol error: incomplete envelope" (`envelope.go` lines 316–340), and so does a drop inside
+    the 5-byte message prefix;
   - a drop *in the middle of* a message gives `UNKNOWN`, "read enveloped message" (`envelope.go`
-    line 371);
+    line 371), except that a *clean* end of the body in the middle of a message gives
+    `INVALID_ARGUMENT`, "protocol error: promised N bytes in enveloped message" (`envelope.go`
+    lines 356–363);
   - a clean end of the body with no end-of-stream message gives `INTERNAL`, "protocol error:
     unexpected EOF" (`protocol_connect.go` lines 625–629).
 
@@ -1069,9 +1075,15 @@ then, for wire errors only, the code.** [inferred]
 | 4. Wire, `UNAVAILABLE` | `ErrCoordUnavailable` | true | Freeze and back off with jitter. No penalty; do not walk the ranking. |
 | 4. Wire, `RESOURCE_EXHAUSTED` | `ErrDraining`, `ErrAtCapacity` | true | Next ranked node. Never re-resolve, which would come back to the same node and spin. |
 | 4. Wire, `FAILED_PRECONDITION` | `ErrNotOwner`, `logstore.ErrConflict` | true | Re-resolve the directory. Never walk the ranking: the winner's lease now names the right node. |
-| 4. Wire, any other code | for instance a `logstore` failure, sent as `INTERNAL` on unary calls (`ownerrpc/server.go` lines 79, 102 and 147) and as `UNKNOWN` on `Subscribe` (line 133) | true | Freeze and back off. The next node writes to the same store, so walking the ranking only spreads the failure. |
+| 4. Wire, any other code | for instance a `logstore` failure, sent as `INTERNAL` by `Commit` and `GetSnapshot` (`ownerrpc/server.go` lines 79 and 102) and as `UNKNOWN` on `Subscribe` (line 133) | true | Freeze and back off. The next node writes to the same store, so walking the ranking only spreads the failure. |
 
 [inferred, apart from the codes, their meanings and the `ownerrpc` line numbers]
+
+Row 2 can also be reached from the owner's side. A `logstore` per-call timeout that reaches a
+handler as `context.DeadlineExceeded`, while the handler's own `ctx` is still live, arrives as a
+wire `DEADLINE_EXCEEDED`, which row 2 would read as a slow node rather than a slow store. So the
+durable `logstore` adapter must wrap its own timeouts as unavailability, the way `coordErr` does
+for coord, so that a store timeout lands in row 4 and freezes. [inferred]
 
 The `UNAVAILABLE` freeze row covers coord unavailability only. The other store, the log, reaches
 the gateway under other codes, and the "any other code" row freezes it, by the same shared-store
@@ -1094,7 +1106,7 @@ Two cautions. [inferred]
 
 ### 11.10 Status of P1–P10
 
-As of `main` at `4dd5543`. The PR descriptions are in §8's table.
+As of `main` at `960a28c`. The PR descriptions are in §8's table.
 
 | # | Item | Status | Open PRs | Amended in |
 |---|---|---|---|---|
