@@ -26,15 +26,24 @@ import (
 )
 
 const (
-	maxFrameBytes     = 1 << 20 // per-frame read cap (1 MiB)
-	writeTimeout      = 10 * time.Second
-	outQueue          = 64                     // buffered outbound frames per connection
-	opsQueue          = 64                     // buffered inbound room frames awaiting the ops worker
-	ephemeralOutLimit = outQueue * 3 / 4       // ephemerals may fill up to here; the top reserves room for events
-	relayRetryBase    = 200 * time.Millisecond // first owner re-resolve delay during failover (re-homes are usually quick)
-	relayRetryCap     = 5 * time.Second        // backoff ceiling — bounds the sustained re-resolve rate per watcher
-	pingInterval      = 30 * time.Second
-	pingTimeout       = 10 * time.Second
+	maxFrameBytes = 1 << 20 // per-frame read cap (1 MiB)
+	writeTimeout  = 10 * time.Second
+	outQueue      = 64 // buffered outbound frames per connection
+	opsQueue      = 64 // buffered inbound room frames awaiting the ops worker
+	// ephemeralOpsLimit: a Broadcast is admitted to the ops queue only while fewer frames than this
+	// wait in it. A healthy worker keeps the queue near empty, so this drops nothing in normal use;
+	// on a frozen owner it caps the Broadcasts a later Commit can be stuck behind, and keeps the
+	// rest of the queue for durable frames, which disconnect the client when they find it full.
+	ephemeralOpsLimit = opsQueue / 8
+	// broadcastCallTimeout bounds one Broadcast (resolve + RPC) on the ops worker. An ephemeral a
+	// second late is worthless, and with ephemeralOpsLimit it caps how long Broadcasts can hold up a
+	// Commit queued behind them: (1 in flight + ephemeralOpsLimit queued) × 1s = 9s.
+	broadcastCallTimeout = time.Second
+	ephemeralOutLimit    = outQueue * 3 / 4       // ephemerals may fill up to here; the top reserves room for events
+	relayRetryBase       = 200 * time.Millisecond // first owner re-resolve delay during failover (re-homes are usually quick)
+	relayRetryCap        = 5 * time.Second        // backoff ceiling — bounds the sustained re-resolve rate per watcher
+	pingInterval         = 30 * time.Second
+	pingTimeout          = 10 * time.Second
 )
 
 // defaultClientIDSecret is a DEV-ONLY HMAC key for client_id derivation, used only when no secret
@@ -276,21 +285,28 @@ func (c *conn) readLoop(ctx context.Context) {
 	}
 }
 
-// enqueue hands a decoded room frame to the ops worker without blocking the read loop. On a full
-// queue the outcome depends on the tier: an ephemeral Broadcast is droppable (design §9 — ephemerals
-// are dropped first under load), so a cursor flood is dropped, not fatal; a durable frame is not
-// droppable, so an over-producing client is disconnected (it resumes from lastSeq on reconnect)
-// rather than blocking the read loop and starving WS keepalive.
+// enqueue hands a decoded room frame to the ops worker without blocking the read loop. The outcome
+// under pressure depends on the tier:
+//
+//   - An ephemeral Broadcast is droppable (design §9: ephemerals are dropped first under load). It is
+//     dropped once ephemeralOpsLimit frames are waiting, well before the queue is full: otherwise a
+//     cursor stream against a frozen owner fills the whole queue, one 1s Broadcast at a time, and
+//     the client's next Commit finds it full and is disconnected. So a cursor flood is dropped,
+//     never fatal, and a Broadcast never reaches a full queue.
+//   - A durable frame is not droppable. One that finds the queue full disconnects the client (it
+//     resumes from lastSeq on reconnect), rather than blocking the read loop and starving WS
+//     keepalive.
 func (c *conn) enqueue(m *aetherv1.ClientMessage) {
+	if _, ok := m.GetBody().(*aetherv1.ClientMessage_Broadcast); ok {
+		if len(c.ops) >= ephemeralOpsLimit { // only this read loop sends, so the check holds
+			return // drop the ephemeral broadcast
+		}
+	}
 	select {
 	case c.ops <- m:
-		return
 	default:
+		c.cancel() // a durable frame and a full queue (a Broadcast cannot get here: see above)
 	}
-	if _, ok := m.GetBody().(*aetherv1.ClientMessage_Broadcast); ok {
-		return // drop the ephemeral broadcast
-	}
-	c.cancel()
 }
 
 // opsLoop serves room frames in arrival order, OFF the read loop, so a slow owner RPC (a Join
@@ -681,6 +697,10 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 		return
 	}
 
+	// Shorter than the owner-call bound, and applied even when that bound is disabled: see
+	// broadcastCallTimeout. The earlier of the two deadlines wins.
+	ctx, cancel := context.WithTimeout(ctx, broadcastCallTimeout)
+	defer cancel()
 	owner, addr, err := c.srv.locator.Owner(ctx, room)
 	if err != nil {
 		return // no reachable owner — drop the ephemeral (best-effort)

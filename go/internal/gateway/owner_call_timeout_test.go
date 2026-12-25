@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"sync"
@@ -245,13 +246,16 @@ func TestOwnerCallTimeout_FrozenOwnerCommitNacksAndWorkerMovesOn(t *testing.T) {
 		sendCommit(t, client, "room-a", 1, "late")
 		sendCommit(t, client, "room-b", 1, "next") // queued on the ops worker behind the parked commit
 
-		nack := readWithin(t, client, 2*DefaultOwnerCallTimeout).GetNack()
+		// A literal, not DefaultOwnerCallTimeout: compared against the constant, a mutant that sets it
+		// to an hour would still pass.
+		const wantBound = 5 * time.Second
+		nack := readWithin(t, client, 2*wantBound).GetNack()
 		if nack == nil || nack.GetRoomId() != "room-a" || nack.GetClientSeq() != 1 ||
 			nack.GetReason() != aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
 			t.Fatalf("first frame nack = %v, want Nack{room-a, client_seq 1, UNAVAILABLE}", nack)
 		}
-		if took := time.Since(start); took != DefaultOwnerCallTimeout {
-			t.Fatalf("Nack after %v, want exactly the %v owner-call timeout", took, DefaultOwnerCallTimeout)
+		if took := time.Since(start); took != wantBound {
+			t.Fatalf("Nack after %v, want exactly the %v default owner-call timeout", took, wantBound)
 		}
 		if got := ownerA.parked.Load(); got != 1 {
 			t.Fatalf("%d commits reached the frozen owner, want 1 (the Nack must come from the timeout, not a routing miss)", got)
@@ -354,10 +358,15 @@ func TestOwnerCallTimeout_JoinSnapshotOnHungOwnerErrorsUnavailable(t *testing.T)
 }
 
 // A Broadcast to a frozen owner is bounded too: it is dropped (best effort, no frame) at the bound,
-// and the op queued behind it is served right then.
+// and the op queued behind it is served right then. The owner-call bound is set BELOW
+// broadcastCallTimeout, so the interceptor's deadline is the one that fires: this is what proves
+// the interceptor covers Broadcast (with the two equal, an interceptor that skipped it would pass).
 func TestOwnerCallTimeout_FrozenBroadcastDoesNotWedgeWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const bound = time.Second
+		const bound = 300 * time.Millisecond
+		if bound >= broadcastCallTimeout {
+			t.Fatalf("bound %v must be below broadcastCallTimeout %v, or this test proves nothing", bound, broadcastCallTimeout)
+		}
 		co := coord.NewMemory()
 		n := newDSTNet()
 		rt := newRoutedOwner(co, logstore.NewMemory(), "owner-x")
@@ -435,26 +444,28 @@ func TestOwnerCallTimeout_StreamsOutliveTheBound(t *testing.T) {
 // owner is still waiting an hour later. This is the documented opt-out, and the shape the bug had.
 func TestOwnerCallTimeout_ZeroDisablesTheBound(t *testing.T) {
 	for _, d := range []time.Duration{0, -time.Second} {
-		synctest.Test(t, func(t *testing.T) {
-			co := coord.NewMemory()
-			n := newDSTNet()
-			if _, ok, err := co.Claim(context.Background(), "room", "x", "owner-x", time.Now(), 2*time.Hour); err != nil || !ok {
-				t.Fatalf("claim: ok=%v err=%v", ok, err)
-			}
-			stop := serveBlackHole(n, "owner-x")
-			srv := NewServer(DevAuthenticator{Header: "X"},
-				NewOwnerLocator(co, WithLocatorHTTPClient(n.httpClient()), WithOwnerCallTimeout(d)))
-			client, hangUp := dialGateway(srv, "user-1")
-			defer func() { hangUp(); stop() }()
+		t.Run(fmt.Sprintf("timeout=%v", d), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				co := coord.NewMemory()
+				n := newDSTNet()
+				if _, ok, err := co.Claim(context.Background(), "room", "x", "owner-x", time.Now(), 2*time.Hour); err != nil || !ok {
+					t.Fatalf("claim: ok=%v err=%v", ok, err)
+				}
+				stop := serveBlackHole(n, "owner-x")
+				srv := NewServer(DevAuthenticator{Header: "X"},
+					NewOwnerLocator(co, WithLocatorHTTPClient(n.httpClient()), WithOwnerCallTimeout(d)))
+				client, hangUp := dialGateway(srv, "user-1")
+				defer func() { hangUp(); stop() }()
 
-			writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{
-				Join: &aetherv1.Join{RoomId: "room", SessionNonce: "n"},
-			}})
-			ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-			defer cancel()
-			if data, err := client.ReadFrame(ctx); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("WithOwnerCallTimeout(%v): got frame %x err=%v, want the join still hung after an hour", d, data, err)
-			}
+				writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{
+					Join: &aetherv1.Join{RoomId: "room", SessionNonce: "n"},
+				}})
+				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+				defer cancel()
+				if data, err := client.ReadFrame(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("WithOwnerCallTimeout(%v): got frame %x err=%v, want the join still hung after an hour", d, data, err)
+				}
+			})
 		})
 	}
 }
@@ -500,5 +511,61 @@ func TestBoundUnaryDeadlines(t *testing.T) {
 		if streamHasDeadline {
 			t.Error("a streaming call got a deadline; streams must stay unbounded")
 		}
+	})
+}
+
+// resolveBlockingDir is a directory whose reads, once blocked, park until their ctx ends.
+type resolveBlockingDir struct {
+	coord.Coordinator
+	blocked atomic.Bool
+	parked  atomic.Int32
+}
+
+func (d *resolveBlockingDir) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	if d.blocked.Load() {
+		d.parked.Add(1)
+		<-ctx.Done()
+		return coord.Lease{}, false, ctx.Err()
+	}
+	return d.Coordinator.Current(ctx, roomID, now)
+}
+
+// The Broadcast bound covers the owner RESOLVE as well as the RPC: a directory read that hangs
+// (DynamoDB slow, W11) costs the worker exactly broadcastCallTimeout, and the op queued behind the
+// broadcast runs right then. With the owner-call bound off, so broadcastCallTimeout is the only
+// deadline in force.
+func TestBroadcastBoundCoversTheOwnerResolve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := coord.NewMemory()
+		dir := &resolveBlockingDir{Coordinator: co}
+		n := newDSTNet()
+		rt := newRoutedOwner(co, logstore.NewMemory(), "owner-x")
+		if _, applied, err := rt.Commit(context.Background(), "room", "seed", 1, eventBody("k", "1")); err != nil || !applied {
+			t.Fatalf("seed: applied=%v err=%v", applied, err)
+		}
+		stop := serveOwnerHandler(n, "owner-x", ownerrpc.NewServer(rt))
+		srv := NewServer(DevAuthenticator{Header: "X"},
+			NewOwnerLocator(dir, WithLocatorHTTPClient(n.httpClient()), WithOwnerCallTimeout(0)))
+		client, hangUp := dialGateway(srv, "user-1")
+		defer func() { hangUp(); stop() }()
+
+		joinFresh(t, client, "room")
+		dir.blocked.Store(true) // from here every directory read hangs
+		start := time.Now()
+		writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{
+			Broadcast: &aetherv1.Broadcast{RoomId: "room", Body: ephemeral("cursor", "1")},
+		}})
+		sendCommit(t, client, "elsewhere", 1, "v") // queued behind the broadcast; needs no resolve
+
+		if nack := readWithin(t, client, time.Minute).GetNack(); nack.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED {
+			t.Fatalf("op after the broadcast = %v, want Nack NOT_JOINED", nack)
+		}
+		if took := time.Since(start); took != broadcastCallTimeout {
+			t.Fatalf("next op served after %v, want exactly broadcastCallTimeout (%v)", took, broadcastCallTimeout)
+		}
+		if got := dir.parked.Load(); got < 1 {
+			t.Fatalf("%d directory reads parked, want the broadcast's resolve to have hung", got)
+		}
+		dir.blocked.Store(false)
 	})
 }
