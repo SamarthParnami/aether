@@ -12,6 +12,7 @@ import (
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/test/chaos/check"
 	"github.com/SamarthParnami/aether/test/chaos/clients/goclient"
 	"github.com/SamarthParnami/aether/test/chaos/history"
 	"github.com/SamarthParnami/aether/test/chaos/internal/drivertest"
@@ -75,9 +76,10 @@ func tryCommitN(c *goclient.Client, prefix string, n int) error {
 }
 
 // seedRoom puts one event in the room before the clients under test join, so that every one of
-// them joins at a cursor > 0. A client whose cursor is still 0 re-Joins fresh (from_seq 0) and
-// gets a snapshot rather than a replay — and a commit of its that was persisted but whose ack was
-// lost is then unconfirmable (see TestLostAckOnEmptyCursorIsUnconfirmable, worst case W28).
+// them joins at a cursor > 0 and every re-Join is a resume (a replay), not a fresh Join from 0 with
+// a snapshot. A commit whose ack is lost at cursor 0 is the snapshot's business: settled by
+// Joined.last_client_seq (TestLostAckOnEmptyCursorSettledByLastClientSeq), or unconfirmable on a
+// gateway from before #86 (TestLostAckOnEmptyCursorIsUnconfirmable, worst case W28).
 func seedRoom(t *testing.T, url string) {
 	t.Helper()
 	s := newClient(t, "seed", 1000, []string{url}, nil)
@@ -198,29 +200,215 @@ func TestLostAckConfirmedByResumeReplay(t *testing.T) {
 	}
 }
 
-// Worst case W28, the protocol gap the SDK documents as CommitUnconfirmedError: a client still at
-// cursor 0 whose persisted commit lost its ack re-Joins fresh, gets a snapshot that already holds
-// the write, and every resend is deduped — so nothing ever confirms it. The driver must give up
-// loudly (Unconfirmed) after CommitMaxAttempts, and the log must still hold the commit exactly once.
-func TestLostAckOnEmptyCursorIsUnconfirmable(t *testing.T) {
+// done is an already-cancelled context: a wait on it reports only what has already happened.
+func done() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func snapshotJoins(c *goclient.Client) int {
+	n := 0
+	for _, r := range c.History().Records {
+		if r.Kind == history.Joined && r.Snapshot {
+			n++
+		}
+	}
+	return n
+}
+
+// settledBySnapshot waits for c's n-th snapshot Joined and then requires the commit with handle h
+// to be settled already: step 2 of Joined.last_client_seq runs while that Joined is handled, so
+// there is nothing more to wait for.
+func settledBySnapshot(ctx context.Context, t *testing.T, c *goclient.Client, n int, h uint64) {
+	t.Helper()
+	if err := c.Wait(ctx, func() bool { return snapshotJoins(c) >= n }); err != nil {
+		t.Fatalf("no snapshot Joined #%d: %v\n%s", n, err, drivertest.Dump(c.History()))
+	}
+	if at, err := c.WaitConfirmed(done(), h); err != nil || at != 0 {
+		t.Fatalf("commit %d after snapshot Joined #%d: room_seq=%d err=%v, want settled (0, nil)\n%s", h, n, at, err, drivertest.Dump(c.History()))
+	}
+}
+
+// Seed 3 of the chaos lane's first real scenario, pinned. A client still at cursor 0 commits; its
+// fan-out is lost (here: kept off the live stream) and the next event shows it a room_seq gap, so
+// it re-Joins from its cursor — from_seq 0, a fresh Join. The snapshot it gets already holds its
+// commit and the relay streams only what follows the snapshot, so the commit's Event never comes,
+// and every resend is a dedup no-op: the driver used to wait forever. Joined.last_client_seq
+// (step 2) must settle it while that Joined is handled.
+func TestSnapshotHoldingOurCommitSettlesIt(t *testing.T) {
+	drivertest.NoLeak(t)
 	gw, url := gateway(t, fakegw.Options{})
+	ctx := ctxT(t, 30*time.Second)
+	protocolOnly := func(cfg *goclient.Config) { cfg.CommitRetry = time.Hour } // no timer re-drives
+	s3 := newClient(t, "s3", 3, []string{url}, protocolOnly)
+	if err := s3.Wait(ctx, s3.Connected); err != nil {
+		t.Fatal(err)
+	}
+	gw.SetMutations(fakegw.Mutations{SkipFanoutSeqs: []uint64{1}})
+	h := s3.Commit(drivertest.KV("s3", "v"))
+	if err := gw.WaitHead(ctx, room, 1); err != nil { // persisted at room_seq 1, not fanned out
+		t.Fatal(err)
+	}
+	w := newClient(t, "w", 4, []string{url}, protocolOnly) // joins at the snapshot of room_seq 1
+	commitN(t, w, "w", 1)                                  // room_seq 2, fanned out: s3 sees the gap
+	settledBySnapshot(ctx, t, s3, 2, h)
+
+	hs3, hw := s3.Close(), w.Close()
+	log := gw.Log(room)
+	for _, hh := range []history.Client{hs3, hw} {
+		drivertest.Check(t, hh, log)
+	}
+	drivertest.Clean(t, room, log, hs3, hw)
+	if f := gw.Faults(); f.SkippedFanouts != 1 {
+		t.Fatalf("faults %+v, want exactly one skipped fan-out", f)
+	}
+	if len(log) != 2 || log[0].GetOriginClientId() != s3.ClientID() || log[0].GetOriginClientSeq() != 1 {
+		t.Fatalf("log %v, want s3's commit once at room_seq 1 and w's at 2", log)
+	}
+	var joins []uint64
+	var snapNote string
+	for _, r := range hs3.Records {
+		switch {
+		case r.Kind == history.Join:
+			joins = append(joins, r.Seq)
+		case r.Kind == history.Joined && r.Snapshot && r.Seq == 2:
+			snapNote = r.Note
+		case r.Kind == history.Event && r.ClientID == s3.ClientID():
+			t.Fatalf("s3 received its own Event %+v: the scenario did not lose it", r)
+		}
+	}
+	if len(joins) != 2 || joins[0] != 0 || joins[1] != 0 || snapNote != "last_client_seq=1" {
+		t.Fatalf("joins from %v, snapshot Joined note %q: want two fresh Joins and a snapshot at 2 with last_client_seq=1\n%s",
+			joins, snapNote, drivertest.Dump(hs3))
+	}
+	if drivertest.Count(hs3, history.Gap) != 1 || drivertest.Count(hs3, history.Resend) != 0 || drivertest.Count(hs3, history.Confirm) != 1 {
+		t.Fatalf("want one gap, no resend and one confirm\n%s", drivertest.Dump(hs3))
+	}
+}
+
+// The same hole reached by a lost ack instead of a gap: the commit is persisted and the
+// originator's connection dies before its Event, at cursor 0, so the re-Join is fresh and its
+// snapshot holds the commit. The mark settles it; nothing is re-sent.
+func TestLostAckOnEmptyCursorSettledByLastClientSeq(t *testing.T) {
+	drivertest.NoLeak(t)
+	gw, url := gateway(t, fakegw.Options{})
+	ctx := ctxT(t, 30*time.Second)
+	c := newClient(t, "a", 1, []string{url}, func(cfg *goclient.Config) { cfg.CommitRetry = time.Hour })
+	if err := c.Wait(ctx, c.Connected); err != nil {
+		t.Fatal(err)
+	}
+	gw.SetMutations(fakegw.Mutations{DropOriginBeforeAck: 1})
+	h := c.Commit(drivertest.KV("k", "v"))
+	settledBySnapshot(ctx, t, c, 2, h)
+	hc := c.Close()
+	drivertest.Check(t, hc, gw.Log(room))
+	drivertest.Clean(t, room, gw.Log(room), hc)
+	if f := gw.Faults(); f.DroppedOrigins != 1 {
+		t.Fatalf("faults %+v, want the lost ack to have fired once", f)
+	}
+	if drivertest.Count(hc, history.Resend) != 0 || len(gw.Log(room)) != 1 {
+		t.Fatalf("resends=%d log=%d, want 0 and the commit exactly once\n%s", drivertest.Count(hc, history.Resend), len(gw.Log(room)), drivertest.Dump(hc))
+	}
+}
+
+// Worst case W28, on a gateway from before #86 (no last_client_seq): the same lost ack at cursor 0
+// is a protocol gap the SDK documents as CommitUnconfirmedError — the fresh snapshot holds the
+// write, every resend is deduped, so nothing can confirm it. The driver must give up loudly
+// (Unconfirmed) after CommitMaxAttempts, the log must hold the commit exactly once, and the checker
+// must call the give-up a terminal error.
+func TestLostAckOnEmptyCursorIsUnconfirmable(t *testing.T) {
+	gw, url := gateway(t, fakegw.Options{NoLastClientSeq: true})
+	ctx := ctxT(t, 30*time.Second)
 	c := newClient(t, "a", 1, []string{url}, func(cfg *goclient.Config) {
-		cfg.CommitRetry = 20 * time.Millisecond
-		cfg.CommitMaxAttempts = 5
+		cfg.CommitRetry = time.Hour // only re-Joins re-drive the commit: the count is exact
+		cfg.CommitMaxAttempts = 2
 	})
-	waitFor(t, c.Connected)
+	if err := c.Wait(ctx, c.Connected); err != nil {
+		t.Fatal(err)
+	}
 	gw.SetMutations(fakegw.Mutations{DropOriginBeforeAck: 1})
 	seq := c.Commit(drivertest.KV("k", "v"))
-	if _, err := c.WaitConfirmed(ctxT(t, 10*time.Second), seq); !errors.Is(err, goclient.ErrUnconfirmed) {
-		t.Fatalf("WaitConfirmed = %v, want ErrUnconfirmed", err)
+	// Send 1 is persisted and its ack lost; the fresh re-Join re-sends it (send 2, a dedup no-op).
+	if err := c.Wait(ctx, func() bool { return drivertest.Count(c.History(), history.Resend) == 1 }); err != nil {
+		t.Fatal(err)
+	}
+	gw.DropAll() // the next re-Join finds it sent CommitMaxAttempts times
+	if _, err := c.WaitConfirmed(ctx, seq); !errors.Is(err, goclient.ErrUnconfirmed) {
+		t.Fatalf("WaitConfirmed = %v, want ErrUnconfirmed\n%s", err, drivertest.Dump(c.History()))
 	}
 	h := c.Close()
 	drivertest.Check(t, h, gw.Log(room))
 	if drivertest.Count(h, history.Unconfirmed) != 1 || drivertest.Count(h, history.Confirm) != 0 {
 		t.Fatalf("unconfirmed=%d confirm=%d, want 1/0", drivertest.Count(h, history.Unconfirmed), drivertest.Count(h, history.Confirm))
 	}
-	if len(gw.Log(room)) != 1 {
-		t.Fatalf("log has %d entries, want the commit exactly once", len(gw.Log(room)))
+	if len(gw.Log(room)) != 1 || gw.Faults().DroppedOrigins != 1 {
+		t.Fatalf("log has %d entries, faults %+v; want the commit exactly once and one lost ack", len(gw.Log(room)), gw.Faults())
+	}
+	rep := drivertest.Judge(room, gw.Log(room), check.Options{}, h)
+	if k := rep.Kinds(); len(k) != 1 || k[0] != check.TerminalError {
+		t.Fatalf("checker kinds %v, want only terminal-error (the give-up)\n%s", k, rep.String())
+	}
+}
+
+// Step 1 of Joined.last_client_seq end to end: a second driver reusing a session_nonce gets the
+// same client_id, whose dedup mark (3) is ahead of its fresh counter. The commits it queued before
+// its first Joined must go out renumbered above the mark: at client_seq 1 and 2 they would be
+// silent dedup no-ops against the first driver's commits.
+func TestReusedNonceCountsOnFromTheMark(t *testing.T) {
+	drivertest.NoLeak(t)
+	gw, url := gateway(t, fakegw.Options{})
+	same := func(cfg *goclient.Config) {
+		cfg.SessionNonce = "reused-nonce"
+		cfg.Header = http.Header{fakegw.DefaultPrincipalHeader: {"user-same"}}
+		cfg.CommitRetry = time.Hour
+	}
+	first := newClient(t, "first", 1, []string{url}, same)
+	commitN(t, first, "a", 3)
+	hFirst := first.Close()
+
+	cfg := goclient.Config{URLs: []string{url}, Room: room, Name: "second", Rand: rand.New(rand.NewPCG(2, 99))}
+	same(&cfg)
+	second := goclient.New(cfg)
+	t.Cleanup(func() { second.Close() })
+	hs := []uint64{second.Commit(drivertest.KV("b-0", "x")), second.Commit(drivertest.KV("b-1", "y"))}
+	second.Start(context.Background())
+	ctx := ctxT(t, 30*time.Second)
+	for _, h := range hs {
+		if err := second.Wait(ctx, second.Connected); err != nil {
+			t.Fatal(err)
+		}
+		// The head commit was queued before this Ping (as the Joined, or the previous confirm, was
+		// handled), and the gateway answers in order: if it applied the commit, its Event — the
+		// ack — arrives before the Pong.
+		if err := second.Ping(ctx, fmt.Sprint("p", h)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := second.WaitConfirmed(done(), h); err != nil {
+			t.Fatalf("commit %d not acked by the time of the Pong: %v\n%s", h, err, drivertest.Dump(second.History()))
+		}
+	}
+	hSecond := second.Close()
+	if second.ClientID() != first.ClientID() {
+		t.Fatal("the drivers got different client_ids: the test needs a reused one")
+	}
+	log := gw.Log(room)
+	drivertest.Check(t, hSecond, log)
+	if len(log) != 5 || log[3].GetOriginClientSeq() != 4 || log[4].GetOriginClientSeq() != 5 {
+		t.Fatalf("log %v, want the second driver's commits at client_seq 4 and 5", log)
+	}
+	if st := gw.State(room); string(st["b-0"]) != "x" || string(st["b-1"]) != "y" {
+		t.Fatalf("room state %v, want the second driver's writes applied", st)
+	}
+	for _, r := range hSecond.Records {
+		if r.Kind == history.Commit && r.ClientSeq < 4 {
+			t.Fatalf("Commit record at client_seq %d: an un-renumbered commit went out\n%s", r.ClientSeq, drivertest.Dump(hSecond))
+		}
+	}
+	// The first driver left before the second wrote (a reload): it has nothing to catch up on.
+	rep := drivertest.Judge(room, log, check.Options{Abandoned: map[string]bool{"first": true}}, hFirst, hSecond)
+	if err := rep.Err(); err != nil {
+		t.Fatalf("%v\n%s", err, rep.String())
 	}
 }
 

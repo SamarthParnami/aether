@@ -5,12 +5,15 @@
 // broken guarantee.
 //
 // It implements the client-visible contract faithfully enough to drive recovery paths:
-//   - Join: from_seq 0 → Joined with a snapshot at the head; from_seq > 0 → Joined without a
-//     snapshot, then a replay of every event after from_seq, then live events — in one ordered
-//     stream with no gap between replay and live;
+//   - Join: from_seq 0 → Joined with a snapshot at the head and last_client_seq (the joining
+//     client_id's dedup high-water mark, #86) unless Options.NoLastClientSeq; from_seq > 0 →
+//     Joined without a snapshot, then a replay of every event after from_seq, then live events —
+//     in one ordered stream with no gap between replay and live;
 //   - Commit: per-client high-water dedup on (client_id, client_seq), room_seq assignment, append to
 //     the in-memory log, fan-out to every joined connection including the originator ("fan-out is
-//     the ack"); a duplicate is a silent no-op, as with the real owner's DuplicateAck;
+//     the ack"); a duplicate is a silent no-op, as with the real owner's DuplicateAck. The room
+//     state (and so every snapshot) is the log folded with the harness reducer — the classroom
+//     fields included — the same fold the checker judges against;
 //   - client_id = HMAC(secret, principal, session_nonce), principal from a request header, or —
 //     with Options.TokenAuth — from an "Authorization: Bearer" token minted by IssueToken (unknown,
 //     revoked or expired tokens get HTTP 401, like the real gateway's JWT check);
@@ -30,9 +33,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +45,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/test/chaos/reducer"
 )
 
 // DefaultPrincipalHeader carries the (unverified) principal id, like the gateway's DevAuthenticator.
@@ -67,8 +71,28 @@ type Mutations struct {
 	LoseWrites bool
 	// DropOriginBeforeAck, while > 0, persists the next commit and fans it out to everyone except
 	// its originator, whose connection is killed instead (then the count drops by one): the
-	// "persisted, ack lost" case a resend must survive. Not a bug — a fault.
+	// "persisted, ack lost" case a resend must survive. Not a bug — a fault. It fires even on a
+	// room_seq that SkipFanoutEvery keeps off the live stream.
 	DropOriginBeforeAck int
+	// SkipFanoutSeqs keeps exactly these room_seqs (in every room) off the live stream, like
+	// SkipFanoutEvery but aimed: a test can pin one lost fan-out in an exact sequence. Not a bug.
+	SkipFanoutSeqs []uint64
+	// DuplicateFanout delivers every live event twice to every member: a duplicating fan-out (a
+	// redelivery, two relays) that consumers must absorb as idempotent replays. Not a bug.
+	DuplicateFanout bool
+	// DropCommits, while > 0, silently discards the next commit frame that would otherwise be
+	// applied — not persisted, not answered — and drops by one: a commit lost on its way to the
+	// owner, which only the client's resend recovers. Not a bug — a fault.
+	DropCommits int
+}
+
+// Faults counts the injected faults that actually fired, so a test can assert its fault happened
+// rather than assume it.
+type Faults struct {
+	DroppedOrigins    int // DropOriginBeforeAck: originator connections killed before their ack
+	SkippedFanouts    int // SkipFanoutEvery: events kept off the live stream
+	DuplicatedFanouts int // DuplicateFanout: events delivered twice
+	DroppedCommits    int // DropCommits: commit frames discarded
 }
 
 // CloseTokenExpired is the WebSocket close code for a session whose token expired mid-connection.
@@ -82,6 +106,9 @@ type Options struct {
 	// TokenAuth requires "Authorization: Bearer <token>" with a token from IssueToken; anything
 	// else (missing, unknown, revoked, expired) is refused with HTTP 401.
 	TokenAuth bool
+	// NoLastClientSeq leaves Joined.last_client_seq at 0, like a gateway from before #86: a
+	// client then cannot settle a commit its rejoin snapshot already holds (worst case W28).
+	NoLastClientSeq bool
 }
 
 type token struct {
@@ -96,9 +123,12 @@ type Server struct {
 	outQ   int
 
 	tokenAuth bool
+	noLastSeq bool
 
 	mu      sync.Mutex
 	muts    Mutations
+	faults  Faults
+	appends chan struct{} // closed and replaced on every append to any room's log (see WaitHead)
 	rooms   map[string]*room
 	conns   map[*conn]struct{}
 	tokens  map[string]token
@@ -110,8 +140,8 @@ type Server struct {
 
 type room struct {
 	log    []*aetherv1.Event
-	state  map[string][]byte
-	hw     map[string]uint64 // client_id → highest applied client_seq
+	state  *aetherv1.RoomState // the log folded with the harness reducer
+	hw     map[string]uint64   // client_id → highest applied client_seq
 	frozen bool
 	subs   map[*conn]bool
 }
@@ -123,10 +153,12 @@ func New(opts Options) *Server {
 		header:    opts.PrincipalHeader,
 		outQ:      opts.OutQueue,
 		rooms:     map[string]*room{},
+		appends:   make(chan struct{}),
 		conns:     map[*conn]struct{}{},
 		tokens:    map[string]token{},
 		allow:     map[string]map[string]bool{},
 		tokenAuth: opts.TokenAuth,
+		noLastSeq: opts.NoLastClientSeq,
 	}
 	if s.secret == nil {
 		s.secret = []byte("fakegw-dev-secret")
@@ -167,6 +199,35 @@ func (s *Server) SetMutations(m Mutations) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.muts = m
+}
+
+// Faults returns how many injected faults have fired so far.
+func (s *Server) Faults() Faults {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.faults
+}
+
+// WaitHead blocks until the room's log holds at least atLeast events or ctx is done. It wakes on
+// appends, never on a timer, so a chaos loop can inject a fault after real progress.
+func (s *Server) WaitHead(ctx context.Context, roomID string, atLeast uint64) error {
+	for {
+		s.mu.Lock()
+		var head uint64
+		if r := s.rooms[roomID]; r != nil {
+			head = uint64(len(r.log))
+		}
+		ch := s.appends
+		s.mu.Unlock()
+		if head >= atLeast {
+			return nil
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return fmt.Errorf("fakegw: room %s head %d < %d: %w", roomID, head, atLeast, ctx.Err())
+		}
+	}
 }
 
 // DropAll abruptly closes every client connection (no close handshake), like a gateway crash.
@@ -302,14 +363,19 @@ func (s *Server) Head(roomID string) uint64 {
 	return 0
 }
 
-// State returns a copy of the room's materialized state (the fold of its log).
+// State returns a copy of the room's materialized entries (the fold of its log).
 func (s *Server) State(roomID string) map[string][]byte {
+	return s.RoomState(roomID).GetEntries()
+}
+
+// RoomState returns a copy of the room's whole materialized state, classroom fields included.
+func (s *Server) RoomState(roomID string) *aetherv1.RoomState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r := s.rooms[roomID]; r != nil {
-		return maps.Clone(r.state)
+		return reducer.Clone(r.state)
 	}
-	return map[string][]byte{}
+	return reducer.Empty()
 }
 
 // ClientID derives the client_id the server assigns to (principal, nonce).
@@ -324,7 +390,7 @@ func (s *Server) ClientID(principal, nonce string) string {
 func (s *Server) room(id string) *room {
 	r := s.rooms[id]
 	if r == nil {
-		r = &room{state: map[string][]byte{}, hw: map[string]uint64{}, subs: map[*conn]bool{}}
+		r = &room{state: reducer.Empty(), hw: map[string]uint64{}, subs: map[*conn]bool{}}
 		s.rooms[id] = r
 	}
 	return r
@@ -507,7 +573,11 @@ func (c *conn) join(j *aetherv1.Join) {
 	c.rooms[j.GetRoomId()] = cid
 	joined := &aetherv1.Joined{RoomId: j.GetRoomId(), ClientId: cid, CurrentSeq: head}
 	if j.GetFromSeq() == 0 {
-		joined.Snapshot = &aetherv1.Snapshot{RoomSeq: head, State: &aetherv1.RoomState{Entries: maps.Clone(r.state)}}
+		joined.Snapshot = &aetherv1.Snapshot{RoomSeq: head, State: reducer.Clone(r.state)}
+		if !c.srv.noLastSeq {
+			// The snapshot is at the head, so the client's whole high-water mark is folded into it.
+			joined.LastClientSeq = r.hw[cid]
+		}
 	}
 	c.enqueue(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: joined}})
 	if j.GetFromSeq() > 0 {
@@ -543,6 +613,11 @@ func (c *conn) commit(cm *aetherv1.Commit) {
 		c.enqueue(nackFrame(cm, aetherv1.NackReason_NACK_REASON_INVALID))
 		return
 	}
+	if s.muts.DropCommits > 0 && (cm.GetClientSeq() > r.hw[cid] || s.muts.ForgetDedup) {
+		s.muts.DropCommits--
+		s.faults.DroppedCommits++
+		return // lost on the way to the owner: no append, no answer
+	}
 	if cm.GetClientSeq() <= r.hw[cid] && !s.muts.ForgetDedup {
 		return // exactly-once: an already-applied (client_id, client_seq) is a no-op, never re-fanned
 	}
@@ -556,24 +631,36 @@ func (c *conn) commit(cm *aetherv1.Commit) {
 	}
 	if !s.muts.LoseWrites {
 		r.log = append(r.log, ev)
-		if kv := ev.GetBody().GetKvSet(); kv != nil {
-			r.state[kv.GetKey()] = append([]byte{}, kv.GetValue()...)
-		}
+		// A body the reducer cannot fold changes nothing here, exactly as in the checker's fold,
+		// which reports it.
+		_ = reducer.Fold(r.state, ev.GetBody())
+		close(s.appends)
+		s.appends = make(chan struct{})
 	}
 	if cm.GetClientSeq() > r.hw[cid] {
 		r.hw[cid] = cm.GetClientSeq()
 	}
-	if n := s.muts.SkipFanoutEvery; n > 0 && ev.GetRoomSeq()%n == 0 {
-		return
-	}
-	frame := eventFrame(ev)
+	// The originator's fault comes first: a seq kept off the live stream still loses its ack.
 	if s.muts.DropOriginBeforeAck > 0 {
 		s.muts.DropOriginBeforeAck--
+		s.faults.DroppedOrigins++
 		c.dead = true
 		go c.kill()
 	}
+	if n := s.muts.SkipFanoutEvery; (n > 0 && ev.GetRoomSeq()%n == 0) || slices.Contains(s.muts.SkipFanoutSeqs, ev.GetRoomSeq()) {
+		s.faults.SkippedFanouts++
+		return
+	}
+	frame := eventFrame(ev)
+	copies := 1
+	if s.muts.DuplicateFanout {
+		copies = 2
+		s.faults.DuplicatedFanouts++
+	}
 	for o := range r.subs {
-		o.enqueue(frame)
+		for range copies {
+			o.enqueue(frame)
+		}
 	}
 }
 
