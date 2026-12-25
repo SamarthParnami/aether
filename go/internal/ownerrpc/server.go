@@ -72,8 +72,9 @@ func (s *Server) Commit(
 		return nil, ce
 	}
 	switch {
-	case errors.Is(err, logstore.ErrConflict):
-		// Lost the conditional append — same signal as not-owner: re-resolve and retry.
+	case errors.Is(err, logstore.ErrConflict), errors.Is(err, logstore.ErrFenced):
+		// Lost the conditional append — same signal as not-owner: re-resolve and retry. ErrFenced
+		// is the log saying a newer owner has taken over, the same fact as a lost lease.
 		return nil, connect.NewError(connect.CodeFailedPrecondition, err)
 	case err != nil:
 		return nil, connect.NewError(connect.CodeInternal, err)

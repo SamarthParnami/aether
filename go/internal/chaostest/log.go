@@ -178,14 +178,14 @@ func (l *Log) record(roomID string, seq uint64) {
 }
 
 // Append implements logstore.LogStore.
-func (l *Log) Append(ctx context.Context, roomID string, expectedSeq uint64, event *aetherv1.Event) error {
+func (l *Log) Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error {
 	kill, land, err := l.before(LogOp{Kind: "append", Room: roomID, Seq: expectedSeq})
 	if err != nil {
 		return err
 	}
 	if kill != nil {
 		l.book.count(func(s *LogStats) { s.KilledMidWrite++ })
-		if land && l.inner.Append(ctx, roomID, expectedSeq, event) == nil {
+		if land && l.inner.Append(ctx, roomID, expectedSeq, epoch, event) == nil {
 			l.record(roomID, expectedSeq)
 			l.book.count(func(s *LogStats) { s.KilledLanded++ })
 		}
@@ -201,7 +201,7 @@ func (l *Log) Append(ctx context.Context, roomID string, expectedSeq uint64, eve
 		l.book.count(func(s *LogStats) { s.Throttled++ })
 		return ErrThrottled
 	}
-	if err := l.inner.Append(ctx, roomID, expectedSeq, event); err != nil {
+	if err := l.inner.Append(ctx, roomID, expectedSeq, epoch, event); err != nil {
 		if errors.Is(err, logstore.ErrConflict) {
 			l.book.count(func(s *LogStats) { s.Conflicts++ })
 		}
@@ -242,14 +242,26 @@ func (l *Log) Head(ctx context.Context, roomID string) (uint64, error) {
 }
 
 // WriteSnapshot implements logstore.LogStore.
-func (l *Log) WriteSnapshot(ctx context.Context, roomID string, seq uint64, data []byte) error {
+func (l *Log) WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error {
 	if _, _, err := l.before(LogOp{Kind: "write-snapshot", Room: roomID, Seq: seq}); err != nil {
 		return err
 	}
 	if l.prof.Log().RefuseWrites {
 		return ErrRefused
 	}
-	return l.inner.WriteSnapshot(ctx, roomID, seq, data)
+	return l.inner.WriteSnapshot(ctx, roomID, seq, epoch, data)
+}
+
+// Fence implements logstore.LogStore. It is a write, so it fails like one: on a dead or cut node,
+// and while writes are refused.
+func (l *Log) Fence(ctx context.Context, roomID string, epoch uint64) error {
+	if _, _, err := l.before(LogOp{Kind: "fence", Room: roomID, Seq: epoch}); err != nil {
+		return err
+	}
+	if l.prof.Log().RefuseWrites {
+		return ErrRefused
+	}
+	return l.inner.Fence(ctx, roomID, epoch)
 }
 
 // ReadSnapshot implements logstore.LogStore.

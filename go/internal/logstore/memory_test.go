@@ -10,6 +10,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/logstore/logstoretest"
 	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
@@ -28,7 +29,7 @@ func TestAppendSequential(t *testing.T) {
 	ctx := context.Background()
 	m := logstore.NewMemory()
 	for i := uint64(1); i <= 3; i++ {
-		if err := m.Append(ctx, "r", i, kvEvent(i, "k", "v")); err != nil {
+		if err := m.Append(ctx, "r", i, 0, kvEvent(i, "k", "v")); err != nil {
 			t.Fatalf("append %d: %v", i, err)
 		}
 	}
@@ -41,16 +42,16 @@ func TestAppendSequential(t *testing.T) {
 func TestAppendConditionalRejectsGapAndDuplicate(t *testing.T) {
 	ctx := context.Background()
 	m := logstore.NewMemory()
-	if err := m.Append(ctx, "r", 1, kvEvent(1, "k", "v")); err != nil {
+	if err := m.Append(ctx, "r", 1, 0, kvEvent(1, "k", "v")); err != nil {
 		t.Fatal(err)
 	}
 
 	// gap: expected 2, try 3
-	if err := m.Append(ctx, "r", 3, kvEvent(3, "k", "v")); !errors.Is(err, logstore.ErrConflict) {
+	if err := m.Append(ctx, "r", 3, 0, kvEvent(3, "k", "v")); !errors.Is(err, logstore.ErrConflict) {
 		t.Fatalf("gap append err = %v, want ErrConflict", err)
 	}
 	// duplicate / stale writer: expected 2, try 1 again (split-brain race)
-	if err := m.Append(ctx, "r", 1, kvEvent(1, "k", "v2")); !errors.Is(err, logstore.ErrConflict) {
+	if err := m.Append(ctx, "r", 1, 0, kvEvent(1, "k", "v2")); !errors.Is(err, logstore.ErrConflict) {
 		t.Fatalf("duplicate append err = %v, want ErrConflict", err)
 	}
 }
@@ -59,7 +60,7 @@ func TestReadReturnsTailInOrder(t *testing.T) {
 	ctx := context.Background()
 	m := logstore.NewMemory()
 	for i := uint64(1); i <= 5; i++ {
-		_ = m.Append(ctx, "r", i, kvEvent(i, "k", "v"))
+		_ = m.Append(ctx, "r", i, 0, kvEvent(i, "k", "v"))
 	}
 	got, _ := m.Read(ctx, "r", 2) // expect room_seq 3,4,5
 	if len(got) != 3 || got[0].GetRoomSeq() != 3 || got[2].GetRoomSeq() != 5 {
@@ -73,7 +74,7 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if _, _, ok, _ := m.ReadSnapshot(ctx, "r"); ok {
 		t.Fatal("expected no snapshot initially")
 	}
-	_ = m.WriteSnapshot(ctx, "r", 7, []byte("blob"))
+	_ = m.WriteSnapshot(ctx, "r", 7, 0, []byte("blob"))
 	data, seq, ok, _ := m.ReadSnapshot(ctx, "r")
 	if !ok || seq != 7 || string(data) != "blob" {
 		t.Fatalf("snapshot = %q/%d/%v", data, seq, ok)
@@ -85,7 +86,7 @@ func TestAppendClonesEvent(t *testing.T) {
 	ctx := context.Background()
 	m := logstore.NewMemory()
 	ev := kvEvent(1, "k", "original")
-	_ = m.Append(ctx, "r", 1, ev)
+	_ = m.Append(ctx, "r", 1, 0, ev)
 	ev.GetBody().GetKvSet().Value = []byte("mutated") // mutate after append
 
 	got, _ := m.Read(ctx, "r", 0)
@@ -109,7 +110,7 @@ func TestProp_LogPreservesOrderForReplay(t *testing.T) {
 				rapid.SampledFrom(keys).Draw(t, "key"),
 				rapid.StringN(0, 8, -1).Draw(t, "val"),
 			)
-			if err := m.Append(ctx, "r", uint64(i), ev); err != nil {
+			if err := m.Append(ctx, "r", uint64(i), 0, ev); err != nil {
 				t.Fatalf("append %d: %v", i, err)
 			}
 			direct = append(direct, ev)
@@ -124,4 +125,9 @@ func TestProp_LogPreservesOrderForReplay(t *testing.T) {
 			t.Fatalf("replay from log != replay direct:\n log=%v\n direct=%v", fromLog, fromDirect)
 		}
 	})
+}
+
+// The in-memory store passes the same conformance suite as every durable adapter.
+func TestMemoryConformance(t *testing.T) {
+	logstoretest.Run(t, func(*testing.T) logstore.LogStore { return logstore.NewMemory() })
 }
