@@ -8,6 +8,17 @@
 > [07](../07-design-placement.md) §9. Tables, env vars and Redis channels follow the aether-node
 > runtime contract (#74, `go/cmd/aether-node/README.md`), and the Terraform in #62 and #63.
 >
+> **Measured node capacity (2026-12-25).** The node capacity in §1 is no longer the 8,000-connection
+> assumption: it is measured, in [10](10-capacity.md) §4. The run used aether-node at `1c2c979`
+> (main with #74) on one 8-vCPU x86 dev VM, with the memory store and loopback networking; the load
+> tool ran on the same machine. Compute (§3.3), the recommended cross-AZ line (§3.4) and every total
+> follow from it. Each changed figure keeps the old one as "was". Where the runs differ from
+> production: **one machine** (load tool and node share it), the **memory store** (and DynamoDB
+> Local for the request counts in §3.1) instead of real DynamoDB, **loopback** networking (no TLS,
+> NLB or cross-AZ hops), and an **x86 EPYC vCPU** standing in for a Graviton vCPU. The capacity is
+> for **today's per-connection streaming**, so it is an **upper bound** on the node count of the
+> recommended design: the per-(gateway, room) fan-out (§5 #2) is the lever.
+>
 > **The rule this doc applies:** running cost is a first-class design input. Take the cheaper option
 > unless a little more money buys a lot of reliability, performance or delivery speed. Every choice
 > below shows its monthly cost and what the extra money buys.
@@ -33,16 +44,21 @@ storage and egress. There are three columns:
 | Peak concurrent classes | 200 | 1,000 | 5,000 |
 |---|---:|---:|---:|
 | Class-hours per month | 36,000 | 180,000 | 900,000 |
-| **Main today** | **$2,704** | **$11,137** | **$52,601** |
-| **Main + renewal loop** | **$2,018** | **$7,703** | **$35,430** |
-| **Recommended** (dedicated cluster) | **$1,161** | **$3,447** | **$14,708** |
-| Recommended, per class-hour | $0.032 | $0.019 | $0.016 |
-| us-east-1, for reference: main today → recommended | $2,539 → $1,177 | $10,104 → $3,315 | $47,154 → $13,772 |
+| **Main today** | **$2,921** (was $2,704) | **$12,370** (was $11,137) | **$58,546** (was $52,601) |
+| **Main + renewal loop** | **$2,234** (was $2,018) | **$8,936** (was $7,703) | **$41,374** (was $35,430) |
+| **Recommended** (dedicated cluster) | **$1,391** (was $1,161) | **$4,827** (was $3,447) | **$21,060** (was $14,708) |
+| Recommended, per class-hour | $0.039 (was $0.032) | $0.027 (was $0.019) | $0.023 (was $0.016) |
+| us-east-1, for reference: main today → recommended | $2,857 → $1,507 (was $2,539 → $1,177) | $11,906 → $5,265 (was $10,104 → $3,315) | $55,844 → $22,868 (was $47,154 → $13,772) |
 
-At 1,000 classes the recommended design costs about **$0.02 per class-hour**, or **0.06¢ per
-student-hour**. With the fixes in, the bill is mostly **internet egress, and 94% of that egress is
-the ephemeral tier** (cursors, presence). DynamoDB comes second. With today's code, DynamoDB is 73%
-of the bill, and almost all of that is lease writes and log reads that buy nothing (§5).
+"Was" is the 8,000-connections-per-node assumption. The new figures use the measured ≈ 27 classes of
+31 per c7g.xlarge (§1); only compute and the recommended cross-AZ line change. For the recommended
+column they are an upper bound (see the status note).
+
+At 1,000 classes the recommended design costs about **$0.027 per class-hour** (was $0.019), or
+**0.09¢ per student-hour** (was 0.06¢). With the fixes in, the bill is mostly **internet egress
+($2,000), and 94% of that egress is the ephemeral tier** (cursors, presence). **Compute comes second
+($1,671, was $438)**, then DynamoDB ($596). With today's code, DynamoDB is 65% of the bill (was 73%),
+and almost all of that is lease writes and log reads that buy nothing (§5).
 
 ## 1. Workload assumptions (parameters)
 
@@ -60,13 +76,32 @@ of the bill, and almost all of that is lease writes and log reads that buy nothi
 | Snapshot cadence and size | K, s_s | every 100 events + on release, so 7 written per class-hour; 4 KB blob | 2–8 KB | the newest 3 snapshots are kept per room; the runtime prunes the rest (§3.1) |
 | Reconnects per student per class | R | 2 | 1–5 | joins = N(1+R) = 93: 31 fresh (with snapshot) + 62 resumes (no snapshot) |
 | Log retention | — | 30 days | 30 d – forever | §4 #7 |
-| Node capacity (c7g.xlarge) | — | 8,000 connections at ≤60% CPU | — | **assumption**: replace with a load-test number |
+| Node capacity (c7g.xlarge) | — | **≈ 27 classes of 31 (≈ 850 connections) at ≤60% CPU** (was the 8,000-connection assumption) | 27 is an upper bound on node count for the recommended design | **measured** CPU per message, today's code, x86 VM, memory store: [10](10-capacity.md) §4 and the note below |
 | Fleet shape | — | peak fleet 8 h/day, 3-node floor 16 h/day | — | Karpenter consolidation |
 
-Nodes = 3 × max(1, ⌈P·N / (2 × 8,000)⌉). With AZ-loss headroom, any two of the three AZs must carry
-the peak. That gives **3 / 6 / 30 nodes** at the three scales. One room's 31 members land on
-G(1 − (1 − 1/G)^N) distinct gateways, where G is the node count: 3.0, 6.0 and 19.5 at the three
-scales.
+Nodes = 3 × max(1, ⌈P / (2 × 27.3)⌉) (was ⌈P·N / (2 × 8,000)⌉). With AZ-loss headroom, any two of
+the three AZs must carry the peak. That gives **12 / 57 / 276 nodes** at the three scales (was 3 / 6
+/ 30). One room's 31 members land on G(1 − (1 − 1/G)^N) distinct gateways, where G is the node
+count: 11.2, 24.1 and 29.4 at the three scales (was 3.0, 6.0 and 19.5).
+
+**Where 27.3 comes from** (measured 2026-12-25, [10](10-capacity.md) §4).
+- One aether-node (`1c2c979`, memory store) carried **40 rooms × 25 clients at this doc's rates**
+  (r_d = 10, r_e = 5 including a presence beat per client every 30 s). It passed every limit: p50
+  commit→ack 19 ms, p99 380 ms, no Nacks, and the log audit found every commit exactly once. It used
+  2.83 cores to deliver 5,173 messages/s: **0.548 ms of CPU per delivered message**, all of the
+  node's work included. At 200 rooms × 25 it failed: it delivered 7,824 of ≈ 25,800 messages/s
+  offered on 4.05 cores, and Nacked half the commits.
+- A class of 31 delivers 31 × (10/60 + 5) = **160.2 messages/s**: the Events, plus each Ephemeral to
+  all 31 members, since the sender gets its own echo back. That is 160.2 × 0.548 ms = **0.088 cores
+  per class**, so a c7g.xlarge at 60% (2.4 cores) holds 2.4 / 0.088 = **27.3 classes ≈ 850
+  connections**. That is 9.4× fewer than 8,000.
+- This assumes one Graviton3 vCPU does the work of one vCPU of the x86 VM measured. A c7g vCPU is a
+  whole core and the VM's is likely a hyperthread, but nothing here measured Graviton.
+- **9.4× is an upper bound for today's per-connection streaming.** Today the owner runs one Tail
+  and one Connect stream per member, gzips every streamed message, and the gateway relays each one
+  to that member (10 §5). The **per-(gateway, room) fan-out** (§5 #2) does the owner and RPC part
+  once per gateway instead of once per member; it is the lever. A cheaper one: turning off gzip on
+  the owner RPC cut CPU per message by 35–40% in an A/B (on a loaded box, 10 §5).
 
 ## 2. Prices used
 
@@ -128,6 +163,24 @@ on them.
 | Membership heartbeat + view, every 2 s per aether-node, over the fleet shape (3.95 node-months at 1,000) | 1 WRU + 1 RRU | — | — | 4 → 4 (≈ $1.1/node-month) |
 | **Total requests** | | 49,993 WRU + 66,058 RRU | 4,304 WRU + 1,624 RRU | **8,088 → 596** (4,654 with the loop) |
 
+**Measured, against DynamoDB Local (2026-12-25, [10](10-capacity.md) §6).** The
+DynamoDB-wired aether-node (`fbb60b0`, #152) served one room of 30 at 2 commits/s and 11
+ephemerals/s, with a request-counting proxy in front of DynamoDB Local. Over 70 s steady:
+
+| Operation | Per second | Per commit or message | This table's line |
+|---|---:|---|---|
+| Query (strongly consistent, the Tail read) | 59.1 | **29.6 per commit: one per Subscribe stream per wake** | Tail log read, per stream |
+| GetItem (`Current()`) | 13.0 | 1 per Commit and per Broadcast | `Current()` per message |
+| UpdateItem (`Claim`, + 1/s membership heartbeat) | 14.0 | 1 per Commit and per Broadcast | `Claim` on every Broadcast and Commit |
+| TransactWriteItems (Append) | 1.97 | 1 per commit | Append |
+
+So the read cost of today's code **scales per connection, not per room**: 212,760 strong reads per
+class-hour at that test's 2 commits/s, and 47,272 RRU per class-hour at this doc's 10 commits per
+class-minute (the table's figure, 31 × (600 + 925)), **$1,213/mo at 1,000 classes**. DynamoDB Local
+does not bill, so the units are this table's own arithmetic. The node spent 0.38 cores on that one
+room. In the same minutes and at the same rates, the memory-store node used 0.31 cores: DynamoDB
+adds 25–60% CPU per message ([10](10-capacity.md) §6).
+
 Idle ticks per stream-hour = 600 × q/(1−q), with q = e^(−(r_d/60)·T_poll) = e^(−0.5), which gives
 925. Under Poisson commits the ticker fires about 1.54 times per silent gap, because every wake
 resets it.
@@ -181,15 +234,18 @@ client.
 
 | Option ($/mo, Mumbai) | 200 | 1,000 | 5,000 | Notes |
 |---|---:|---:|---:|---|
-| EKS + EC2 Graviton c7g.xlarge (Karpenter) + 2 × c7g.large system nodes + EKS fee | 366 | 438 | 1,018 | dedicated cluster |
-| Same, on an **existing shared EKS cluster** (no fee, no system nodes) | 218 | 290 | 870 | the incremental cost |
-| EKS + EC2 x86 c7i.xlarge | 598 | 728 | 1,771 | Graviton saves 40% on this line (45% per instance-hour) |
-| EKS + Fargate 4 vCPU / 8 GB (x86 only: EKS Fargate has no Arm) | 521 | 671 | 1,866 | slow pod start (approx 30–60 s), no DaemonSets |
-| ECS + Fargate Graviton (no EKS fee, no system nodes) | 251 | 335 | 1,004 | leaves the k8s/Devtron platform (D6) |
-| EKS + EC2 Graviton with **Spot** for the burst above the 3-node floor | 366 | 396 | 637 | each reclaim is an owner failover at peak |
+| EKS + EC2 Graviton c7g.xlarge (Karpenter) + 2 × c7g.large system nodes + EKS fee | 583 (was 366) | 1,671 (was 438) | 6,963 (was 1,018) | dedicated cluster |
+| Same, on an **existing shared EKS cluster** (no fee, no system nodes) | 435 (was 218) | 1,522 (was 290) | 6,815 (was 870) | the incremental cost |
+| EKS + EC2 x86 c7i.xlarge | 989 (was 598) | 2,944 (was 728) | 12,457 (was 1,771) | Graviton saves 43% on this line (45% per instance-hour) |
+| EKS + Fargate 4 vCPU / 8 GB (x86 only: EKS Fargate has no Arm) | 969 (was 521) | 3,210 (was 671) | 14,115 (was 1,866) | slow pod start (approx 30–60 s), no DaemonSets |
+| ECS + Fargate Graviton (no EKS fee, no system nodes) | 502 (was 251) | 1,757 (was 335) | 7,864 (was 1,004) | leaves the k8s/Devtron platform (D6) |
+| EKS + EC2 Graviton with **Spot** for the burst above the 3-node floor | 456 (was 366) | 907 (was 396) | 3,103 (was 637) | each reclaim is an owner failover at peak |
 
-Node-hours/month = (nodes × 8 + 3 × 16) × 30, which gives 2,160 / 2,880 / 8,640, or 2.96 / 3.95 /
-11.84 node-months. Every node, aether-node or system, has a **20 GB gp3** root volume ($1.82 per
+Every row takes a node (or a 4 vCPU task) to carry the measured ≈ 27 classes (§1); "was" is 8,000
+connections per node. Node-hours/month = (nodes × 8 + 3 × 16) × 30, which gives 4,320 / 15,120 /
+67,680, or 5.92 / 20.71 / 92.71 node-months (was 2,160 / 2,880 / 8,640, or 2.96 / 3.95 / 11.84). At
+1,000 classes, for example: 15,120 h × $0.0982 = $1,485 of instances, + 20.71 × $1.82 = $38 of EBS,
++ the system nodes (2 × $0.0491 × 730 + 2 × $1.82 = $75) and the EKS fee ($73) = $1,671. Every node, aether-node or system, has a **20 GB gp3** root volume ($1.82 per
 node-month). The 2 system nodes in the dedicated rows run 24×7.
 
 ### 3.4 Network
@@ -198,14 +254,16 @@ node-month). The 2 system nodes in the dedicated rows run 24×7.
 |---|---|---:|
 | Internet egress (ServerMessages) | Per class-hour: durable 31 × 600 × 350 B = 6.5 MB, **ephemeral 5 × 3,600 × 30 × 200 B = 108 MB**, pings + joins 0.5 MB. That is **115 MB** in all; at 1,000 classes, 20.7 TB/mo at tiered prices | 442 / **2,000** / 8,850 |
 | Load balancer: NLB with TLS listener, cross-zone off | $17 h + bytes, which are the dominant NLCU dimension (≈119 GB/h at peak vs 10 NLCU for 31,000 active TLS connections) + 3 public IPv4 | 54 / 157 / 672 |
-| Cross-AZ, gateway ↔ owner RPC | (owner→gateway deliveries + gateway→owner requests) × 2/3 (random AZ pairing) × $0.02 (billed on both sides). As coded, deliveries go **per connection**: 103 MB per class-hour. Requests are body + 30 B framing + ~100 B of unary-RPC headers and response, 5.3 MB per class-hour | today 52 / 261 / 1,304 → rec 7 / 62 / 869 |
+| Cross-AZ, gateway ↔ owner RPC | (owner→gateway deliveries + gateway→owner requests) × 2/3 (random AZ pairing) × $0.02 (billed on both sides). As coded, deliveries go **per connection**: 103 MB per class-hour. Requests are body + 30 B framing + ~100 B of unary-RPC headers and response, 5.3 MB per class-hour | today 52 / 261 / 1,304 → rec 19 / 210 / 1,275 (was 7 / 62 / 869) |
 | NAT, one per AZ | 3 × ($0.056 + $0.005 EIP) × 730 + about 60 GB of image pulls | 137 flat |
 | DynamoDB traffic **without** the gateway VPC endpoint | about 1 KB per request through NAT at $0.056/GB. Requests per class-hour: 114,158 today, 4,035 recommended | today 236 / **1,178** / 5,892 → rec 8 / 42 / 209 |
 | CloudWatch | info logs ≈ 60 KB/class-hour + 100 custom metrics, no per-room labels | 31 / 37 / 66 |
 
 The recommended cross-AZ line assumes one Subscribe per (gateway, room). That replaces N streams
-with the number of distinct gateways serving the room's members: 6.0 at 1,000, but 19.5 of 30 at
-5,000. So at 5,000, only AZ-affinity routing (§5 #3) removes most of it.
+with the number of distinct gateways serving the room's members: 24.1 of 57 at 1,000 and 29.4 of 276
+at 5,000 (was 6.0 of 6 and 19.5 of 30). The recommended line scales as (3.32 MB × gateways + 5.3 MB)
+per class-hour, so more, smaller nodes raise it. Only AZ-affinity routing (§5 #3) removes most of
+it.
 
 ### 3.5 Line items at each scale (Mumbai; main today / + loop / recommended)
 
@@ -213,21 +271,23 @@ with the number of distinct gateways serving the room's members: 6.0 at 1,000, b
 |---|---:|---:|---:|
 | DynamoDB requests | 1,620 / 933 / 122 | 8,088 / 4,654 / 596 | 40,431 / 23,259 / 2,974 |
 | DynamoDB storage + PITR (30 days) | 2 | 19 | 123 |
-| Compute (EKS + EC2 Graviton, dedicated) + EKS fee | 366 | 438 | 1,018 |
+| Compute (EKS + EC2 Graviton, dedicated) + EKS fee | 583 (was 366) | 1,671 (was 438) | 6,963 (was 1,018) |
 | NLB | 54 | 157 | 672 |
 | NAT + EIPs | 137 | 137 | 137 |
 | CloudWatch | 31 | 37 | 66 |
 | Internet egress | 442 | 2,000 | 8,850 |
-| Cross-AZ | 52 / 52 / 7 | 261 / 261 / 62 | 1,304 / 1,304 / 869 |
+| Cross-AZ | 52 / 52 / 19 (was 7) | 261 / 261 / 210 (was 62) | 1,304 / 1,304 / 1,275 (was 869) |
 | Redis | 0 | 0 | 0 |
-| **Total** | **2,704 / 2,018 / 1,161** | **11,137 / 7,703 / 3,447** | **52,601 / 35,430 / 14,708** |
+| **Total** | **2,921 / 2,234 / 1,391** | **12,370 / 8,936 / 4,827** | **58,546 / 41,374 / 21,060** |
+| Total, was (8,000 per node) | 2,704 / 2,018 / 1,161 | 11,137 / 7,703 / 3,447 | 52,601 / 35,430 / 14,708 |
 
 These totals are for a dedicated cluster and VPC. On shared infra, take off $148 of compute (the EKS
 fee, the system nodes and their volumes) and the $137 of NAT: **$285 less** at every scale, so
-$876 / $3,162 / $14,423 recommended.
+$1,105 / $4,542 / $20,775 recommended (was $876 / $3,162 / $14,423).
 
 **Sensitivity at 1,000 classes (recommended).** Each extra **1 ephemeral/s per class costs about
-$366/mo**: r_e = 2 gives $2,316, 10 gives $5,278, 20 gives $8,827. The durable rate matters less:
+$366/mo** of egress, plus **≈ $220/mo of compute** at the measured CPU per message (31 more
+messages/s per class: 27.3 → 22.9 classes per node, 57 → 66 nodes): r_e = 2 gives $2,316, 10 gives $5,278, 20 gives $8,827. The durable rate matters less:
 r_d = 5 or 20 moves DynamoDB to $432 or $925.
 
 ### 3.6 The 300-viewer webinar
@@ -256,10 +316,10 @@ top of the cheaper one.
 | 5 | Lease writes on hot paths | Per-room renewal loop only, for rooms with a live stream (idle rooms released or evicted); Claim skips the store while the held lease is fresh, i.e. has more than the claim skew left (07 P2, `WithClaimSkew`) | Claim per Broadcast and Commit, once per join path, plus #53's per-stream tick renewal | +$5,839 (today), +$2,405 (with the loop) | Nothing: the loop already keeps the lease fresh | **Loop only + coalesced Claim.** This is the largest line in today's code |
 | 6 | Snapshot cadence | Every 500 events ($3) | Every 50 ($26) | +$10 (100 vs 500) | Re-home replays ≤100 events (one Query page, ~12 RRU), so rebuild stays sub-second | **Every 100 events + on graceful release.** The cost is noise, so pick by rebuild latency |
 | 7 | Log retention / compaction | Expire event items 30 days after write; keep META + the newest 3 snapshots ($19) | Keep forever ($306/mo after 1 year, $931 after 3, still growing) | +$287 (month 12) | Event-level replay of old classes | **30 days.** #62 enables an inert TTL on `expires_at`; the log adapter stamps it only when `AETHER_LOG_RETENTION` is set (unset keeps everything). #62's snapshots table has no TTL, so the 3 kept snapshots per room add ≈ $1.1/mo for each month kept. DPDP data minimization for minors points the same way. **Needs a product decision** on the audit period, for events and snapshots both |
-| 8 | Multi-AZ | Single AZ | 3 AZs + AZ-loss headroom | +$248 | Surviving an AZ loss (Q9, 1–2/year): ~1/3 of rooms freeze briefly instead of a total outage | **3 AZs** (D6). A little money for a lot of reliability |
+| 8 | Multi-AZ | Single AZ | 3 AZs + AZ-loss headroom | +$248 (at 8,000 per node; not recomputed, larger at the measured capacity) | Surviving an AZ loss (Q9, 1–2/year): ~1/3 of rooms freeze briefly instead of a total outage | **3 AZs** (D6). A little money for a lot of reliability |
 | 9 | Load balancer | NLB, TLS listener (ACM), cross-zone off | ALB | +$43 (ALB) | L7 routing, WAF | **NLB.** There is one WebSocket path, LCUs are 25% cheaper, and there are no inter-AZ LB charges with cross-zone off |
-| 10 | Compute platform | Shared EKS + EC2 Graviton ($290 incremental) | Dedicated EKS $438 · ECS-Fargate-Graviton $335 · EKS-Fargate x86 $671 · EC2 x86 $728 | — | Fargate: no nodes to run. ECS: no EKS fee | **EKS + Karpenter + Graviton, on-demand.** It keeps the k8s/Devtron platform (D6) and seconds-fast pod start on warm nodes for re-homing. On a shared cluster it is the cheapest option. If the cluster must be dedicated, ECS-Fargate is $103 cheaper and costs the platform |
-| 11 | Spot for burst nodes | Spot above the 3-node floor (−$42; −$381 at 5,000) | On-demand | +$42 | No reclaim-driven owner failovers during class hours | **On-demand now.** Revisit at 5,000 after a chaos test of graceful drain on the 2-minute Spot notice. Buy a Compute Savings Plan for the floor once usage is stable |
+| 10 | Compute platform | Shared EKS + EC2 Graviton ($1,522 incremental; was $290) | Dedicated EKS $1,671 · ECS-Fargate-Graviton $1,757 · EKS-Fargate x86 $3,210 · EC2 x86 $2,944 (was $438 · $335 · $671 · $728) | — | Fargate: no nodes to run. ECS: no EKS fee | **EKS + Karpenter + Graviton, on-demand.** It keeps the k8s/Devtron platform (D6) and seconds-fast pod start on warm nodes for re-homing. On a shared cluster it is the cheapest option. At the measured node count ECS-Fargate is no longer cheaper than a dedicated cluster ($86 more; it was $103 cheaper at 8,000 per node) |
+| 11 | Spot for burst nodes | Spot above the 3-node floor (−$764; −$3,860 at 5,000; was −$42 and −$381) | On-demand | +$764 | No reclaim-driven owner failovers during class hours | **On-demand now.** At the measured node count the saving is $764 at 1,000, so revisit soon, after a chaos test of graceful drain on the 2-minute Spot notice. Buy a Compute Savings Plan for the floor once usage is stable |
 | 12 | Region | Single region (Mumbai) | + warm standby in Hyderabad (ap-south-2) | ≈+$1,000 (approx: 2nd floor fleet, LB, NAT, replicated log writes) | Surviving a regional outage | **Single region** (D6: accepted tail risk; the seam is kept, D7) |
 | 13 | NAT layout | 1 shared NAT ($45) | 3, one per AZ ($134) | +$89 | Karpenter can still pull images in the surviving AZs when an AZ dies, which is exactly when re-homed rooms need new nodes | **3** ($0 incremental on a shared VPC). **The DynamoDB gateway VPC endpoint is mandatory:** it is free and keeps $42 (rec) to $1,178 (today) per month off NAT |
 | 14 | Ephemeral budget | ≤5 sends/s/class on average, coalesced | Uncapped (raw 20 Hz cursor) | +$366 per extra 1/s/class | Smoother cursor trails | **Cap and coalesce:** cursor ≤10 Hz and only while it moves, the owner drops superseded positions within ~100 ms, several ephemerals per WS frame. Webinars get the reduced feed in §3.6 |
@@ -270,7 +330,7 @@ top of the cheaper one.
 | # | Risk | $/mo @1,000 (today → fixed) | Controlled by | Fix |
 |---|---|---:|---|---|
 | 1 | **Lease writes on the hot paths.** `acquire` → `coord.Claim` is a conditional `UpdateItem` that costs 1 WRU even when the condition fails. **Broadcast calls it once per ephemeral message.** Commit calls it once per commit. GetSnapshot calls it once per fresh join (resumes skip it), and Subscribe and SubscribeEphemeral once per subscription. On top, #53 renews once **per Subscribe stream** on each idle 3 s tick | **6,069 → 230** (2,635 with the loop; 30,345 at 5,000) | [`roomruntime/ephemeral.go`](../go/internal/roomruntime/ephemeral.go) `Broadcast` (per message) and `TailEphemeral` (per subscription); [`roomruntime/runtime.go`](../go/internal/roomruntime/runtime.go) `acquire` (`Commit`, `Join`); [`roomruntime/tail.go`](../go/internal/roomruntime/tail.go) start and the #53 tick branch; the per-room renewal loop (not yet a PR); `AETHER_LEASE_TTL` | Renew only in the per-room loop at TTL/3, and only rooms with a live stream; release or evict a room once it goes idle. A loop over every room in `r.owned` would renew every room the node ever held, and that cost has no bound. `acquire` returns from memory while the held lease has more than the claim skew left (07 P2 coalescing, `WithClaimSkew`): at most one conditional write per room per (TTL − skew), and none while the loop keeps the lease fresh. Only a takeover or a near-expiry lease reaches DynamoDB |
-| 2 | **Per-subscriber Tail log reads.** Each client connection holds its own Subscribe stream, so the owner runs one `Tail` per member. Each one issues a strongly consistent Query on every commit wake and every 3 s of silence | **1,213 → 39** (a webinar is 10× a class) | [`roomruntime/tail.go`](../go/internal/roomruntime/tail.go) `r.log.Read` in the loop; `defaultTailPollInterval` (3 s) in [`runtime.go`](../go/internal/roomruntime/runtime.go), settable in code with `WithTailPollInterval` but not exposed as an env var; one relay per connection per room in [`gateway/server.go`](../go/internal/gateway/server.go) `relay`/`streamRoom`; the log adapter's strongly consistent Query (not yet a PR) | One shared reader per (node, room): it reads the log once per wake or tick and hands events to every local stream. Then one Subscribe per (gateway, room) (05 §3), which also cuts risk 3's cross-AZ bytes |
+| 2 | **Per-subscriber Tail log reads.** Each client connection holds its own Subscribe stream, so the owner runs one `Tail` per member. Each one issues a strongly consistent Query on every commit wake and every 3 s of silence | **1,213 → 39** (a webinar is 10× a class) | [`roomruntime/tail.go`](../go/internal/roomruntime/tail.go) `r.log.Read` in the loop; `defaultTailPollInterval` (3 s) in [`runtime.go`](../go/internal/roomruntime/runtime.go), settable in code with `WithTailPollInterval` but not exposed as an env var; one relay per connection per room in [`gateway/server.go`](../go/internal/gateway/server.go) `relay`/`streamRoom`; the log adapter's strongly consistent Query in [`logstore/dynamolog/dynamolog.go`](../go/internal/logstore/dynamolog/dynamolog.go) `Read` (#108) | One shared reader per (node, room): it reads the log once per wake or tick and hands events to every local stream. Then one Subscribe per (gateway, room) (05 §3), which also cuts risk 3's cross-AZ bytes |
 | 3 | **Fan-out bytes from the ephemeral tier.** 94% of egress is ephemerals; this line includes cross-AZ copies (one per connection) and NLCU bytes | **2,390** (egress 2,000 + cross-AZ 261 + NLCU 129) → **2,191**; capping r_e at 2/s gives ≈1,060 | [`gateway/server.go`](../go/internal/gateway/server.go) `ephemeralRelay` (per connection); [`roomruntime/ephemeral.go`](../go/internal/roomruntime/ephemeral.go); the SDK `room.broadcast` rate in [`packages/client`](../packages/client/src); `Ephemeral` framing in [`aether.proto`](../proto/aether/v1/aether.proto) | §4 #14 cap/coalesce/batch; per-(gateway, room) relay; the webinar reduced feed; later, AZ-affinity routing that sends a room's members to gateways in the owner's AZ. That is the only fix for the remaining $869 cross-AZ at 5,000 |
 
 Also watch these:
@@ -278,6 +338,11 @@ Also watch these:
   [`gateway/locator.go`](../go/internal/gateway/locator.go) `Owner` (§4 #15).
 - **Debug logging of every message** costs **≥ $560/mo** at 1,000 (`AETHER_LOG_LEVEL`).
 - **DynamoDB traffic routed through NAT** costs $1,178/mo today without the gateway endpoint.
+- **gzip on every owner→gateway stream message.** A 30 s CPU profile of the DynamoDB-backed node
+  (10 §6) puts 19% of its CPU under Connect's per-message gzip (flate `reset` alone is 11%), and 17%
+  in the AWS SDK. With compression off on the owner handler (`connect.WithCompressMinBytes`), the
+  memory-store node's CPU per message fell 35–40% in an A/B on a loaded box (less garbage too). On loopback or in-VPC the compression buys almost nothing, so at the measured node count
+  this is worth ≈ $500/mo at 1,000 classes (57 → ≈ 36 nodes, if a quiet rerun confirms the 35%).
 
 ## 6. Cost knobs
 
@@ -304,7 +369,7 @@ Also watch these:
 
 Each assumption maps to a measurement that replaces it:
 
-- **Node capacity** (8,000 connections per c7g.xlarge): a load test of aether-node with N = 31 rooms.
+- **Node capacity**: **measured** on 2026-12-25 (≈ 27 classes of 31 per c7g.xlarge, §1, [10](10-capacity.md)), but on an x86 VM, with the memory store, on loopback, and for today's per-connection streaming. Still to measure: a Graviton node, real DynamoDB in-region, the per-(gateway, room) relay, and gzip off.
 - **r_e and r_d**: per-room counters for sends, not deliveries, with no room label in the metric.
 - **The daily curve**: hourly WRU/RRU from table metrics.
 - **The cross-AZ share**: VPC Flow Logs, sampled.
