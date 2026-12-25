@@ -14,12 +14,24 @@
 //   - a room the subject is not scoped to (see Join below), for every action, not only Join;
 //   - an action other than join, commit or broadcast;
 //   - a nil body, a typed-nil body, the wrong body type for the action (an EphemeralBody on a
-//     commit), a body with no oneof member set, a member set to a nil message, and a body that only
-//     carries a member this binary does not know (it arrives as unknown fields);
+//     commit), a body with no oneof member set, and a member set to a nil message;
+//   - a body with fields this binary does not know ANYWHERE in it: an unknown oneof member (alone or
+//     next to a known one), or an unknown field inside a member or its nested messages. The gateway
+//     forwards the bytes as they came, so an "own hand" carrying a smuggled member 6 would be logged
+//     whole, and every reader that knows member 6 would fold the student's bytes as that event;
 //   - a oneof member that has no rule in this package. TestEveryBodyKindHasAnExplicitDecision fails
 //     when a member is added to events.proto without one;
-//   - a hand, mute, cursor or presence body whose participant_id is empty. The reducers fold those
-//     as no-ops, so allowing them would only spend a log write.
+//   - a hand, mute, cursor or presence body whose participant_id is empty, and an admin_override
+//     that folds to nothing (no action, a nil slide pin, a mute pin or release naming no participant,
+//     a release with no target or slide=false). Each would only spend a log write.
+//
+// # Deploy order
+//
+// Because unknown fields are denied, a new event type, a new field or a new Role value must reach
+// every gateway (with its rule here) BEFORE any client sends it: servers first, then clients, the
+// usual order for an additive proto change. A client that is ahead is refused PERMISSION_DENIED, never
+// silently let through. TestRuleMessageFieldsArePinned fails when a field is added to any message
+// the rules read, so each new field gets a policy decision.
 //
 // # Participants
 //
@@ -50,7 +62,12 @@
 //
 // kv_set carries no participant, so it is not per-participant state and stays staff-only. A student
 // may not even mute themselves: "unmute myself" would undo a tutor's mute. Muting a microphone
-// locally needs no room event. An admin_override with no action set is denied as an empty body.
+// locally needs no room event.
+//
+// Product impact (apps/web): a student's kv_set, commit or broadcast, is denied. The console
+// `window.aether.write` in Classroom.tsx and useRoomState/useBroadcast with kvSet therefore work for
+// a tutor or admin only. Student-written shared state (polls, reactions, quiz answers) needs new
+// per-participant event types, each with a rule here.
 //
 // # Broadcast (EphemeralBody)
 //
@@ -90,6 +107,13 @@
 //		return nil
 //	}
 //
-// Note for that PR: #66's RoomScopeAuthorizer treats nil Rooms (DevAuthenticator principals) as
-// unrestricted. This package treats nil Rooms as no rooms, so dev principals need explicit rooms.
+// Notes for that PR, against #66 as it stands:
+//   - Roles: pass the gateway's PARSED role, never "". gateway.ParseRole maps an absent JWT role
+//     claim to "student"; this package denies "" (fail closed), so the normalising happens on the
+//     gateway side, once.
+//   - DevAuthenticator returns Rooms=[AllRooms] and Role "" unless RoleHeader is set. Under this
+//     policy a dev principal without RoleHeader is denied everything, and a dev student or tutor
+//     holding only "*" is denied every Join ("*" is admin-only here; #66's MayAccess grants it to
+//     any role). Dev setups need RoleHeader and explicit rooms, or admin. Both sides already treat
+//     nil or empty Rooms as no rooms.
 package classroom

@@ -366,6 +366,19 @@ func TestEmptyAndMalformedBodiesDenied(t *testing.T) {
 			"mute-no-participant":     muteEvent(true)(""),
 			"hand-no-participant":     handEvent(true)(""),
 			"override-without-action": overrideEvent(&aetherv1.AdminOverride{Reason: "audit"}),
+			"override-nil-slide-pin":  overrideEvent(&aetherv1.AdminOverride{Action: &aetherv1.AdminOverride_Slide{}}),
+			"override-nil-mute-pin":   overrideEvent(&aetherv1.AdminOverride{Action: &aetherv1.AdminOverride_Mute{}}),
+			"override-mute-pin-no-participant": overrideEvent(&aetherv1.AdminOverride{
+				Action: &aetherv1.AdminOverride_Mute{Mute: &aetherv1.MuteSet{Muted: true}},
+			}),
+			"override-nil-release": overrideEvent(&aetherv1.AdminOverride{Action: &aetherv1.AdminOverride_Release{}}),
+			"override-release-no-target": overrideEvent(&aetherv1.AdminOverride{
+				Action: &aetherv1.AdminOverride_Release{Release: &aetherv1.OverrideRelease{}},
+			}),
+			"override-release-slide-false": overrideEvent(&aetherv1.AdminOverride{Action: &aetherv1.AdminOverride_Release{
+				Release: &aetherv1.OverrideRelease{Target: &aetherv1.OverrideRelease_Slide{Slide: false}},
+			}}),
+			"override-release-mute-no-participant": releaseMute(""),
 		},
 		ActionBroadcast: {
 			"nil":                     nil,

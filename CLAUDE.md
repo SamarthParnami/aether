@@ -168,6 +168,8 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   regenerate, extend `roomcore.fold` (`classroom.go`) **and** the TS `classroom.ts`, add a case to
   `testdata/golden/classroom.json` — both reducers must stay in lockstep. Also give it a rule in
   `policy/classroom` (until you do, it is denied and `TestEveryBodyKindHasAnExplicitDecision` fails).
+  The policy denies any body with fields it does not know, so a new type or field must reach every
+  gateway **before** clients send it (servers first, then clients).
 - **New wire message / RPC** → [aether.proto](proto/aether/v1/aether.proto) /
   [owner.proto](proto/aether/v1/owner.proto) (additive only), regenerate, wire the handler in
   `gateway` / `ownerrpc`.

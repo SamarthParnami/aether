@@ -1,6 +1,7 @@
 package classroom
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,7 +13,9 @@ import (
 // FuzzDecide feeds arbitrary subjects, rooms, actions and wire bytes to Decide. It must never panic,
 // and whatever it decides must keep these properties:
 //   - an unknown role, or an empty subject id, is always denied;
-//   - nothing is allowed outside the subject's room scope;
+//   - nothing is allowed outside the subject's room scope (an oracle written apart from inScope);
+//   - nothing allowed carries a field this binary does not know, at any depth (a wire-format oracle,
+//     apart from the protoreflect walk under test);
 //   - a student is allowed only to join, or to send a hand, cursor or presence body about themselves;
 //   - only an admin is allowed an admin_override;
 //   - own presence announces only ROLE_UNSPECIFIED or the sender's own role, and no presence
@@ -29,6 +32,21 @@ func FuzzDecide(f *testing.F) {
 			f.Fatal(err)
 		}
 		for _, role := range []string{RoleStudent, RoleTutor, RoleAdmin, "Admin", ""} {
+			f.Add(me, role, room, room, string(r.tier), raw)
+		}
+	}
+	// Review B1/S1 seeds: each table body + an unknown member, and + an unknown field in its member.
+	for _, r := range decisionTable {
+		smuggled := withUnknownMember(f, r.body(r.target.pid()), 6)
+		nested := r.body(r.target.pid())
+		m := nested.ProtoReflect()
+		m.Mutable(m.WhichOneof(m.Descriptor().Oneofs().ByName(kindOneof))).Message().SetUnknown(unknownField(15))
+		raw, err := proto.Marshal(nested)
+		if err != nil {
+			f.Fatal(err)
+		}
+		for _, role := range knownRoles {
+			f.Add(me, role, room, room, string(r.tier), smuggled)
 			f.Add(me, role, room, room, string(r.tier), raw)
 		}
 	}
@@ -68,8 +86,17 @@ func FuzzDecide(f *testing.F) {
 		if r == roleNone || id == "" {
 			t.Fatalf("role %q id %q allowed: %+v", role, id, d)
 		}
-		if !inScope(caller{id: id, role: r}, s.Rooms, roomID) {
+		if !oracleInScope(role, s.Rooms, roomID) {
 			t.Fatalf("allowed outside scope: rooms %q room %q: %+v", s.Rooms, roomID, d)
+		}
+		if body != nil {
+			b, err := proto.Marshal(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wireHasUnknown(b, body.ProtoReflect().Descriptor()) {
+				t.Fatalf("allowed a body with unknown fields: %x (%+v)", b, d)
+			}
 		}
 		if r != roleAdmin {
 			if eb, ok := body.(*aetherv1.EventBody); ok && eb.GetAdminOverride() != nil {
@@ -89,6 +116,15 @@ func FuzzDecide(f *testing.F) {
 			}
 		}
 	})
+}
+
+// oracleInScope restates the scope rule from the package doc, apart from inScope: the room is a real
+// id ("" and "*" are not), and Rooms names it exactly, or Rooms holds "*" and the role is admin.
+func oracleInScope(role string, rooms []string, roomID string) bool {
+	if roomID == "" || roomID == "*" {
+		return false
+	}
+	return slices.Contains(rooms, roomID) || (role == "admin" && slices.Contains(rooms, "*"))
 }
 
 // honestRole is the Presence.role that describes each gateway role, written out independently of

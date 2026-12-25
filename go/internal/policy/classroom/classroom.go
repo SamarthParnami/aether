@@ -95,10 +95,17 @@ func inScope(c caller, rooms []string, roomID string) bool {
 // kindOneof is the oneof that names the event in both EventBody and EphemeralBody.
 const kindOneof protoreflect.Name = "kind"
 
-// decideKind finds which oneof member the body carries and asks that member's rule. No member set,
-// or only a member this binary does not know (it arrives as unknown fields), reads as "none"; a
-// member set to a nil message, and a member without a rule, are denied too.
+// decideKind finds which oneof member the body carries and asks that member's rule. A body with
+// fields this binary does not know, no member set, a member set to a nil message, or a member
+// without a rule is denied.
 func decideKind(c caller, m protoreflect.Message, table rules) Decision {
+	// Unknown fields are checked first and anywhere in the body. The gateway forwards the bytes as
+	// they came, so an unknown member next to a known one ("own hand" + a smuggled member 6) would be
+	// decided as the hand but logged with both; once member 6 exists, every reader that knows it
+	// folds the student's bytes as that event. Fail closed instead: deploy the gateway before clients.
+	if hasUnknown(m) {
+		return deny("body carries fields this binary does not know")
+	}
 	fd := m.WhichOneof(m.Descriptor().Oneofs().ByName(kindOneof))
 	if fd == nil {
 		return deny("body carries no known event type")
@@ -112,6 +119,41 @@ func decideKind(c caller, m protoreflect.Message, table rules) Decision {
 		return deny("no policy for event type " + string(fd.Name()))
 	}
 	return decideFn(c, kind.Interface())
+}
+
+// hasUnknown reports whether m, or any message nested in it, carries unknown fields (a field number
+// the schema lacks, or a known number with the wrong wire type).
+func hasUnknown(m protoreflect.Message) bool {
+	if !m.IsValid() {
+		return false
+	}
+	if len(m.GetUnknown()) > 0 {
+		return true
+	}
+	found := false
+	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		switch {
+		case fd.IsMap():
+			if fd.MapValue().Message() != nil {
+				v.Map().Range(func(_ protoreflect.MapKey, e protoreflect.Value) bool {
+					found = hasUnknown(e.Message())
+					return !found
+				})
+			}
+		case fd.IsList():
+			if fd.Message() != nil {
+				for i := range v.List().Len() {
+					if found = hasUnknown(v.List().Get(i).Message()); found {
+						break
+					}
+				}
+			}
+		case fd.Message() != nil:
+			found = hasUnknown(v.Message())
+		}
+		return !found
+	})
+	return found
 }
 
 // rule decides one oneof member. kind is that member's message, e.g. *aetherv1.HandRaise.
@@ -169,15 +211,40 @@ func decideHand(c caller, kind proto.Message) Decision {
 	return deny("a student may raise or lower only their own hand")
 }
 
+// decideOverride is admin only. It also denies the overrides that fold to nothing (no action, a
+// nil pin, a mute pin or release naming no participant, a release with no target or slide=false):
+// each would only cost a log write. An action this binary does not know is denied.
 func decideOverride(c caller, kind proto.Message) Decision {
+	if c.role != roleAdmin {
+		return deny("admin_override is admin only")
+	}
 	o, _ := kind.(*aetherv1.AdminOverride)
-	if o.GetAction() == nil {
+	switch a := o.GetAction().(type) {
+	case *aetherv1.AdminOverride_Slide:
+		if a.Slide == nil {
+			return deny("admin_override pins no slide")
+		}
+	case *aetherv1.AdminOverride_Mute:
+		if a.Mute.GetParticipantId() == "" {
+			return deny("admin_override mute pin names no participant")
+		}
+	case *aetherv1.AdminOverride_Release:
+		switch t := a.Release.GetTarget().(type) {
+		case *aetherv1.OverrideRelease_Slide:
+			if !t.Slide {
+				return deny("admin_override release slide=false releases nothing")
+			}
+		case *aetherv1.OverrideRelease_MuteParticipantId:
+			if t.MuteParticipantId == "" {
+				return deny("admin_override release names no participant")
+			}
+		default:
+			return deny("admin_override release has no target")
+		}
+	default:
 		return deny("admin_override has no action")
 	}
-	if c.role == roleAdmin {
-		return allow("admin override")
-	}
-	return deny("admin_override is admin only")
+	return allow("admin override")
 }
 
 func decideCursor(c caller, kind proto.Message) Decision {
