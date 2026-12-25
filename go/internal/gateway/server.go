@@ -117,9 +117,22 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 }
 
 // ServeHTTP authenticates the handshake, upgrades to a WebSocket, and serves the connection.
+//
+// THE BINARY'S JOB: the connection runs until its client leaves or r.Context() is cancelled, and
+// http.Server.Shutdown does NOT cancel that context, because the server stops tracking a connection
+// once it is hijacked for the WebSocket. A drain (SIGTERM) must cancel it: give the http.Server a
+// BaseContext that is cancelled on drain, or cancel each request's context itself, as aether-node's
+// wsTracker does. Otherwise shutdown neither closes open sockets nor cuts short the bounded drain
+// of frames a departed client had queued (see finishOps).
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal, err := s.auth.Authenticate(r.Context(), r)
 	if err != nil {
+		if errors.Is(err, ErrWildcardNotAdmin) {
+			// A correctly signed token that its issuer should never have minted: worth an operator's
+			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
+			// sentinel's text is fixed: no token, sub or room reaches the log.
+			log.Printf("gateway: handshake refused: %v", ErrWildcardNotAdmin)
+		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -146,9 +159,10 @@ func newConn(s *Server, principal Principal, ft frameConn) *conn {
 
 // conn is one client WebSocket: a read loop decoding ClientMessage frames, an ops worker that
 // serves room frames off the read loop, a single writer goroutine encoding ServerMessage frames (a
-// WS permits only one concurrent writer), and a ping keepalive. All share a context that any one
-// cancels on exit, so the whole connection tears down together instead of leaking a goroutine, the
-// socket, or the TCP conn.
+// WS permits only one concurrent writer), and a ping keepalive. The read loop, writer, ping
+// keepalive and relays share a context that any one cancels on exit, so the whole connection tears
+// down together instead of leaking a goroutine, the socket, or the TCP conn. The ops worker alone
+// runs under its own context, so that it can finish what the client asked for before it left.
 //
 // The read loop only decodes and ENQUEUES room frames (answering Ping inline); the ops worker
 // drains that queue and runs the handlers. This keeps the read loop draining the socket — so WS
@@ -169,23 +183,53 @@ type conn struct {
 	slowOnce sync.Once // reports a slow-client disconnect to the observer once, not per dropped frame
 }
 
-func (c *conn) run(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
+func (c *conn) run(parent context.Context) {
+	ctx, cancel := context.WithCancel(parent)
 	c.cancel = cancel
 	defer cancel()
+	// The ops worker's owner calls run under opsCtx: a child of parent (the server's lifetime —
+	// request context, node drain, shutdown), NOT of ctx. A failed write to the departed client, a
+	// missed pong or its closed socket cancels ctx, and must not cancel a call the client already made.
+	opsCtx, cancelOps := context.WithCancel(parent)
+	defer cancelOps()
+	readDone, opsDone := make(chan struct{}), make(chan struct{})
 
-	// The background loops cancel the shared context on exit: a wedged writer or a missed pong then
-	// unblocks the read loop (and any send) rather than deadlocking it. The ops worker only exits on
-	// cancellation, so its cancel is a no-op — included for symmetry.
+	// The writer and the ping keepalive cancel the shared context on exit: a wedged writer or a
+	// missed pong then unblocks the read loop (and any send) rather than deadlocking it.
 	c.wg.Add(3)
 	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(ctx) }()
-	go func() { defer c.wg.Done(); defer cancel(); c.opsLoop(ctx) }()
+	go func() { defer c.wg.Done(); defer close(opsDone); c.opsLoop(opsCtx, ctx, readDone) }()
 
 	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled
-	cancel()        // stop the loops and every per-room relay (their ctxs descend from this one)
-	c.wg.Wait()     // writeLoop + pingLoop + relays all drained before we close the socket
+	cancel()        // stop the writer, the pinger and every relay: nothing more can reach the client
+	close(readDone) // no frame will be queued again; the worker serves those that are, then exits
+	c.finishOps(opsDone, cancelOps)
+	c.wg.Wait() // every loop and relay has exited before we close the socket
 	_ = c.ft.Close()
+}
+
+// drainTimeout bounds how long a connection whose client has gone keeps serving the room frames it
+// had already queued (see finishOps). A healthy owner answers in milliseconds, so it only fires on a
+// hung one. Cost: nothing in steady state; at most two goroutines per closed connection (run and
+// the ops worker) for ≤1s, running owner calls the client had asked for anyway.
+const drainTimeout = time.Second
+
+// finishOps gives the ops worker at most drainTimeout to serve the frames the client queued before
+// it left, then cancels whatever owner call is still running. A client's last actions are usually
+// still queued, or in flight, when its socket closes: "Leave" sends a presence goodbye Broadcast and
+// then closes; a tab closes right after a Commit. Cancelling at once lost them, so the person stayed
+// in everyone's presence list until their entry expired. Each owner call keeps its own unary bound
+// (WithOwnerCallTimeout) as well. Server shutdown cancels run's parent context, and with it opsCtx,
+// so it ends the drain at once.
+func (c *conn) finishOps(opsDone <-chan struct{}, cancelOps context.CancelFunc) {
+	t := time.NewTimer(drainTimeout)
+	defer t.Stop()
+	select {
+	case <-opsDone:
+	case <-t.C:
+	}
+	cancelOps()
 }
 
 // readLoop decodes inbound frames until the connection closes or the context is cancelled.
@@ -234,23 +278,34 @@ func (c *conn) enqueue(m *aetherv1.ClientMessage) {
 
 // opsLoop serves room frames in arrival order, OFF the read loop, so a slow owner RPC (a Join
 // snapshot, a Commit) can't stall frame reading. A single worker preserves per-connection order.
-func (c *conn) opsLoop(ctx context.Context) {
-	for {
+// Owner calls run under ctx (run's opsCtx); relays started by a Join run under live, the
+// connection's context, which ends the moment the client is gone. Once readDone is closed it serves
+// the frames already queued — the read loop is the only producer, so no new one can arrive — and
+// returns.
+func (c *conn) opsLoop(ctx, live context.Context, readDone <-chan struct{}) {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
 		case m := <-c.ops:
-			c.dispatch(ctx, m)
+			c.dispatch(ctx, live, m)
+		case <-readDone:
+			select {
+			case m := <-c.ops:
+				c.dispatch(ctx, live, m)
+			default:
+				return // queue empty: everything the client sent has been served
+			}
 		}
 	}
 }
 
 // dispatch serves one room frame on the ops worker. Ping is handled inline on the read loop, so it
-// does not appear here. The ephemeral Broadcast tier is UNIMPLEMENTED until its gateway PR (G8c).
-func (c *conn) dispatch(ctx context.Context, m *aetherv1.ClientMessage) {
+// does not appear here.
+func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ClientMessage_Join:
-		c.handleJoin(ctx, b.Join)
+		c.handleJoin(ctx, live, b.Join)
 	case *aetherv1.ClientMessage_Leave:
 		c.handleLeave(b.Leave)
 	case *aetherv1.ClientMessage_Commit:
@@ -272,8 +327,9 @@ func (c *conn) dispatch(ctx context.Context, m *aetherv1.ClientMessage) {
 //     no floor today, so every cursor is replayable — see ownerrpc Subscribe's OUT_OF_RANGE TODO.
 //     That snapshot reply must carry Joined.last_client_seq exactly as the fresh path does.)
 //
-// FROZEN/retry on no-owner lands with routing (G10).
-func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
+// FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
+// as the client is gone; a Join served while the queue drains starts none.
+func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	if join.GetSessionNonce() == "" {
 		// Without a nonce, all of a principal's sessions collapse onto one client_id and their
 		// client_seq counters collide in the owner's dedup space — silently dropping commits. Make
@@ -294,6 +350,15 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 	}
 
 	room := join.GetRoomId()
+	if live.Err() != nil {
+		// The client is gone and this Join is being drained: nobody will read the Joined or the
+		// relay's events, so do no owner work (no snapshot read, no stream). Register the room all
+		// the same, so a Commit or Broadcast queued behind this Join is still served.
+		if _, ok := c.rooms[room]; !ok {
+			c.rooms[room] = func() {}
+		}
+		return
+	}
 	owner, _, err := c.srv.locator.Owner(ctx, room)
 	if err != nil {
 		c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
@@ -338,7 +403,7 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
 	if cancel, ok := c.rooms[room]; ok {
 		cancel()
 	}
-	relayCtx, cancel := context.WithCancel(ctx)
+	relayCtx, cancel := context.WithCancel(live)
 	c.rooms[room] = cancel
 	// One supervisor goroutine owns the room's live feed: it (re)subscribes the event stream and the
 	// PAIRED ephemeral stream, and on an owner-side failure re-resolves the owner and re-subscribes
