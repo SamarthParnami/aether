@@ -21,19 +21,26 @@ import (
 // SYSTEM's — gateway + owner + SDK together — and a model that recovered more eagerly than the SDK
 // would hide exactly the bugs a real classroom would hit:
 //
+//   - the app commits whenever it likes, connected or not (mintLoop); commits queue;
 //   - one commit on the wire at a time (sendHead): the owner's dedup is a per-client high-water mark,
 //     so letting N+1 overtake an un-acked N would burn a hole;
 //   - fan-out is the ack: its own event coming back (live or replayed) resolves a commit, checked
 //     BEFORE the cursor gate so a replayed ack still counts;
-//   - re-drive the head commit on Joined, on RoomStatus LIVE, and on a retry timer armed by a Nack;
+//   - re-drive the head commit on Joined, on RoomStatus LIVE, and on the retry timer (armed on a
+//     commit and on a Nack, every commitRetryMs);
+//   - count attempts as the SDK does (chaseHead): on a retry tick the head is re-sent only after a
+//     Ping behind it came back (the gateway read the commit), and that counts as an attempt only if
+//     no event arrived since the send; Nack UNAVAILABLE resets the count, NOT_JOINED adds one;
 //   - reconnect with min(5s, 100ms·2^attempt) backoff, reset by a successful Joined; resume with
 //     Join{from_seq: cursor} (0 only before the first Joined);
 //   - a seq gap is surfaced, never applied out of order.
 //
-// It differs in two deliberate ways: it never gives up on a commit (the SDK rejects after 10
-// attempts; here that is counted as sdkWouldGiveUp, because a commit the real SDK abandons is a
-// liveness defect worth seeing), and on a gap it reconnects rather than waiting (so a gap cannot
-// wedge the run; the gap itself is a violation either way).
+// It differs in two deliberate ways: it never gives up on a commit (where the SDK would reject one
+// with CommitUnconfirmedError, the model counts sdkWouldGiveUp, which the verdict refuses: the app
+// would be told a write the system still delivers may be lost), and on a gap it reconnects rather
+// than waiting (so a gap cannot wedge the run; the gap itself is a violation either way). It has no
+// probe deadline (responseTimeoutMs): every link fault here closes the pipe, so a dead link is
+// always noticed.
 type mxClient struct {
 	cl        *mxCluster
 	name      string
@@ -43,69 +50,184 @@ type mxClient struct {
 	wantID    string // the derived client_id every commit must travel under
 	presenter bool
 	quota     int           // commits to mint during the chaos phase
-	mintMin   time.Duration // spacing between minted commits
+	mintMin   time.Duration // spacing between minted commits; 0 = stratified over the chaos window
 	mintMax   time.Duration
-	slow      time.Duration // per-frame read delay: a very slow client
-	ephemeral bool          // also broadcasts cursor ephemerals
-	malformed bool          // occasionally sends broken frames (W26)
+	slow      time.Duration   // per-frame read delay: a very slow client
+	ephemeral bool            // also broadcasts cursor ephemerals
+	malformed bool            // occasionally sends broken frames (W26)
+	overCap   bool            // also sends commits over the event body cap, which must be refused (W27)
+	rng       *chaostest.Rand // this client's own stream: its schedule, keys and junk
+	linkRng   *chaostest.Rand // its connection's network faults
+	mintC     chan struct{}   // a commit was queued (the app called commit)
 
-	mu         sync.Mutex
-	joinedOnce bool
-	baseSeq    uint64
-	baseState  map[string][]byte
-	cursor     uint64
-	state      map[string][]byte
-	applied    []*aetherv1.Event
-	acked      map[uint64]uint64
-	minted     []chaostest.Minted
-	queue      []mxPending // outstanding commits, client_seq order
-	nextSeq    uint64
-	stopMint   bool
-	reloads    int
-	gaps       int
-	protoErrs  []string
-	st         mxClientStats
-	attempts   map[uint64]int
-	expectInv  int // INVALID errors we provoked on purpose and still expect
-	connected  bool
-	lastJoined time.Time
+	mu          sync.Mutex
+	joinedOnce  bool
+	baseSeq     uint64
+	baseState   *aetherv1.RoomState
+	cursor      uint64
+	state       *aetherv1.RoomState
+	applied     []*aetherv1.Event
+	acked       map[uint64]uint64
+	minted      []chaostest.Minted
+	chaosMinted int         // commits minted during the chaos phase (the quota counts these)
+	queue       []mxPending // outstanding commits, client_seq order
+	nextSeq     uint64
+	stopMint    bool
+	reloads     int
+	gaps        int
+	protoErrs   []string
+	st          mxClientStats
+	attempts    map[uint64]int  // the SDK's attempt count per commit (see the type doc)
+	gaveUp      map[uint64]bool // commits the SDK would have rejected
+	sends       map[uint64]int  // every send of a commit, attempts or not
+	expectInv   int             // INVALID errors we provoked on purpose and still expect
+	connected   bool
+	live        bool // the room's feed on this connection is LIVE (Joined, or RoomStatus LIVE, since the last FROZEN)
+	lastJoined  time.Time
 }
 
 type mxPending struct {
-	seq  uint64
-	body *aetherv1.EventBody
+	seq     uint64
+	body    *aetherv1.EventBody
+	overCap bool // must be refused with Nack INVALID, never land
 }
 
 type mxClientStats struct {
 	dials, dialFails, joins, reconnects, resends, nacks, dupDeliveries, frozen, live int
 	serverDrops, cutByLink, ephemerals, malformedSent, invalidSeen, sdkWouldGiveUp   int
-	maxAttempts                                                                      int
+	maxAttempts, maxSends, overCapSent, overCapRefused                               int
 }
 
-// sdkCommitMaxAttempts is the TS SDK's commitMaxAttempts default (packages/client/src/room.ts).
-const sdkCommitMaxAttempts = 10
+// The TS SDK's defaults (packages/client/src/room.ts): commitMaxAttempts and commitRetryMs.
+const (
+	sdkCommitMaxAttempts = 10
+	sdkCommitRetry       = 5 * time.Second
+)
+
+// mxMaxEventBody is the event body cap a commit must stay under (protocol.MaxEventBodyBytes, 64 KiB,
+// decided for W27 and enforced once #126 lands). Legal big commits are padded to well below it.
+const mxMaxEventBody = 64 << 10
 
 func newMXClient(cl *mxCluster, name, room string, presenter bool) *mxClient {
 	c := &mxClient{
 		cl: cl, name: name, principal: "user-" + name, nonce: "nonce-" + name, room: room,
 		presenter: presenter,
-		state:     map[string][]byte{}, acked: map[uint64]uint64{}, attempts: map[uint64]int{},
-		mintMin: 300 * time.Millisecond, mintMax: 3 * time.Second,
+		rng:       cl.root.Derive("client/" + name), linkRng: cl.root.Derive("link/" + name),
+		mintC: make(chan struct{}, 1),
+		state: &aetherv1.RoomState{}, acked: map[uint64]uint64{},
+		attempts: map[uint64]int{}, gaveUp: map[uint64]bool{}, sends: map[uint64]int{},
 	}
 	c.wantID = deriveClientID(cl.secret, c.principal, c.nonce)
 	return c
 }
 
-// tagOf extracts a commit's unique tag ("<client>#<client_seq>") from an event.
+// tagOf extracts a commit's unique tag ("<client>#<client_seq>") from an event, whatever its kind:
+// a kv value (before any '|' padding), a slide's deck id, a mute's or a hand's participant id.
 func tagOf(ev *aetherv1.Event) (string, bool) {
-	v := string(ev.GetBody().GetKvSet().GetValue())
-	if i := strings.IndexByte(v, '|'); i >= 0 {
-		v = v[:i] // padding after '|' (oversized-commit variant)
+	b := ev.GetBody()
+	var v string
+	switch {
+	case b.GetKvSet() != nil:
+		v = string(b.GetKvSet().GetValue())
+		if i := strings.IndexByte(v, '|'); i >= 0 {
+			v = v[:i] // padding after '|' (big-commit variant)
+		}
+	case b.GetSlideSet() != nil:
+		v = b.GetSlideSet().GetDeckId()
+	case b.GetMuteSet() != nil:
+		v = b.GetMuteSet().GetParticipantId()
+	case b.GetHandRaise() != nil:
+		v = b.GetHandRaise().GetParticipantId()
 	}
 	if !strings.Contains(v, "#") {
 		return "", false
 	}
 	return v, true
+}
+
+// commitBody builds the body of commit seq: kv, slide, mute and hand in turn, each carrying tag, so
+// the checker compares every kind the reducer folds. A malformed-variant client pads every 7th to a
+// big but legal kv commit; an over-cap client makes every 9th one too big to be legal.
+func (c *mxClient) commitBody(seq uint64, tag string) (body *aetherv1.EventBody, overCap bool) {
+	switch {
+	case c.overCap && seq%9 == 0:
+		val := tag + "|" + strings.Repeat("x", mxMaxEventBody+1024)
+		return &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{
+			Key: "big", Value: []byte(val),
+		}}}, true
+	case c.malformed && seq%7 == 0:
+		val := tag + "|" + strings.Repeat("x", 48<<10) // big but legal: under the 64 KiB body cap
+		return &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{
+			Key: "big", Value: []byte(val),
+		}}}, false
+	}
+	switch seq % 4 {
+	case 1:
+		return &aetherv1.EventBody{Kind: &aetherv1.EventBody_SlideSet{SlideSet: &aetherv1.SlideSet{
+			DeckId: tag, SlideIndex: uint32(c.rng.IntN(40)),
+		}}}, false
+	case 2:
+		return &aetherv1.EventBody{Kind: &aetherv1.EventBody_MuteSet{MuteSet: &aetherv1.MuteSet{
+			ParticipantId: tag, Muted: c.rng.Chance(0.5),
+		}}}, false
+	case 3:
+		return &aetherv1.EventBody{Kind: &aetherv1.EventBody_HandRaise{HandRaise: &aetherv1.HandRaise{
+			ParticipantId: tag, Raised: true,
+		}}}, false
+	}
+	return &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{
+		Key: fmt.Sprintf("k%d", c.rng.IntN(4)), Value: []byte(tag),
+	}}}, false
+}
+
+// mintOne queues one commit, as an app calling commit() does. During the chaos phase it respects
+// the quota and the heal's stop; postHeal is the one commit every presenter makes after the heal.
+// It reports whether it minted.
+func (c *mxClient) mintOne(postHeal bool) bool {
+	c.mu.Lock()
+	if !postHeal && (c.stopMint || c.chaosMinted >= c.quota) {
+		c.mu.Unlock()
+		return false
+	}
+	if !postHeal {
+		c.chaosMinted++
+	}
+	c.nextSeq++
+	seq := c.nextSeq
+	tag := fmt.Sprintf("%s#%d", c.name, seq)
+	body, overCap := c.commitBody(seq, tag)
+	c.queue = append(c.queue, mxPending{seq: seq, body: body, overCap: overCap})
+	if !overCap {
+		c.minted = append(c.minted, chaostest.Minted{Seq: seq, Tag: tag})
+	}
+	c.mu.Unlock()
+	select {
+	case c.mintC <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// mintLoop is the app: it commits on its own schedule over the chaos window [start, end],
+// connected or not. With no explicit spacing the quota is spread over the whole window — one
+// commit at a random point of each of quota equal slices — so faults land on a busy log right up to
+// the heal. An explicit [mintMin, mintMax] spacing commits at that pace until the quota or the heal.
+func (c *mxClient) mintLoop(ctx context.Context, start, end time.Time) {
+	if c.quota <= 0 {
+		return
+	}
+	if c.mintMin == 0 {
+		slot := end.Sub(start) / time.Duration(c.quota)
+		for i := 0; i < c.quota; i++ {
+			at := start.Add(time.Duration(i)*slot + c.rng.Dur(slot))
+			if !sleepCtx(ctx, time.Until(at)) || !c.mintOne(false) {
+				return
+			}
+		}
+		return
+	}
+	for sleepCtx(ctx, c.rng.Between(c.mintMin, c.mintMax)) && c.mintOne(false) {
+	}
 }
 
 func (c *mxClient) protoErr(format string, args ...any) {
@@ -204,32 +326,44 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 
 	inFlight := uint64(0)
 	joinPending := true
+	var cursorAtSend uint64 // the cursor when the head commit went out
+	commitPing := ""        // the Ping sent right behind the head commit
+	commitRead := false     // …and its Pong came back: the gateway has read the commit
+	pings := 0
 	write := func(m *aetherv1.ClientMessage) {
 		data, err := proto.Marshal(m)
 		if err == nil {
 			_ = pipe.WriteFrame(sctx, data)
 		}
 	}
+	probe := func() string {
+		pings++
+		id := fmt.Sprintf("%s-probe-%d", c.name, pings)
+		write(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Ping{Ping: &aetherv1.Ping{Id: id}}})
+		return id
+	}
 	sendHead := func() {
 		c.mu.Lock()
-		if inFlight != 0 || len(c.queue) == 0 {
+		if joinPending || inFlight != 0 || len(c.queue) == 0 {
 			c.mu.Unlock()
 			return
 		}
 		head := c.queue[0]
-		inFlight = head.seq
-		c.attempts[head.seq]++
-		if n := c.attempts[head.seq]; n > c.st.maxAttempts {
-			c.st.maxAttempts = n
-		}
-		if c.attempts[head.seq] == sdkCommitMaxAttempts+1 {
-			// main's SDK would reject the commit here (CommitUnconfirmedError) for a write the system
-			// still delivers. Reported, not a violation: what counts as an attempt is the SDK's own
-			// contract and is changing (#60 counts only sends the gateway demonstrably read while LIVE).
+		if c.attempts[head.seq] >= sdkCommitMaxAttempts && !c.gaveUp[head.seq] {
+			// The SDK rejects the commit here (CommitUnconfirmedError). The model keeps going, so the
+			// run still checks the write; the verdict reports it.
+			c.gaveUp[head.seq] = true
 			c.st.sdkWouldGiveUp++
 		}
-		if c.attempts[head.seq] > 1 {
+		inFlight = head.seq
+		cursorAtSend, commitPing, commitRead = c.cursor, "", false
+		c.sends[head.seq]++
+		c.st.maxSends = max(c.st.maxSends, c.sends[head.seq])
+		if c.sends[head.seq] > 1 {
 			c.st.resends++
+		}
+		if head.overCap {
+			c.st.overCapSent++
 		}
 		c.mu.Unlock()
 		write(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Commit{Commit: &aetherv1.Commit{
@@ -237,13 +371,44 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 		}}})
 	}
 	resend := func() { inFlight = 0; sendHead() }
+	bumpAttempt := func(seq uint64, n int) { // n < 0 resets
+		c.mu.Lock()
+		if n < 0 {
+			c.attempts[seq] = 0
+		} else {
+			c.attempts[seq] += n
+		}
+		c.st.maxAttempts = max(c.st.maxAttempts, c.attempts[seq])
+		c.mu.Unlock()
+	}
+	// chaseHead is the SDK's retry tick: Ping behind the head first; once the Pong proves the
+	// gateway read it, re-send, counting an attempt only if nothing arrived since it went out.
+	chaseHead := func() {
+		if inFlight != 0 {
+			if commitPing == "" {
+				commitPing = probe()
+				return
+			}
+			if !commitRead {
+				return
+			}
+			c.mu.Lock()
+			moved := c.cursor != cursorAtSend
+			c.mu.Unlock()
+			if !moved {
+				bumpAttempt(inFlight, 1)
+			}
+		}
+		resend()
+		if inFlight != 0 {
+			commitPing = probe()
+		}
+	}
 
 	write(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{
 		RoomId: c.room, FromSeq: from, SessionNonce: c.nonce,
 	}}})
 
-	mint := time.NewTimer(c.cl.rng.Between(c.mintMin, c.mintMax))
-	defer mint.Stop()
 	var retry *time.Timer
 	retryC := func() <-chan time.Time {
 		if retry == nil {
@@ -253,7 +418,7 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 	}
 	armRetry := func() {
 		if retry == nil {
-			retry = time.NewTimer(5 * time.Second)
+			retry = time.NewTimer(sdkCommitRetry)
 		}
 	}
 	defer func() {
@@ -261,9 +426,14 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 			retry.Stop()
 		}
 	}()
+	c.mu.Lock()
+	if len(c.queue) > 0 {
+		armRetry()
+	}
+	c.mu.Unlock()
 	var junk <-chan time.Time
 	if c.malformed {
-		jt := time.NewTicker(c.cl.rng.Between(2*time.Second, 6*time.Second))
+		jt := time.NewTicker(c.rng.Between(2*time.Second, 6*time.Second))
 		defer jt.Stop()
 		junk = jt.C
 	}
@@ -281,44 +451,26 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 			case !errors.Is(err, context.Canceled) && !gwKilled:
 				c.st.serverDrops++ // the gateway hung up on us (slow-client overflow, …)
 			}
+			c.live = false
 			c.mu.Unlock()
 			return joinedHere
-		case <-mint.C:
-			c.mu.Lock()
-			canMint := c.presenter && !c.stopMint && len(c.minted) < c.quota
-			if canMint {
-				c.nextSeq++
-				seq := c.nextSeq
-				tag := fmt.Sprintf("%s#%d", c.name, seq)
-				val := tag
-				if c.malformed && seq%7 == 0 {
-					val = tag + "|" + strings.Repeat("x", 256<<10) // a big but legal commit
-				}
-				body := &aetherv1.EventBody{Kind: &aetherv1.EventBody_KvSet{KvSet: &aetherv1.KeyValueSet{
-					Key: fmt.Sprintf("k%d", c.cl.rng.IntN(4)), Value: []byte(val),
-				}}}
-				c.queue = append(c.queue, mxPending{seq: seq, body: body})
-				c.minted = append(c.minted, chaostest.Minted{Seq: seq, Tag: tag})
-			}
-			c.mu.Unlock()
-			if canMint && !joinPending {
-				sendHead()
-			}
-			if canMint && c.ephemeral {
+		case <-c.mintC:
+			sendHead()
+			armRetry()
+			if c.ephemeral {
 				write(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
 					RoomId: c.room, Body: &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_KvSet{KvSet: &aetherv1.KeyValueSet{
 						Key: "cursor/" + c.name, Value: []byte("ephemeral"),
 					}}},
 				}}})
 			}
-			mint.Reset(c.cl.rng.Between(c.mintMin, c.mintMax))
 		case <-retryC():
 			retry = nil
 			c.mu.Lock()
 			pending := len(c.queue) > 0
 			c.mu.Unlock()
 			if pending {
-				resend()
+				chaseHead()
 				armRetry()
 			}
 		case <-junk:
@@ -341,27 +493,48 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 			case *aetherv1.ServerMessage_Event:
 				ack, ok := c.onEvent(b.Event)
 				if !ok {
+					c.mu.Lock()
+					c.live = false
+					c.mu.Unlock()
 					return joinedHere // a gap: resume from the cursor on a fresh connection
 				}
 				if ack != 0 && ack == inFlight {
 					inFlight = 0
 					sendHead()
 				}
+			case *aetherv1.ServerMessage_Pong:
+				if id := b.Pong.GetId(); id != "" && id == commitPing {
+					commitRead = true
+				}
 			case *aetherv1.ServerMessage_Nack:
 				n := b.Nack
 				c.mu.Lock()
 				c.st.nacks++
 				known := len(c.queue) > 0 && c.queue[0].seq == n.GetClientSeq()
-				switch n.GetReason() {
-				case aetherv1.NackReason_NACK_REASON_UNAVAILABLE, aetherv1.NackReason_NACK_REASON_NOT_JOINED:
+				overCap := known && c.queue[0].overCap
+				reason := n.GetReason()
+				switch {
+				case overCap && reason == aetherv1.NackReason_NACK_REASON_INVALID:
+					// The refusal an over-cap commit must get: definite, so the app drops it.
+					c.st.overCapRefused++
+					c.queue = c.queue[1:]
+				case reason == aetherv1.NackReason_NACK_REASON_UNAVAILABLE, reason == aetherv1.NackReason_NACK_REASON_NOT_JOINED:
 				default:
 					if n.GetRoomId() == c.room {
-						c.protoErr("terminal nack %v for client_seq %d", n.GetReason(), n.GetClientSeq())
+						c.protoErr("terminal nack %v for client_seq %d", reason, n.GetClientSeq())
 					}
 				}
 				c.mu.Unlock()
 				if known && inFlight == n.GetClientSeq() {
 					inFlight = 0
+				}
+				switch {
+				case overCap && reason == aetherv1.NackReason_NACK_REASON_INVALID:
+					sendHead() // the next commit may go out
+				case known && reason == aetherv1.NackReason_NACK_REASON_UNAVAILABLE:
+					bumpAttempt(n.GetClientSeq(), -1) // an answer ("not now"): the count starts again
+				case known && reason == aetherv1.NackReason_NACK_REASON_NOT_JOINED:
+					bumpAttempt(n.GetClientSeq(), 1)
 				}
 				armRetry()
 			case *aetherv1.ServerMessage_RoomStatus:
@@ -372,6 +545,7 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 				} else {
 					c.st.frozen++
 				}
+				c.live = live
 				c.mu.Unlock()
 				if live {
 					resend()
@@ -412,14 +586,14 @@ func (c *mxClient) onJoined(j *aetherv1.Joined) bool {
 		if c.joinedOnce {
 			c.reloads++
 		}
-		st := map[string][]byte{}
-		maps.Copy(st, snap.GetState().GetEntries())
+		st := chaostest.Fold(snap.GetState(), nil) // a copy
 		if !c.joinedOnce {
-			c.baseSeq, c.baseState = snap.GetRoomSeq(), maps.Clone(st)
+			c.baseSeq, c.baseState = snap.GetRoomSeq(), chaostest.Fold(st, nil)
 		}
 		c.state, c.cursor = st, snap.GetRoomSeq()
 	}
 	c.joinedOnce = true
+	c.live = true // the relay starts LIVE; it says FROZEN if its feed fails
 	return true
 }
 
@@ -438,6 +612,9 @@ func (c *mxClient) onEvent(ev *aetherv1.Event) (uint64, bool) {
 			c.acked[cseq] = rseq
 		}
 		if len(c.queue) > 0 && c.queue[0].seq == cseq {
+			if c.queue[0].overCap {
+				c.protoErr("commit %d is over the %d-byte body cap but landed @%d (want Nack INVALID)", cseq, mxMaxEventBody, rseq)
+			}
 			c.queue = c.queue[1:]
 			ack = cseq
 		}
@@ -461,7 +638,7 @@ func (c *mxClient) onEvent(ev *aetherv1.Event) (uint64, bool) {
 // error and leave the connection usable.
 func (c *mxClient) sendJunk(ctx context.Context, pipe *mxLink, write func(*aetherv1.ClientMessage)) {
 	c.mu.Lock()
-	kind := c.cl.rng.IntN(4)
+	kind := c.rng.IntN(4)
 	c.st.malformedSent++
 	c.expectInv++
 	joined := c.joinedOnce
@@ -485,19 +662,11 @@ func (c *mxClient) sendJunk(ctx context.Context, pipe *mxLink, write func(*aethe
 	}
 }
 
+// settled: joined, connected with the room's feed LIVE, nothing un-acked, at the log head.
 func (c *mxClient) settled(head uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.joinedOnce && c.connected && len(c.queue) == 0 && c.cursor == head && len(c.minted) >= c.quotaDone()
-}
-
-// quotaDone is how many commits the client must have minted before it can be called settled: none
-// once minting has been stopped.
-func (c *mxClient) quotaDone() int {
-	if c.stopMint {
-		return 0
-	}
-	return c.quota
+	return c.joinedOnce && c.connected && c.live && len(c.queue) == 0 && c.cursor == head
 }
 
 func (c *mxClient) report() chaostest.ClientReport {
@@ -505,9 +674,9 @@ func (c *mxClient) report() chaostest.ClientReport {
 	defer c.mu.Unlock()
 	return chaostest.ClientReport{
 		Name: c.name, ClientID: c.wantID,
-		BaseSeq: c.baseSeq, BaseState: maps.Clone(c.baseState),
+		BaseSeq: c.baseSeq, BaseState: chaostest.Fold(c.baseState, nil),
 		Applied: append([]*aetherv1.Event(nil), c.applied...),
-		State:   maps.Clone(c.state),
+		State:   chaostest.Fold(c.state, nil),
 		Acked:   maps.Clone(c.acked),
 		Minted:  append([]chaostest.Minted(nil), c.minted...),
 		Reloads: c.reloads, Gaps: c.gaps, Cursor: c.cursor,
@@ -530,6 +699,7 @@ type mxLink struct {
 	gw   int
 	gen  int // the gateway's incarnation at dial time
 	cl   *mxCluster
+	rng  *chaostest.Rand // the client's link stream
 	cut  chanFlag
 
 	amu   sync.Mutex
@@ -570,13 +740,13 @@ func (l *mxLink) ReadFrame(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	f := l.cl.link()
-	if l.cl.rng.Chance(f.inDelay) {
+	if l.rng.Chance(f.inDelay) {
 		l.cl.count("link.inDelayed")
-		if !sleepCtx(ctx, l.cl.rng.Dur(f.maxDelay)) {
+		if !sleepCtx(ctx, l.rng.Dur(f.maxDelay)) {
 			return nil, ctx.Err()
 		}
 	}
-	if l.cl.rng.Chance(f.inDup) {
+	if l.rng.Chance(f.inDup) {
 		var m aetherv1.ServerMessage
 		if proto.Unmarshal(data, &m) == nil && m.GetEvent() != nil {
 			// Deliver the event twice: the second copy arrives on the next read.
@@ -599,13 +769,13 @@ func (l *mxLink) WriteFrame(ctx context.Context, data []byte) error {
 			f.outDup, f.outDelay = 0, 0
 		}
 	}
-	if l.cl.rng.Chance(f.outDup) {
+	if l.rng.Chance(f.outDup) {
 		l.cl.count("link.outDuplicated")
-		l.writeLater(ctx, data, l.cl.rng.Dur(f.maxDelay))
+		l.writeLater(ctx, data, l.rng.Dur(f.maxDelay))
 	}
-	if l.cl.rng.Chance(f.outDelay) {
+	if l.rng.Chance(f.outDelay) {
 		l.cl.count("link.outDelayed")
-		l.writeLater(ctx, data, l.cl.rng.Dur(f.maxDelay))
+		l.writeLater(ctx, data, l.rng.Dur(f.maxDelay))
 		return nil
 	}
 	return l.pipe.WriteFrame(ctx, data)
@@ -688,6 +858,8 @@ func (s *mxSock) Close() error {
 type mxTap struct {
 	frameConn
 	gw      string // the gateway's Net endpoint name
+	client  string // the client on the other end
+	slow    bool   // …and whether it is one of the very slow ones
 	room    string
 	mu      sync.Mutex
 	joined  bool

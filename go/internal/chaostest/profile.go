@@ -21,8 +21,11 @@ type Profile struct {
 type LogFaults struct {
 	ThrottleProb  float64 // Append/Read fails with ErrThrottled before touching the store
 	AmbiguousProb float64 // Append LANDS, then reports ErrAmbiguous (a timeout after commit)
-	RefuseWrites  bool    // every Append fails with ErrRefused (store read-only / quorum lost)
-	ReadErrProb   float64 // Read fails with ErrThrottled
+	// AmbiguousLostProb: Append does NOT land, yet reports the same ErrAmbiguous (a timeout before
+	// the store saw it) — the writer cannot tell the two apart and must read the log to find out.
+	AmbiguousLostProb float64
+	RefuseWrites      bool    // every Append fails with ErrRefused (store read-only / quorum lost)
+	ReadErrProb       float64 // Read fails with ErrThrottled
 }
 
 // NetFaults is the per-call fault profile of Net. Probabilities apply independently per RPC.

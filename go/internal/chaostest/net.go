@@ -20,6 +20,7 @@ import (
 type NetStats struct {
 	Calls, Refused, Partitioned, DroppedReq, DroppedResp, Duplicated, Delayed, StreamsCut, KilledCalls int
 	FrozenWaits, GatewayKilledMidWrite, GatewayKillLanded, DuplicateReplies                            int
+	OneWayLost                                                                                         int // replies black-holed by a one-way partition
 }
 
 // Committed is one Commit RPC the owner answered "committed" — an acknowledgement that left the
@@ -52,6 +53,7 @@ type Net struct {
 	mu          sync.Mutex
 	hosts       map[string]*netHost
 	blocked     map[[2]string]bool
+	oneWay      map[[2]string]chan struct{} // (caller, host) whose replies are black-holed; closed on heal
 	exempt      map[string]bool
 	calls       map[*netCall]struct{}
 	armed       map[string]netKill
@@ -108,6 +110,7 @@ func NewNet(rng *Rand, prof *Profile) *Net {
 		rng: rng, prof: prof,
 		hosts:   map[string]*netHost{},
 		blocked: map[[2]string]bool{},
+		oneWay:  map[[2]string]chan struct{}{},
 		exempt:  map[string]bool{},
 		calls:   map[*netCall]struct{}{},
 		armed:   map[string]netKill{},
@@ -189,11 +192,49 @@ func (n *Net) Partition(a, b string) {
 	}
 }
 
-// Heal unblocks a<->b.
-func (n *Net) Heal(a, b string) { n.mu.Lock(); delete(n.blocked, canonLink(a, b)); n.mu.Unlock() }
+// PartitionOneWay is an asymmetric partition: `from`'s requests still reach `host` and RUN there,
+// but nothing comes back — a unary reply is lost and the caller hears nothing until its own deadline
+// (or the heal, which resets the dead connection); a stream's bytes stop arriving, on streams already
+// open as well as new ones. The gray failure a symmetric partition does not model: the owner acts on
+// a commit whose caller never learns it landed.
+func (n *Net) PartitionOneWay(from, host string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if _, ok := n.oneWay[[2]string{from, host}]; !ok {
+		n.oneWay[[2]string{from, host}] = make(chan struct{})
+	}
+}
+
+// blackhole returns the heal channel of a one-way partition on from→host's replies, or nil.
+func (n *Net) blackhole(from, host string) <-chan struct{} {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.oneWay[[2]string{from, host}]
+}
+
+// Heal unblocks a<->b, both ways, including any one-way partition between them.
+func (n *Net) Heal(a, b string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.blocked, canonLink(a, b))
+	for _, k := range [][2]string{{a, b}, {b, a}} {
+		if ch, ok := n.oneWay[k]; ok {
+			close(ch)
+			delete(n.oneWay, k)
+		}
+	}
+}
 
 // HealAll removes every partition.
-func (n *Net) HealAll() { n.mu.Lock(); n.blocked = map[[2]string]bool{}; n.mu.Unlock() }
+func (n *Net) HealAll() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.blocked = map[[2]string]bool{}
+	for k, ch := range n.oneWay {
+		close(ch)
+		delete(n.oneWay, k)
+	}
+}
 
 // Partitioned reports whether a<->b is blocked.
 func (n *Net) Partitioned(a, b string) bool {
@@ -254,13 +295,17 @@ func (n *Net) ServedSubscribes(from, room string) int {
 	return n.served[[2]string{from, room}]
 }
 
-// Client returns the connect.HTTPClient endpoint `from` dials through.
-func (n *Net) Client(from string) *Endpoint { return &Endpoint{n: n, from: from} }
+// Client returns the connect.HTTPClient endpoint `from` dials through. Its faults are drawn from
+// its own stream of the Net's seed ("net/<from>"), so one caller's draws never shift another's.
+func (n *Net) Client(from string) *Endpoint {
+	return &Endpoint{n: n, from: from, rng: n.rng.Derive("net/" + from)}
+}
 
 // Endpoint is one named caller on a Net. It implements connect.HTTPClient.
 type Endpoint struct {
 	n    *Net
 	from string
+	rng  *Rand
 }
 
 func isStream(path string) bool {
@@ -317,7 +362,7 @@ func (e *Endpoint) Do(req *http.Request) (*http.Response, error) {
 
 	if armed && commit {
 		n.count(func(s *NetStats) { s.GatewayKilledMidWrite++ })
-		if n.rng.Chance(kill.landProb) {
+		if e.rng.Chance(kill.landProb) {
 			if resp, err := n.roundTrip(ctx, e.from, host, req, body); err == nil {
 				_, _ = io.ReadAll(resp.Body)
 				_ = resp.Body.Close()
@@ -328,17 +373,17 @@ func (e *Endpoint) Do(req *http.Request) (*http.Response, error) {
 		return nil, errConnReset
 	}
 
-	if n.rng.Chance(f.Delay) {
+	if e.rng.Chance(f.Delay) {
 		n.count(func(s *NetStats) { s.Delayed++ })
-		if err := sleepCtx(ctx, n.rng.Dur(f.MaxDelay)); err != nil {
+		if err := sleepCtx(ctx, e.rng.Dur(f.MaxDelay)); err != nil {
 			return nil, err
 		}
 	}
-	if n.rng.Chance(f.DropRequest) {
+	if e.rng.Chance(f.DropRequest) {
 		n.count(func(s *NetStats) { s.DroppedReq++ })
 		return nil, errDropped
 	}
-	if !stream && n.rng.Chance(f.Duplicate) {
+	if !stream && e.rng.Chance(f.Duplicate) {
 		// A retried request: the server runs it twice; the caller sees whichever reply came back.
 		n.count(func(s *NetStats) { s.Duplicated++ })
 		if first, err := n.roundTrip(ctx, e.from, host, req, body); err == nil {
@@ -354,9 +399,12 @@ func (e *Endpoint) Do(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if stream {
-		if n.rng.Chance(f.CutStream) {
+		if nb, ok := resp.Body.(*netBody); ok {
+			nb.n, nb.from, nb.host = n, e.from, host
+		}
+		if e.rng.Chance(f.CutStream) {
 			if c, ok := resp.Body.(*netBody); ok {
-				c.call.setTimer(time.AfterFunc(n.rng.Dur(f.StreamLife), func() {
+				c.call.setTimer(time.AfterFunc(e.rng.Dur(f.StreamLife), func() {
 					n.count(func(s *NetStats) { s.StreamsCut++ })
 					c.call.reset()
 				}))
@@ -373,13 +421,24 @@ func (e *Endpoint) Do(req *http.Request) (*http.Response, error) {
 	if commit {
 		n.recordCommit(e.from, host, resp, data)
 	}
-	if n.rng.Chance(f.DropResponse) {
+	if hole := n.blackhole(e.from, host); hole != nil {
+		// The call ran; its reply is lost on the way back. Nothing arrives until the caller gives up
+		// or the partition heals (and the dead connection is reset).
+		n.count(func(s *NetStats) { s.OneWayLost++ })
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-hole:
+			return nil, errConnReset
+		}
+	}
+	if e.rng.Chance(f.DropResponse) {
 		n.count(func(s *NetStats) { s.DroppedResp++ })
 		return nil, errResponseLost
 	}
-	if n.rng.Chance(f.Delay) {
+	if e.rng.Chance(f.Delay) {
 		n.count(func(s *NetStats) { s.Delayed++ })
-		if err := sleepCtx(ctx, n.rng.Dur(f.MaxDelay)); err != nil {
+		if err := sleepCtx(ctx, e.rng.Dur(f.MaxDelay)); err != nil {
 			return nil, err
 		}
 	}
@@ -623,11 +682,25 @@ type netBody struct {
 	ctx     context.Context
 	release func()
 	once    sync.Once
+
+	n          *Net // set for streams: a one-way partition darkens them
+	from, host string
 }
 
 func (b *netBody) Read(p []byte) (int, error) {
 	if err := b.gate.Wait(b.ctx, b.call.cut); err != nil {
 		return 0, errConnReset
+	}
+	if b.n != nil {
+		if hole := b.n.blackhole(b.from, b.host); hole != nil {
+			b.n.count(func(s *NetStats) { s.OneWayLost++ })
+			select {
+			case <-b.ctx.Done():
+			case <-b.call.cut:
+			case <-hole:
+			}
+			return 0, errConnReset // the stream went dark; whatever ends the wait, it is dead
+		}
 	}
 	return b.pr.Read(p)
 }

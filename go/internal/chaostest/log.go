@@ -10,36 +10,55 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
 
-// AppendRecord is one append that LANDED in the shared log: which node wrote which room_seq, and the
-// lease that node believed it held when it did.
+// AppendRecord is one append that LANDED in the shared log: which node wrote which room_seq, the
+// fencing epoch it wrote at, and the lease that node had been granted when it did.
 type AppendRecord struct {
-	Room    string
-	Seq     uint64
-	Node    string
-	Token   uint64    // fencing token of the writer's latest grant on the room (0 = never granted)
-	Expiry  time.Time // that grant's expiry, on the writer's clock
-	NodeNow time.Time // the writer's clock at the append
-	TrueNow time.Time
-	// Superseded: a newer token had already been granted to another node when this append landed —
-	// a zombie write. Durable and harmless today (the conditional append still serialised it); once
-	// the log is fenced by epoch it must be impossible.
+	Room string
+	Seq  uint64
+	Node string
+	// Epoch is the fencing epoch the writer passed with this Append: what the log saw and stored.
+	// 0 is an unfenced write (a runtime that does not fence writes everything at 0).
+	Epoch uint64
+	// GrantToken is the fencing token of the writer's latest grant on the room when the append
+	// landed (0 = never granted), read atomically with the landing.
+	GrantToken uint64
+	// Token is the writer's TERM for the at-most-one-owner check: the Epoch it passed, when it passed
+	// one. An unfenced write carries no term, so for it the only evidence is the writer's latest grant
+	// — which cannot see a stale write by a node that has since re-claimed the room under a newer
+	// token (that is exactly what an epoch on the write closes).
+	Token    uint64
+	Unfenced bool      // Epoch == 0
+	Expiry   time.Time // the writer's latest grant's expiry, on the writer's clock
+	NodeNow  time.Time // the writer's clock at the append
+	TrueNow  time.Time
+	// Superseded marks a zombie write: the writer's term was already over when it landed. For a
+	// fenced write, a higher epoch had already been written or fenced into the room's log (the log
+	// must refuse such a write with ErrFenced, so this is a fencing bug). For an unfenced write, a
+	// higher token had already been granted on the room (a deposed owner's write the log let through
+	// because nothing fenced it). Atomic with the landing: no grant, fence or append interleaves.
 	Superseded bool
 }
 
 // LogStats counts what the log wrappers injected and observed.
 type LogStats struct {
-	Appends, Conflicts, Throttled, Refused, Ambiguous, ReadErrs, Cut, KilledMidWrite, KilledLanded, KilledInRebuild int
+	Appends, Conflicts, Throttled, Refused, Ambiguous, AmbiguousLost, ReadErrs, Cut int
+	KilledMidWrite, KilledLanded, KilledInRebuild, Fences, Fenced, Unfenced, Zombie int
 }
 
 // AppendBook is the shared record of every landed append, across every node of a cluster.
 type AppendBook struct {
-	mu    sync.Mutex
-	recs  []AppendRecord
-	stats LogStats
+	// land serialises every landing (an append or a fence reaching the inner store) with its record,
+	// so the record's view of "what had already landed" is the store's own order.
+	land sync.Mutex
+
+	mu       sync.Mutex
+	recs     []AppendRecord
+	stats    LogStats
+	maxEpoch map[string]uint64 // room -> highest epoch written or fenced so far
 }
 
 // NewAppendBook returns an empty book.
-func NewAppendBook() *AppendBook { return &AppendBook{} }
+func NewAppendBook() *AppendBook { return &AppendBook{maxEpoch: map[string]uint64{}} }
 
 // Records returns every landed append, in landing order.
 func (b *AppendBook) Records() []AppendRecord {
@@ -57,11 +76,33 @@ func (b *AppendBook) Stats() LogStats {
 
 func (b *AppendBook) count(fn func(*LogStats)) { b.mu.Lock(); fn(&b.stats); b.mu.Unlock() }
 
-func (b *AppendBook) add(r AppendRecord) {
+// add records r, deciding its term and whether it was a zombie. Call it with b.land held, inside the
+// same critical section as the landing (and, for an unfenced write, with maxTok read there too).
+func (b *AppendBook) add(r AppendRecord, maxGranted uint64) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r.Epoch > 0 {
+		r.Token = r.Epoch
+		r.Superseded = r.Epoch < b.maxEpoch[r.Room]
+		b.maxEpoch[r.Room] = max(b.maxEpoch[r.Room], r.Epoch)
+	} else {
+		r.Token = r.GrantToken
+		r.Unfenced = true
+		r.Superseded = r.GrantToken < maxGranted
+		b.stats.Unfenced++
+	}
+	if r.Superseded {
+		b.stats.Zombie++
+	}
 	b.recs = append(b.recs, r)
 	b.stats.Appends++
-	b.mu.Unlock()
+}
+
+func (b *AppendBook) fenced(room string, epoch uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.maxEpoch[room] = max(b.maxEpoch[room], epoch)
+	b.stats.Fences++
 }
 
 // LogOp names the operation a Log hook is called for.
@@ -166,18 +207,31 @@ func (l *Log) before(op LogOp) (kill func(), land bool, err error) {
 	return nil, false, nil
 }
 
-func (l *Log) record(roomID string, seq uint64) {
-	r := AppendRecord{Room: roomID, Seq: seq, Node: l.node}
-	if l.clocks != nil {
-		r.NodeNow, r.TrueNow = l.clocks.Now(l.node), l.clocks.True()
-	}
-	if l.co != nil {
-		if g, ok := l.co.LatestGrant(roomID, l.node); ok {
-			r.Token, r.Expiry = g.Token, g.Expiry
+// landed runs land — one call to the inner store — atomically with the coordinator and every other
+// landing, and records the append if it landed. Nothing here blocks: the inner store is in-process.
+func (l *Log) landAppend(ctx context.Context, roomID string, seq, epoch uint64, event *aetherv1.Event) error {
+	var err error
+	do := func(latest Grant, granted bool, maxTok uint64) {
+		l.book.land.Lock()
+		defer l.book.land.Unlock()
+		if err = l.inner.Append(ctx, roomID, seq, epoch, event); err != nil {
+			return
 		}
-		r.Superseded = r.Token < l.co.MaxToken(roomID)
+		r := AppendRecord{Room: roomID, Seq: seq, Node: l.node, Epoch: epoch}
+		if l.clocks != nil {
+			r.NodeNow, r.TrueNow = l.clocks.Now(l.node), l.clocks.True()
+		}
+		if granted {
+			r.GrantToken, r.Expiry = latest.Token, latest.Expiry
+		}
+		l.book.add(r, maxTok)
 	}
-	l.book.add(r)
+	if l.co == nil {
+		do(Grant{}, false, 0)
+	} else {
+		l.co.Atomically(roomID, l.node, do)
+	}
+	return err
 }
 
 // Append implements logstore.LogStore.
@@ -188,8 +242,7 @@ func (l *Log) Append(ctx context.Context, roomID string, expectedSeq, epoch uint
 	}
 	if kill != nil {
 		l.book.count(func(s *LogStats) { s.KilledMidWrite++ })
-		if land && l.inner.Append(ctx, roomID, expectedSeq, epoch, event) == nil {
-			l.record(roomID, expectedSeq)
+		if land && l.landAppend(ctx, roomID, expectedSeq, epoch, event) == nil {
 			l.book.count(func(s *LogStats) { s.KilledLanded++ })
 		}
 		kill()
@@ -203,14 +256,19 @@ func (l *Log) Append(ctx context.Context, roomID string, expectedSeq, epoch uint
 	case l.rng.Chance(f.ThrottleProb):
 		l.book.count(func(s *LogStats) { s.Throttled++ })
 		return ErrThrottled
+	case l.rng.Chance(f.AmbiguousLostProb):
+		l.book.count(func(s *LogStats) { s.AmbiguousLost++ })
+		return ErrAmbiguous // it did NOT land; the writer cannot tell this from the landed kind
 	}
-	if err := l.inner.Append(ctx, roomID, expectedSeq, epoch, event); err != nil {
-		if errors.Is(err, logstore.ErrConflict) {
+	if err := l.landAppend(ctx, roomID, expectedSeq, epoch, event); err != nil {
+		switch {
+		case errors.Is(err, logstore.ErrConflict):
 			l.book.count(func(s *LogStats) { s.Conflicts++ })
+		case errors.Is(err, logstore.ErrFenced):
+			l.book.count(func(s *LogStats) { s.Fenced++ })
 		}
 		return err
 	}
-	l.record(roomID, expectedSeq)
 	if l.rng.Chance(f.AmbiguousProb) {
 		l.book.count(func(s *LogStats) { s.Ambiguous++ })
 		return ErrAmbiguous // it landed; the writer is told it might not have
@@ -264,7 +322,16 @@ func (l *Log) Fence(ctx context.Context, roomID string, epoch uint64) error {
 	if l.prof.Log().RefuseWrites {
 		return ErrRefused
 	}
-	return l.inner.Fence(ctx, roomID, epoch)
+	l.book.land.Lock()
+	defer l.book.land.Unlock()
+	if err := l.inner.Fence(ctx, roomID, epoch); err != nil {
+		if errors.Is(err, logstore.ErrFenced) {
+			l.book.count(func(s *LogStats) { s.Fenced++ })
+		}
+		return err
+	}
+	l.book.fenced(roomID, epoch)
+	return nil
 }
 
 // ReadSnapshot implements logstore.LogStore.
