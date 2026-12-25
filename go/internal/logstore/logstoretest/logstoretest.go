@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"testing"
@@ -350,12 +351,23 @@ func testLargeEventRoundTrips(t *testing.T, s logstore.LogStore) {
 // item count — reads back whole from every starting point, on both sides of the page boundary. An
 // adapter that ignored the continuation key would rebuild such a room truncated, its next Append
 // would conflict forever, and the room would be dead.
+// incompressible returns n deterministic pseudo-random bytes for seed: a store or transport that
+// compresses must still carry the full size, so the page boundary by bytes is really crossed.
+func incompressible(seed uint64, n int) []byte {
+	r := rand.New(rand.NewPCG(seed, 0x1f1b))
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(r.Uint32())
+	}
+	return b
+}
+
 func testLogOverOneMiB(t *testing.T, s logstore.LogStore) {
 	const n, size = 14, 100 << 10 // 14 × 100 KiB ≈ 1.4 MiB
 	want := make([]*aetherv1.Event, 0, n)
 	for seq := uint64(1); seq <= n; seq++ {
 		ev := Event("r", seq, "w")
-		ev.GetBody().GetKvSet().Value = bytes.Repeat([]byte{byte('a' + seq)}, size)
+		ev.GetBody().GetKvSet().Value = incompressible(seq, size)
 		mustAppend(t, s, "r", seq, ev)
 		want = append(want, ev)
 	}
@@ -373,7 +385,11 @@ func testManyEvents(t *testing.T, s logstore.LogStore) {
 		t.Fatalf("Read(r, 299) = %v, want just room_seq 300", got)
 	}
 	if got := mustRead(t, s, "r", 37); len(got) != 263 || got[0].GetRoomSeq() != 38 {
-		t.Fatalf("Read(r, 37) = %d events from %d, want 263 from 38", len(got), got[0].GetRoomSeq())
+		first := "none"
+		if len(got) > 0 {
+			first = fmt.Sprint(got[0].GetRoomSeq())
+		}
+		t.Fatalf("Read(r, 37) = %d events from %s, want 263 from 38", len(got), first)
 	}
 }
 
