@@ -89,6 +89,11 @@ tasks:
     cmds:
       - docker build -f go/cmd/aether-node/Dockerfile -t aether-node:dev .
 
+  node:image:multiarch:
+    desc: Build the aether-node image for linux/amd64 and linux/arm64 into the build cache (no push; needs docker buildx)
+    cmds:
+      - docker buildx build --platform linux/amd64,linux/arm64 -f go/cmd/aether-node/Dockerfile --output type=cacheonly .
+
   # --- Protobuf (buf) ---
   proto:gen:
     desc: Generate Go + TS from Protobuf
