@@ -14,7 +14,7 @@ import (
 // gets it restarts from a snapshot instead — a deep resume. The owner RPC reports it as
 // OUT_OF_RANGE. A store with retention also returns it for a write to a broken room (one that lost
 // a live event; see "Retention").
-var ErrTooOld = errors.New("logstore: fromSeq is below the log floor")
+var ErrTooOld = errors.New("logstore: events are no longer stored")
 
 // ErrNotCovered is returned by Compact when the requested floor is not covered: it is above the
 // room's newest snapshot or above the room's head, or the room has no snapshot at all. Events

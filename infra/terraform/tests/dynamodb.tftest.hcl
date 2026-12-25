@@ -75,15 +75,15 @@ run "tables_match_the_node_contract" {
   }
 
   assert {
-    condition = (length(aws_dynamodb_table.this["log"].ttl) == 1 &&
-      aws_dynamodb_table.this["log"].ttl[0].attribute_name == "expires_at" &&
-    aws_dynamodb_table.this["log"].ttl[0].enabled)
-    error_message = "log retention must use the dedicated `expires_at` attribute (inert unless AETHER_LOG_RETENTION is set)."
+    condition = alltrue([for k in ["log", "snapshots"] : (length(aws_dynamodb_table.this[k].ttl) == 1 &&
+      aws_dynamodb_table.this[k].ttl[0].attribute_name == "expires_at" &&
+    aws_dynamodb_table.this[k].ttl[0].enabled)])
+    error_message = "log retention (D-RET) must use the dedicated `expires_at` attribute on the log and snapshot tables: the adapter stamps every item of a room, snapshots included."
   }
 
   assert {
-    condition     = alltrue([for k in ["snapshots", "leases"] : length(aws_dynamodb_table.this[k].ttl) == 0])
-    error_message = "snapshots and leases must never have a TTL: lease rows carry the fencing token, which must rise forever."
+    condition     = length(aws_dynamodb_table.this["leases"].ttl) == 0
+    error_message = "leases must never have a TTL: lease rows carry the fencing token, which must rise forever."
   }
 }
 

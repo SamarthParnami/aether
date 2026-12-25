@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -40,126 +41,146 @@ func partKey(wid, i uint64) types.AttributeValue {
 	return &types.AttributeValueMemberN{Value: fmt.Sprintf("-%d%07d", wid, i)}
 }
 
-// errSnapMaxAbove: the room's newest snapshot is above this one, so META's snap_max must not be
-// set. Internal: WriteSnapshot retries without raising snap_max.
-var errSnapMaxAbove = errors.New("dynamolog: a newer snapshot exists")
-
-// snapshotMeta is the META half of WriteSnapshot: raise the epoch, on condition the writer is not
-// fenced and seq is not above the head; with raise, also set snap_max = seq, on condition it does
-// not lower it. A snapshot below the newest (a late older write) takes a second attempt without
-// raise: DynamoDB has no max().
-func (s *Store) snapshotMeta(roomID string, seq, epoch uint64, raise bool) *types.Update {
-	names := map[string]string{"#e": attrEpoch}
-	values := map[string]types.AttributeValue{":e": num(epoch)}
-	update, cond := "SET #e = :e", "(attribute_not_exists(#e) OR #e <= :e)"
-	if seq > 0 || raise {
-		values[":seq"] = num(seq)
+// snapshotExpr is WriteSnapshot's META half: metaExpr's (epoch, lifetime, refresh), plus seq not
+// above the head and, with raise, snap_max = seq on condition it does not fall. A snapshot below
+// the newest (a late older write) takes a second attempt without raise: DynamoDB has no max().
+func (s *Store) snapshotExpr(seq, epoch uint64, raise bool, p plan, now uint64) *expr {
+	x := s.metaExpr(opSnapshot, seq, epoch, p, now)
+	if p.kind == kindReset { // seq 0 (replan): a new lifetime, whose floor and cover metaExpr clears
+		if raise {
+			x.remove = slices.DeleteFunc(x.remove, func(a string) bool { return a == "#sm" })
+			x.v(":seq", seq)
+			x.set = append(x.set, "#sm = :seq")
+		}
+		return x
 	}
 	if seq > 0 { // seq 0, the empty room, is a prefix of every log
-		names["#h"] = attrHead
-		cond += " AND #h >= :seq"
+		x.n("#h", attrHead).v(":seq", seq)
+		x.cond = append(x.cond, "#h >= :seq")
 	}
 	if raise {
-		names["#m"] = attrSnapMax
-		update += ", #m = :seq"
-		cond += " AND (attribute_not_exists(#m) OR #m <= :seq)"
+		x.n("#sm", attrSnapMax).v(":seq", seq)
+		x.set = append(x.set, "#sm = :seq")
+		x.cond = append(x.cond, "(attribute_not_exists(#sm) OR #sm <= :seq)")
 	}
-	return &types.Update{
-		TableName:                           &s.tables.Log,
-		Key:                                 metaKey(roomID),
-		UpdateExpression:                    aws.String(update),
-		ConditionExpression:                 aws.String(cond),
-		ExpressionAttributeNames:            names,
-		ExpressionAttributeValues:           values,
-		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
-	}
+	return x
 }
 
-// snapshotState classifies a failed snapshotMeta condition that is not a fence.
-func snapshotState(op string, seq uint64, raise bool) func(map[string]types.AttributeValue) error {
-	return func(meta map[string]types.AttributeValue) error {
-		head, err := uintAttr(meta, attrHead)
-		if err != nil {
-			return fmt.Errorf("dynamolog: %s: %w", op, err)
-		}
-		if seq > head {
-			return fmt.Errorf("dynamolog: %s: above head %d: %w", op, head, logstore.ErrInvalidArgument)
-		}
-		if raise {
-			return errSnapMaxAbove
-		}
-		return fmt.Errorf("dynamolog: %s: META condition failed at head %d", op, head)
-	}
-}
-
-// WriteSnapshot implements logstore.LogStore.
+// WriteSnapshot implements logstore.LogStore. It is an owner write (retention.go): the manifest,
+// and each part, carries the room's expiry; a write to a room whose META has expired starts a new
+// lifetime at seq 0 and is ErrInvalidArgument above it (above the new lifetime's head, 0).
 func (s *Store) WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	op := fmt.Sprintf("write snapshot %q seq %d epoch %d", roomID, seq, epoch)
 	manifest := map[string]types.AttributeValue{attrRoom: str(roomID), attrSnapSeq: num(seq), attrToken: num(epoch)}
+	partsExp, parts := uint64(0), false // the parts' expiry: the manifest's may not be later
 	if len(data) <= logstore.MaxEventBytes {
 		manifest[attrData] = &types.AttributeValueMemberB{Value: append([]byte{}, data...)} // never nil
 	} else {
-		wid, n, err := s.writeParts(ctx, op, roomID, seq, epoch, data)
+		wid, n, exp, err := s.writeParts(ctx, op, roomID, seq, epoch, data)
 		if err != nil {
 			return err
 		}
 		manifest[attrWID], manifest[attrParts], manifest[attrSize] = num(wid), num(n), num(uint64(len(data)))
+		partsExp, parts = exp, true
 	}
 	ctx, cancel := s.bounded(ctx)
 	defer cancel()
-	for raise := true; ; raise = false { // optimistic: snapshots are written at rising seqs
-		err := s.transact(ctx, op, rejection{epoch: epoch, state: snapshotState(op, seq, raise)},
-			func() *dynamodb.TransactWriteItemsInput {
-				return &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
-					{Update: s.snapshotMeta(roomID, seq, epoch, raise)},
-					{Put: &types.Put{TableName: &s.tables.Snapshots, Item: manifest}},
-				}}
+	raise := true // optimistic: snapshots are written at rising seqs
+	w := writeReq{
+		op: opSnapshot, room: roomID, seq: seq, epoch: epoch, name: op,
+		check: func(m meta) error {
+			if seq > m.head {
+				return fmt.Errorf("dynamolog: %s: above head %d: %w", op, m.head, logstore.ErrInvalidArgument)
+			}
+			if m.hasSnap && m.snapMax > seq {
+				raise = false
+			}
+			return nil
+		},
+		try: func(ctx context.Context, p plan, now uint64) (map[string]types.AttributeValue, bool, error) {
+			x := s.snapshotExpr(seq, epoch, raise, p, now)
+			item := stamp(maps.Clone(manifest), p)
+			if parts && partsExp > 0 && p.ret > 0 {
+				item[attrExp] = num(min(p.exp, partsExp)) // never outlive the parts it names
+			}
+			reasons, err := s.tx(ctx, op, []types.TransactWriteItem{
+				{Update: &types.Update{
+					TableName:                           &s.tables.Log,
+					Key:                                 metaKey(roomID),
+					UpdateExpression:                    x.update(),
+					ConditionExpression:                 x.condition(),
+					ExpressionAttributeNames:            x.names,
+					ExpressionAttributeValues:           x.values,
+					ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+				}},
+				{Put: &types.Put{TableName: &s.tables.Snapshots, Item: item}},
 			})
-		if !raise || !errors.Is(err, errSnapMaxAbove) {
-			return err
-		}
+			switch {
+			case err != nil:
+				return nil, false, err
+			case reasons == nil:
+				return nil, false, nil
+			default:
+				return reasons[0].Item, true, nil
+			}
+		},
 	}
+	if seq > 0 {
+		w.empty = fmt.Errorf("dynamolog: %s: above head 0: %w", op, logstore.ErrInvalidArgument)
+	}
+	return s.write(ctx, w)
 }
 
-// writeParts writes a large blob's parts. A fenced writer or a seq above the head is refused
-// before any part is written (a strongly consistent GetItem of META, 1 RRU), so the usual refusals
-// leave no garbage; the transaction that follows still decides.
-func (s *Store) writeParts(ctx context.Context, op, roomID string, seq, epoch uint64, data []byte) (wid, n uint64, err error) {
-	bctx, cancel := s.bounded(ctx)
-	meta, err := s.getItem(bctx, metaKey(roomID))
+// writeParts writes a large blob's parts and returns their expiry. A fenced writer, a seq above
+// the head or a broken room is refused before any part is written (a strongly consistent GetItem
+// of META, 1 RRU), so the usual refusals leave no garbage; the transaction that follows still
+// decides. The parts expire with the room as that META shows it (retention.go), and the manifest
+// written after them no later.
+func (s *Store) writeParts(ctx context.Context, op, roomID string, seq, epoch uint64, data []byte) (wid, n, exp uint64, err error) {
+	m, err := s.readMeta(ctx, roomID)
 	if err != nil {
-		cancel()
-		return 0, 0, fail(bctx, op, err)
+		return 0, 0, 0, fmt.Errorf("dynamolog: %s: %w", op, err)
 	}
-	cancel()
-	rj := rejection{epoch: epoch, meta: meta, state: snapshotState(op, seq, false)}
-	if stored, err := uintAttr(meta, attrEpoch); err != nil || stored > epoch {
-		return 0, 0, rejected(op, rj)
-	}
-	if head, err := uintAttr(meta, attrHead); err != nil || seq > head {
-		return 0, 0, rejected(op, rj)
+	now := s.nowSec()
+	var p plan
+	switch {
+	case !m.exists || m.gone(now):
+		if seq > 0 {
+			return 0, 0, 0, fmt.Errorf("dynamolog: %s: above head 0: %w", op, logstore.ErrInvalidArgument)
+		}
+		p = s.resetPlan(now) // a new room's first plan has the same expiry
+	case m.epoch > epoch:
+		return 0, 0, 0, fmt.Errorf("dynamolog: %s: stored epoch %d: %w", op, m.epoch, logstore.ErrFenced)
+	case s.broken(m, now):
+		return 0, 0, 0, fmt.Errorf("dynamolog: %s: the room's oldest events expired: %w", op, logstore.ErrTooOld)
+	case seq > m.head:
+		return 0, 0, 0, fmt.Errorf("dynamolog: %s: above head %d: %w", op, m.head, logstore.ErrInvalidArgument)
+	case !m.stamped:
+		p = plan{kind: kindPerm}
+	default:
+		p = s.stampedPlan(m, now)
 	}
 	wid = rand.Uint64N(math.MaxInt64) + 1
 	for ; len(data) > 0; n++ {
 		part := data[:min(len(data), logstore.MaxEventBytes)]
 		data = data[len(part):]
 		pctx, cancel := s.bounded(ctx) // each part has the whole call timeout, like a Read page
-		_, err := s.db.PutItem(pctx, &dynamodb.PutItemInput{TableName: &s.tables.Snapshots, Item: map[string]types.AttributeValue{
+		_, err := s.db.PutItem(pctx, &dynamodb.PutItemInput{TableName: &s.tables.Snapshots, Item: stamp(map[string]types.AttributeValue{
 			attrRoom: str(roomID), attrSnapSeq: partKey(wid, n), attrWID: num(wid), attrPart: num(n),
 			attrData: &types.AttributeValueMemberB{Value: part}, attrToken: num(epoch),
-		}})
+		}, p)})
 		if err != nil {
 			err = fail(pctx, fmt.Sprintf("%s part %d", op, n), err)
 		}
 		cancel()
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 	}
-	return wid, n, nil
+	return wid, n, p.exp, nil
 }
 
 // manifest is a snapshot's manifest item.
@@ -183,8 +204,10 @@ func decodeManifest(item map[string]types.AttributeValue) (manifest, error) {
 	return m, err
 }
 
-// manifests queries the room's manifests (snap_seq 0..maxSeq), newest first; limit 0 is all.
-func (s *Store) manifests(ctx context.Context, roomID string, maxSeq uint64, limit int32) ([]manifest, error) {
+// manifests queries the room's live manifests (snap_seq 0..maxSeq), newest first; limit 0 is all.
+// A manifest that expires before cut (the reader's clock plus the skew allowance) is dead and
+// skipped (retention.go): it may be of an expired lifetime. cut 0 skips none.
+func (s *Store) manifests(ctx context.Context, roomID string, maxSeq uint64, limit int32, cut uint64) ([]manifest, error) {
 	in := &dynamodb.QueryInput{
 		TableName:                &s.tables.Snapshots,
 		KeyConditionExpression:   aws.String("#r = :r AND #s BETWEEN :lo AND :hi"),
@@ -205,6 +228,13 @@ func (s *Store) manifests(ctx context.Context, roomID string, maxSeq uint64, lim
 			return nil, fmt.Errorf("dynamolog: snapshots of %q: %w", roomID, err)
 		}
 		for _, item := range page.Items {
+			isDead, err := dead(item, cut)
+			if err != nil {
+				return nil, fmt.Errorf("dynamolog: snapshots of %q: %w", roomID, err)
+			}
+			if isDead {
+				continue
+			}
 			m, err := decodeManifest(item)
 			if err != nil {
 				return nil, fmt.Errorf("dynamolog: snapshots of %q: %w", roomID, err)
@@ -275,8 +305,9 @@ func (s *Store) snapshotAtMost(ctx context.Context, roomID string, maxSeq uint64
 	if err := ctx.Err(); err != nil {
 		return nil, 0, false, err
 	}
+	cut := s.nowSec() + seconds(s.skew)
 	for attempt := 1; ; attempt++ {
-		ms, err := s.manifests(ctx, roomID, maxSeq, 1)
+		ms, err := s.manifests(ctx, roomID, maxSeq, 1, cut)
 		if err != nil || len(ms) == 0 {
 			return nil, 0, false, err
 		}
@@ -306,13 +337,14 @@ func (s *Store) ReadSnapshotBefore(ctx context.Context, roomID string, beforeSeq
 	return s.snapshotAtMost(ctx, roomID, beforeSeq-1)
 }
 
-// PruneSnapshots implements logstore.Compaction. It lists the manifests (a Query; billed on their
-// full size, ≈ 1 RRU per 4 KB snapshot), then deletes all but the keep newest in a transaction with
-// META's epoch Update, so a deposed owner deletes nothing once the new owner has fenced. With
-// nothing to delete it is a Fence (1 WRU). Each delete in the transaction is 2 WRU per KB: ≈ 10 WRU
-// for a 4 KB snapshot, ≈ $5/mo at 1,000 classes pruning 4 per class-hour (#129 needs DeleteItem).
-// Then it deletes the parts no manifest names (sweepParts). More than maxPrune snapshots take
-// several transactions, each fenced.
+// PruneSnapshots implements logstore.Compaction. It lists the live manifests (a Query; billed on
+// their full size, ≈ 1 RRU per 4 KB snapshot), then deletes all but the keep newest in a
+// transaction with META's epoch Update, an owner write like Fence (retention.go), so a deposed
+// owner deletes nothing once the new owner has fenced. Dead manifests are neither kept nor
+// deleted: the TTL removes them. With nothing to delete it is a Fence (1 WRU). Each delete in the
+// transaction is 2 WRU per KB: ≈ 10 WRU for a 4 KB snapshot, ≈ $5/mo at 1,000 classes pruning 4
+// per class-hour (#129 needs DeleteItem). Then it deletes the parts no manifest names
+// (sweepParts). More than maxPrune snapshots take several transactions, each fenced.
 func (s *Store) PruneSnapshots(ctx context.Context, roomID string, keep int, epoch uint64) ([]uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -321,7 +353,7 @@ func (s *Store) PruneSnapshots(ctx context.Context, roomID string, keep int, epo
 		return nil, fmt.Errorf("dynamolog: prune %q keep %d: the newest snapshot is never deleted: %w", roomID, keep, logstore.ErrInvalidArgument)
 	}
 	op := fmt.Sprintf("prune %q keep %d epoch %d", roomID, keep, epoch)
-	all, err := s.manifests(ctx, roomID, math.MaxUint64, 0)
+	all, err := s.manifests(ctx, roomID, math.MaxUint64, 0, s.nowSec()+seconds(s.skew))
 	if err != nil {
 		return nil, err
 	}
@@ -337,9 +369,9 @@ func (s *Store) PruneSnapshots(ctx context.Context, roomID string, keep int, epo
 	}
 	gone := map[uint64]bool{} // wids of the pruned manifests: their parts go too
 	for batch := range slices.Chunk(pruned, maxPrune) {
-		items := []types.TransactWriteItem{{Update: s.metaUpdate(roomID, 0, epoch, false)}}
+		deletes := make([]types.TransactWriteItem, 0, len(batch))
 		for _, m := range batch {
-			items = append(items, types.TransactWriteItem{Delete: &types.Delete{
+			deletes = append(deletes, types.TransactWriteItem{Delete: &types.Delete{
 				TableName: &s.tables.Snapshots, Key: key(roomID, attrSnapSeq, m.seq),
 			}})
 			if m.parts > 0 {
@@ -347,8 +379,28 @@ func (s *Store) PruneSnapshots(ctx context.Context, roomID string, keep int, epo
 			}
 		}
 		bctx, cancel := s.bounded(ctx)
-		err := s.transact(bctx, op, rejection{epoch: epoch, seqErr: logstore.ErrFenced}, func() *dynamodb.TransactWriteItemsInput {
-			return &dynamodb.TransactWriteItemsInput{TransactItems: items}
+		err := s.write(bctx, writeReq{
+			op: opFence, room: roomID, epoch: epoch, name: op,
+			try: func(ctx context.Context, p plan, now uint64) (map[string]types.AttributeValue, bool, error) {
+				x := s.metaExpr(opFence, 0, epoch, p, now)
+				reasons, err := s.tx(ctx, op, append([]types.TransactWriteItem{{Update: &types.Update{
+					TableName:                           &s.tables.Log,
+					Key:                                 metaKey(roomID),
+					UpdateExpression:                    x.update(),
+					ConditionExpression:                 x.condition(),
+					ExpressionAttributeNames:            x.names,
+					ExpressionAttributeValues:           x.values,
+					ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+				}}}, deletes...))
+				switch {
+				case err != nil:
+					return nil, false, err
+				case reasons == nil:
+					return nil, false, nil
+				default:
+					return reasons[0].Item, true, nil
+				}
+			},
 		})
 		cancel()
 		if err != nil {
@@ -363,7 +415,9 @@ func (s *Store) PruneSnapshots(ctx context.Context, roomID string, keep int, epo
 
 // sweepParts deletes the room's parts that no manifest names and that can never be named again:
 // those of manifests just pruned (gone), and those written below epoch — PruneSnapshots has just
-// fenced at epoch, so no lower writer can land a manifest any more. Parts of this epoch's own
+// fenced at epoch, so no lower writer can land a manifest any more. A dead manifest (retention.go)
+// still names its parts here: to a reader whose clock is behind this one's it may be live, and the
+// TTL deletes them with it. Parts of this epoch's own
 // interrupted writes are left to a later owner's prune: they could belong to a write still in
 // flight. The manifests are listed again after the fence, so a lower writer's last manifest is seen.
 // Cost: one Query of the parts (empty, so ≈ 1 RRU, when every snapshot is under MaxEventBytes) and,
@@ -387,7 +441,7 @@ func (s *Store) sweepParts(ctx context.Context, op, roomID string, epoch uint64,
 		}
 		for _, item := range page.Items {
 			if named == nil {
-				ms, err := s.manifests(ctx, roomID, math.MaxUint64, 0)
+				ms, err := s.manifests(ctx, roomID, math.MaxUint64, 0, 0) // dead ones too: see below
 				if err != nil {
 					return err
 				}

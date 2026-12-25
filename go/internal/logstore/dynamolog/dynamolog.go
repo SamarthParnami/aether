@@ -138,6 +138,13 @@ type Store struct {
 	callTimeout time.Duration
 	pageSize    int32
 	maxAttempts int
+
+	// retention (retention.go)
+	retention    time.Duration
+	now          func() time.Time
+	refreshLag   time.Duration
+	skew         time.Duration
+	refreshChunk int
 }
 
 // Option configures a Store.
@@ -169,7 +176,11 @@ func WithMaxAttempts(n int) Option {
 
 // New returns a store over db (normally a *dynamodb.Client the caller built) and tables.
 func New(db API, tables Tables, opts ...Option) *Store {
-	s := &Store{db: db, tables: tables, callTimeout: 2 * time.Second, maxAttempts: 8}
+	s := &Store{
+		db: db, tables: tables, callTimeout: 2 * time.Second, maxAttempts: 8,
+		retention: DefaultRetention, now: time.Now, refreshLag: DefaultRefreshLag, skew: DefaultClockSkew,
+		refreshChunk: maxRefreshChunk,
+	}
 	for _, o := range opts {
 		o(s)
 	}
@@ -279,35 +290,41 @@ func unavailable(err error) bool {
 	return errors.As(err, &status) && status.HTTPStatusCode() >= 500
 }
 
-// Fence implements logstore.LogStore.
+// Fence implements logstore.LogStore. On a room whose META has expired it starts a new lifetime
+// (retention.go).
 func (s *Store) Fence(ctx context.Context, roomID string, epoch uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx, cancel := s.bounded(ctx)
 	defer cancel()
-	err := s.retryConflicts(ctx, func() error {
-		_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-			TableName:                &s.tables.Log,
-			Key:                      metaKey(roomID),
-			UpdateExpression:         aws.String("SET #e = :e"),
-			ConditionExpression:      aws.String("attribute_not_exists(#e) OR #e <= :e"),
-			ExpressionAttributeNames: map[string]string{"#e": attrEpoch},
-			ExpressionAttributeValues: map[string]types.AttributeValue{
-				":e": num(epoch),
-			},
-		})
-		return err
+	return s.write(ctx, writeReq{
+		op: opFence, room: roomID, epoch: epoch, name: fmt.Sprintf("fence %q at epoch %d", roomID, epoch),
+		try: func(ctx context.Context, p plan, now uint64) (map[string]types.AttributeValue, bool, error) {
+			x := s.metaExpr(opFence, 0, epoch, p, now)
+			err := s.retryConflicts(ctx, func() error {
+				_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+					TableName:                           &s.tables.Log,
+					Key:                                 metaKey(roomID),
+					UpdateExpression:                    x.update(),
+					ConditionExpression:                 x.condition(),
+					ExpressionAttributeNames:            x.names,
+					ExpressionAttributeValues:           x.values,
+					ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+				})
+				return err
+			})
+			var ccf *types.ConditionalCheckFailedException
+			switch {
+			case err == nil:
+				return nil, false, nil
+			case errors.As(err, &ccf):
+				return ccf.Item, true, nil
+			default:
+				return nil, false, fail(ctx, "fence "+roomID, err)
+			}
+		},
 	})
-	var ccf *types.ConditionalCheckFailedException
-	switch {
-	case err == nil:
-		return nil
-	case errors.As(err, &ccf):
-		return fmt.Errorf("dynamolog: fence %q at epoch %d: %w", roomID, epoch, logstore.ErrFenced)
-	default:
-		return fail(ctx, "fence "+roomID, err)
-	}
 }
 
 // retryConflicts runs call, a single-item write, again while it fails with
@@ -330,35 +347,6 @@ func (s *Store) retryConflicts(ctx context.Context, call func() error) error {
 		if serr := sleep(ctx, backoff(attempt)); serr != nil {
 			return serr
 		}
-	}
-}
-
-// metaUpdate is the META half of a fenced write: raise epoch to e (and, when setHead, advance head
-// from seq-1 to seq) on condition the writer is not fenced and, when setHead, the head matches.
-func (s *Store) metaUpdate(roomID string, seq, epoch uint64, setHead bool) *types.Update {
-	names := map[string]string{"#e": attrEpoch}
-	values := map[string]types.AttributeValue{":e": num(epoch)}
-	update := "SET #e = :e"
-	cond := "(attribute_not_exists(#e) OR #e <= :e)"
-	if setHead {
-		names["#h"] = attrHead
-		values[":seq"] = num(seq)
-		update = "SET #h = :seq, #e = :e"
-		if seq == 1 {
-			cond = "attribute_not_exists(#h) AND " + cond
-		} else {
-			values[":prev"] = num(seq - 1)
-			cond = "#h = :prev AND " + cond
-		}
-	}
-	return &types.Update{
-		TableName:                           &s.tables.Log,
-		Key:                                 metaKey(roomID),
-		UpdateExpression:                    aws.String(update),
-		ConditionExpression:                 aws.String(cond),
-		ExpressionAttributeNames:            names,
-		ExpressionAttributeValues:           values,
-		ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
 	}
 }
 
@@ -388,71 +376,61 @@ func (s *Store) Append(ctx context.Context, roomID string, expectedSeq, epoch ui
 	if expectedSeq == metaSeq {
 		// room_seq 0 is the META item and never holds an event: always rejected, with nothing
 		// attempted. Which rejection depends on the stored epoch, as for any other bad seq.
-		meta, err := s.getItem(ctx, metaKey(roomID))
+		item, err := s.getItem(ctx, metaKey(roomID))
 		if err != nil {
 			return fail(ctx, op, err)
 		}
-		return rejected(op, rejection{epoch: epoch, meta: meta, seqErr: logstore.ErrConflict})
+		m, err := decodeMeta(item)
+		if err != nil {
+			return fmt.Errorf("dynamolog: %s: %w", op, err)
+		}
+		if !m.gone(s.nowSec()) && m.epoch > epoch {
+			return fmt.Errorf("dynamolog: %s: stored epoch %d: %w", op, m.epoch, logstore.ErrFenced)
+		}
+		return fmt.Errorf("dynamolog: %s: head %d: %w", op, m.head, logstore.ErrConflict)
 	}
-	build := func() *dynamodb.TransactWriteItemsInput {
-		return &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
-			{Update: s.metaUpdate(roomID, expectedSeq, epoch, true)},
-			{Put: &types.Put{
-				TableName: &s.tables.Log,
-				Item: map[string]types.AttributeValue{
-					attrRoom:  str(roomID),
-					attrSeq:   num(expectedSeq),
-					attrEvent: &types.AttributeValueMemberB{Value: ev},
-					attrEpoch: num(epoch),
-				},
-				ConditionExpression:      aws.String("attribute_not_exists(#r)"),
-				ExpressionAttributeNames: map[string]string{"#r": attrRoom},
-			}},
-		}}
-	}
-	return s.transact(ctx, op, rejection{epoch: epoch, seqErr: logstore.ErrConflict}, build)
-}
-
-// transact runs the transaction build() returns, retrying transient cancellations. A condition
-// failure is classified by rejected().
-func (s *Store) transact(
-	ctx context.Context, op string, rj rejection, build func() *dynamodb.TransactWriteItemsInput,
-) error {
-	for attempt := 1; ; attempt++ {
-		_, err := s.db.TransactWriteItems(ctx, build()) // fresh input → fresh idempotency token
-		if err == nil {
-			return nil
-		}
-		var tce *types.TransactionCanceledException
-		if !errors.As(err, &tce) {
-			return fail(ctx, op, err)
-		}
-		reasons := tce.CancellationReasons
-		switch meta := reasonCode(reasons, 0); {
-		case meta == codeConditionalCheckFailed:
-			rj.meta = reasons[0].Item
-			return rejected(op, rj)
-		case transientCode(meta):
-			// META was not evaluated (it was contended or throttled), so nothing is known yet about
-			// fencing or the head, whatever the other items say: retry. In particular a failed Put
-			// next to it must not be read as a conflict, which would answer a deposed writer
-			// ErrConflict where its due is ErrFenced.
-		case (meta == "" || meta == "None") && reasonCode(reasons, 1) == codeConditionalCheckFailed:
-			// META passed its condition but the event item already exists: the log and its head
-			// disagree, which only an out-of-band edit can cause. Refuse, as a conflict.
-			return fmt.Errorf("dynamolog: %s: event item exists past META head: %w", op, logstore.ErrConflict)
-		case !transient(reasons):
-			return fmt.Errorf("dynamolog: %s: %w", op, err) // e.g. a validation reason: not retryable
-		}
-		if attempt >= s.maxAttempts {
-			// Still contended or throttled after every attempt: nothing was written (a cancelled
-			// transaction writes nothing), and the store is, for now, unavailable to this write.
-			return fmt.Errorf("dynamolog: %s (attempt %d): %w: %w", op, attempt, logstore.ErrUnavailable, err)
-		}
-		if err := sleep(ctx, backoff(attempt)); err != nil {
-			return fail(ctx, op, err)
-		}
-	}
+	return s.write(ctx, writeReq{
+		op: opAppend, room: roomID, seq: expectedSeq, epoch: epoch, name: op,
+		try: func(ctx context.Context, p plan, now uint64) (map[string]types.AttributeValue, bool, error) {
+			x := s.metaExpr(opAppend, expectedSeq, epoch, p, now)
+			reasons, err := s.tx(ctx, op, []types.TransactWriteItem{
+				{Update: &types.Update{
+					TableName:                           &s.tables.Log,
+					Key:                                 metaKey(roomID),
+					UpdateExpression:                    x.update(),
+					ConditionExpression:                 x.condition(),
+					ExpressionAttributeNames:            x.names,
+					ExpressionAttributeValues:           x.values,
+					ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+				}},
+				{Put: &types.Put{
+					TableName: &s.tables.Log,
+					Item: stamp(map[string]types.AttributeValue{
+						attrRoom:  str(roomID),
+						attrSeq:   num(expectedSeq),
+						attrEvent: &types.AttributeValueMemberB{Value: ev},
+						attrEpoch: num(epoch),
+					}, p),
+					// An item there already may only be one of an expired lifetime.
+					ConditionExpression:       aws.String("attribute_not_exists(#r) OR #x < :now"),
+					ExpressionAttributeNames:  map[string]string{"#r": attrRoom, "#x": attrExp},
+					ExpressionAttributeValues: map[string]types.AttributeValue{":now": num(now)},
+				}},
+			})
+			switch {
+			case err != nil:
+				return nil, false, err
+			case reasons == nil:
+				return nil, false, nil
+			case reasonCode(reasons, 0) == codeConditionalCheckFailed:
+				return reasons[0].Item, true, nil
+			default:
+				// META passed its condition but a live event item already exists: the log and its
+				// head disagree, which only an out-of-band edit can cause. Refuse, as a conflict.
+				return nil, false, fmt.Errorf("dynamolog: %s: event item exists past META head: %w", op, logstore.ErrConflict)
+			}
+		},
+	})
 }
 
 func reasonCode(reasons []types.CancellationReason, i int) string {
@@ -503,37 +481,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// rejection is what is known about a write whose META condition failed.
-type rejection struct {
-	epoch  uint64
-	meta   map[string]types.AttributeValue // the old META item; nil: there was none
-	seqErr error                           // what a failure of the non-epoch condition means
-	// state, if set, replaces seqErr: it classifies a failure that is not a fence from the old META
-	// item (the compaction writes' head and cover checks).
-	state func(meta map[string]types.AttributeValue) error
-}
-
-// rejected turns a failed META condition into ErrFenced or rj.seqErr. ErrFenced wins whenever the
-// stored epoch is above the writer's. A taken seq is refused even when the event there is the
-// same one (see logstore.LogStore.Append): no look at the stored event, so no extra read.
-func rejected(op string, rj rejection) error {
-	stored, err := uintAttr(rj.meta, attrEpoch)
-	if err != nil {
-		return fmt.Errorf("dynamolog: %s: %w", op, err)
-	}
-	head, err := uintAttr(rj.meta, attrHead)
-	if err != nil {
-		return fmt.Errorf("dynamolog: %s: %w", op, err)
-	}
-	if stored > rj.epoch {
-		return fmt.Errorf("dynamolog: %s: stored epoch %d: %w", op, stored, logstore.ErrFenced)
-	}
-	if rj.state != nil {
-		return rj.state(rj.meta)
-	}
-	return fmt.Errorf("dynamolog: %s: head %d: %w", op, head, rj.seqErr)
-}
-
 func (s *Store) getItem(ctx context.Context, k map[string]types.AttributeValue) (map[string]types.AttributeValue, error) {
 	out, err := s.db.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName:      &s.tables.Log,
@@ -546,7 +493,7 @@ func (s *Store) getItem(ctx context.Context, k map[string]types.AttributeValue) 
 	return out.Item, nil
 }
 
-// Head implements logstore.LogStore.
+// Head implements logstore.LogStore. A room whose META has expired has head 0.
 func (s *Store) Head(ctx context.Context, roomID string) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -557,17 +504,20 @@ func (s *Store) Head(ctx context.Context, roomID string) (uint64, error) {
 		TableName:                &s.tables.Log,
 		Key:                      metaKey(roomID),
 		ConsistentRead:           aws.Bool(true),
-		ProjectionExpression:     aws.String("#h"),
-		ExpressionAttributeNames: map[string]string{"#h": attrHead},
+		ProjectionExpression:     aws.String("#h, #x"),
+		ExpressionAttributeNames: map[string]string{"#h": attrHead, "#x": attrExp},
 	})
 	if err != nil {
 		return 0, fail(ctx, "head "+roomID, err)
 	}
-	head, err := uintAttr(out.Item, attrHead)
+	m, err := decodeMeta(out.Item)
 	if err != nil {
 		return 0, fmt.Errorf("dynamolog: head %q: %w", roomID, err)
 	}
-	return head, nil
+	if m.gone(s.nowSec()) {
+		return 0, nil
+	}
+	return m.head, nil
 }
 
 // Read implements logstore.LogStore.
@@ -585,30 +535,44 @@ func (s *Store) Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aet
 
 // ReadWithEpochs is Read plus the fencing epoch each event was appended under. It is a test and
 // debug hook (the chaos harness checks epochs never decrease along a log), not part of LogStore.
+//
+// It never returns a short read: exactly the events fromSeq+1..head, or logstore.ErrTooOld. It
+// first reads META (one strongly consistent GetItem, 1 RRU; compaction.go): a room whose META has
+// expired is gone and reads as empty (retention.go); a fromSeq below the floor, or a room whose
+// oldest events may have expired, is ErrTooOld. Then it Queries room_seq BETWEEN fromSeq+1 AND the
+// head just read, so an item above the head (one of an expired lifetime that DynamoDB has not
+// deleted yet, or an out-of-band write) is neither returned nor billed. Every item must be live
+// (dead: expired by the reader's clock plus the skew allowance) and the run contiguous to the head.
 func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint64) ([]logstore.EpochEvent, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	floor, head, err := s.floorAndHead(ctx, roomID)
+	now := s.nowSec()
+	m, err := s.readMeta(ctx, roomID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("dynamolog: read %q from %d: %w", roomID, fromSeq, err)
 	}
-	if fromSeq < floor {
-		return nil, fmt.Errorf("dynamolog: read %q from %d: floor %d: %w", roomID, fromSeq, floor, logstore.ErrTooOld)
-	}
-	if fromSeq >= head {
+	switch {
+	case m.gone(now):
+		return nil, nil // the room's lifetime is over: nothing of it is stored
+	case fromSeq < m.floor:
+		return nil, fmt.Errorf("dynamolog: read %q from %d: floor %d: %w", roomID, fromSeq, m.floor, logstore.ErrTooOld)
+	case s.broken(m, now):
+		return nil, fmt.Errorf("dynamolog: read %q from %d: the room's oldest events expired (oldest expiry %d, now %d): %w",
+			roomID, fromSeq, m.live, now, logstore.ErrTooOld)
+	case fromSeq >= m.head:
 		return nil, nil
 	}
+	head, cut := m.head, now+seconds(s.skew)
 	in := &dynamodb.QueryInput{
 		TableName: &s.tables.Log,
-		// Bounded by the head just read: no event above it (an item past META's head is not part of
-		// the log), and room_seq >= fromSeq+1 >= 1 skips the META item at room_seq 0.
+		// room_seq >= fromSeq+1 >= 1 also skips the META item at room_seq 0.
 		KeyConditionExpression:   aws.String("#r = :r AND #s BETWEEN :lo AND :hi"),
-		ExpressionAttributeNames: map[string]string{"#r": attrRoom, "#s": attrSeq, "#v": attrEvent, "#e": attrEpoch},
+		ExpressionAttributeNames: map[string]string{"#r": attrRoom, "#s": attrSeq, "#v": attrEvent, "#e": attrEpoch, "#x": attrExp},
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":r": str(roomID), ":lo": num(fromSeq + 1), ":hi": num(head),
 		},
-		ProjectionExpression: aws.String("#s, #v, #e"),
+		ProjectionExpression: aws.String("#s, #v, #e, #x"),
 		ConsistentRead:       aws.Bool(true),
 	}
 	if s.pageSize > 0 {
@@ -621,9 +585,17 @@ func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint6
 			return nil, fmt.Errorf("dynamolog: read %q from %d: %w", roomID, fromSeq, err) // classified by queryPage
 		}
 		for _, item := range page.Items {
+			isDead, err := dead(item, cut)
+			if err != nil {
+				return nil, fmt.Errorf("dynamolog: read %q from %d: %w", roomID, fromSeq, err)
+			}
 			e, err := decodeEvent(item)
 			if err != nil {
-				return nil, fmt.Errorf("dynamolog: read %q: %w", roomID, err)
+				return nil, fmt.Errorf("dynamolog: read %q from %d: %w", roomID, fromSeq, err)
+			}
+			if isDead {
+				return nil, fmt.Errorf("dynamolog: read %q from %d: event %d expired: %w",
+					roomID, fromSeq, e.Event.GetRoomSeq(), logstore.ErrTooOld)
 			}
 			out = append(out, e)
 		}
@@ -638,12 +610,12 @@ func (s *Store) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint6
 }
 
 // checkRun refuses a short read: Read returns every event from fromSeq+1 to the head it read
-// before its Query, exactly. Events at or below the floor may be deleted (by the retention TTL,
-// D-RET), and a delete between the floor check and the Query would otherwise show as a gap or a
-// missing tail. ErrTooOld sends the reader to a snapshot (a deep resume).
+// before its Query, exactly. An event can be missing only if it was deleted (by the retention TTL,
+// D-RET) between the META read and the Query: never a gap or a missing tail, ErrTooOld instead,
+// which sends the reader to a snapshot (a deep resume).
 func checkRun(roomID string, fromSeq, head uint64, run []logstore.EpochEvent) error {
 	for i, e := range run {
-		if want := fromSeq + uint64(i) + 1; e.Event.GetRoomSeq() != want {
+		if want := fromSeq + 1 + uint64(i); e.Event.GetRoomSeq() != want {
 			return fmt.Errorf("dynamolog: read %q from %d: room_seq %d is missing: %w", roomID, fromSeq, want, logstore.ErrTooOld)
 		}
 	}
