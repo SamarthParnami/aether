@@ -15,4 +15,3 @@ func TestStringContainsNameAndVersion(t *testing.T) {
 		t.Errorf("String() = %q, want it to contain Version %q", got, Version)
 	}
 }
-// TEMPORARY: touches this package so the PR's flaky job runs it; reverted in the next commit.
