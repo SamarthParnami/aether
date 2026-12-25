@@ -252,7 +252,7 @@ func TestRetentionLongRunningClassLosesNothing(t *testing.T) {
 	var head, snap uint64
 	for hour := 1; hour <= days*24; hour++ {
 		r.clock.Advance(time.Hour)
-		r.reapIfDue(t) // deletion at the moment of expiry
+		r.reapIfDue(t)   // deletion at the moment of expiry
 		if hour%4 == 0 { // a write every 4 hours
 			head++
 			appendN(t, s, room, head, head, 1)
@@ -265,8 +265,15 @@ func TestRetentionLongRunningClassLosesNothing(t *testing.T) {
 			r.reap(t)
 		}
 		if hour%24 == 0 {
-			if n := len(r.items(t, r.tables.Log, room)); uint64(n) != head+1 {
-				t.Fatalf("day %d: %d log items, want %d events + META", hour/24, n, head)
+			items := r.items(t, r.tables.Log, room)
+			if uint64(len(items)) != head+1 {
+				t.Fatalf("day %d: %d log items, want %d events + META", hour/24, len(items), head)
+			}
+			metaExp, _ := numAttr(t, r.metaItem(t, room), "expires_at")
+			for _, it := range append(items, r.items(t, r.tables.Snapshots, room)...) {
+				if x, _ := numAttr(t, it, "expires_at"); x > metaExp {
+					t.Fatalf("day %d: an item expires at %d, after META (%d)", hour/24, x, metaExp)
+				}
 			}
 			wantLog(t, s, room, 0, head)
 			if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || (snap > 0 && (!ok || seq != snap)) {
