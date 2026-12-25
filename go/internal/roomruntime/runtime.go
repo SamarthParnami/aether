@@ -14,6 +14,9 @@
 //     owner's lease lapses, rebuilding state from the log.
 //   - Hard: the durable log's conditional Append (logstore.ErrConflict) still fails a write
 //     from a stale owner even if the lease is briefly wrong — the backstop against split-brain.
+//     The log also offers epoch fencing (logstore.ErrFenced), but this package does not use it
+//     yet: it writes at epoch 0, so only the room_seq condition is in force. Passing the lease
+//     token as the epoch is a separate change.
 //
 // Lease renewal has two halves. Every Commit/Join/Broadcast/stream open claims-or-renews the lease
 // on the request path ("claim-on-serve"), and a per-ROOM background loop (Start, or RenewOwned
@@ -340,7 +343,9 @@ func (r *Runtime) commitLocked(
 	ev.RoomId = roomID
 
 	// Ack-after-persist: the event is real only once the durable, conditional append wins.
-	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), ev); err != nil {
+	// Epoch 0 keeps today's behaviour: no room is fenced above 0 yet.
+	// TODO: pass the lease token as the fencing epoch (and Fence on claim) once acquire threads it.
+	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), 0, ev); err != nil {
 		delete(r.rooms, roomID) // stale/lost ownership — discard so the next access rebuilds
 		return nil, false, err
 	}
@@ -411,16 +416,20 @@ func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.cli
 //
 // The preStop ORDER is load-bearing and silently wrong if reversed:
 //
-//	stop the heartbeat loop → Deregister → wait 2× view refresh → SetDraining(true) →
-//	  Release each room → exit
+//	cancel and wait for any in-flight Register → stop the heartbeat loop → Deregister →
+//	  wait 2× view refresh → SetDraining(true) → Release each room → exit
 //
-// Stopping the heartbeat loop FIRST is not obvious and is easy to omit. membership.Memory revives
-// a deregistered node on its next heartbeat — deliberately, so an aborted drain needs no operator
-// intervention — and it cannot tell that case apart from a heartbeat loop that simply has not been
-// stopped. Since Deregister is mandated to run while the node is still serving, such a heartbeat is
-// in flight by construction, and the drain silently un-drains: Deregister returns nil, one View
-// shows the node gone, and moments later it is back taking placements while it exits. See
-// membership.Registry.Deregister — the structural fix belongs there, not here.
+// A heartbeat can no longer undo the drain: membership.Registry.Heartbeat only extends a live,
+// undrained epoch, so one that lands after Deregister — and one is in flight by construction,
+// because Deregister is mandated to run while the node still serves — is refused by the store.
+// Reviving a node is Register's job alone, which is why an in-flight Register must be cancelled
+// AND waited for before Deregister: one that lands afterwards publishes the node again. Stopping
+// the heartbeat loop before Deregister is still the order, so the loop does not report the drain
+// it is about to see (ErrNotRegistered) as a lost registration. If Deregister itself returns
+// membership.ErrSuperseded, look at the registration it carries: at this node's own address, a
+// Register the lifecycle gave up on still landed, so deregister the epoch it names; at any other
+// address, another process holds the id and the drain must touch nothing. Never "Register again
+// to learn the epoch" — that would overwrite another process's row. See membership.Registry.
 //
 // Deregistering first is what makes the drain converge. Because a node is gateway + owner in one
 // binary, a gateway holding a slightly stale fleet view can still rank this pod first — and if the
@@ -617,9 +626,12 @@ func (r *Runtime) heldCountLocked(now time.Time) int {
 // The granted lease is recorded in owned: its expiry (a capacity cap has to count live leases, not
 // rooms ever touched) and its fencing token, which a renewal pass uses to tell "the record I renewed"
 // from "a newer grant that replaced it while the Renew was in flight". The token is not yet used to
-// fence writes — the room_seq conditional Append is still the only hard guard here. The write that
-// needs it most is logstore.WriteSnapshot (keyed by room_seq with the highest winning, but not
-// fenced): once fenced, a deposed owner cannot write a snapshot at all.
+// fence writes: every write goes to the log at epoch 0, so the room_seq condition on Append is the
+// only guard the log enforces against a deposed owner. logstore already offers epoch fencing (Fence,
+// and the epoch on Append and WriteSnapshot, refused with logstore.ErrFenced); wiring the token in as
+// that epoch, with a Fence on every new term, follows in a separate roomruntime change. Until then a
+// zombie owner whose room_seq happens to be current can still append (and once the runtime writes
+// snapshots, nothing would stop it writing one).
 func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.
