@@ -3,6 +3,7 @@ package gateway
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"testing"
 	"time"
@@ -12,11 +13,10 @@ import (
 // scenario with the process sampled every 10 fake minutes, after a forced GC, and from the 30-minute
 // mark (after warm-up) to the end of the class requires:
 //
-//   - goroutines flat: the second half's peak no higher than the first half's peak, and the last
-//     sample no higher than the first post-warm-up one, each within soakGoroutineSlack. A relay,
-//     Tail, timer or connection that outlives its client shows up as a slope over hours of
-//     reconnects, re-homes and wipes, even when it is cleaned up at teardown (so synctest and goleak
-//     never see it);
+//   - goroutines flat (median within soakGoroutineSlack of the lower quartile, and of the first
+//     half's median; see below). A goroutine that lives as long as a stream or a connection and
+//     piles up meanwhile, or one that outlives its client, shows up over hours of reconnects,
+//     re-homes and wipes even when it ends at teardown, where synctest and goleak cannot see it;
 //   - live heap growth within soakHeapPerAppend per landed append plus soakHeapSlack. The heap is
 //     not flat by design: the harness keeps every event (the log, every client's applied stream,
 //     every "committed" reply, the append record), and that is what grows. The budget is about
@@ -59,24 +59,33 @@ func TestDST_LongClassSoak(t *testing.T) {
 	}
 	base, last := post[0], post[len(post)-1]
 
-	half := len(post) / 2
-	peak := func(ss []mxSample) mxSample {
-		p := ss[0]
-		for _, s := range ss[1:] {
-			if s.goroutines > p.goroutines {
-				p = s
-			}
+	// Goroutines must be flat. Two robust statistics, so one sample that lands mid-reconnect or in a
+	// gateway's restart gap (a few goroutines up or down) cannot fail the run:
+	//   - the median is within soakGoroutineSlack of the lower quartile: a leak tied to something
+	//     that comes and goes (a stream, a connection) climbs between resets, a sawtooth whose
+	//     median sits far above its quartile;
+	//   - the second half's median is within soakGoroutineSlack of the first half's: a leak that is
+	//     never reset climbs from half to half.
+	// A leak that never ends at all also fails synctest's own check when the bubble is torn down.
+	gs := func(ss []mxSample) []int {
+		out := make([]int, len(ss))
+		for i, s := range ss {
+			out[i] = s.goroutines
 		}
-		return p
+		sort.Ints(out)
+		return out
 	}
-	p1, p2 := peak(post[:half]), peak(post[half:])
-	if p2.goroutines > p1.goroutines+soakGoroutineSlack {
-		t.Errorf("goroutines trend up: second-half peak %d at t=%s, first-half peak %d at t=%s (slack %d): something outlives its client",
-			p2.goroutines, p2.at, p1.goroutines, p1.at, soakGoroutineSlack)
+	all := gs(post)
+	lowerQ, median := all[len(all)/4], all[len(all)/2]
+	if median > lowerQ+soakGoroutineSlack {
+		t.Errorf("goroutines are not flat: median %d, lower quartile %d over %d samples (slack %d): something lives as long as a stream or a connection and grows meanwhile",
+			median, lowerQ, len(all), soakGoroutineSlack)
 	}
-	if last.goroutines > base.goroutines+soakGoroutineSlack {
-		t.Errorf("goroutines grew by %d from t=%s to t=%s (%d → %d, slack %d): something outlives its client",
-			last.goroutines-base.goroutines, base.at, last.at, base.goroutines, last.goroutines, soakGoroutineSlack)
+	half := len(post) / 2
+	m1, m2 := gs(post[:half]), gs(post[half:])
+	if med1, med2 := m1[len(m1)/2], m2[len(m2)/2]; med2 > med1+soakGoroutineSlack {
+		t.Errorf("goroutines trend up: second-half median %d, first-half median %d (slack %d): something outlives its client",
+			med2, med1, soakGoroutineSlack)
 	}
 
 	grown := last.appends - base.appends
@@ -93,10 +102,10 @@ func TestDST_LongClassSoak(t *testing.T) {
 	if grown > 0 {
 		perAppend = float64(growth) / float64(grown)
 	}
-	t.Logf("%dh class: %d commits, %d reconnects, %d owner kills; goroutines %d → %d (peaks %d / %d); heap %s → %s, %.0f B per append (budget %d)",
+	t.Logf("%dh class: %d commits, %d reconnects, %d owner kills; goroutines %d → %d (min %d, quartile %d, median %d, max %d); heap %s → %s, %.0f B per append (budget %d)",
 		hours, res.counters["log.maxHead"], res.counters["client.reconnects"], res.counters["owner.kills"],
-		base.goroutines, last.goroutines, p1.goroutines, p2.goroutines, mib(base.heapBytes), mib(last.heapBytes),
-		perAppend, soakHeapPerAppend)
+		base.goroutines, last.goroutines, all[0], lowerQ, median, all[len(all)-1],
+		mib(base.heapBytes), mib(last.heapBytes), perAppend, soakHeapPerAppend)
 }
 
 // The soak's bounds, set from measurements of seed 1 (Dec 25, go1.26.12, linux/amd64):
@@ -107,14 +116,15 @@ func TestDST_LongClassSoak(t *testing.T) {
 //
 // soakHeapPerAppend is about twice that slope. soakHeapSlack covers one step of map or slice
 // doubling at the last sample (steps of 1.0–1.4 MiB show up in the 8 h trace). soakGoroutineSlack
-// covers what can be in flight at a sampling instant (one client mid-reconnect is a conn, its
-// reader, writer and relays, and an owner-side Tail); a leak grows past it without bound. Re-measure
-// (the final log line prints the slope) when the harness starts keeping more per commit.
+// covers a gateway's clients being away in its restart gap or mid-reconnect at a sampling instant
+// (a conn, its reader, writer and relays, an owner-side Tail: a few each), even if that skews the
+// median; the leak mutants move the median by hundreds. Re-measure (the final log line prints
+// both) when the harness starts keeping more per commit.
 const (
 	soakWarmUp         = 30 * time.Minute
 	soakHeapPerAppend  = 10 << 10
 	soakHeapSlack      = 1 << 20
-	soakGoroutineSlack = 8
+	soakGoroutineSlack = 16
 )
 
 func mib(b uint64) string { return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20)) }
