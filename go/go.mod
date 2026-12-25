@@ -9,6 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.51.2
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.3
 	github.com/coder/websocket v1.8.15
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/redis/go-redis/v9 v9.24.1
 	pgregory.net/rapid v1.3.0
 )
