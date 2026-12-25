@@ -146,12 +146,10 @@ const bound = 90 * time.Second
 
 func (c *Class) waitJoined(cl *goclient.Client) {
 	c.t.Helper()
-	deadline := time.Now().Add(bound)
-	for cl.ClientID() == "" {
-		if time.Now().After(deadline) {
-			c.t.Fatalf("%s never joined; node output:\n%s", cl.History().Name, c.Node.Output())
-		}
-		time.Sleep(10 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
+	if err := cl.Wait(ctx, func() bool { return cl.ClientID() != "" }); err != nil {
+		c.t.Fatalf("%s never joined (%v); node output:\n%s", cl.History().Name, err, c.Node.Output())
 	}
 }
 
@@ -189,13 +187,12 @@ func (c *Class) Storm() {
 		before[i] = s.Stats().Reconnects
 	}
 	c.Proxy.Cut()
-	deadline := time.Now().Add(bound)
+	ctx, cancel := context.WithTimeout(context.Background(), bound)
+	defer cancel()
 	for i, s := range c.Students {
-		for s.Stats().Reconnects <= before[i] || !s.Connected() {
-			if time.Now().After(deadline) {
-				c.t.Fatalf("%s never came back from the storm\n%s", s.History().Name, c.describe())
-			}
-			time.Sleep(5 * time.Millisecond)
+		back := func() bool { return s.Stats().Reconnects > before[i] && s.Connected() }
+		if err := s.Wait(ctx, back); err != nil {
+			c.t.Fatalf("%s never came back from the storm (%v)\n%s", s.History().Name, err, c.describe())
 		}
 	}
 }
@@ -316,6 +313,9 @@ func (c *Class) Verify(opts check.Options) check.Report {
 			opts.ExpectRooms[s.History().Name] = []string{c.cfg.Room}
 		}
 	}
+	// Every client of a class is recorded (students, witness, extra drivers), so every log row
+	// must be one of theirs: a row attributed to nobody is a write from nowhere.
+	opts.StrictAttribution = true
 
 	var truth map[string][]check.LogEntry
 	if c.TruthKind() == "dynamodb" {
