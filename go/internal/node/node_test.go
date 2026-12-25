@@ -183,7 +183,7 @@ func TestSmokeJoinCommitDrain(t *testing.T) {
 		defer dcancel()
 		drained <- n.Drain(dctx)
 	}()
-	// readyz flips before the view wait ends (the wait is 2×150ms here).
+	// readyz flips before the view wait ends (the wait is 4×150ms here: Config.viewWait).
 	eventually(t, 2*time.Second, "/readyz to report draining", func() bool {
 		return httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz) == http.StatusServiceUnavailable
 	})
@@ -360,7 +360,8 @@ func TestRunDrainTimeoutExitsNonZeroButReleases(t *testing.T) {
 }
 
 // Two nodes sharing a store form a cluster: a client on node-2 reaches the room node-1 owns over the
-// h2c owner RPC. Draining node-1 mid-class hands the room over — node-2's relay goes FROZEN, the
+// h2c owner RPC (the room is one whose rendezvous primary is node-1, so placement puts it there from
+// either gateway). Draining node-1 mid-class hands the room over — node-2's relay goes FROZEN, the
 // room re-homes onto node-2, the next commit continues the sequence with no gap and no duplicate,
 // and the relay is LIVE again. The client never re-joins.
 func TestClusterDrainHandsTheRoomOver(t *testing.T) {
@@ -370,21 +371,22 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 	b := MemoryBackends()
 	n1 := startNode(t, testConfig(t, "node-1", nil), WithBackends(b))
 	n2 := startNode(t, testConfig(t, "node-2", nil), WithBackends(b))
+	class := roomWithPrimary(t, b.Members, n1.ID(), "class")
 
 	teacher := dialNode(ctx, t, n1, "teacher")
-	teacher.join(ctx, "class", "t", 0)
-	teacher.mustRecv(ctx) // Joined — class is placed on node-1, where its first client connected
+	teacher.join(ctx, class, "t", 0)
+	teacher.mustRecv(ctx) // Joined — class is placed on its primary, node-1
 
 	student := dialNode(ctx, t, n2, "student")
-	student.join(ctx, "class", "s", 0)
+	student.join(ctx, class, "s", 0)
 	if j := student.mustRecv(ctx).GetJoined(); j == nil {
 		t.Fatal("student did not join through node-2")
 	}
-	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != n1.ID() {
+	if l, ok, _ := b.Coord.Current(ctx, class, time.Now()); !ok || l.Owner != n1.ID() {
 		t.Fatalf("class owner = %+v, want node-1 (%s)", l, n1.ID())
 	}
 
-	student.commit(ctx, "class", 1, "hand", "up")
+	student.commit(ctx, class, 1, "hand", "up")
 	var seqs []uint64
 	if ev := student.mustRecv(ctx).GetEvent(); ev == nil || ev.GetRoomSeq() != 1 {
 		t.Fatalf("student echo = %v, want room_seq 1 via node-2 → node-1", ev)
@@ -406,7 +408,7 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 	// version of this test did gate on LIVE and hung whenever the relay skipped the spurious LIVE a
 	// refusing owner can produce — 2 runs in 20 under -race.
 	frames := student.pump(ctx)
-	student.commit(ctx, "class", 2, "hand", "down")
+	student.commit(ctx, class, 2, "hand", "down")
 	retry := time.NewTicker(250 * time.Millisecond)
 	defer retry.Stop()
 	var statuses []aetherv1.RoomStatus_Status
@@ -415,7 +417,7 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("commit 2 never acked after the drain; statuses %v, seqs %v", statuses, seqs)
 		case <-retry.C:
-			student.commit(ctx, "class", 2, "hand", "down") // same client_seq: dedup makes it idempotent
+			student.commit(ctx, class, 2, "hand", "down") // same client_seq: dedup makes it idempotent
 		case m, ok := <-frames:
 			if !ok {
 				t.Fatal("the student's socket on node-2 ended during node-1's drain")
@@ -441,7 +443,7 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 	if statuses[len(statuses)-1] != aetherv1.RoomStatus_STATUS_LIVE {
 		t.Fatalf("room statuses after the drain = %v, want LIVE before room_seq 2", statuses)
 	}
-	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != n2.ID() {
+	if l, ok, _ := b.Coord.Current(ctx, class, time.Now()); !ok || l.Owner != n2.ID() {
 		t.Fatalf("after drain the class is owned by %+v, want node-2 (%s)", l, n2.ID())
 	}
 	if !slices.Equal(seqs, []uint64{1, 2}) {
@@ -457,7 +459,7 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 	}
 	// The teacher reconnects (to the survivor) and resumes from its cursor without a reload.
 	teacher2 := dialNode(ctx, t, n2, "teacher")
-	teacher2.join(ctx, "class", "t", 1)
+	teacher2.join(ctx, class, "t", 1)
 	if j := teacher2.mustRecv(ctx).GetJoined(); j == nil || j.GetSnapshot() != nil {
 		t.Fatalf("resume Joined = %v, want a cursor resume (no snapshot)", j)
 	}
@@ -739,6 +741,25 @@ func (r *lostReplyRegistry) Register(ctx context.Context, n membership.Node, now
 		return 0, context.DeadlineExceeded
 	}
 	return epoch, err
+}
+
+// roomWithPrimary returns the first room named prefix-0, prefix-1, ... whose rendezvous primary in
+// reg's current fleet view is the node id: membership placement puts such a room there from every
+// gateway that sees the same fleet.
+func roomWithPrimary(t *testing.T, reg membership.Registry, id, prefix string) string {
+	t.Helper()
+	v, err := reg.View(context.Background(), time.Now())
+	if err != nil {
+		t.Fatalf("fleet view: %v", err)
+	}
+	for i := range 1000 {
+		room := fmt.Sprintf("%s-%d", prefix, i)
+		if p, ok := v.Primary(room); ok && p.ID == id {
+			return room
+		}
+	}
+	t.Fatalf("no room among %s-0..999 has primary %s in a view of %d nodes", prefix, id, v.Len())
+	return ""
 }
 
 // inViewAt reports whether node id is routable in reg's view at now.

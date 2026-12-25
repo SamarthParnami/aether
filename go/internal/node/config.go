@@ -95,8 +95,8 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	MembershipTTL     time.Duration
 	// ViewRefresh 2s: one strongly consistent membership Scan per gateway per refresh (counted in the
-	// $1.1/node-month above). Buys: a joining or departing node is seen within 2s; the drain waits 2×
-	// this (4s) before refusing rooms.
+	// $1.1/node-month above). Buys: a joining or departing node is seen within 2s; the drain waits 4×
+	// this (8s: viewWait) before refusing rooms.
 	ViewRefresh time.Duration
 	// DrainCloseSpread 5s: no running cost; turns a drained node's reconnects into a 5s trickle.
 	DrainCloseSpread time.Duration
@@ -421,6 +421,14 @@ func (c *Config) validate() []error {
 	if c.MaxRooms < 0 {
 		bad("AETHER_MAX_ROOMS", "must be >= 0 (got %d)", c.MaxRooms)
 	}
+
+	// Placement (07-design-placement). Until P6 walks the ranking on a refusal, a node at its room cap
+	// refuses every room placed on it and that room freezes instead of moving to the next node
+	// (gateway.WithPlacement), so no cap may be set while placement is on.
+	if c.MaxRooms > 0 {
+		bad("AETHER_MAX_ROOMS", "(%d) must be 0: a node at its cap refuses every room placed on it, and the room "+
+			"freezes instead of moving to the next node, until placement walks the ranking on a refusal (P6)", c.MaxRooms)
+	}
 	if c.RPCMaxStreams == 0 {
 		bad("AETHER_RPC_MAX_STREAMS", "must be > 0")
 	}
@@ -478,7 +486,7 @@ func checkBindAddr(addr string) error {
 // drainFloor is the shortest drain that can complete the documented sequence with no client
 // sockets: the view-refresh wait plus the close spread. Load warns (it does not fail) when
 // DrainTimeout is below it, because a short drain is still better than none.
-func (c *Config) drainFloor() time.Duration { return 2*c.ViewRefresh + c.DrainCloseSpread }
+func (c *Config) drainFloor() time.Duration { return c.viewWait() + c.DrainCloseSpread }
 
 // normalizeAdvertise turns AETHER_ADVERTISE_RPC_URL into the host:port that leases carry.
 //
