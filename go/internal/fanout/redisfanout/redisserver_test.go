@@ -17,14 +17,15 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
-	"github.com/SamarthParnami/aether/go/internal/testinfra"
 )
 
 // Tests in this file run against a PRIVATE redis-server process that the test owns, so it can do
 // what must never be done to the shared one: SIGKILL it, restart it empty, SIGSTOP it, FLUSHALL it.
-// They need a redis-server binary, from AETHER_TEST_REDIS_SERVER or PATH. Locally they skip
-// without one; with AETHER_REQUIRE_INTEGRATION=1 (CI) a missing binary FAILS them — CI supplies
-// the binary through AETHER_TEST_REDIS_SERVER, copied from the Redis service image (#88).
+// They need a redis-server binary, from AETHER_TEST_REDIS_SERVER or PATH, and skip without one.
+// CI supplies it through AETHER_TEST_REDIS_SERVER, copied from the Redis service image (#88); a
+// path set there that does not run fails the test, and CI's verbose test step fails on any SKIP,
+// so in CI these tests cannot quietly not run. (They do not fail on AETHER_REQUIRE_INTEGRATION
+// alone: that is also set in CI before #88, which has no binary to give them.)
 //
 // Every (re)start checks that the server answering on the port is the process this test started
 // (INFO's process_id): the port is picked free and then handed to redis-server, and on a restart
@@ -47,9 +48,6 @@ func startRedisServer(t *testing.T) *redisServer {
 	if bin == "" {
 		var err error
 		if bin, err = exec.LookPath("redis-server"); err != nil {
-			if testinfra.Required() {
-				t.Fatalf("no redis-server binary (set %s or put it on PATH): %v", envRedisServer, err)
-			}
 			t.Skipf("no redis-server binary (set %s or put it on PATH): %v", envRedisServer, err)
 		}
 	}
