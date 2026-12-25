@@ -508,15 +508,25 @@ describe('presence', () => {
     expect(said().slice(-4)).toContain(120);
   });
 
-  it('falls back to the interval of the server when ours is refused', async () => {
+  it('falls back to the interval of the server when ours is refused, until we join again', async () => {
     server.longestPresenceInterval = 90;
     renderHook(useParticipants, as(person('a'), { intervalSeconds: 120 }));
-    const b = renderHook(useParticipants, as(person('b')));
-    await settle(5000);
-    expect(ids(b.result)).toEqual(['a', 'b']);
+    await settle(100);
+    expect(said()).toEqual([120, 30]); // at once: until then nobody sees us
     await settle(300_000);
     expect(said().filter((s) => s === 120)).toHaveLength(1);
-    expect(ids(b.result)).toEqual(['a', 'b']);
+
+    server.longestPresenceInterval = 120;
+    act(() => server.dropAll());
+    await settle(5000);
+    expect(said().at(-1)).toBe(120);
+    for (const socket of server.open())
+      socket.push({
+        case: 'nack',
+        value: { roomId: 'r', clientSeq: 0n, reason: NackReason.PERMISSION_DENIED },
+      });
+    await settle(300_000);
+    expect(said().at(-1)).toBe(120); // that was about something else
   });
 
   it('whoever does not say is judged by the interval of the server', async () => {
