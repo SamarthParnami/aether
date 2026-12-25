@@ -57,8 +57,13 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 	wakeB, pollB := startTail(ctx, t, bWake, room), startTail(ctx, t, bPoll, room)
 	wakeB.upTo(t, "B wake-only reader (catch-up)", 1, waitFor)
 	pollB.upTo(t, "B polling reader (catch-up)", 1, waitFor)
-	if err := bWake.Release(ctx, room); err != nil {
-		t.Fatal(err)
+	// Node B runs two Runtimes here (one per reader), and each renews the lease of a room IT holds
+	// on every poll tick, so both must release: a release by bWake alone let bPoll's 20 ms tick
+	// re-claim the room for B before A's first commit (seen once in 20 runs under load).
+	for _, rt := range []*roomruntime.Runtime{bPoll, bWake} {
+		if err := rt.Release(ctx, room); err != nil {
+			t.Fatal(err)
+		}
 	}
 	commit(a, "a", 1) // room_seq 2
 	localA := startTail(ctx, t, a, room)
