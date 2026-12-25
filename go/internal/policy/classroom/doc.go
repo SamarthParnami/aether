@@ -85,6 +85,11 @@
 // describes that person). A Role number events.proto does not define is denied for everyone. The
 // display name is not checked.
 //
+// Presence.interval_seconds (how often the sender beats) is not a policy input either: every row
+// above decides the same whatever it states. Its range is configurable (20–120 s by default) and the
+// gateway refuses a value outside it with Nack INVALID, before this policy runs. A deny here would
+// reach the client as PERMISSION_DENIED, which says "you may not", not "this frame is malformed".
+//
 // # Cost
 //
 // $0 a month in infrastructure: the decision uses only the signed claims the gateway already holds

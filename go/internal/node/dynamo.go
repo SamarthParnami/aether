@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,20 +31,23 @@ const localAccessKey = "aetherlocal"
 
 // newDynamoDB builds the one DynamoDB client the three adapters share (one connection pool).
 //
-// Credentials come from the SDK's default chain (on EKS: the pod's IRSA web identity), except that
-// with an endpoint override (DynamoDB Local) and no AWS_ACCESS_KEY_ID the node signs with fixed local
-// credentials: a local cluster needs no AWS setup and never asks the instance metadata service. Each
+// Credentials come from the SDK's default chain (on EKS: the pod's IRSA web identity or Pod
+// Identity), except that with a LOOPBACK endpoint (DynamoDB Local on this machine) and no
+// AWS_ACCESS_KEY_ID the node signs with fixed local credentials: a local cluster needs no AWS setup
+// and never asks the instance metadata service. Any other endpoint override — a VPC interface or
+// FIPS endpoint in a cluster — keeps the default chain, so it never silently switches IRSA off.
+// (AWS_ACCESS_KEY_ID is read from the process environment, as the SDK itself reads it.) Each
 // adapter bounds its own calls well under the lease TTL (coord and membership 1s, log 2s), so the
 // SDK's standard retryer runs inside those bounds.
 func newDynamoDB(ctx context.Context, cfg Config, log *slog.Logger) (*dynamodb.Client, error) {
 	opts := []func(*awsconfig.LoadOptions) error{awsconfig.WithRegion(cfg.AWS.Region)}
-	if cfg.DynamoDB.Endpoint != "" {
+	if localEndpoint(cfg.DynamoDB.Endpoint) {
 		if _, set := os.LookupEnv("AWS_ACCESS_KEY_ID"); !set {
 			opts = append(opts, awsconfig.WithCredentialsProvider(aws.CredentialsProviderFunc(
 				func(context.Context) (aws.Credentials, error) {
 					return aws.Credentials{AccessKeyID: localAccessKey, SecretAccessKey: localAccessKey, Source: localAccessKey}, nil
 				})))
-			log.Info("AETHER_DYNAMODB_ENDPOINT is set and the environment has no AWS credentials: signing with local static credentials",
+			log.Info("AETHER_DYNAMODB_ENDPOINT is on this machine and the environment has no AWS keys: signing with local static credentials",
 				"endpoint", cfg.DynamoDB.Endpoint)
 		}
 	}
@@ -177,8 +183,27 @@ func endpointName(cfg Config) string {
 
 // errCreateTablesNeedsLocal refuses -create-tables against real AWS: production tables come from
 // Terraform (PITR, IAM, deletion protection), never from the binary.
-var errCreateTablesNeedsLocal = errors.New("-create-tables needs AETHER_STORE=dynamodb and AETHER_DYNAMODB_ENDPOINT " +
-	"(DynamoDB Local); production tables come from Terraform")
+var errCreateTablesNeedsLocal = errors.New("-create-tables needs AETHER_STORE=dynamodb and an AETHER_DYNAMODB_ENDPOINT " +
+	"on this machine (localhost or a loopback address: DynamoDB Local); production tables come from Terraform")
+
+// localEndpoint reports whether endpoint is DynamoDB on this machine: an absolute URL whose host is
+// localhost (or *.localhost) or a loopback IP. Only then may the node sign with the static local
+// key or create tables; every other endpoint, an AWS one included, is treated as AWS.
+func localEndpoint(endpoint string) bool {
+	if endpoint == "" {
+		return false
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
 
 // CreateTables creates the four tables NODE-CONTRACT names (log, snapshots, leases, members),
 // on-demand, in the DynamoDB Local the configuration points at, and waits until they are active. A
@@ -189,7 +214,7 @@ var errCreateTablesNeedsLocal = errors.New("-create-tables needs AETHER_STORE=dy
 // dynamolog.CreateTables runs last as the log adapter's own check of its two tables (already
 // active, so it returns at once).
 func CreateTables(ctx context.Context, cfg Config, log *slog.Logger) error {
-	if cfg.Store != StoreDynamoDB || cfg.DynamoDB.Endpoint == "" {
+	if cfg.Store != StoreDynamoDB || !localEndpoint(cfg.DynamoDB.Endpoint) {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, errCreateTablesNeedsLocal)
 	}
 	db, err := newDynamoDB(ctx, cfg, log)

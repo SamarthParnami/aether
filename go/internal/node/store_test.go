@@ -1,11 +1,13 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -71,8 +74,8 @@ func newDDBStore(t *testing.T) *ddbStore {
 		"AETHER_ALLOW_DEV_AUTH":            "1", // -dev alone no longer allows dev auth on a durable store (#74 S5)
 		// testEnv's 50ms heartbeat bounds each membership call by 50ms: fine in memory, shorter than
 		// one DynamoDB Local round trip on a busy machine. These are still 4× faster than production.
-		"AETHER_HEARTBEAT_INTERVAL": "500ms",
-		"AETHER_MEMBERSHIP_TTL":     "2s",
+		"AETHER_HEARTBEAT_INTERVAL": "1s", // each heartbeat call gets 1s, as in production (adapter bound)
+		"AETHER_MEMBERSHIP_TTL":     "3s",
 		"AETHER_VIEW_REFRESH":       "250ms",
 	}
 	if code, out := runToExit(t, testEnv("create-tables", s.env), "-dev", "-create-tables"); code != 0 {
@@ -220,6 +223,27 @@ func commitAndConfirm(ctx context.Context, t *testing.T, cl *wsClient, room stri
 	}
 }
 
+// joinAndConfirm joins room from cursor and waits for Joined. Like the SDK, it re-sends the Join
+// after an UNAVAILABLE Error (no reachable owner yet: a gateway whose fleet view does not hold a
+// live node, a lease still running out); any other Error fails the test.
+func joinAndConfirm(ctx context.Context, t *testing.T, cl *wsClient, room, nonce string, cursor uint64) *aetherv1.Joined {
+	t.Helper()
+	cl.join(ctx, room, nonce, cursor)
+	for {
+		m := cl.mustRecv(ctx)
+		if j := m.GetJoined(); j != nil {
+			return j
+		}
+		if e := m.GetError(); e != nil {
+			if e.GetCode() != "UNAVAILABLE" {
+				t.Fatalf("join %s: %v", room, m)
+			}
+			time.Sleep(200 * time.Millisecond)
+			cl.join(ctx, room, nonce, cursor)
+		}
+	}
+}
+
 func kv(ev *aetherv1.Event) string {
 	s := ev.GetBody().GetKvSet()
 	return s.GetKey() + "=" + string(s.GetValue())
@@ -236,10 +260,7 @@ func TestProcessDynamoDBStoreOutlivesTheProcess(t *testing.T) {
 
 	first := spawnDDB(t, s.with(nil), "-dev")
 	cl := dialAddr(ctx, t, first.addrs["http"], "alice")
-	cl.join(ctx, "room", "nonce", 0)
-	if m := cl.mustRecv(ctx); m.GetJoined() == nil {
-		t.Fatalf("join: %v", m)
-	}
+	joinAndConfirm(ctx, t, cl, "room", "nonce", 0)
 	for i := uint64(1); i <= 3; i++ {
 		if ev := commitAndConfirm(ctx, t, cl, "room", i, fmt.Sprint("k", i), fmt.Sprint("v", i)); ev.GetRoomSeq() != i {
 			t.Fatalf("commit %d got room_seq %d", i, ev.GetRoomSeq())
@@ -253,14 +274,34 @@ func TestProcessDynamoDBStoreOutlivesTheProcess(t *testing.T) {
 	if owner, _, ok := s.lease(ctx, t, "room"); ok {
 		t.Fatalf("lease still held by %s after a clean drain (Release did not reach DynamoDB)", owner)
 	}
+	// The drain also deregistered it: its membership row is marked drained at once (no waiting for
+	// the TTL), so no gateway places a room on it.
+	v, err := membershipdynamo.New(s.client(), s.members).View(ctx, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range v.Nodes() {
+		if n.ID == firstID {
+			t.Fatalf("the drained node %s is still in the DynamoDB membership view", firstID)
+		}
+	}
+	row, err := s.client().GetItem(ctx, &dynamodb.GetItemInput{
+		TableName: aws.String(s.members), ConsistentRead: aws.Bool(true),
+		Key: map[string]types.AttributeValue{"node_id": &types.AttributeValueMemberS{Value: firstID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d, ok := row.Item["drained"].(*types.AttributeValueMemberBOOL); !ok || !d.Value {
+		t.Fatalf("the drained node's membership row is %v, want drained=true", row.Item)
+	}
 
 	second := spawnDDB(t, s.with(nil), "-dev")
 	if id := nodeID(t, second); id == firstID {
 		t.Fatalf("the restarted process reuses id %s", id)
 	}
 	cl2 := dialAddr(ctx, t, second.addrs["http"], "bob")
-	cl2.join(ctx, "room", "nonce-2", 0)
-	j := cl2.mustRecv(ctx).GetJoined()
+	j := joinAndConfirm(ctx, t, cl2, "room", "nonce-2", 0)
 	if j.GetCurrentSeq() != 3 || j.GetSnapshot() == nil {
 		t.Fatalf("fresh join on the new process: %v, want current_seq 3 with a snapshot", j)
 	}
@@ -308,8 +349,7 @@ func TestProcessDynamoDBTwoNodesShareARoom(t *testing.T) {
 	})
 
 	alice := dialAddr(ctx, t, a.addrs["http"], "alice")
-	alice.join(ctx, "shared", "na", 0)
-	alice.mustRecv(ctx)
+	joinAndConfirm(ctx, t, alice, "shared", "na", 0)
 	commitAndConfirm(ctx, t, alice, "shared", 1, "from", "alice")
 	owner, _, ok := s.lease(ctx, t, "shared")
 	if !ok || owner != aID {
@@ -317,8 +357,7 @@ func TestProcessDynamoDBTwoNodesShareARoom(t *testing.T) {
 	}
 
 	bob := dialAddr(ctx, t, b.addrs["http"], "bob")
-	bob.join(ctx, "shared", "nb", 0)
-	if j := bob.mustRecv(ctx).GetJoined(); j.GetCurrentSeq() != 1 {
+	if j := joinAndConfirm(ctx, t, bob, "shared", "nb", 0); j.GetCurrentSeq() != 1 {
 		t.Fatalf("bob joined through b at %v, want current_seq 1", j)
 	}
 	if ev := commitAndConfirm(ctx, t, bob, "shared", 1, "from", "bob"); ev.GetRoomSeq() != 2 {
@@ -350,10 +389,7 @@ func TestProcessDynamoDBOwnerKilled(t *testing.T) {
 	gw := spawnDDB(t, s.with(fast), "-dev")
 
 	alice := dialAddr(ctx, t, owner.addrs["http"], "alice")
-	alice.join(ctx, "room", "nonce", 0)
-	if m := alice.mustRecv(ctx); m.GetJoined() == nil {
-		t.Fatalf("join: %v", m)
-	}
+	joinAndConfirm(ctx, t, alice, "room", "nonce", 0)
 	for i := uint64(1); i <= 3; i++ {
 		commitAndConfirm(ctx, t, alice, "room", i, fmt.Sprint("k", i), "v")
 	}
@@ -374,18 +410,8 @@ func TestProcessDynamoDBOwnerKilled(t *testing.T) {
 	// alice reconnects to another gateway and resumes from her cursor, re-sending nothing (all
 	// three were confirmed), then commits once more.
 	alice2 := dialAddr(ctx, t, gw.addrs["http"], "alice")
-	alice2.join(ctx, "room", "nonce", 3)
-	for {
-		m := alice2.mustRecv(ctx)
-		if j := m.GetJoined(); j != nil {
-			if j.GetCurrentSeq() != 3 {
-				t.Fatalf("resume after the kill: current_seq %d, want 3", j.GetCurrentSeq())
-			}
-			break
-		}
-		if m.GetError() != nil {
-			t.Fatalf("resume: %v", m)
-		}
+	if j := joinAndConfirm(ctx, t, alice2, "room", "nonce", 3); j.GetCurrentSeq() != 3 {
+		t.Fatalf("resume after the kill: current_seq %d, want 3", j.GetCurrentSeq())
 	}
 	ev := commitAndConfirm(ctx, t, alice2, "room", 4, "k4", "v")
 	if ev.GetRoomSeq() != 4 {
@@ -418,21 +444,68 @@ func TestProcessDynamoDBMissingTablesExitOne(t *testing.T) {
 	if code, out := runToExit(t, testEnv("again", s.env), "-dev", "-create-tables"); code != 0 {
 		t.Fatalf("second -create-tables: exit %d\n%s", code, out)
 	}
-	env := s.with(map[string]string{
-		"AETHER_DYNAMODB_LEASE_TABLE": "no-such-leases", "AETHER_DYNAMODB_LOG_TABLE": "no-such-log",
-		"AETHER_DYNAMODB_SNAPSHOT_TABLE": "no-such-snapshots",
-	})
-	code, out := runToExit(t, testEnv("missing", env), "-dev")
-	if code != 1 {
-		t.Fatalf("exit %d, want 1; output:\n%s", code, out)
+	for name, tc := range map[string]struct {
+		missing map[string]string // env var → a table name that does not exist
+		present string            // a table that exists and must not be blamed
+	}{
+		"lease, log and snapshots": {map[string]string{
+			"AETHER_DYNAMODB_LEASE_TABLE": "no-such-leases", "AETHER_DYNAMODB_LOG_TABLE": "no-such-log",
+			"AETHER_DYNAMODB_SNAPSHOT_TABLE": "no-such-snapshots",
+		}, s.members},
+		"members": {map[string]string{"AETHER_DYNAMODB_MEMBERSHIP_TABLE": "no-such-members"}, s.leases},
+	} {
+		t.Run(name, func(t *testing.T) {
+			proxy, asked := countingProxy(t, s.endpoint)
+			env := s.with(tc.missing)
+			env["AETHER_DYNAMODB_ENDPOINT"] = proxy
+			code, out := runToExit(t, testEnv("missing", env), "-dev")
+			if code != 1 {
+				t.Fatalf("exit %d, want 1; output:\n%s", code, out)
+			}
+			for _, table := range tc.missing {
+				if !strings.Contains(out, table) {
+					t.Errorf("output does not name %q:\n%s", table, out)
+				}
+				// A missing table is final at once: the probe retries only what might still answer.
+				if n := asked(table); n != 1 {
+					t.Errorf("table %s was asked %d times, want once", table, n)
+				}
+			}
+			if !strings.Contains(out, "store not reachable") {
+				t.Errorf("output does not say the store is not reachable:\n%s", out)
+			}
+			if strings.Contains(out, tc.present) {
+				t.Errorf("output blames %s, which exists:\n%s", tc.present, out)
+			}
+		})
 	}
-	for _, want := range []string{"no-such-leases", "no-such-log", "no-such-snapshots", "store not reachable"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output does not name %q:\n%s", want, out)
-		}
+}
+
+// countingProxy forwards to the DynamoDB endpoint and counts requests per TableName.
+func countingProxy(t *testing.T, endpoint string) (string, func(table string) int) {
+	t.Helper()
+	target, err := url.Parse(endpoint)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(out, s.members) {
-		t.Errorf("output blames the membership table, which exists:\n%s", out)
+	var mu sync.Mutex
+	counts := map[string]int{}
+	rp := httputil.NewSingleHostReverseProxy(target)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req struct{ TableName string }
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		counts[req.TableName]++
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		rp.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func(table string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return counts[table]
 	}
 }
 
@@ -484,12 +557,16 @@ func TestProcessDynamoDBUnreachableExitsOne(t *testing.T) {
 	}
 }
 
-// -create-tables never runs against real AWS: without an endpoint override (or with the memory
-// store) it exits 2 before building a client.
+// -create-tables never runs against real AWS: without an endpoint on this machine (none, an AWS
+// one, a VPC one) or with the memory store it exits 2 before building a client.
 func TestCreateTablesRefusesWithoutLocalEndpoint(t *testing.T) {
 	for name, env := range map[string]map[string]string{
 		"no endpoint":  {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1"},
 		"memory store": {"AETHER_STORE": "memory", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:1"},
+		"an AWS endpoint": {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
+			"AETHER_DYNAMODB_ENDPOINT": "https://dynamodb.ap-south-1.amazonaws.com"},
+		"a VPC endpoint": {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion, "AETHER_ALLOW_DEV_AUTH": "1",
+			"AETHER_DYNAMODB_ENDPOINT": "https://vpce-0abc.dynamodb.ap-south-1.vpce.amazonaws.com"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			code, out := runToExit(t, testEnv("create", env), "-dev", "-create-tables")
@@ -548,10 +625,19 @@ func TestDynamoDBCredentialSource(t *testing.T) {
 			t.Fatalf("got %q (%v), want the environment's key", c.AccessKeyID, err)
 		}
 	})
-	t.Run("no endpoint: the default chain, never the local key", func(t *testing.T) {
-		c, err := retrieve(t, "")
-		if err == nil || c.AccessKeyID == localAccessKey {
-			t.Fatalf("got %q (err %v); want the default chain, which is empty here and fails", c.AccessKeyID, err)
-		}
-	})
+	for _, ep := range []string{"", "https://vpce-0abc.dynamodb.ap-south-1.vpce.amazonaws.com", "http://10.0.0.5:8000"} {
+		t.Run("endpoint "+ep+": the default chain (IRSA), never the local key", func(t *testing.T) {
+			c, err := retrieve(t, ep)
+			if err == nil || c.AccessKeyID == localAccessKey {
+				t.Fatalf("got %q (err %v); want the default chain, which is empty here and fails", c.AccessKeyID, err)
+			}
+		})
+	}
+	for _, ep := range []string{"http://localhost:8000", "http://[::1]:8000", "http://ddb.localhost:8000"} {
+		t.Run("endpoint "+ep+": local", func(t *testing.T) {
+			if c, err := retrieve(t, ep); err != nil || c.AccessKeyID != localAccessKey {
+				t.Fatalf("got %q (%v), want the static %q", c.AccessKeyID, err, localAccessKey)
+			}
+		})
+	}
 }
