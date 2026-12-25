@@ -58,10 +58,13 @@ for step in ${STEPS:-$order}; do
 	[[ -n $http ]] || { echo "node did not start:" >&2; cat "$log" >&2; exit 1; }
 	# /metrics has its own listener; a node that predates it serves it on the client listener.
 	metrics=$(grep -so 'metrics=127.0.0.1:[0-9]*' "$log" | head -1 | cut -d= -f2) || true
+	# At the end of each step aether-load reads every room's log from the owner and checks it against
+	# what the clients saw: nothing acked missing, nothing applied twice (see Audit in the tool).
+	rpc=$(grep -so 'rpc=127.0.0.1:[0-9]*' "$log" | head -1 | cut -d= -f2) || true
 	echo "== $step (node pid $pid on $http, load average $(cut -d' ' -f1 /proc/loadavg))"
 	rc=0
 	# shellcheck disable=SC2086 # the step's flags are meant to split
-	"$out/bin/aether-load" -url "ws://$http/v1/ws" -pid "$pid" \
+	"$out/bin/aether-load" -url "ws://$http/v1/ws" -pid "$pid" ${rpc:+-audit-rpc "http://$rpc"} \
 		-metrics "http://${metrics:-$http}/metrics" -json ${args[$step]} >"$out/$step.json" || rc=$?
 	kill -TERM "$pid" || true
 	wait "$pid" || true
@@ -73,9 +76,10 @@ for step in ${STEPS:-$order}; do
 		(if .GapCheckOK then "ok" else "FAIL \(.Gaps)/\(.Duplicates)/\(.Reordered)" end), .Behind,
 		(.Node | (.mem_joined_mib, .rss_mib, .swap_mib, .kib_per_conn, .go_sys_kib_per_conn | r(1)),
 			(.cpu_cores | r(100)), (.cpu_ms_per_message | r(1000)), (.go_goroutines, .process_open_fds | r(1))),
-		(.Breaches | join("; "))] | @tsv' \
+		(.Breaches | join("; ")), (.Node.cpu_ms_per_commit | r(1000)),
+		(if .Audit == null then "-" elif .Audit.OK then "ok \(.Audit.LogEvents)" else "FAIL \(.Audit)" end)] | @tsv' \
 		"$out/$step.json" | tee -a "$out/results.tsv"
-	((rc == 1)) && { echo "GAP CHECK FAILED in $step: stopping (see $out/$step.json)"; exit 1; }
+	((rc == 1)) && { echo "GAP CHECK OR LOG AUDIT FAILED in $step: stopping (see $out/$step.json)"; exit 1; }
 	((rc == 2)) && broken="$broken $series"
 done
 {
@@ -84,5 +88,5 @@ done
 } | tee -a "$out/machine.txt"
 echo "columns: step clients rooms commits/s events/s eph/s ack_p50 ack_p95 ack_p99 ack_max delivery_p50 delivery_p99 (ms)" \
 	"err% reconnects join_errors gap(holes/dups/reorders) behind mem_joined rss_peak swap_peak (MiB)" \
-	"KiB/conn go_KiB/conn cores cpu_ms/message goroutines fds breaches"
+	"KiB/conn go_KiB/conn cores cpu_ms/message goroutines fds breaches cpu_ms/commit audit(events in log)"
 echo "results in $out"
