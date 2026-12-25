@@ -5,8 +5,9 @@ import { Client, COUNT_LOADS, expect, numbers, test, upTo } from './fixtures.js'
 import { PlainChrome } from './plainChrome.js';
 
 // Chrome slows the timers of a hidden tab to one a second, and after five minutes to one a minute.
-// AETHER_E2E_HIDDEN_S=420 reaches the second stage.
-const HIDDEN_MS = Number(process.env.AETHER_E2E_HIDDEN_S ?? 30) * 1000;
+// AETHER_E2E_HIDDEN_S=420 reaches the second stage. Two minutes is longer than anyone may be silent
+// (100 s) before the others take him for gone.
+const HIDDEN_MS = Number(process.env.AETHER_E2E_HIDDEN_S ?? 120) * 1000;
 
 test('a hidden tab follows the class, through a server crash too', async ({ lesson }) => {
   test.setTimeout(HIDDEN_MS + 180_000);

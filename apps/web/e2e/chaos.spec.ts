@@ -99,7 +99,7 @@ test('a class where everything goes wrong at random', async ({ lesson }) => {
       expect(numbers(log, await w.clientId()), `${w.name}'s writes`).toEqual(
         upTo(written.get(w) ?? 0),
       );
-      expect((await w.results()).filter((r) => r !== 'ok')).toEqual([]);
+      expect(await w.failed()).toEqual([]);
     }
   } catch (e) {
     throw new Error(`seed ${seed}: ${steps.join(' ')}`, { cause: e });

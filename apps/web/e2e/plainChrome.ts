@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -23,6 +23,7 @@ export class PlainChrome {
     private readonly child: ChildProcess,
     private readonly ws: WebSocket,
     readonly endpoint: string,
+    private readonly profile: string,
   ) {
     ws.onmessage = (m: MessageEvent<string>) => {
       const { id, result } = JSON.parse(m.data) as { id?: number; result?: unknown };
@@ -57,7 +58,7 @@ export class PlainChrome {
     });
     const ws = new WebSocket(endpoint);
     await once(ws, 'open');
-    return new PlainChrome(child, ws, endpoint);
+    return new PlainChrome(child, ws, endpoint, profile);
   }
 
   async open(url: string, script = ''): Promise<Tab> {
@@ -84,6 +85,7 @@ export class PlainChrome {
     this.child.kill('SIGKILL');
     if (this.child.exitCode === null && this.child.signalCode === null)
       await once(this.child, 'exit');
+    await rm(this.profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 
   private send<T>(method: string, params: object, sessionId?: string): Promise<T> {
