@@ -11,7 +11,7 @@ import {
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CommitUnconfirmedError, Room, type RoomOptions } from './room.js';
+import { CommitUnconfirmedError, NackError, Room, type RoomOptions } from './room.js';
 import { SignInRefusedError, type Transport, type TransportHandlers } from './transport.js';
 
 // The failures that produce NO event: a socket that hangs, goes silent, or settles late. The
@@ -245,6 +245,49 @@ describe('Room under failures that raise no event', () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(outcome).toBe(CommitUnconfirmedError.name);
     expect(at(0).closed).toBe(false);
+    room.close();
+  });
+
+  // Ten minutes of replay, far beyond 3 × 1s. Our event comes after it, so the silence means nothing.
+  it('a long replay does not use up the attempts of a commit made during it', async () => {
+    const { room, at } = await live({ commitRetryMs: 1000, commitMaxAttempts: 3, keepAliveMs: 0 });
+    at(0).handlers?.onClose();
+    await vi.advanceTimersByTimeAsync(100);
+    await at(1).accept();
+    at(1).answersPings = true;
+    at(1).deliver({ case: 'joined', value: { roomId: 'r', clientId: 'c1', currentSeq: 600n } });
+    let outcome = 'pending';
+    void room.commit(kvBody('a', '1')).then(
+      () => (outcome = 'saved'),
+      (e: unknown) => (outcome = (e as Error).name),
+    );
+    for (let seq = 1n; seq <= 600n; seq++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      at(1).event(seq, 'other', seq);
+    }
+    expect(outcome).toBe('pending');
+    at(1).event(601n, 'c1', 1n);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome).toBe('saved');
+
+    // Caught up: from here on, silence counts again.
+    void room.commit(kvBody('a', '2')).catch((e: unknown) => (outcome = (e as Error).name));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(outcome).toBe(CommitUnconfirmedError.name);
+    room.close();
+  });
+
+  it('a commit the server refuses as invalid is rejected and does not block the next', async () => {
+    const { room, at } = await live();
+    const refused = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(NackError);
+    const next = room.commit(kvBody('a', '2'));
+    at(0).deliver({
+      case: 'nack',
+      value: { roomId: 'r', clientSeq: 1n, reason: NackReason.INVALID },
+    });
+    await refused;
+    at(0).event(1n, 'c1', 2n);
+    await next;
     room.close();
   });
 
