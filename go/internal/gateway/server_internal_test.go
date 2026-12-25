@@ -26,3 +26,25 @@ func TestSendDisconnectsOnFullQueue(t *testing.T) {
 		t.Fatal("send on a full queue must disconnect the conn, not block")
 	}
 }
+
+// The SlowClient hook fires once per dropped connection, not once per frame that found the queue
+// full — otherwise a single wedged client would read as a flood of slow clients on the dashboard.
+func TestSendReportsSlowClientOnce(t *testing.T) {
+	reports := 0
+	c := &conn{
+		srv:    &Server{obs: Observer{SlowClient: func() { reports++ }}},
+		out:    make(chan *aetherv1.ServerMessage, 1),
+		cancel: func() {},
+	}
+
+	c.send(&aetherv1.ServerMessage{}) // fits
+	if reports != 0 {
+		t.Fatalf("reported a slow client while the queue had room (%d)", reports)
+	}
+	for range 3 {
+		c.send(&aetherv1.ServerMessage{}) // queue full every time
+	}
+	if reports != 1 {
+		t.Fatalf("SlowClient reported %d times, want exactly 1", reports)
+	}
+}

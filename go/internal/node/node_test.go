@@ -1,0 +1,522 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
+	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
+	"github.com/SamarthParnami/aether/go/internal/membership"
+)
+
+// eventLog is a cross-component, ordered record of what the backends saw during a drain.
+type eventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *eventLog) add(e string) {
+	l.mu.Lock()
+	l.events = append(l.events, e)
+	l.mu.Unlock()
+}
+
+func (l *eventLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.events)
+}
+
+// index returns the position of the first event with the given prefix, or -1.
+func (l *eventLog) index(prefix string) int {
+	for i, e := range l.snapshot() {
+		if strings.HasPrefix(e, prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+// lastIndex returns the position of the last event with the given prefix, or -1.
+func (l *eventLog) lastIndex(prefix string) int {
+	ev := l.snapshot()
+	for i := len(ev) - 1; i >= 0; i-- {
+		if strings.HasPrefix(ev[i], prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+type recordingRegistry struct {
+	membership.Registry
+	log *eventLog
+}
+
+func (r recordingRegistry) Heartbeat(ctx context.Context, n membership.Node, now time.Time, ttl time.Duration) error {
+	r.log.add("heartbeat " + n.ID)
+	return r.Registry.Heartbeat(ctx, n, now, ttl)
+}
+
+func (r recordingRegistry) Deregister(ctx context.Context, id string, now time.Time) error {
+	r.log.add("deregister " + id)
+	return r.Registry.Deregister(ctx, id, now)
+}
+
+type recordingCoord struct {
+	coord.Coordinator
+	log *eventLog
+}
+
+func (c recordingCoord) Release(ctx context.Context, room, owner string) error {
+	err := c.Coordinator.Release(ctx, room, owner)
+	if err != nil {
+		c.log.add("release-failed " + room)
+	} else {
+		c.log.add("release " + room)
+	}
+	return err
+}
+
+// The smoke test: a dev node on random ports serves a real WebSocket client end to end — join,
+// commit, the event back (fan-out is the ack) — and a Drain disconnects the client, releases the
+// lease, deregisters the node, and does it in the documented order as seen by the backends.
+func TestSmokeJoinCommitDrain(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	events := &eventLog{}
+	b := MemoryBackends()
+	leases := b.Coord
+	registry := b.Members
+	b.Coord = recordingCoord{Coordinator: b.Coord, log: events}
+	b.Members = recordingRegistry{Registry: b.Members, log: events}
+
+	cfg := testConfig(t, "node-1", map[string]string{"AETHER_VIEW_REFRESH": "150ms"})
+	n := startNode(t, cfg, WithBackends(b))
+
+	if got := httpStatus(t, "http://"+n.HTTPAddr().String()+PathHealthz); got != http.StatusOK {
+		t.Fatalf("/healthz = %d", got)
+	}
+	if got := httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz); got != http.StatusOK {
+		t.Fatalf("/readyz = %d before drain", got)
+	}
+	if got := httpStatus(t, "http://"+n.AdminAddr().String()+"/debug/pprof/"); got != http.StatusOK {
+		t.Fatalf("admin /debug/pprof/ = %d", got)
+	}
+
+	c := dialNode(ctx, t, n, "alice")
+	c.join(ctx, "room-1", "nonce-1", 0)
+	joined := c.mustRecv(ctx).GetJoined()
+	if joined == nil || joined.GetRoomId() != "room-1" || joined.GetCurrentSeq() != 0 || joined.GetClientId() == "" {
+		t.Fatalf("first frame = %v, want Joined for an empty room", joined)
+	}
+	c.commit(ctx, "room-1", 1, "slide", "7")
+	ev := c.mustRecv(ctx).GetEvent()
+	if ev == nil || ev.GetRoomSeq() != 1 || ev.GetOriginClientSeq() != 1 || ev.GetOriginClientId() != joined.GetClientId() {
+		t.Fatalf("echo = %v, want room_seq 1 acked to this client (client_seq 1)", ev)
+	}
+
+	lease, held, err := leases.Current(ctx, "room-1", time.Now())
+	if err != nil || !held || lease.Owner != "node-1" || lease.Addr != n.AdvertisedRPC() {
+		t.Fatalf("lease = %+v held=%v err=%v, want owned by node-1 at %s", lease, held, err, n.AdvertisedRPC())
+	}
+	if view, _ := registry.View(ctx, time.Now()); view.Len() != 1 {
+		t.Fatalf("membership view has %d nodes, want this node", view.Len())
+	}
+
+	// The relay's Subscribe + SubscribeEphemeral, over h2c loopback. The echo proves the event stream
+	// is up; the ephemeral one is started concurrently and may land a moment later.
+	eventually(t, 5*time.Second, "both relay streams to be open", func() bool {
+		return scrape(t, n)["aether_rpc_streams_active"] == 2
+	})
+	m := scrape(t, n)
+	for name, want := range map[string]float64{
+		"aether_commits_total": 1, "aether_rooms_owned": 1, "aether_ws_connections": 1, "aether_ready": 1,
+		`aether_rpc_handled_total{procedure="/aether.v1.RoomService/GetSnapshot",code="ok"}`: 1,
+		`aether_rpc_handled_total{procedure="/aether.v1.RoomService/Commit",code="ok"}`:      1,
+	} {
+		if m[name] != want {
+			t.Errorf("metric %s = %v, want %v", name, m[name], want)
+		}
+	}
+	for _, name := range []string{"go_goroutines", "go_memstats_heap_alloc_bytes", "process_open_fds"} {
+		if m[name] <= 0 {
+			t.Errorf("metric %s = %v, want > 0", name, m[name])
+		}
+	}
+
+	// The client notices the disconnect on its own goroutine; record it in the same event log.
+	clientClosed := make(chan struct{})
+	go func() {
+		defer close(clientClosed)
+		for {
+			if _, err := c.recv(ctx); err != nil {
+				events.add("client-closed")
+				return
+			}
+		}
+	}()
+
+	drained := make(chan error, 1)
+	go func() {
+		dctx, dcancel := context.WithTimeout(context.Background(), cfg.DrainTimeout)
+		defer dcancel()
+		drained <- n.Drain(dctx)
+	}()
+	// readyz flips before the view wait ends (the wait is 2×150ms here).
+	eventually(t, 2*time.Second, "/readyz to report draining", func() bool {
+		return httpStatus(t, "http://"+n.HTTPAddr().String()+PathReadyz) == http.StatusServiceUnavailable
+	})
+	if err := <-drained; err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	select {
+	case <-clientClosed:
+	case <-ctx.Done():
+		t.Fatal("client was never disconnected by the drain")
+	}
+
+	if _, held, err := leases.Current(ctx, "room-1", time.Now()); err != nil || held {
+		t.Fatalf("after drain: lease held=%v err=%v, want released", held, err)
+	}
+	if view, _ := registry.View(ctx, time.Now()); view.Len() != 0 {
+		t.Fatalf("after drain: membership view has %d nodes, want none", view.Len())
+	}
+
+	// The order as the backends saw it.
+	dereg := events.index("deregister node-1")
+	if dereg < 0 {
+		t.Fatalf("no deregister recorded: %v", events.snapshot())
+	}
+	if hb := events.lastIndex("heartbeat node-1"); hb > dereg {
+		t.Fatalf("a heartbeat landed after Deregister (would revive the node): %v", events.snapshot())
+	}
+	closed, released := events.index("client-closed"), events.index("release room-1")
+	if closed < dereg || released < closed {
+		t.Fatalf("backend order = %v, want deregister < client-closed < release", events.snapshot())
+	}
+
+	// Everything is down afterwards; a second Drain is a no-op returning the same result.
+	if got := httpStatus(t, "http://"+n.HTTPAddr().String()+PathHealthz); got != 0 {
+		t.Fatalf("/healthz after drain = %d, want the listener closed", got)
+	}
+	if err := n.Drain(context.Background()); err != nil {
+		t.Fatalf("second Drain: %v", err)
+	}
+}
+
+// Once the drain has refused new connections, a WebSocket handshake gets 503 — the client's backoff
+// takes it to another node.
+func TestDrainRefusesNewWebSockets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := testConfig(t, "node-1", map[string]string{
+		// A long spread with one held socket keeps the node in close-clients long enough to dial it.
+		"AETHER_DRAIN_CLOSE_SPREAD": "1s", "AETHER_VIEW_REFRESH": "10ms",
+	})
+	n := startNode(t, cfg)
+	// Two held sockets: the drain closes the first, then waits a full spread before the second.
+	dialNode(ctx, t, n, "alice")
+	dialNode(ctx, t, n, "bob")
+
+	go func() { _ = n.Drain(context.Background()) }()
+	eventually(t, 2*time.Second, "the drain to refuse handshakes", func() bool {
+		_, err := dialWS(ctx, n, "carol")
+		return err != nil && strings.Contains(err.Error(), "503")
+	})
+	if m := scrape(t, n); m["aether_ws_rejected_draining_total"] < 1 || m["aether_draining"] != 1 {
+		t.Fatalf("rejections not counted: %v / draining %v", m["aether_ws_rejected_draining_total"], m["aether_draining"])
+	}
+}
+
+// Run drains with a FRESH context: the signal context is already cancelled when a signal arrives,
+// and coordtest.Faulty (like any durable store) refuses a dead context — so a lease that is released
+// here proves the drain did not inherit the signal's cancellation (PR #51's trap).
+func TestRunDrainsOnSignalWithAFreshContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	b := MemoryBackends()
+	faulty := coordtest.New(b.Coord)
+	b.Coord = faulty
+	n := startNode(t, testConfig(t, "node-1", nil), WithBackends(b))
+
+	c := dialNode(ctx, t, n, "alice")
+	c.join(ctx, "room-1", "n", 0)
+	c.mustRecv(ctx) // Joined: room-1 is now owned here
+
+	sigs := make(chan os.Signal, 2)
+	sigs <- syscall.SIGTERM
+	if code := Run(n, sigs); code != 0 {
+		t.Fatalf("Run exit code = %d, want 0", code)
+	}
+	if _, held, err := faulty.Current(ctx, "room-1", time.Now()); err != nil || held {
+		t.Fatalf("lease after SIGTERM drain: held=%v err=%v, want released", held, err)
+	}
+}
+
+// A lease that cannot be released makes the drain fail and the process exit non-zero, so a rollout
+// that stranded rooms is visible rather than reported clean.
+func TestRunExitsNonZeroWhenLeasesCannotBeReleased(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	faulty := coordtest.New(b.Coord)
+	b.Coord = faulty
+	n := startNode(t, testConfig(t, "node-1", nil), WithBackends(b))
+	c := dialNode(ctx, t, n, "alice")
+	c.join(ctx, "room-1", "n", 0)
+	c.mustRecv(ctx)
+
+	faulty.FailRelease(errors.New("throttled"))
+	sigs := make(chan os.Signal, 1)
+	sigs <- syscall.SIGTERM
+	if code := Run(n, sigs); code != 1 {
+		t.Fatalf("Run exit code = %d, want 1 when a release fails", code)
+	}
+	if got := n.m.releaseErrors.Load(); got != 1 {
+		t.Fatalf("aether_lease_release_errors_total = %d, want 1", got)
+	}
+}
+
+// A second signal during the drain exits at once with a non-zero code — the operator insisting.
+func TestRunSecondSignalExitsImmediately(t *testing.T) {
+	cfg := testConfig(t, "node-1", map[string]string{"AETHER_VIEW_REFRESH": "1h", "AETHER_DRAIN_TIMEOUT": "4h"})
+	n := startNode(t, cfg)
+	sigs := make(chan os.Signal, 2)
+	sigs <- syscall.SIGTERM
+	go func() { time.Sleep(100 * time.Millisecond); sigs <- syscall.SIGINT }()
+	start := time.Now()
+	if code := Run(n, sigs); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("second signal took %v to exit", took)
+	}
+	// Run returns without waiting for the drain it started (a real process exits right after), but it
+	// cancels the drain's context, so the drain winds down instead of sleeping out its 4h budget.
+	// Drain is once-only: this call waits for the first one to return.
+	wound := make(chan struct{})
+	go func() { _ = n.Drain(context.Background()); close(wound) }()
+	select {
+	case <-wound:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the drain abandoned by the second signal is still running 5s after Run returned")
+	}
+}
+
+// Running out of AETHER_DRAIN_TIMEOUT exits non-zero — and still releases the leases, because the
+// tail of the budget is reserved for it.
+func TestRunDrainTimeoutExitsNonZeroButReleases(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	// 4s: the reserve is a quarter (1s) and the release keeps at least half of it, enough headroom
+	// for a loaded -race run; the 1h view wait guarantees the early phase overruns.
+	cfg := testConfig(t, "node-1", map[string]string{"AETHER_VIEW_REFRESH": "1h", "AETHER_DRAIN_TIMEOUT": "4s"})
+	n := startNode(t, cfg, WithBackends(b))
+	c := dialNode(ctx, t, n, "alice")
+	c.join(ctx, "room-1", "n", 0)
+	c.mustRecv(ctx)
+
+	sigs := make(chan os.Signal, 1)
+	sigs <- syscall.SIGTERM
+	if code := Run(n, sigs); code != 1 {
+		t.Fatalf("exit code = %d, want 1 on drain timeout", code)
+	}
+	if _, held, err := b.Coord.Current(ctx, "room-1", time.Now()); err != nil || held {
+		t.Fatalf("lease after timed-out drain: held=%v err=%v, want released anyway", held, err)
+	}
+}
+
+// Two nodes sharing a store form a cluster: a client on node-2 reaches the room node-1 owns over the
+// h2c owner RPC. Draining node-1 mid-class hands the room over — node-2's relay goes FROZEN, the
+// room re-homes onto node-2, the next commit continues the sequence with no gap and no duplicate,
+// and the relay is LIVE again. The client never re-joins.
+func TestClusterDrainHandsTheRoomOver(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	b := MemoryBackends()
+	n1 := startNode(t, testConfig(t, "node-1", nil), WithBackends(b))
+	n2 := startNode(t, testConfig(t, "node-2", nil), WithBackends(b))
+
+	teacher := dialNode(ctx, t, n1, "teacher")
+	teacher.join(ctx, "class", "t", 0)
+	teacher.mustRecv(ctx) // Joined — class is placed on node-1, where its first client connected
+
+	student := dialNode(ctx, t, n2, "student")
+	student.join(ctx, "class", "s", 0)
+	if j := student.mustRecv(ctx).GetJoined(); j == nil {
+		t.Fatal("student did not join through node-2")
+	}
+	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != "node-1" {
+		t.Fatalf("class owner = %+v, want node-1", l)
+	}
+
+	student.commit(ctx, "class", 1, "hand", "up")
+	var seqs []uint64
+	if ev := student.mustRecv(ctx).GetEvent(); ev == nil || ev.GetRoomSeq() != 1 {
+		t.Fatalf("student echo = %v, want room_seq 1 via node-2 → node-1", ev)
+	} else {
+		seqs = append(seqs, ev.GetRoomSeq())
+	}
+
+	dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer dcancel()
+	if err := n1.Drain(dctx); err != nil {
+		t.Fatalf("drain node-1: %v", err)
+	}
+
+	// The student behaves like the SDK (packages/client room.ts): an un-acked commit is re-driven by a
+	// retry timer that fires whether the room is FROZEN or LIVE, and an UNAVAILABLE Nack just leaves it
+	// to that timer. Gating the resend on LIVE would deadlock in a quiet room: after a re-home the
+	// relay reports LIVE only once an event flows past its cursor (a Connect server stream returns
+	// from Subscribe at the owner's first send), and here that event is this very commit. An earlier
+	// version of this test did gate on LIVE and hung whenever the relay skipped the spurious LIVE a
+	// refusing owner can produce — 2 runs in 20 under -race.
+	frames := student.pump(ctx)
+	student.commit(ctx, "class", 2, "hand", "down")
+	retry := time.NewTicker(250 * time.Millisecond)
+	defer retry.Stop()
+	var statuses []aetherv1.RoomStatus_Status
+	for acked := false; !acked; {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("commit 2 never acked after the drain; statuses %v, seqs %v", statuses, seqs)
+		case <-retry.C:
+			student.commit(ctx, "class", 2, "hand", "down") // same client_seq: dedup makes it idempotent
+		case m, ok := <-frames:
+			if !ok {
+				t.Fatal("the student's socket on node-2 ended during node-1's drain")
+			}
+			switch {
+			case m.GetEvent() != nil:
+				seqs = append(seqs, m.GetEvent().GetRoomSeq())
+				acked = m.GetEvent().GetOriginClientSeq() == 2
+			case m.GetNack() != nil:
+				if m.GetNack().GetReason() != aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
+					t.Fatalf("commit after re-home rejected: %v", m.GetNack())
+				}
+			case m.GetRoomStatus() != nil:
+				statuses = append(statuses, m.GetRoomStatus().GetStatus())
+			}
+		}
+	}
+	// The relay must report the outage, and be LIVE again by the time the next event reaches the
+	// client (LIVE is queued ahead of the first event of a fresh subscription).
+	if len(statuses) == 0 || statuses[0] != aetherv1.RoomStatus_STATUS_FROZEN {
+		t.Fatalf("room statuses after the drain = %v, want FROZEN first", statuses)
+	}
+	if statuses[len(statuses)-1] != aetherv1.RoomStatus_STATUS_LIVE {
+		t.Fatalf("room statuses after the drain = %v, want LIVE before room_seq 2", statuses)
+	}
+	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != "node-2" {
+		t.Fatalf("after drain the class is owned by %+v, want node-2", l)
+	}
+	if !slices.Equal(seqs, []uint64{1, 2}) {
+		t.Fatalf("student saw room_seqs %v, want exactly [1 2]", seqs)
+	}
+	for { // frames delivered before the close may still be buffered; the socket must end
+		if _, err := teacher.recv(ctx); err != nil {
+			if ctx.Err() != nil {
+				t.Fatal("teacher's socket on the drained node is still open")
+			}
+			break
+		}
+	}
+	// The teacher reconnects (to the survivor) and resumes from its cursor without a reload.
+	teacher2 := dialNode(ctx, t, n2, "teacher")
+	teacher2.join(ctx, "class", "t", 1)
+	if j := teacher2.mustRecv(ctx).GetJoined(); j == nil || j.GetSnapshot() != nil {
+		t.Fatalf("resume Joined = %v, want a cursor resume (no snapshot)", j)
+	}
+	if ev := teacher2.mustRecv(ctx).GetEvent(); ev == nil || ev.GetRoomSeq() != 2 {
+		t.Fatalf("resumed teacher got %v, want the missed room_seq 2", ev)
+	}
+}
+
+// Once stopRPC begins, a new RPC is refused UNAVAILABLE even on an HTTP/2 connection that is already
+// open — Shutdown alone would let it through, and a gateway re-subscribing to a draining owner would
+// get a stream that opens and ends at once instead of a clean refusal.
+func TestStoppingRPCRefusesNewCallsOnOpenConnections(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	n := startNode(t, testConfig(t, "node-1", nil))
+	client := aetherv1connect.NewRoomServiceClient(newOwnerHTTPClient(time.Second),
+		"http://"+n.AdvertisedRPC())
+
+	if _, err := client.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: "r"})); err != nil {
+		t.Fatalf("GetSnapshot over h2c before stopping: %v", err)
+	}
+	n.rpcStopping.Store(true) // the first thing stopRPC does; the listener and connection stay up
+	_, err := client.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: "r"}))
+	if connect.CodeOf(err) != connect.CodeUnavailable {
+		t.Fatalf("GetSnapshot while stopping: %v (code %v), want UNAVAILABLE", err, connect.CodeOf(err))
+	}
+}
+
+// /metrics names the node and its load, so it is not on the client listener the load balancer
+// exposes: it has a listener of its own, and the loopback admin listener serves it too.
+func TestMetricsAreNotOnTheClientListener(t *testing.T) {
+	n := startNode(t, testConfig(t, "node-1", nil))
+	if code := httpStatus(t, "http://"+n.HTTPAddr().String()+PathMetrics); code != http.StatusNotFound {
+		t.Fatalf("client listener %s = %d, want 404", PathMetrics, code)
+	}
+	for name, addr := range map[string]string{"metrics": n.MetricsAddr().String(), "admin": n.AdminAddr().String()} {
+		if code := httpStatus(t, "http://"+addr+PathMetrics); code != http.StatusOK {
+			t.Errorf("%s listener %s = %d, want 200", name, PathMetrics, code)
+		}
+	}
+	off := startNode(t, testConfig(t, "node-2", map[string]string{"AETHER_METRICS_ADDR": "off"}))
+	if off.MetricsAddr() != nil {
+		t.Fatalf("AETHER_METRICS_ADDR=off still bound %v", off.MetricsAddr())
+	}
+}
+
+// An ephemeral never places a room (07-design-placement §3.3): a Broadcast to a room whose lease
+// has lapsed is dropped, and the room stays unowned until a Join, the relay or a Commit places it.
+func TestBroadcastNeverPlacesARoom(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	// A 300ms lease (the dev floor) lapses long before the runtime's 3s Tail tick renews it.
+	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_LEASE_TTL": "300ms"}), WithBackends(b))
+	c := dialNode(ctx, t, n, "alice")
+	c.join(ctx, "room-1", "n", 0)
+	c.mustRecv(ctx)
+	eventually(t, 2*time.Second, "the lease to lapse", func() bool {
+		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
+		return err == nil && !held
+	})
+	won := n.m.claimsWon.Load()
+	for range 5 {
+		c.send(ctx, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
+			RoomId: "room-1",
+			Body:   &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_KvSet{KvSet: &aetherv1.KeyValueSet{Key: "k"}}},
+		}}})
+	}
+	time.Sleep(300 * time.Millisecond) // the ops worker serves frames in order; give it time to try
+	if _, held, _ := b.Coord.Current(ctx, "room-1", time.Now()); held || n.m.claimsWon.Load() != won {
+		t.Fatalf("a Broadcast placed the room: held=%v, claims won %d → %d", held, won, n.m.claimsWon.Load())
+	}
+	// A Commit does place it.
+	c.commit(ctx, "room-1", 1, "k", "v")
+	eventually(t, 2*time.Second, "the commit to place the room", func() bool {
+		_, held, err := b.Coord.Current(ctx, "room-1", time.Now())
+		return err == nil && held
+	})
+}
