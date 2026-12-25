@@ -130,6 +130,8 @@ type Runtime struct {
 	draining bool
 	// maxRooms caps how many rooms this node will take on; 0 means unlimited.
 	maxRooms int
+	// snaps is the snapshot and compaction bookkeeping (snapshot.go). Guarded by mu.
+	snaps snapshotter
 }
 
 // Option configures a Runtime. Unset options fall back to single-node defaults: a private
@@ -203,6 +205,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		tailPoll: defaultTailPollInterval,
 		rooms:    map[string]*roomcore.Room{},
 		owned:    map[string]time.Time{},
+		snaps:    newSnapshotter(),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -226,6 +229,7 @@ func (r *Runtime) Commit(
 		// synchronously, so publishing under r.mu would let a slow subscriber stall every room
 		// and would deadlock a subscriber that calls back into Commit/Join (mutex is non-reentrant).
 		r.fanout.Publish(roomID, ev)
+		r.afterCommit(ctx, roomID, ev) // a snapshot, if one is due (snapshot.go)
 	}
 	return ev, applied, err
 }
@@ -363,6 +367,7 @@ func (r *Runtime) SetDraining(draining bool) {
 // lapses rather than re-homing at once. Worth logging at the call site — silently discarding it
 // is how a rolling deploy quietly turns into a TTL of dead rooms.
 func (r *Runtime) Release(ctx context.Context, roomID string) error {
+	r.snapshotBeforeRelease(ctx, roomID) // best effort, so the next owner restores instead of replaying
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.releaseLocked(ctx, roomID)
@@ -416,6 +421,7 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 // are already dropped locally by the time the error comes back, so there is nothing left to retry
 // with. Use context.WithTimeout(context.Background(), …) sized under the lease TTL instead.
 func (r *Runtime) Shutdown(ctx context.Context) error {
+	r.snapshotAllBeforeShutdown(ctx) // best effort, within half of ctx's budget (snapshot.go)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -542,11 +548,10 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string) (*roomcore.Room
 	if room := r.rooms[roomID]; room != nil {
 		return room, nil
 	}
-	events, err := r.log.Read(ctx, roomID, 0) // full log; snapshots are an optimization added later
+	room, err := r.restoreRoom(ctx, roomID) // newest readable snapshot + the log above it (snapshot.go)
 	if err != nil {
 		return nil, err
 	}
-	room := roomcore.RestoreAndReplay(roomcore.Snapshot{}, events)
 	r.rooms[roomID] = room
 	return room, nil
 }

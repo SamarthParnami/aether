@@ -11,6 +11,8 @@
 //     must try a different node instead. Kept distinct precisely because the recovery differs.
 //   - UNAVAILABLE: the coordinator did not answer, so ownership is unknown. Transient and
 //     retryable, as against INTERNAL, which asserts a bug.
+//   - OUT_OF_RANGE (Subscribe only): from_seq is below the log floor (logstore.ErrTooOld). Retrying
+//     the same cursor can never work; the gateway falls back to a snapshot Join (deep resume).
 package ownerrpc
 
 import (
@@ -143,9 +145,12 @@ func (s *Server) Subscribe(
 	if ce := routingError(err); ce != nil {
 		return ce
 	}
-	// TODO(compaction): when Tail gains a log-floor check, map its "from_seq too old" sentinel to
-	// connect.CodeOutOfRange here, so the gateway's deep-resume fallback (GetSnapshot + Subscribe
-	// from the snapshot seq) triggers — the G1 contract already declares OUT_OF_RANGE for it.
+	if errors.Is(err, logstore.ErrTooOld) {
+		// from_seq (or where a lagging stream had got to) is below the log floor: those events
+		// were compacted away. OUT_OF_RANGE is the G1 contract's "deep resume": the gateway
+		// answers with GetSnapshot and re-subscribes from the snapshot's seq.
+		return connect.NewError(connect.CodeOutOfRange, err)
+	}
 	return err // a real mid-stream Send/read failure (or nil)
 }
 

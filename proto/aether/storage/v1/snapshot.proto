@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+// Storage formats: what the room owner writes into the durable store. Never sent to clients and
+// never on the gateway↔owner RPC, so it lives apart from aether.v1's wire contract. Changes stay
+// additive all the same: a snapshot written by one release is restored by the next.
+package aether.storage.v1;
+
+import "aether/v1/events.proto";
+
+option go_package = "github.com/SamarthParnami/aether/go/gen/aether/storage/v1;storagev1";
+
+// RoomSnapshot is the payload of a logstore snapshot blob: everything roomcore needs to resume a
+// room at room_seq without the log at or below it (roomcore.Snapshot). The owner frames it with a
+// version and a checksum (roomruntime/snapshot.go), so a torn or corrupt blob is detected and the
+// next older snapshot is used instead.
+message RoomSnapshot {
+  // The last room_seq folded into state; it must equal the seq the blob is stored under.
+  uint64 room_seq = 1;
+  aether.v1.RoomState state = 2;
+  // client_id -> highest client_seq applied: the dedup marks, so a commit already inside the
+  // snapshot is still rejected as a duplicate after a re-home.
+  map<string, uint64> dedup = 3;
+}
