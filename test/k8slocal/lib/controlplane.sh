@@ -40,7 +40,7 @@ gen_certs() {
   [ -f "$p/admin.crt" ] && return 0
   mkdir -p "$p" && chmod 700 "$p"
   (
-    cd "$p"
+    cd "$p" || exit 1
     openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 2 \
       -subj "/CN=k8slocal-ca" 2>/dev/null
     cat >apiserver.ext <<EOF

@@ -57,7 +57,7 @@ build_tools() {
 build_images() {
   if [ -n "${IMAGES_DIR:-}" ]; then
     IMG_A=$IMAGES_DIR/aether-node-a IMG_B=$IMAGES_DIR/aether-node-b
-    [ -x "$IMG_A" ] && [ -x "$IMG_B" ] || die "IMAGES_DIR=$IMAGES_DIR lacks aether-node-a/-b"
+    if [ ! -x "$IMG_A" ] || [ ! -x "$IMG_B" ]; then die "IMAGES_DIR=$IMAGES_DIR lacks aether-node-a/-b"; fi
     return 0
   fi
   mkdir -p "$STATE/images"
@@ -153,4 +153,112 @@ cmd_up() {
   log "up: LB ws://127.0.0.1:$LB_PORT/v1/ws  stats http://127.0.0.1:$LB_STATS_PORT/stats  state $STATE"
 }
 
-cmd_rollout() { die "rollout: not wired yet"; }
+# pods_settled: exactly REPLICAS pods, all Running and Ready, none terminating, all on the
+# deployment's current template.
+pods_settled() {
+  local want=$1 out
+  out=$(k -n "$NS" get pods -l app.kubernetes.io/name=aether-node --no-headers 2>/dev/null) || return 1
+  [ "$(printf '%s\n' "$out" | grep -c .)" = "$want" ] || return 1
+  [ "$(printf '%s\n' "$out" | awk '$2=="1/1" && $3=="Running"' | grep -c .)" = "$want" ]
+}
+
+# timed_rollout WHAT CMD...: runs CMD (a kubectl change), then rollout status, then waits until
+# the old pods are gone. Prints "status_s settled_s".
+timed_rollout() {
+  local t0 t1 t2
+  t0=$(date +%s.%N)
+  "$@" >/dev/null
+  k -n "$NS" rollout status "deployment/$DEPLOY" --timeout 900s >/dev/null || die "rollout status"
+  t1=$(date +%s.%N)
+  local i
+  for ((i = 0; i < 300; i++)); do
+    pods_settled "$REPLICAS" && break
+    sleep 0.5
+  done
+  t2=$(date +%s.%N)
+  echo "$(echo "$t1 - $t0" | bc) $(echo "$t2 - $t0" | bc)"
+}
+
+classes_bin() {
+  if [ -n "${CLASSES_BIN:-}" ]; then
+    echo "$CLASSES_BIN"
+    return
+  fi
+  # Needs test/chaos with the Go client and checker (#93, #96).
+  (cd "$HERE/classes" && GOWORK=off GOTOOLCHAIN=local nice -n 10 go build -o "$STATE/bin/classes" .) >&2 ||
+    die "build classes (needs test/chaos/clients/goclient from #96; or set CLASSES_BIN)"
+  echo "$STATE/bin/classes"
+}
+
+# cmd_rollout [RUNS]: per run, live classes through the LB (ROOMS x CLIENTS, a commit per client
+# every INTERVAL) while the Deployment goes through `rollout restart` and then an image change
+# (local-a <-> local-b); then the checker. One row per run in $STATE/results.tsv.
+# Heavy: run it under the shared lock, e.g.  flock /tmp/dreambox-heavy.lock test/k8slocal/run.sh rollout 3
+cmd_rollout() {
+  local runs=${1:-3}
+  [ -f "$STATE/ports.env" ] || die "not up (state $STATE)"
+  # shellcheck disable=SC1090
+  . <(tr ' ' '\n' <"$STATE/ports.env" | grep '=')
+  [ -n "${DDB_PORT:-}" ] || die "rollout needs NODE_STORE=dynamodb (the checker reads the log)"
+  local bin
+  bin=$(classes_bin)
+  REPLICAS=$(k -n "$NS" get "deployment/$DEPLOY" -o jsonpath='{.spec.replicas}')
+  local res=$STATE/results.tsv
+  [ -f "$res" ] || printf 'run\tstarted\tload1\treplicas\trooms\tclients\trestart_status_s\trestart_settled_s\timage\timage_status_s\timage_settled_s\tcommits\treconnects\tdial_failures\twin_p99_ms\twin_max_ms\tall_max_ms\tnacks\tviolations\tunconfirmed\tok\tout\n' >"$res"
+  local n
+  for ((n = 1; n <= runs; n++)); do
+    local out
+    out=$STATE/runs/$(date +%H%M%S)-$n
+    mkdir -p "$out"
+    local load
+    load=$(cut -d' ' -f1 /proc/loadavg)
+    log "run $n/$runs: classes ${ROOMS:-20}x${CLIENTS:-5} every ${INTERVAL:-1s} (load1 $load) -> $out"
+    nice -n 10 "$bin" -url "ws://127.0.0.1:$LB_PORT/v1/ws" -rooms "${ROOMS:-20}" -clients "${CLIENTS:-5}" \
+      -interval "${INTERVAL:-1s}" -ddb "http://127.0.0.1:$DDB_PORT" -out "$out" -seed "$n" \
+      -node-logs "$STATE/pods/*/aether-node.log" >"$out/classes.log" 2>&1 &
+    local cpid=$!
+    echo "classes-$n $cpid" >>"$STATE/pids"
+    local i
+    for ((i = 0; i < 120; i++)); do
+      [ -f "$out/ready" ] && break
+      kill -0 "$cpid" 2>/dev/null || die "classes exited early: $(tail -3 "$out/classes.log")"
+      sleep 0.5
+    done
+    sleep "${WARMUP:-10}"
+    date +%s%N >"$out/window-start"
+    local restart image cur next
+    restart=$(timed_rollout k -n "$NS" rollout restart "deployment/$DEPLOY")
+    log "run $n: rollout restart: status/settled ${restart// //}s"
+    cur=$(k -n "$NS" get "deployment/$DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
+    next=aether-node:local-b
+    [ "$cur" = aether-node:local-b ] && next=aether-node:local-a
+    image=$(timed_rollout k -n "$NS" set image "deployment/$DEPLOY" "aether-node=$next")
+    log "run $n: image $cur -> $next: status/settled ${image// //}s"
+    date +%s%N >"$out/window-end"
+    sleep "${COOLDOWN:-10}"
+    curl -fsS "http://127.0.0.1:$LB_STATS_PORT/stats" >"$out/lb-stats.json" || true
+    k -n "$NS" get events --sort-by=.lastTimestamp >"$out/events.txt" 2>&1 || true
+    touch "$out/stop"
+    local rc=0
+    wait "$cpid" || rc=$?
+    python3 -I - "$out/report.json" "$n" "$load" "$REPLICAS" "$restart" "$next" "$image" "$out" "$rc" >>"$res" <<'PY'
+import json, sys
+p, n, load, repl, restart, img, image, out, rc = sys.argv[1:]
+try:
+    r = json.load(open(p))
+except Exception as e:
+    r = {"error": str(e)}
+st = r.get("checker_stats", {})
+nacks = ",".join(f"{k}:{v}" for k, v in sorted((st.get("Nacks") or {}).items())) or "0"
+w, a = r.get("latency_window", {}), r.get("latency_all", {})
+import time
+row = [n, time.strftime("%H:%M:%S"), load, repl, r.get("rooms"), r.get("clients"), *restart.split(), img, *image.split(),
+       r.get("commits_sent"), r.get("reconnects"), r.get("dial_failures"), w.get("p99_ms"), w.get("max_ms"), a.get("max_ms"),
+       nacks, len(r.get("violations") or []), r.get("unconfirmed"), r.get("ok", False) and rc == "0", out]
+print("\t".join(str(x) for x in row))
+PY
+    tail -1 "$res" >&2
+    [ "$rc" = 0 ] || log "run $n: classes exit $rc (see $out/report.json)"
+  done
+  column -t -s $'\t' "$res" >&2 || cat "$res" >&2
+}
