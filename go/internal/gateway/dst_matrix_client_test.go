@@ -72,6 +72,7 @@ type mxClient struct {
 	state       *aetherv1.RoomState
 	applied     []*aetherv1.Event
 	acked       map[uint64]uint64
+	ackedByMark map[uint64]bool // commits a snapshot Join settled through Joined.last_client_seq
 	minted      []chaostest.Minted
 	chaosMinted int         // commits minted during the chaos phase (the quota counts these)
 	queue       []mxPending // outstanding commits, client_seq order
@@ -100,6 +101,7 @@ type mxClientStats struct {
 	dials, dialFails, joins, reconnects, resends, nacks, dupDeliveries, frozen, live int
 	serverDrops, cutByLink, ephemerals, malformedSent, invalidSeen, sdkWouldGiveUp   int
 	maxAttempts, maxSends, overCapSent, overCapRefused, gaps                         int
+	freshRejoins, settledByMark                                                      int
 }
 
 // The TS SDK's defaults (packages/client/src/room.ts): commitMaxAttempts and commitRetryMs.
@@ -118,7 +120,7 @@ func newMXClient(cl *mxCluster, name, room string, presenter bool) *mxClient {
 		presenter: presenter,
 		rng:       cl.root.Derive("client/" + name), linkRng: cl.root.Derive("link/" + name),
 		mintC: make(chan struct{}, 1),
-		state: &aetherv1.RoomState{}, acked: map[uint64]uint64{},
+		state: &aetherv1.RoomState{}, acked: map[uint64]uint64{}, ackedByMark: map[uint64]bool{},
 		attempts: map[uint64]int{}, gaveUp: map[uint64]bool{}, sends: map[uint64]int{},
 	}
 	c.wantID = deriveClientID(cl.secret, c.principal, c.nonce)
@@ -496,7 +498,7 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 				c.joinPendingNow = false
 				c.mu.Unlock()
 				joinedHere = true
-				if !c.onJoined(b.Joined) {
+				if !c.onJoined(b.Joined, from) {
 					c.mu.Lock()
 					c.lastEnd = "Joined refused by the model"
 					c.mu.Unlock()
@@ -591,8 +593,11 @@ func (c *mxClient) session(ctx context.Context, pipe *mxLink) (joinedHere bool) 
 	}
 }
 
-// onJoined adopts the snapshot on the first join only; a snapshot on any later join is a reload.
-func (c *mxClient) onJoined(j *aetherv1.Joined) bool {
+// onJoined adopts the snapshot on the first join, and on a fresh re-join (from_seq 0: the client
+// never got past an empty room, so it has nothing to resume from). A snapshot on a resume
+// (from_seq > 0) is a reload. Like room.ts, a snapshot settles every sent commit up to
+// Joined.last_client_seq: those commits are inside the snapshot, so no replay will ever ack them.
+func (c *mxClient) onJoined(j *aetherv1.Joined, from uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastJoined = time.Now()
@@ -600,18 +605,36 @@ func (c *mxClient) onJoined(j *aetherv1.Joined) bool {
 		c.protoErr("joined as client_id %s, want the derived %s", short(j.GetClientId()), short(c.wantID))
 	}
 	if snap := j.GetSnapshot(); snap != nil {
-		if c.joinedOnce {
+		fresh := c.joinedOnce && from == 0 && len(c.applied) == 0
+		if c.joinedOnce && !fresh {
 			c.reloads++
 		}
+		if fresh {
+			c.st.freshRejoins++
+		}
 		st := chaostest.Fold(snap.GetState(), nil) // a copy
-		if !c.joinedOnce {
+		if !c.joinedOnce || fresh {
 			c.baseSeq, c.baseState = snap.GetRoomSeq(), chaostest.Fold(st, nil)
 		}
 		c.state, c.cursor = st, snap.GetRoomSeq()
+		c.settleUpTo(j.GetLastClientSeq())
 	}
 	c.joinedOnce = true
 	c.live = true // the relay starts LIVE; it says FROZEN if its feed fails
 	return true
+}
+
+// settleUpTo is room.ts settleUpTo: the queue's sent commits up to mark, in order, are acked by the
+// snapshot that holds them. One never sent cannot be in there. Call with c.mu held.
+func (c *mxClient) settleUpTo(mark uint64) {
+	for len(c.queue) > 0 && c.queue[0].seq <= mark && c.sends[c.queue[0].seq] > 0 {
+		seq := c.queue[0].seq
+		if _, ok := c.acked[seq]; !ok {
+			c.ackedByMark[seq] = true
+		}
+		c.queue = c.queue[1:]
+		c.st.settledByMark++
+	}
 }
 
 // onEvent applies an event under the cursor rules. It returns the client_seq it acked (0 if none),
@@ -694,7 +717,7 @@ func (c *mxClient) report() chaostest.ClientReport {
 		BaseSeq: c.baseSeq, BaseState: chaostest.Fold(c.baseState, nil),
 		Applied: append([]*aetherv1.Event(nil), c.applied...),
 		State:   chaostest.Fold(c.state, nil),
-		Acked:   maps.Clone(c.acked),
+		Acked:   maps.Clone(c.acked), AckedByMark: maps.Clone(c.ackedByMark),
 		Minted:  append([]chaostest.Minted(nil), c.minted...),
 		Reloads: c.reloads, Gaps: c.gaps, Cursor: c.cursor,
 	}
