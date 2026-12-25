@@ -148,40 +148,49 @@ func (h *countingHandler) WithGroup(string) slog.Handler      { return h }
 // A Redis that answers PING but refuses every publish (here an ACL user without PUBLISH/SPUBLISH;
 // equally a proxy that answers PING itself, or an overloaded Redis) must hold the breaker open,
 // not flap it: the half-open probe is a real publish, so it fails too. One open, one log line.
+// The pub/sub mode is set, not detected: detection itself publishes, and would fail the probe of a
+// breaker that probed with PING, hiding the bug this test is for.
 func TestBreakerDoesNotFlapWhenPingWorksButPublishFails(t *testing.T) {
 	addr := redisAddr(t)
 	admin := adminClient(t, addr)
-	user := "aether-test-" + uniqueRoom(t)
-	ctx := context.Background()
-	if err := admin.Do(ctx, "ACL", "SETUSER", user, "on", ">pw", "allchannels", "+@all",
-		"-publish", "-spublish").Err(); err != nil {
-		t.Fatalf("ACL SETUSER: %v", err)
-	}
-	t.Cleanup(func() { _ = admin.Do(ctx, "ACL", "DELUSER", user).Err() }) // after the Client's Close (LIFO)
-	logs := &countingHandler{match: "publish failing"}
-	c := newTestClient(t, addr, WithBreakerCooldown(10*time.Millisecond, 100*time.Millisecond),
-		WithLogger(slog.New(logs)), WithRedisOptions(func(o *redis.Options) { o.Username, o.Password = user, "pw" }))
-	if err := c.rdb.Ping(ctx).Err(); err != nil {
-		t.Fatalf("the ACL user cannot PING (%v): the test would not be testing a PING-healthy Redis", err)
-	}
+	for _, m := range []struct {
+		name string
+		mode ShardMode
+	}{{"classic", ShardOff}, {"sharded", ShardOn}} {
+		t.Run(m.name, func(t *testing.T) {
+			user := "aether-test-" + uniqueRoom(t)
+			ctx := context.Background()
+			if err := admin.Do(ctx, "ACL", "SETUSER", user, "on", ">pw", "allchannels", "+@all",
+				"-publish", "-spublish").Err(); err != nil {
+				t.Fatalf("ACL SETUSER: %v", err)
+			}
+			t.Cleanup(func() { _ = admin.Do(ctx, "ACL", "DELUSER", user).Err() }) // after the Client's Close (LIFO)
+			logs := &countingHandler{match: "publish failing"}
+			c := newTestClient(t, addr, WithShardMode(m.mode), WithBreakerCooldown(10*time.Millisecond, 100*time.Millisecond),
+				WithLogger(slog.New(logs)), WithRedisOptions(func(o *redis.Options) { o.Username, o.Password = user, "pw" }))
+			if err := c.rdb.Ping(ctx).Err(); err != nil {
+				t.Fatalf("the ACL user cannot PING (%v): the test would not be testing a PING-healthy Redis", err)
+			}
 
-	// The first refused batch opens the breaker. Wait for that (a loaded runner can take over a
-	// second to get the first batch to Redis), then publish through ten cooldown floors and more
-	// than ten ceilings' worth of probes: a breaker that closes on a passing PING opens again on
-	// the next refused batch, many times over.
-	c.Events().Publish("room", ev("room", 1))
-	eventually(t, "the first refused batch to open the breaker", func() bool { return c.Stats().BreakerOpens >= 1 })
-	window := time.Now().Add(time.Second)
-	for n := uint64(2); time.Now().Before(window); n++ {
-		c.Events().Publish("room", ev("room", n))
-		time.Sleep(5 * time.Millisecond)
-	}
-	st := c.Stats()
-	if st.Published != 0 {
-		t.Fatalf("Published = %d through a user that may not publish", st.Published)
-	}
-	if st.BreakerOpens != 1 || logs.n.Load() != 1 {
-		t.Fatalf("breaker opened %d times and logged the outage %d times in 1s; want 1 and 1 (stats %+v)",
-			st.BreakerOpens, logs.n.Load(), st)
+			// The first refused batch opens the breaker. Wait for that (a loaded runner can take
+			// over a second to get the first batch to Redis), then publish through ten cooldown
+			// floors and more than ten ceilings' worth of probes: a breaker that closes on a
+			// passing PING opens again on the next refused batch, many times over.
+			c.Events().Publish("room", ev("room", 1))
+			eventually(t, "the first refused batch to open the breaker", func() bool { return c.Stats().BreakerOpens >= 1 })
+			window := time.Now().Add(time.Second)
+			for n := uint64(2); time.Now().Before(window); n++ {
+				c.Events().Publish("room", ev("room", n))
+				time.Sleep(5 * time.Millisecond)
+			}
+			st := c.Stats()
+			if st.Published != 0 {
+				t.Fatalf("Published = %d through a user that may not publish", st.Published)
+			}
+			if st.BreakerOpens != 1 || logs.n.Load() != 1 {
+				t.Fatalf("breaker opened %d times and logged the outage %d times in 1s; want 1 and 1 (stats %+v)",
+					st.BreakerOpens, logs.n.Load(), st)
+			}
+		})
 	}
 }
