@@ -28,12 +28,14 @@ const ttl = 10 * time.Second
 
 func at(d time.Duration) time.Time { return base.Add(d) }
 
-// semantic is the call budget for tests about WHAT the store answers rather than how fast: well
-// above anything a loaded DynamoDB Local takes, so they cannot fail on latency. The tests that are
-// about the budget set their own, short ones.
-var semantic = dynamo.WithCallTimeout(20 * time.Second)
+// semantic is the call budget for tests about WHAT the store answers rather than how fast. It must
+// sit far above anything a loaded DynamoDB Local takes, so those tests cannot fail on latency.
+// 20 s was not enough: in a -race -count=20 run on 8 cores at load average ~150, one Claim
+// (two UpdateItems) took more than 20 s on the 11th iteration. A real hang still fails, at this
+// budget or at the package -timeout. The tests about the budget itself set their own short ones
+// (TestSlowStoreIsBoundedByTheCallTimeout, TestUnansweredCallsAreErrorsNeverUnowned).
+var semantic = dynamo.WithCallTimeout(2 * time.Minute)
 
-// TestConformance runs the shared coord contract suite against DynamoDB Local, one table per case.
 // TestConformance runs the shared suite against DynamoDB Local. One table serves every case:
 // coordtest.Run puts each case's rooms under a prefix of their own.
 func TestConformance(t *testing.T) {
