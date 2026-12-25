@@ -15,7 +15,10 @@ var t0 = time.Unix(1000, 0)
 
 // TestMemoryConformance holds the in-memory registry to the same contract as the durable one.
 func TestMemoryConformance(t *testing.T) {
-	membershiptest.Run(t, func(*testing.T) membership.Registry { return membership.NewMemory() })
+	membershiptest.Run(t, func(_ *testing.T, retention time.Duration) membershiptest.Subject {
+		m := membership.NewMemory(membership.WithRetention(retention))
+		return membershiptest.Subject{Registry: m, Reap: m.Reap}
+	})
 }
 
 func mustView(t *testing.T, r *membership.Memory, now time.Time) membership.View {
@@ -216,10 +219,14 @@ func TestRegistryFeedsPlacement(t *testing.T) {
 	}
 }
 
-// TestMemoryReapsAfterRetention — Memory used to keep every node it had ever seen. A row is now
-// reaped a retention after it lapses or is drained; a heartbeat for a reaped row is refused like
-// any unknown node, and registering again still yields a strictly greater epoch, because a fresh
-// row's epoch is seeded from the clock (which has moved on by at least the retention).
+// TestMemoryReapsAfterRetention — Memory used to keep every node it had ever seen. Reap now
+// deletes a row a retention after it lapses or is drained; a heartbeat for a reaped row is refused
+// like any unknown node, and registering again still yields a strictly greater epoch, because a
+// fresh row's epoch is seeded from the clock (which has moved on by at least the retention).
+//
+// Reaping used to happen inside View and Register, against the CALLER's now, and a row past
+// retention read as absent to every call. That let a reader running hours ahead delete live rows
+// (TestMemoryCallsNeverReap); the sweeper is now a separate call on one trusted clock.
 func TestMemoryReapsAfterRetention(t *testing.T) {
 	const retention = time.Hour
 	r := membership.NewMemory(membership.WithRetention(retention))
@@ -230,20 +237,22 @@ func TestMemoryReapsAfterRetention(t *testing.T) {
 	lapsedAt := t0.Add(10 * time.Second)
 
 	// Just inside retention the lapsed row is still there, so the view reports it as lapsed.
+	if got := r.Reap(lapsedAt.Add(retention - time.Millisecond)); got != 0 {
+		t.Fatalf("Reap inside retention deleted %d rows, want 0", got)
+	}
 	if _, err := r.View(ctx, lapsedAt.Add(retention-time.Millisecond)); !errors.Is(err, membership.ErrFleetExpired) {
 		t.Fatalf("View inside retention = %v, want ErrFleetExpired (lapsed row still held)", err)
 	}
 
-	// At retention it is gone: the old epoch's heartbeat finds nothing to extend, and the view has
-	// no row at all, so it is empty with no error.
+	// At retention the sweeper deletes it: the old epoch's heartbeat finds nothing to extend, a late
+	// Deregister of it is a no-op, and the view has no row at all, so it is empty with no error.
 	reaped := lapsedAt.Add(retention)
+	if got := r.Reap(reaped); got != 1 {
+		t.Fatalf("Reap at retention deleted %d rows, want 1", got)
+	}
 	if err := r.Heartbeat(ctx, "a", first, reaped, 10*time.Second); !errors.Is(err, membership.ErrNotRegistered) {
 		t.Errorf("Heartbeat of a reaped row = %v, want ErrNotRegistered", err)
 	}
-	// A late Deregister of the reaped epoch is a no-op too — asked before anything has physically
-	// evicted the row, because a row past retention must read as ABSENT whether or not it has been
-	// swept yet (DynamoDB's sweeper runs when it likes). Draining it would resurrect it as a fresh
-	// drained row and keep it for another retention.
 	if err := r.Deregister(ctx, "a", first, reaped); err != nil {
 		t.Fatalf("Deregister of a reaped row: %v", err)
 	}
@@ -262,7 +271,7 @@ func TestMemoryReapsAfterRetention(t *testing.T) {
 
 // TestMemoryReapsDrainedRows — the drained-row leak specifically. Deregister keeps the row (so the
 // drain stays observable) for one retention counted from the DRAIN, not from the registration's
-// original expiry: a node registered for an hour and drained after a second is gone a retention
+// original expiry: a node registered for an hour and drained after a second is reaped a retention
 // after the second, which is the same clock the durable registry's TTL attribute follows.
 func TestMemoryReapsDrainedRows(t *testing.T) {
 	const retention = time.Minute
@@ -276,6 +285,9 @@ func TestMemoryReapsDrainedRows(t *testing.T) {
 
 	// Just inside retention the drained row is still held, so a rejoin continues its count.
 	inside := t0.Add(time.Second + retention - time.Millisecond)
+	if got := r.Reap(inside); got != 0 {
+		t.Fatalf("Reap inside the drained row's retention deleted %d rows, want 0", got)
+	}
 	if got := mustRegister(t, r, n, inside, 10*time.Second); got != epoch+1 {
 		t.Fatalf("rejoin inside retention: epoch = %d, want %d (the held row's next)", got, epoch+1)
 	}
@@ -283,14 +295,67 @@ func TestMemoryReapsDrainedRows(t *testing.T) {
 		t.Fatalf("Deregister: %v", err)
 	}
 
-	// A retention after that drain, the row is gone: the next Register starts afresh, seeded from
+	// A retention after that drain, the row is reaped: the next Register starts afresh, seeded from
 	// the clock, and is still strictly greater than everything the old row held.
 	reaped := inside.Add(retention)
+	if got := r.Reap(reaped.Add(-time.Millisecond)); got != 0 {
+		t.Fatalf("Reap 1ms before the second drain's retention deleted %d rows, want 0", got)
+	}
+	if got := r.Reap(reaped); got != 1 {
+		t.Fatalf("Reap at the second drain's retention deleted %d rows, want 1", got)
+	}
 	again := mustRegister(t, r, n, reaped, 10*time.Second)
 	if want := membership.EpochSeed(reaped) + 1; again != want {
 		t.Errorf("epoch after the drained row's retention = %d, want %d (a fresh, clock-seeded row)", again, want)
 	}
 	if again <= epoch+1 {
 		t.Errorf("epoch after reaping the drained row = %d, want > %d", again, epoch+1)
+	}
+}
+
+// TestMemoryCallsNeverReap — the coordinator's W15 finding on the first cut of this PR. View and
+// Register reaped against the caller's clock, so a reader two hours ahead got (0 nodes, nil) —
+// silence instead of ErrFleetExpired — and in the same call DELETED the live row, after which the
+// honest node's next heartbeat was refused. No call reaps now: a row past retention that the
+// sweeper has not reached is still a row to every call.
+func TestMemoryCallsNeverReap(t *testing.T) {
+	const retention = time.Minute
+	r := membership.NewMemory(membership.WithRetention(retention))
+	ctx := context.Background()
+	n := membership.Node{ID: "a", Addr: "10.0.0.1:7001"}
+	epoch := mustRegister(t, r, n, t0, 10*time.Second)
+	farAhead := t0.Add(2 * time.Hour)
+
+	if v, err := r.View(ctx, farAhead); !errors.Is(err, membership.ErrFleetExpired) || v.Len() != 0 {
+		t.Fatalf("View 2h ahead = (%d nodes, %v), want (0, ErrFleetExpired)", v.Len(), err)
+	}
+	mustRegister(t, r, membership.Node{ID: "b", Addr: "10.0.0.2:7001"}, farAhead, 10*time.Second)
+	if err := r.Heartbeat(ctx, "a", epoch, t0.Add(5*time.Second), 10*time.Second); err != nil {
+		t.Fatalf("the honest node's heartbeat after callers 2h ahead: %v", err)
+	}
+
+	// Past its retention by the caller's clock but not swept, a drained row still continues its
+	// epoch on Register rather than being reseeded.
+	if err := r.Deregister(ctx, "a", epoch, t0.Add(6*time.Second)); err != nil {
+		t.Fatalf("Deregister: %v", err)
+	}
+	if got := mustRegister(t, r, n, farAhead, 10*time.Second); got != epoch+1 {
+		t.Fatalf("Register 2h after the drain, before any Reap: epoch = %d, want %d (the held row's next)", got, epoch+1)
+	}
+}
+
+// TestMemoryRetentionOptionIgnoresNonPositive — WithRetention(0) or a negative value leaves the
+// default, rather than reaping every row the moment it lapses.
+func TestMemoryRetentionOptionIgnoresNonPositive(t *testing.T) {
+	for _, d := range []time.Duration{0, -time.Minute} {
+		r := membership.NewMemory(membership.WithRetention(d))
+		mustRegister(t, r, membership.Node{ID: "a", Addr: "10.0.0.1:7001"}, t0, time.Second)
+		lapsed := t0.Add(time.Second)
+		if got := r.Reap(lapsed.Add(membership.DefaultRetention - time.Millisecond)); got != 0 {
+			t.Fatalf("WithRetention(%s): Reap inside the default retention deleted %d rows", d, got)
+		}
+		if got := r.Reap(lapsed.Add(membership.DefaultRetention)); got != 1 {
+			t.Fatalf("WithRetention(%s): Reap at the default retention deleted %d rows, want 1", d, got)
+		}
 	}
 }

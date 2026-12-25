@@ -20,22 +20,41 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/membership"
 )
 
-// Factory returns a fresh, empty Registry. Run calls it once per subtest and once per property
+// Subject is one fresh, empty Registry under test, with the sweeper that reaps it.
+type Subject struct {
+	Registry membership.Registry
+
+	// Reap deletes every row whose retention has run out at now and returns how many it deleted,
+	// as the implementation's own sweeper would: Memory.Reap, or for DynamoDB a stand-in for the
+	// TTL deleter (which on AWS runs on its own clock and lags by up to two days, so a test has
+	// to play it). The suite calls it only where a case is about reaping; no Registry method may
+	// reap on its own.
+	Reap func(now time.Time) int
+}
+
+// Factory returns a fresh, empty Subject whose registry keeps a lapsed or drained row for
+// retention before its sweeper may reap it. Run calls it once per subtest and once per property
 // check, so no case can observe another's rows.
-type Factory func(t *testing.T) membership.Registry
+type Factory func(t *testing.T, retention time.Duration) Subject
 
 // T0 is the suite's base instant: millisecond-aligned and recent, so a durable implementation's
 // TTL attribute gets realistic values. Every instant the suite passes is T0 plus whole
 // milliseconds, so a store that keeps expiry at millisecond resolution is exact here.
 var T0 = time.UnixMilli(1_767_225_600_000) // 2026-01-01T00:00:00Z
 
-const ttl = 10 * time.Second
+const (
+	ttl = 10 * time.Second
+
+	// retention is what the suite asks every Factory for. A sweeper may reap a row anywhere in
+	// [expiry+retention, expiry+retention+1s): the in-memory one at the instant, DynamoDB's TTL
+	// attribute is whole seconds rounded up. Reaping cases only ask on either side of that window.
+	retention = 10 * time.Minute
+)
 
 // Run holds newRegistry's registries to the membership.Registry contract.
 //
-// It assumes the registry keeps lapsed and drained rows for at least ten minutes (both
-// implementations default to an hour): no case advances time further than that, so reaping is
-// never in play and each case sees exactly the rows it wrote.
+// Rows are reaped only when a case calls its Subject's Reap; every other case sees exactly the
+// rows it wrote, however far it moves the clock.
 func Run(t *testing.T, newRegistry Factory) {
 	t.Helper()
 	cases := []struct {
@@ -49,23 +68,30 @@ func Run(t *testing.T, newRegistry Factory) {
 		{"HeartbeatExtends", testHeartbeatExtends},
 		{"W16_FrozenNodeMustReRegister", testFrozenNodeMustReRegister},
 		{"W15_ClockSkewReaderAheadIsReportedNotEmpty", testClockSkewReaderAhead},
+		{"W15_ClockSkewFarAheadCallersReapNothing", testClockSkewFarAheadCallersReapNothing},
 		{"W15_ClockSkewHeartbeaterAheadIsBoundedAndDrainIsImmediate", testClockSkewHeartbeaterAhead},
 		{"HeartbeatRefusesAnyOtherEpoch", testHeartbeatRefusesAnyOtherEpoch},
 		{"HeartbeatNeverCreatesARow", testHeartbeatNeverCreatesARow},
 		{"DeregisterIsImmediate", testDeregisterIsImmediate},
 		{"DeregisterUnknownIsANoOp", testDeregisterUnknownIsANoOp},
+		{"DeregisterOfAnotherEpochIsRefusedAndChangesNothing", testDeregisterOfAnotherEpoch},
 		{"W21_LateHeartbeatCannotUndoADrain", testLateHeartbeatCannotUndoADrain},
 		{"RegisterAfterDeregisterRejoins", testRegisterAfterDeregisterRejoins},
+		{"RegisterAfterDeregisterFromALaggingClockStillAdvances", testRejoinFromALaggingClock},
 		{"W16_SupersededIncarnationIsFencedOut", testSupersededIncarnationIsFencedOut},
 		{"ViewIsSortedByIDWithOneRowPerNode", testViewIsSortedByID},
+		{"NodeIDsAreCaseSensitive", testNodeIDsAreCaseSensitive},
 		{"FleetExpiredOnlyWhenRegistrationsLapsed", testFleetExpired},
 		{"CancelledContextFailsAndChangesNothing", testCancelledContext},
 		{"ConcurrentNodesAreEachVisibleOnce", testConcurrentNodes},
 		{"ConcurrentRegisterOfOneIDLeavesOneCurrentEpoch", testConcurrentRegisterOfOneID},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) { c.fn(t, newRegistry(t)) })
+		t.Run(c.name, func(t *testing.T) { c.fn(t, newRegistry(t, retention).Registry) })
 	}
+	t.Run("ReapKeepsRowsForTheRetentionThenDeletesThem", func(t *testing.T) {
+		testReap(t, newRegistry(t, retention))
+	})
 	t.Run("Prop_MatchesReferenceModel", func(t *testing.T) { propMatchesModel(t, newRegistry) })
 }
 
@@ -263,6 +289,37 @@ func testClockSkewReaderAhead(t *testing.T, r membership.Registry) {
 	expectFleetExpired(t, r, T0.Add(15*time.Second))
 }
 
+// W15, a reader (or any caller) running HOURS ahead — past any retention. It must only report:
+// no call reaps (see "Reaping" on Registry). A View, a Register, a Heartbeat and a Deregister
+// stamped two hours ahead delete nothing, the View says ErrFleetExpired, and the honest node's
+// next heartbeat on its own clock still succeeds. One skewed process must not delete the fleet.
+func testClockSkewFarAheadCallersReapNothing(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, ttl)
+	ahead := T0.Add(2 * time.Hour)
+
+	expectFleetExpired(t, r, ahead)
+	expectNotRegistered(t, r.Heartbeat(t.Context(), "ghost", 1, ahead, ttl), "heartbeat of an unknown node from 2h ahead")
+	deregister(t, r, "ghost", 1, ahead)
+	expectFleetExpired(t, r, ahead)
+
+	heartbeat(t, r, nodeA.ID, epoch, ms(5000))
+	if got := view(t, r, ms(5000)); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("after a reader 2h ahead, the honest node's view = %+v, want %+v", got, nodeA)
+	}
+	// A Register from the skewed clock (another node) reaps nothing either.
+	register(t, r, nodeB, ahead, ttl)
+	heartbeat(t, r, nodeA.ID, epoch, ms(6000))
+	if got := view(t, r, ms(6000)); len(got) != 2 || got[0] != nodeA || got[1] != nodeB {
+		t.Fatalf("view after a Register 2h ahead = %+v, want %+v and %+v", got, nodeA, nodeB)
+	}
+	// A drain stamped from that far ahead still finds the row — past its retention by the drainer's
+	// clock, but not swept — and drains it, rather than treating it as already gone.
+	deregister(t, r, nodeA.ID, epoch, ahead)
+	if got := view(t, r, ms(6000)); len(got) != 1 || got[0] != nodeB {
+		t.Fatalf("view after a Deregister stamped 2h ahead = %+v, want only %+v (the drain must land)", got, nodeB)
+	}
+}
+
 func testClockSkewHeartbeaterAhead(t *testing.T, r membership.Registry) {
 	// nodeB's clock is 30s fast. A reader on true time still sees it 30s after its own ttl would
 	// have run out — bounded by the skew.
@@ -333,6 +390,33 @@ func testDeregisterUnknownIsANoOp(t *testing.T, r membership.Registry) {
 	if got := view(t, r, T0); len(got) != 0 {
 		t.Fatalf("Deregister of an unknown node created a visible row: %+v", got)
 	}
+	// It did not create a drained row either: a first Register is still seeded from the clock.
+	if epoch := register(t, r, membership.Node{ID: "never-registered", Addr: "10.0.0.7:7001"}, T0, ttl); epoch <= uint64(T0.UnixMilli()) {
+		t.Fatalf("Register after Deregister of an unknown node: epoch %d, want a clock-seeded first epoch", epoch)
+	}
+}
+
+// Deregister names the epoch it drains. Any other epoch — one never issued, an older one, zero —
+// is refused with ErrNotRegistered and changes nothing: the live registration stays in the view,
+// keeps its expiry and keeps heartbeating.
+func testDeregisterOfAnotherEpoch(t *testing.T, r membership.Registry) {
+	epoch := register(t, r, nodeA, T0, ttl)
+	for _, wrong := range []uint64{0, epoch - 1, epoch + 1, epoch + 1000} {
+		err := r.Deregister(t.Context(), nodeA.ID, wrong, ms(1000))
+		expectNotRegistered(t, err, fmt.Sprintf("Deregister with epoch %d (current %d)", wrong, epoch))
+	}
+	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("a refused Deregister drained the node: view = %+v, want %+v", got, nodeA)
+	}
+	// Its expiry did not move either (a refused drain must not set it to "now").
+	if got := view(t, r, ms(9999)); len(got) != 1 {
+		t.Fatalf("a refused Deregister shortened the registration: view just before expiry = %+v", got)
+	}
+	heartbeat(t, r, nodeA.ID, epoch, ms(9999))
+	deregister(t, r, nodeA.ID, epoch, ms(10_000))
+	if got := view(t, r, ms(10_000)); len(got) != 0 {
+		t.Fatalf("view after the right epoch's Deregister = %+v, want empty", got)
+	}
 }
 
 // The un-drain race. The drain stops the heartbeat loop and then deregisters, but a heartbeat the
@@ -366,11 +450,32 @@ func testRegisterAfterDeregisterRejoins(t *testing.T, r membership.Registry) {
 	}
 	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, first, ms(3000), ttl), "heartbeat of the drained epoch")
 	heartbeat(t, r, nodeA.ID, second, ms(3000))
-	// The old epoch's (late) drain must not drain the rejoined registration.
-	deregister(t, r, nodeA.ID, first, ms(4000))
+	// The old epoch's (late) drain must not drain the rejoined registration — and must SAY it did
+	// nothing, so a drain that lost a race with a Register cannot believe it is done.
+	expectNotRegistered(t, r.Deregister(t.Context(), nodeA.ID, first, ms(4000)), "Deregister of the drained epoch after rejoin")
 	if got := view(t, r, ms(4000)); len(got) != 1 {
 		t.Fatalf("a stale Deregister drained the rejoined node: view = %+v", got)
 	}
+	heartbeat(t, r, nodeA.ID, second, ms(4000))
+}
+
+// Register, Deregister, Register again from a clock a second BEHIND the drain: the epoch still
+// moves forward. This is what Deregister marking the row drained (rather than deleting it) buys —
+// a deleted row would reseed from the lagging clock and hand back an epoch below the drained one,
+// which a frozen old incarnation could then be heartbeating with.
+func testRejoinFromALaggingClock(t *testing.T, r membership.Registry) {
+	first := register(t, r, nodeA, ms(1000), ttl)
+	deregister(t, r, nodeA.ID, first, ms(1000))
+
+	second := register(t, r, nodeA, T0, ttl) // one second behind the drain
+	if second <= first {
+		t.Fatalf("rejoin from a clock 1s behind: epoch %d is not greater than the drained %d", second, first)
+	}
+	if got := view(t, r, T0); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("view after the lagging rejoin = %+v, want %+v", got, nodeA)
+	}
+	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, first, T0, ttl), "heartbeat of the drained epoch")
+	heartbeat(t, r, nodeA.ID, second, ms(500))
 }
 
 // Two processes claim one node id: the old one froze, the new one registered on a new address.
@@ -382,7 +487,7 @@ func testSupersededIncarnationIsFencedOut(t *testing.T, r membership.Registry) {
 	current := register(t, r, successor, ms(500), ttl)
 
 	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(1000), time.Hour), "old incarnation's heartbeat")
-	deregister(t, r, nodeA.ID, old, ms(1000))
+	expectNotRegistered(t, r.Deregister(t.Context(), nodeA.ID, old, ms(1000)), "old incarnation's Deregister")
 
 	if got := view(t, r, ms(1000)); len(got) != 1 || got[0] != successor {
 		t.Fatalf("view after the old incarnation woke = %+v, want only the successor %+v", got, successor)
@@ -406,6 +511,25 @@ func testViewIsSortedByID(t *testing.T, r membership.Registry) {
 	if got[1].Addr != "10.0.0.99:7001" {
 		t.Fatalf("node-b addr = %q, want the re-registered address", got[1].Addr)
 	}
+}
+
+// Node ids are compared byte for byte. Two ids that differ only in case are two nodes: neither
+// registration overwrites, heartbeats or drains the other.
+func testNodeIDsAreCaseSensitive(t *testing.T, r membership.Registry) {
+	lower := membership.Node{ID: "node-a", Addr: "10.0.0.1:7001"}
+	upper := membership.Node{ID: "Node-A", Addr: "10.0.0.2:7001"}
+	el := register(t, r, lower, T0, ttl)
+	eu := register(t, r, upper, ms(1), ttl)
+
+	if got := view(t, r, ms(1)); len(got) != 2 || got[0] != upper || got[1] != lower {
+		t.Fatalf("view = %+v, want both %+v and %+v (byte order puts upper case first)", got, upper, lower)
+	}
+	deregister(t, r, upper.ID, eu, ms(2))
+	if got := view(t, r, ms(2)); len(got) != 1 || got[0] != lower {
+		t.Fatalf("draining %q touched %q: view = %+v", upper.ID, lower.ID, got)
+	}
+	heartbeat(t, r, lower.ID, el, ms(3))
+	expectNotRegistered(t, r.Heartbeat(t.Context(), upper.ID, eu, ms(3), ttl), "heartbeat of the drained upper-case id")
 }
 
 func testFleetExpired(t *testing.T, r membership.Registry) {
@@ -548,6 +672,68 @@ func testConcurrentRegisterOfOneID(t *testing.T, r membership.Registry) {
 	}
 }
 
+// Reaping is the sweeper's job (see "Reaping" on Registry). A row is kept for the retention
+// after its LAST expiry — the one its latest Register, Heartbeat or Deregister set — and is gone
+// once the sweeper passes that point. A reaped row is simply absent: the fleet it leaves behind is
+// genuinely empty rather than lapsed, a Deregister of it is a no-op, and its node's next Register
+// seeds a fresh epoch that is still greater than the reaped one, even from a clock behind the
+// sweeper's.
+func testReap(t *testing.T, s Subject) {
+	r := s.Registry
+	reap := func(now time.Time, want int, why string) {
+		t.Helper()
+		if got := s.Reap(now); got != want {
+			t.Fatalf("Reap(%s) deleted %d row(s), want %d: %s", now.Sub(T0), got, want, why)
+		}
+	}
+
+	a := register(t, r, nodeA, T0, ttl)
+	heartbeat(t, r, nodeA.ID, a, ms(5000)) // a's last expiry is now T0+15s, not the Register's T0+10s
+	lapsedA := ms(5000).Add(ttl)
+	b := register(t, r, nodeB, T0, ttl)
+	deregister(t, r, nodeB.ID, b, ms(1000)) // b's retention counts from the drain at T0+1s
+	drainedB := ms(1000)
+
+	reap(drainedB.Add(retention-time.Millisecond), 0, "both rows are inside their retention")
+	expectFleetExpired(t, r, drainedB.Add(retention-time.Millisecond))
+
+	reap(drainedB.Add(retention+time.Second), 1, "b's retention, counted from its drain, has run out; a's has not")
+	expectFleetExpired(t, r, drainedB.Add(retention+time.Second)) // a still counts as lapsed
+	deregister(t, r, nodeB.ID, b, drainedB.Add(retention+time.Second))
+
+	reap(lapsedA.Add(retention-time.Millisecond), 0, "a's retention counts from its heartbeat's expiry, not its Register's")
+	expectFleetExpired(t, r, lapsedA.Add(retention-time.Millisecond))
+
+	gone := lapsedA.Add(retention + time.Second)
+	reap(gone, 1, "a's retention has run out")
+	// Nothing left at all: a genuinely empty fleet, not an alert.
+	if got := view(t, r, gone); len(got) != 0 {
+		t.Fatalf("view after every row was reaped = %+v, want empty", got)
+	}
+	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, a, gone, ttl), "heartbeat of a reaped row")
+	deregister(t, r, nodeA.ID, a, gone)
+	reap(gone, 0, "nothing is left to reap")
+
+	// The reaped node rejoins from a clock a minute behind the sweeper: its row is fresh (neither
+	// the refused heartbeat nor the no-op Deregister above recreated it), so the epoch is seeded
+	// from that clock — and is still ahead of the reaped epoch.
+	rejoin := gone.Add(-time.Minute)
+	again := register(t, r, nodeA, rejoin, ttl)
+	if again <= uint64(rejoin.UnixMilli()) {
+		t.Fatalf("epoch after reap = %d, want one seeded above the rejoining clock (%d ms) — the row was not reaped", again, rejoin.UnixMilli())
+	}
+	if again <= a {
+		t.Fatalf("epoch after reap = %d, not greater than the reaped %d — a frozen old incarnation could match it", again, a)
+	}
+	expectNotRegistered(t, r.Heartbeat(t.Context(), nodeA.ID, a, rejoin, ttl), "heartbeat of the reaped epoch after rejoin")
+	heartbeat(t, r, nodeA.ID, again, rejoin.Add(time.Second))
+	if got := view(t, r, rejoin.Add(time.Second)); len(got) != 1 || got[0] != nodeA {
+		t.Fatalf("view after the rejoin = %+v, want %+v", got, nodeA)
+	}
+	// And a LIVE row is never reaped, however long it has existed.
+	reap(rejoin.Add(time.Second), 0, "a live row")
+}
+
 // --- model-based property ---------------------------------------------------------------------
 
 type modelRow struct {
@@ -588,7 +774,8 @@ func (m model) view(now time.Time) (live []membership.Node, fleetExpired bool) {
 // propMatchesModel drives one fresh registry per check through a random interleaving of
 // Register, Heartbeat (with the current, a superseded, or a never-issued epoch), Deregister and
 // View over a few node ids, with time moving forward, and checks every answer against a tiny
-// reference model of the contract. The number of checks is rapid's -rapid.checks flag.
+// reference model of the contract. The number of checks is rapid's -rapid.checks flag. Nothing
+// reaps here (testReap covers that), so a row once registered stays in the model for good.
 func propMatchesModel(t *testing.T, newRegistry Factory) {
 	ctx := context.Background()
 	nodeIDs := []string{"n0", "n1", "n2"}
@@ -596,7 +783,7 @@ func propMatchesModel(t *testing.T, newRegistry Factory) {
 	zones := []string{"", "az-1"}
 
 	rapid.Check(t, func(rt *rapid.T) {
-		r := newRegistry(t)
+		r := newRegistry(t, retention).Registry
 		m := model{}
 		now := T0
 
@@ -686,13 +873,21 @@ func propMatchesModel(t *testing.T, newRegistry Factory) {
 				} else if !errors.Is(err, membership.ErrNotRegistered) {
 					rt.Fatalf("%s: Heartbeat(%s, epoch %d) on %+v = %v, want ErrNotRegistered", label, id, epoch, row, err)
 				}
-			case 2: // Deregister
+			case 2: // Deregister: nil for an unknown node or the current epoch, refused for any other
 				epoch := pickEpoch(row)
-				if err := r.Deregister(ctx, id, epoch, now); err != nil {
-					rt.Fatalf("%s: Deregister(%s, %d): %v", label, id, epoch, err)
-				}
-				if row != nil && epoch == row.epoch {
+				err := r.Deregister(ctx, id, epoch, now)
+				switch {
+				case row == nil:
+					if err != nil {
+						rt.Fatalf("%s: Deregister(%s, %d) of an unknown node: %v", label, id, epoch, err)
+					}
+				case epoch == row.epoch:
+					if err != nil {
+						rt.Fatalf("%s: Deregister(%s, current epoch %d): %v", label, id, epoch, err)
+					}
 					row.drained, row.expiry = true, now
+				case !errors.Is(err, membership.ErrNotRegistered):
+					rt.Fatalf("%s: Deregister(%s, epoch %d) on %+v = %v, want ErrNotRegistered", label, id, epoch, row, err)
 				}
 			case 3:
 				checkView(label)
