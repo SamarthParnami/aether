@@ -551,6 +551,9 @@ func TestRetentionRoomIDReuse(t *testing.T) {
 	wantLog(t, s, room, 0, 5)
 	wantLog(t, s, room, 3, 5) // not the old lifetime's 6..50
 	wantLog(t, s, room, 5, 5)
+	// Read from 0 stops at META's head, so even a reader whose clock lags by more than the skew
+	// allowance (to it, the old lifetime's 6..50 still look live) reads only the new log.
+	wantLog(t, r.store(-2*time.Hour), room, 0, 5)
 	if got, err := s.Read(bg(t), room, 30); err != nil || len(got) != 0 {
 		t.Fatalf("Read(30) past the new head = %d events, %v; want none", len(got), err)
 	}
