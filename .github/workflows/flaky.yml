@@ -126,6 +126,8 @@ jobs:
         env:
           PKGS: ${{ join(fromJSON(needs.packages.outputs.list), ' ') }}
           FLAKY_OUT: ${{ runner.temp }}/flaky
+          # A failing chaos scenario writes its histories and node logs here; the upload below takes them.
+          AETHER_CHAOS_ARTIFACTS: ${{ runner.temp }}/flaky/chaos-artifacts
         run: |
           read -ra pkgs <<< "$PKGS"
           scripts/flaky.sh "${pkgs[@]}" 20
@@ -168,6 +170,8 @@ jobs:
           PKG: ${{ matrix.pkg }}
           COUNT: ${{ github.event.inputs.count || (github.event.schedule == '17 21 * * 6' && '50') || '20' }}
           FLAKY_OUT: ${{ runner.temp }}/flaky
+          # A failing chaos scenario writes its histories and node logs here; the upload below takes them.
+          AETHER_CHAOS_ARTIFACTS: ${{ runner.temp }}/flaky/chaos-artifacts
           FLAKY_TIMEOUT: 220m
         run: scripts/flaky.sh "$PKG" "$COUNT"
       - *summary
