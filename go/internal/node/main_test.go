@@ -52,6 +52,10 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// startWait bounds how long spawn waits for "aether-node serving": well past the startup probe's own
+// bound (probeTimeout), which a cold or loaded DynamoDB Local is allowed to use up by design.
+const startWait = probeTimeout + 20*time.Second
+
 type child struct {
 	cmd    *exec.Cmd
 	addrs  map[string]string // from the "aether-node serving" log line
@@ -105,8 +109,8 @@ func spawn(t *testing.T, extra map[string]string, args ...string) *child {
 	case err := <-c.exited:
 		c.exited <- err
 		t.Fatalf("aether-node exited before serving: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("aether-node did not report serving within 10s")
+	case <-time.After(startWait):
+		t.Fatalf("aether-node did not report serving within %v", startWait)
 	}
 	return c
 }
