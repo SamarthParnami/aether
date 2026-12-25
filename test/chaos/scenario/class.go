@@ -168,6 +168,36 @@ func (c *Class) Commit(i, n int) {
 	}
 }
 
+// WarmUp has every student commit once and waits, without faults, until everyone holds those
+// commits. Afterwards every cursor is past 0, so a reconnect is always a resume from the cursor —
+// the path the faults that follow are meant to exercise. (A cold class is its own pinned case:
+// see TestW06W07W08W09_FrameFaultsDuringAClass.)
+func (c *Class) WarmUp() {
+	c.t.Helper()
+	c.CommitAll(1)
+	c.Settle()
+}
+
+// Storm cuts every student's connection at the same moment and waits until each one has
+// reconnected and re-joined (a new session, not the one that was cut).
+func (c *Class) Storm() {
+	c.t.Helper()
+	before := make([]int, len(c.Students))
+	for i, s := range c.Students {
+		before[i] = s.Stats().Reconnects
+	}
+	c.Proxy.Cut()
+	deadline := time.Now().Add(bound)
+	for i, s := range c.Students {
+		for s.Stats().Reconnects <= before[i] || !s.Connected() {
+			if time.Now().After(deadline) {
+				c.t.Fatalf("%s never came back from the storm\n%s", s.History().Name, c.describe())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
 // CommitAll has every student commit n.
 func (c *Class) CommitAll(n int) {
 	for i := range c.Students {
