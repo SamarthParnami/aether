@@ -20,6 +20,10 @@ const ephemeralTailBuffer = 64
 // ephemeral bus is the owner's, so a broadcast must publish on the node whose TailEphemeral
 // subscribers actually are — otherwise it would fan into a node nobody is listening on. A
 // non-owner returns ErrNotOwner so the gateway re-resolves to the real owner.
+//
+// This is the hottest path on a node (every cursor move and presence ping), which is why acquire
+// answers from memory while the held lease has more than TTL/2 left: a Claim per broadcast was one
+// conditional store write per cursor message, the largest line in the running cost (docs/09-cost.md).
 func (r *Runtime) Broadcast(
 	ctx context.Context, roomID, originClientID string, body *aetherv1.EphemeralBody,
 ) error {
@@ -64,12 +68,10 @@ func (r *Runtime) Broadcast(
 func (r *Runtime) TailEphemeral(
 	ctx context.Context, roomID string, send func(*aetherv1.Ephemeral) error,
 ) error {
-	r.mu.Lock()
-	err := r.acquire(ctx, roomID)
-	r.mu.Unlock()
-	if err != nil {
+	if err := r.openStream(ctx, roomID); err != nil {
 		return err
 	}
+	defer r.closeStream(roomID) // registered like a durable Tail: an open stream keeps the lease renewed
 
 	// The handler runs in the broadcaster's goroutine, so it must not block: hand off to a bounded
 	// channel and drop on overflow (lossy by design).
