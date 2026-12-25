@@ -1,5 +1,7 @@
 package protocol
 
+import "github.com/SamarthParnami/aether/go/internal/logstore"
+
 // Size caps on what a client may send, defined once so the gateway, the owner and the TS SDK draw
 // the line in the same place (worst cases W26/W27).
 //
@@ -39,15 +41,11 @@ const (
 // prefixes, two uint64 varints and server_time. The owner's worst-case event test measures it.
 const eventEnvelopeBytes = 128 + 128 + 64
 
-// logMaxEventBytes is the durable log's own cap on one marshalled event: DynamoDB's 400 KB item
-// limit minus the item's other attributes.
-// TODO(#108): compare against logstore.MaxEventBytes once the DynamoDB log is on main.
-const logMaxEventBytes = 384 << 10
-
-// Compile-time checks: a commit at the cap, in its worst-case envelope, fits the log; and a frame
-// carrying one fits the read limit. If either stops holding, a constant below goes negative and
-// this file no longer compiles.
+// Compile-time checks: a commit at the cap, in its worst-case envelope, fits the durable log's own
+// per-event cap (logstore.MaxEventBytes: DynamoDB's 400 KB item minus the item's other attributes);
+// and a frame carrying one fits the read limit. If either stops holding, a constant below goes
+// negative and this file no longer compiles.
 const (
-	_ = uint(logMaxEventBytes - MaxEventBodyBytes - eventEnvelopeBytes)
+	_ = uint(logstore.MaxEventBytes - MaxEventBodyBytes - eventEnvelopeBytes)
 	_ = uint(MaxClientFrameBytes - MaxEventBodyBytes - eventEnvelopeBytes)
 )

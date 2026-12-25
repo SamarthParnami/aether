@@ -85,9 +85,7 @@ func TestCommitRefusesAnOversizedBodyBeforeTouchingAnything(t *testing.T) {
 // A commit at the body cap, stored with every other Event field at its worst case, fits under the
 // durable log's per-event cap (DynamoDB's 400 KB item minus overhead). This is the measured side of
 // the compile-time check in protocol/limits.go, whose envelope assumes ids ≤ 128 bytes.
-// TODO(#108): compare against logstore.MaxEventBytes once it is on main.
 func TestWorstCaseStoredEventFitsTheLog(t *testing.T) {
-	const logMaxEventBytes = 384 << 10
 	ctx := context.Background()
 	log := logstore.NewMemory()
 	rt := roomruntime.New(log, fanout.NewMemory())
@@ -109,7 +107,7 @@ func TestWorstCaseStoredEventFitsTheLog(t *testing.T) {
 	if envelope := size - protocol.MaxEventBodyBytes; envelope > 128+128+64 {
 		t.Fatalf("worst-case envelope is %d bytes, over the %d protocol/limits.go assumes", envelope, 128+128+64)
 	}
-	if size > logMaxEventBytes {
-		t.Fatalf("worst-case stored event is %d bytes, over the log's %d", size, logMaxEventBytes)
+	if size > logstore.MaxEventBytes {
+		t.Fatalf("worst-case stored event is %d bytes, over the log's %d", size, logstore.MaxEventBytes)
 	}
 }
