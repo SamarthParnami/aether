@@ -796,7 +796,7 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	// the cheapest frame in the protocol to send must not be the one that creates rooms and writes to
 	// coord (07-design-placement §3.2). A broadcast to an unowned room is dropped, as before; the
 	// sender's relay is what places the room. Lookup only, too: a directory that itself places on a
-	// miss (aether-node's localPlacement, until the node adopts WithPlacement) must not either.
+	// miss must not either (aether-node had one, localPlacement, until it adopted WithPlacement).
 	owner, addr, err := c.srv.locator.Owner(withLookupOnly(ctx), room)
 	if err != nil {
 		return // no reachable owner — drop the ephemeral (best-effort)

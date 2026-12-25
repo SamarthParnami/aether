@@ -56,10 +56,9 @@ type drainPlan struct {
 //     new rooms. If that epoch was superseded by this node's own late Register, drain the epoch the
 //     refusal names; never Register (see deregisterOwn). Steps 2 and 3 are each capped at storeBound and abandoned rather than waited out,
 //     so a wedged registry costs at most that, never the view wait or the close spread;
-//  4. wait 2× the view refresh — every gateway's view has caught up, so nothing places rooms here.
-//     TODO(#92): with membership placement a gateway may route on a view up to viewStaleRefreshes
-//     (3) refreshes old, so this wait must be at least 3 × AETHER_VIEW_REFRESH + the view read's
-//     timeout (#92 review S5);
+//  4. wait out every gateway's fleet view (Config.viewWait: gateway.ViewMaxAge plus one refresh,
+//     4 × AETHER_VIEW_REFRESH) — a gateway places on its last good view for up to ViewMaxAge after
+//     reading it, so only then has none of them a view that still ranks this node;
 //  5. SetDraining — a new room that still reaches this node is refused (ErrDraining, which the
 //     owner RPC maps to RESOURCE_EXHAUSTED) and is not placed here; rooms already owned keep being
 //     served. What the gateway does with the refusal is the gateway's business (#92);
@@ -147,7 +146,7 @@ func (n *Node) plan() drainPlan {
 		},
 		deregister:    func(ctx context.Context) error { return n.deregister(ctx, epoch.Load()) },
 		storeBound:    drainStoreBound,
-		viewWait:      2 * n.cfg.ViewRefresh,
+		viewWait:      n.cfg.viewWait(),
 		setDraining:   func() { n.rt.SetDraining(true) },
 		closeClients:  n.ws.drain,
 		spread:        n.cfg.DrainCloseSpread,
@@ -250,6 +249,7 @@ func (n *Node) refuseWhileStopping(next http.Handler) http.Handler {
 // finish closes what the drain leaves running: the client HTTP listener (health and metrics stay
 // up through the drain so probes and scrapes see it happen), the admin listener and the backends.
 func (n *Node) finish() {
+	n.stopPlacement() // the gateway has no client left to place a room for
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	for _, srv := range []*http.Server{n.httpSrv, n.metrics, n.admin} {

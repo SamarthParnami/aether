@@ -26,7 +26,9 @@ can run all of it in-process.
 
 - `/healthz` reports only that the process is alive. It never checks the store, so a store outage
   does not make the kubelet restart every pod at once.
-- `/readyz` returns 200 while serving and 503 from the moment a drain starts.
+- `/readyz` returns 200 while serving and 503 from the moment a drain starts. The node starts serving
+  only once it sees itself in its own fleet view (see Placement), so it is never ready with a view
+  that cannot place a room.
 - `/metrics` is not on the client listener: it names the node and its load. It uses the Prometheus
   text format: `go_goroutines`, `go_memstats_heap_*`, `process_open_fds`, `aether_ws_connections`,
   `aether_rooms_owned`, `aether_commits_total`, `aether_log_append_conflicts_total`, `aether_lease_*`,
@@ -63,10 +65,10 @@ means the machine failed (a port in use, a store that does not answer).
 | `AETHER_DRAIN_TIMEOUT` | `25s` | Must be less than `terminationGracePeriodSeconds`. |
 | `AETHER_HEARTBEAT_INTERVAL` | `2s` | Membership heartbeat period. A registration that lapsed (a store outage longer than the TTL, a frozen process) is re-registered automatically, except while draining. If another process holds the node id (`membership.SupersededError` that `MayReclaim` refuses), the node touches nothing, stops serving and exits 1. |
 | `AETHER_MEMBERSHIP_TTL` | 3× heartbeat | Must exceed the heartbeat interval. |
-| `AETHER_VIEW_REFRESH` | `2s` (dev `500ms`) | Gateway fleet-view refresh. The drain waits 2× this. |
+| `AETHER_VIEW_REFRESH` | `2s` (dev `500ms`) | Gateway fleet-view refresh. The drain waits 4× this (see step 4). |
 | `AETHER_DRAIN_CLOSE_SPREAD` | `5s` (dev `1s`) | Window over which the drain spaces out client socket closes. |
 | `AETHER_RPC_TIMEOUT` | `5s` | Deadline on each unary gateway→owner RPC (Commit, GetSnapshot, Broadcast), via `gateway.WithOwnerCallTimeout`; the owner sees it as `Connect-Timeout-Ms`. Streams are exempt. The default sits 1s under the 6s lease TTL, so a commit stuck on a frozen owner is Nacked UNAVAILABLE about when that owner's lease lapses; keep it below `AETHER_LEASE_TTL`. |
-| `AETHER_MAX_ROOMS` | `0` | Per-node room cap (`0` = unlimited). |
+| `AETHER_MAX_ROOMS` | `0` | Per-node room cap. Must be `0` (unlimited) for now, or the node exits 2: until placement walks the ranking on a refusal (07-design-placement P6), a node at its cap refuses every room placed on it, and that room freezes instead of moving to the next node. |
 | `AETHER_RPC_MAX_STREAMS` | `10000` | HTTP/2 concurrent streams per RPC connection. |
 | `AETHER_LOG_LEVEL` / `AETHER_LOG_FORMAT` | `info` / `json` (dev `text`) | |
 
@@ -125,7 +127,9 @@ release (PR #51). The steps are:
    deregister the epoch the refusal names; if the holder is at another address, leave it alone. The
    drain never Registers. Steps 2 and 3 are capped at 2s each and abandoned, not waited out, if the
    store does not answer — a wedged store costs the drain at most that;
-4. wait 2 × `AETHER_VIEW_REFRESH`;
+4. wait 4 × `AETHER_VIEW_REFRESH`: a gateway keeps placing rooms on its last good fleet view for up
+   to 3 refreshes after reading it (`gateway.ViewMaxAge`), and that read may have been in flight,
+   for up to one more refresh, when the node deregistered;
 5. `Runtime.SetDraining`: new rooms are refused, rooms already owned keep being served;
 6. refuse new WebSockets with 503 + `Retry-After`, and close existing ones one at a time, spaced
    evenly in random order over `AETHER_DRAIN_CLOSE_SPREAD`;
@@ -150,12 +154,19 @@ checks that the default build ignores the env var and serves no `/chaos/*` endpo
 - `GET`/`PUT /chaos/clock-skew?d=<duration>` on the admin listener reads or changes the skew while
   the node runs.
 
-## Placement (temporary)
+## Placement
 
-Until membership-based placement (07-design-placement's `OwnerOrPlace`) is wired, the gateway
-resolves owners through a *local placement* directory. When the directory answers with a definite
-"no live lease", the co-located runtime claims the room. A directory error never places a room: the
-node freezes instead (#51). Only Join, the relay and Commit may place; a Broadcast lookup never does
-(07 §3.3). This is correct with several nodes as well, because the lease decides between racing
-claimants. The difference is that a room lands where its first client connected, not where
-rendezvous hashing would put it.
+The gateway places a room that has no live lease on the room's rendezvous primary among the live
+fleet (07-design-placement, `gateway.WithPlacement`): every gateway with the same view picks the
+same node, whichever node the room's first client reached. Placement only picks whom to ask; that
+node's own claim decides, and a gateway that asked the wrong node re-resolves onto the winner. A
+directory error never places a room: the gateway freezes instead (#51). Only Join, the relay and
+Commit may place; a Broadcast lookup never does (07 §3.3).
+
+- The fleet view is the membership table, read every `AETHER_VIEW_REFRESH` for the node's whole
+  life, drain included.
+- At start the node waits until it sees itself in that view before `Start` returns and `/readyz`
+  turns 200 (at most 10s, or the membership TTL plus two refreshes if longer; past that it
+  deregisters and exits 1). It is checked once: readiness does not follow the view afterwards,
+  because a store blip drops every node from every view at once.
+- An empty or stale view freezes new rooms rather than placing them here (07 §11).

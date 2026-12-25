@@ -42,11 +42,12 @@ func TestEachStartGetsItsOwnNodeID(t *testing.T) {
 				PathNode, id, n.ID(), n.AdvertisedRPC())
 		}
 	}
-	// And the lease is claimed under it.
+	// And the lease is claimed under it: a room whose rendezvous primary is n2, so placement asks n2.
+	room := roomWithPrimary(t, b.Members, n2.ID(), "room")
 	c := dialNode(ctx, t, n2, "alice")
-	c.join(ctx, "room-1", "n", 0)
+	c.join(ctx, room, "n", 0)
 	c.mustRecv(ctx)
-	if l, ok, err := b.Coord.Current(ctx, "room-1", time.Now()); err != nil || !ok || l.Owner != n2.ID() {
+	if l, ok, err := b.Coord.Current(ctx, room, time.Now()); err != nil || !ok || l.Owner != n2.ID() {
 		t.Fatalf("lease = %+v ok=%v err=%v, want owned by %s", l, ok, err, n2.ID())
 	}
 }

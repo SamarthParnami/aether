@@ -49,6 +49,7 @@ type options struct {
 
 	onDrainClose func(paced bool) // test seam: called as the drain closes each client socket
 	reapEvery    time.Duration    // test seam: the in-memory registry's sweep interval (0 = default)
+	viewBound    time.Duration    // test seam: how long Start waits to see itself (0 = Config.startViewBound)
 }
 
 // WithBackends injects the store and buses instead of opening the configured ones. Several nodes
@@ -84,6 +85,8 @@ type Node struct {
 	admin        *http.Server
 
 	rpcStreamsCancel context.CancelFunc // ends every owner RPC request context (streams included)
+	locator          *gateway.OwnerLocator
+	stopPlacement    context.CancelFunc // ends the fleet-view refresh loop (finish, Close)
 	rpcStopping      atomic.Bool        // set by stopRPC: refuse new RPCs, even on open connections
 
 	httpAddr, rpcAddr, metricsAddr, adminAddr net.Addr
@@ -94,8 +97,9 @@ type Node struct {
 	closeOnce sync.Once
 }
 
-// Start binds the listeners, wires the node and begins serving. It returns once the node is ready;
-// /readyz reports ready from then until Drain begins.
+// Start binds the listeners, wires the node and begins serving. It returns once the node is ready:
+// it is registered and sees itself in its own placement view (awaitSelfInView). /readyz reports
+// ready from then until Drain begins.
 func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	o := options{log: slog.Default(), clock: time.Now, getenv: func(string) (string, bool) { return "", false }}
 	for _, opt := range opts {
@@ -207,10 +211,15 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	}
 	n.rt = roomruntime.New(countingLog{LogStore: b.Log, m: n.m}, b.Fanout, rtOpts...)
 
-	// The gateway. Its directory is the lease directory with local placement until
-	// gateway.WithPlacement lands (see localPlacement).
+	// The gateway. It resolves owners through the lease directory and places a room nobody owns on
+	// the room's rendezvous primary in the live fleet (07-design-placement; gateway.WithPlacement):
+	// the same node from every gateway with the same view, whichever node its first client reached.
+	// Placement only picks whom to ask; that node's own claim decides. The view is refreshed every
+	// AETHER_VIEW_REFRESH for the node's whole life, drain included, because this node's gateway
+	// keeps serving its clients (and placing their rooms elsewhere) until the drain closes them.
 	locator := gateway.NewOwnerLocator(
-		localPlacement{Coordinator: leaseCoord, claim: claimVia(n.rt), now: now},
+		leaseCoord,
+		gateway.WithPlacement(b.Members, cfg.ViewRefresh),
 		gateway.WithLocatorClock(now),
 		gateway.WithLocatorHTTPClient(newOwnerHTTPClient(cfg.LeaseTTL)),
 		gateway.WithOwnerCallTimeout(cfg.RPCTimeout),
@@ -223,6 +232,10 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
 	}
 	n.ws = newWSTracker(gateway.NewServer(auth, locator, gwOpts...), n.m)
+	n.locator = locator
+	placeCtx, stopPlacement := context.WithCancel(context.Background())
+	n.stopPlacement = stopPlacement
+	go locator.RunPlacement(placeCtx)
 	n.ws.onDrainClose = o.onDrainClose
 
 	n.httpSrv = n.newHTTPServer()
@@ -246,6 +259,16 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	}
 
 	n.hb = startHeartbeat(b.Members, n.self, cfg.HeartbeatInterval, cfg.MembershipTTL, now, log, n.m, n.fail)
+	if err := n.awaitSelfInView(ctx, cmp.Or(o.viewBound, cfg.startViewBound())); err != nil {
+		// Leave the fleet before failing: a registration left behind would be ranked for new rooms
+		// until it lapsed (one membership TTL), with nothing serving them.
+		lctx, lcancel := context.WithTimeout(context.Background(), 2*drainStoreBound)
+		epoch, _ := n.hb.stop(lctx)
+		_ = n.deregister(lctx, epoch)
+		lcancel()
+		n.Close()
+		return nil, err
+	}
 	n.m.ready.Store(true)
 
 	log.Info("aether-node serving", "configured_id", configuredID,
@@ -265,7 +288,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 			"so anyone can forge another session's client_id; set a cluster secret outside development")
 	}
 	if cfg.DrainTimeout < cfg.drainFloor() {
-		log.Warn("AETHER_DRAIN_TIMEOUT is shorter than 2×AETHER_VIEW_REFRESH + AETHER_DRAIN_CLOSE_SPREAD; the drain will be cut short",
+		log.Warn("AETHER_DRAIN_TIMEOUT is shorter than 4×AETHER_VIEW_REFRESH + AETHER_DRAIN_CLOSE_SPREAD; the drain will be cut short",
 			"drain_timeout", cfg.DrainTimeout, "floor", cfg.drainFloor())
 	}
 	return n, nil
@@ -396,6 +419,7 @@ func (n *Node) fail(err error) {
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		n.m.ready.Store(false)
+		n.stopPlacement()
 		_, _ = n.hb.stop(closedContext()) // abrupt: do not wait for a call in flight
 		n.rpcStopping.Store(true)
 		n.rpcStreamsCancel()
