@@ -167,9 +167,12 @@ Everything correctness-critical, testable in isolation.
   (the shared vectors), cursor/recovery tests.
 
 ### `logstore` — the durable per-room log (truth)
-- [logstore.go](go/internal/logstore/logstore.go): `LogStore` iface — `Append(roomID, expectedSeq, event)`
-  (conditional: only if `expectedSeq == head+1`, else `ErrConflict` — the **split-brain guard**),
-  `Read(from)`, `Head`, `Write/ReadSnapshot`. `ErrConflict` is how a stale owner discovers it lost.
+- [logstore.go](go/internal/logstore/logstore.go): `LogStore` iface — `Append(roomID, expectedSeq, epoch, event)`
+  (conditional: only if `expectedSeq == head+1`, else `ErrConflict` — the **split-brain guard**; and
+  fenced: `ErrFenced` if `epoch` is below the room's fencing epoch), `Fence(roomID, epoch)`,
+  `Read(from)`, `Head`, `WriteSnapshot(roomID, seq, epoch, data)` / `ReadSnapshot`. `ErrConflict` and
+  `ErrFenced` are how a stale owner discovers it lost. The runtime fences each new term with its
+  lease token and writes at it (see the `acquire` doc in roomruntime).
 - [memory.go](go/internal/logstore/memory.go): in-memory impl enforcing the same conditional-append.
 - **Pending:** the DynamoDB impl (`pk=room_id, sk=room_seq`, conditional write) — design's PR-13.
 
@@ -219,7 +222,7 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
 - [server.go](go/internal/ownerrpc/server.go): adapts a `*roomruntime.Runtime` to the generated
   `RoomServiceHandler`. Maps `Runtime.Commit`'s three outcomes to `CommitResponse{committed|nack|duplicate}`;
   pipes `Tail`→`Subscribe` and `TailEphemeral`→`SubscribeEphemeral`. **Error mapping:** `ErrNotOwner` /
-  `ErrConflict` → Connect `FAILED_PRECONDITION` (gateway re-resolves); a cancelled ctx is a clean end,
+  `ErrConflict` / `ErrFenced` → Connect `FAILED_PRECONDITION` (gateway re-resolves); a cancelled ctx is a clean end,
   not a failed stream. `OUT_OF_RANGE` (deep-resume) is a documented TODO pending compaction.
 
 ### `gateway` — the client-facing WS terminator + router

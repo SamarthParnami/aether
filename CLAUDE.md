@@ -97,13 +97,14 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`roomcore`** — pure, I/O-free reducer: fold, assign `room_seq`, dedup `(client_id, client_seq)`,
   snapshot/restore, cursor gap-detection. Most-tested; **keep it pure** (no time/rand/net/log).
 - **`logstore`** — durable per-room log iface + in-memory impl. `Append` is conditional on
-  `expectedSeq` → `ErrConflict` is the split-brain guard. (DynamoDB impl pending.)
+  `expectedSeq` → `ErrConflict` is the split-brain guard; every write also carries a fencing epoch
+  → `ErrFenced` once a newer owner has fenced the room (`Fence`). (DynamoDB impl pending.)
 - **`coord`** — ownership lease (`Claim`/`Renew`/`Release`) + room→owner directory (`Current`), with a
   fencing token and dialable `Addr`. Time passed in explicitly. Fail-safe. (DynamoDB impl pending.)
 - **`fanout`** — live-only delivery bus, separate durable + ephemeral tiers, in-memory impl. (Redis pending.)
 - **`roomruntime`** — the owner: the write journey (ownership → dedup → seq → **ack-after-persist** →
   fan-out-is-the-ack), `Tail` (in-order gap-free event stream), ephemeral `Broadcast`/`TailEphemeral`.
-- **`ownerrpc`** — Connect `RoomService` server over a `Runtime`; maps `ErrNotOwner`/`ErrConflict` →
+- **`ownerrpc`** — Connect `RoomService` server over a `Runtime`; maps `ErrNotOwner`/`ErrConflict`/`ErrFenced` →
   `FAILED_PRECONDITION`.
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
   supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`.

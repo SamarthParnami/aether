@@ -50,8 +50,9 @@ var ErrInvalidEvent = errors.New("logstore: event room_seq does not match expect
 // ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
 //
 // Every method honours ctx: a cancelled or expired context yields an error wrapping ctx.Err(),
-// never ErrConflict or ErrFenced. An error from a write other than ErrConflict/ErrFenced means
-// the outcome is unknown (the write may or may not have landed); the log, re-read, is the answer.
+// never ErrConflict or ErrFenced. ErrConflict, ErrFenced and ErrInvalidEvent are definite: nothing
+// was written. Any other error from a write means the outcome is unknown (the write may or may not
+// have landed); the log, re-read, is the answer.
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
