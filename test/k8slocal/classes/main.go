@@ -103,10 +103,10 @@ func run(url string, rooms, perRoom int, interval time.Duration, ddb, table, out
 		for i := range perRoom {
 			name := fmt.Sprintf("s%02d-%d", r, i)
 			c := goclient.New(goclient.Config{
-				URLs:        []string{url + "?principal=" + name},
-				Room:        room,
-				Name:        name,
-				Rand:        rand.New(rand.NewPCG(seed, uint64(r*1000+i))),
+				URLs: []string{url + "?principal=" + name},
+				Room: room,
+				Name: name,
+				Rand: rand.New(rand.NewPCG(seed, uint64(r*1000+i))),
 				// CommitRetry left at the driver's default (2 s, the SDK's). 500 ms made every
 				// client resend its head 2x/s: 200 resends/s for 100 clients, each one a lease
 				// claim + dedup on the owner (06:39 run: 36 resends per confirmed commit).
@@ -361,7 +361,10 @@ func waitAll(ctx context.Context, cs []*goclient.Client, bound time.Duration, ok
 	for _, c := range cs {
 		for !ok(c) {
 			if time.Now().After(deadline) {
-				return fmt.Errorf("%s: not there after %s (err %v)", c.History().Name, bound, c.Err())
+				if err := c.Err(); err != nil {
+					return fmt.Errorf("%s: not there after %s: %w", c.History().Name, bound, err)
+				}
+				return fmt.Errorf("%s: not there after %s", c.History().Name, bound)
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()

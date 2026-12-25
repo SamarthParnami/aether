@@ -248,11 +248,12 @@ func (c *container) start(bin string, args, env []string) (*proc, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	// The child holds its own copy of the descriptor; ours only has to go.
+	defer func() { _ = f.Close() }()
 	c.mu.Lock()
 	n := c.restarts
 	c.mu.Unlock()
-	fmt.Fprintf(f, "--- proclet %s: start #%d %s %v\n", time.Now().Format(time.RFC3339Nano), n, bin, args)
+	_, _ = fmt.Fprintf(f, "--- proclet %s: start #%d %s %v\n", time.Now().Format(time.RFC3339Nano), n, bin, args)
 	cmd := exec.Command(bin, args...)
 	cmd.Env = append([]string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + c.w.dir}, env...)
 	cmd.Dir = c.w.dir

@@ -204,7 +204,7 @@ func (l *lb) pick(skip map[string]bool) string {
 }
 
 func (l *lb) serve(c net.Conn) {
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	skip := map[string]bool{}
 	var up net.Conn
 	var addr string
@@ -227,7 +227,7 @@ func (l *lb) serve(c net.Conn) {
 		l.noBackend.Add(1)
 		return
 	}
-	defer up.Close()
+	defer func() { _ = up.Close() }()
 	l.mu.Lock()
 	b := l.backends[addr]
 	if b == nil {
