@@ -53,6 +53,7 @@ func TestLoadProductionDefaults(t *testing.T) {
 		HeartbeatInterval: 2 * time.Second, MembershipTTL: 6 * time.Second, ViewRefresh: 2 * time.Second,
 		DrainCloseSpread: 5 * time.Second, RPCTimeout: 5 * time.Second, RPCMaxStreams: defaultRPCMaxStreams,
 		LogLevel: "info", LogFormat: "json",
+		PresenceInterval: 30 * time.Second, PresenceIntervalMin: 20 * time.Second, PresenceIntervalMax: 120 * time.Second,
 	}
 	if cfg != want {
 		t.Fatalf("defaults:\n got %+v\nwant %+v", cfg, want)

@@ -195,6 +195,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		roomruntime.WithClock(now),
 		roomruntime.WithLeaseTTL(cfg.LeaseTTL),
 		roomruntime.WithMaxRooms(cfg.MaxRooms),
+		roomruntime.WithPresenceIntervals(cfg.PresenceIntervals()),
 		// Tail's log poll keeps roomruntime's default (3s) and is deliberately not tightened. It runs
 		// per SUBSCRIBER stream, so against DynamoDB it is the largest read cost in the system: a
 		// quiet room's subscriber issues one Query (≥0.5 RCU) per poll, so 1,000 rooms × 30 watchers
@@ -218,7 +219,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	gwOpts := []gateway.ServerOption{gateway.WithObserver(gateway.Observer{
 		RoomStatus: n.m.observeRoomStatus,
 		SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
-	})}
+	}), gateway.WithPresenceIntervals(cfg.PresenceIntervals())}
 	if secret != nil {
 		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
 	}

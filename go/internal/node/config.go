@@ -19,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SamarthParnami/aether/go/internal/presence"
 )
 
 // Store backends.
@@ -103,6 +105,17 @@ type Config struct {
 	RPCTimeout       time.Duration // bound on each unary gateway→owner RPC (Commit, GetSnapshot, Broadcast)
 	MaxRooms         int           // per-node room cap; 0 = unlimited
 	RPCMaxStreams    uint32        // HTTP/2 concurrent streams per gateway→owner connection
+
+	// Presence beat intervals (D-PRES). PresenceInterval (30s) is the default every Joined
+	// advertises; a beat may state any interval in [PresenceIntervalMin, PresenceIntervalMax]
+	// (20s–120s), and one outside it is refused Nack INVALID. The owner declares a participant gone
+	// after 3 × its interval + 10s without a beat. The floor is 20s because a browser runs a hidden
+	// tab's timers about once a minute: 3 × 20 + 10 = 70s still covers it, 15s (55s) would not.
+	// COST: no store traffic at all (the owner's table is memory only); 60s beats halve presence
+	// fan-out messages against 30s (docs/09-cost.md).
+	PresenceInterval    time.Duration
+	PresenceIntervalMin time.Duration
+	PresenceIntervalMax time.Duration
 
 	LogLevel  string // debug | info | warn | error
 	LogFormat string // json | text
@@ -280,6 +293,10 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 	c.LogLevel = strings.ToLower(p.str("AETHER_LOG_LEVEL", "info"))
 	c.LogFormat = strings.ToLower(p.str("AETHER_LOG_FORMAT", devOr("text", "json")))
 
+	c.PresenceInterval = p.duration("AETHER_PRESENCE_INTERVAL", presence.DefaultInterval)
+	c.PresenceIntervalMin = p.duration("AETHER_PRESENCE_INTERVAL_MIN", presence.DefaultMinInterval)
+	c.PresenceIntervalMax = p.duration("AETHER_PRESENCE_INTERVAL_MAX", presence.DefaultMaxInterval)
+
 	if err := joinSorted(append(p.errs, c.validate()...)); err != nil {
 		return Config{}, err
 	}
@@ -296,6 +313,11 @@ func joinSorted(errs []error) error {
 // Validate checks the cross-field rules. Load calls it; tests that build a Config by hand should
 // too.
 func (c *Config) Validate() error { return joinSorted(c.validate()) }
+
+// PresenceIntervals is the presence beat setting the gateway and the owner are both given.
+func (c *Config) PresenceIntervals() presence.Intervals {
+	return presence.Intervals{Default: c.PresenceInterval, Min: c.PresenceIntervalMin, Max: c.PresenceIntervalMax}
+}
 
 func (c *Config) validate() []error {
 	var errs []error
@@ -410,6 +432,9 @@ func (c *Config) validate() []error {
 	if floor := c.minLeaseTTL(); c.LeaseTTL > 0 && c.LeaseTTL < floor {
 		bad("AETHER_LEASE_TTL", "(%v) is below %v: it is renewed every TTL/3, and a renewal faster than %v "+
 			"can be outrun by one slow store write, dropping the lease of a healthy owner", c.LeaseTTL, floor, floor/3)
+	}
+	if err := c.PresenceIntervals().Validate(); err != nil {
+		bad("AETHER_PRESENCE_INTERVAL{,_MIN,_MAX}", "%v", err)
 	}
 	if c.DrainCloseSpread < 0 {
 		bad("AETHER_DRAIN_CLOSE_SPREAD", "must be >= 0 (got %v)", c.DrainCloseSpread)

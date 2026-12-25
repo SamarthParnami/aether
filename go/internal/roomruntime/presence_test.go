@@ -2,6 +2,7 @@ package roomruntime_test
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -390,6 +391,24 @@ func TestPresenceStopsWhenOwnershipEnds(t *testing.T) {
 	}
 	p.until(20_000)
 	p.wantLeaves()
+}
+
+// TestPresenceNonOwnerTracksNothing: a beat refused with ErrNotOwner (another node holds the room)
+// leaves no entry and arms no timer on the refusing node.
+func TestPresenceNonOwnerTracksNothing(t *testing.T) {
+	p := newPresenceRoom(t)
+	a := p.owner("a", longTTL)
+	b := p.owner("b", longTTL)
+	p.beat(a, "alice", 30)
+	err := b.Broadcast(context.Background(), "room", "c", presenceBody(&aetherv1.Presence{ParticipantId: "bob"}))
+	if !errors.Is(err, roomruntime.ErrNotOwner) {
+		t.Fatalf("non-owner Broadcast = %v, want ErrNotOwner", err)
+	}
+	if n := p.clock.armed(); n != 1 {
+		t.Fatalf("%d timers armed, want A's alone", n)
+	}
+	p.until(100)
+	p.wantLeaves(left("alice", 100, "a"))
 }
 
 // TestPresenceOtherBroadcastsIgnored: a cursor neither creates an entry nor refreshes one.
