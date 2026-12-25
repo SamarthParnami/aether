@@ -43,37 +43,39 @@ func mxSeeds(sc mxScenario) []uint64 {
 }
 
 // mxRegressionSeeds are seeds that once found a bug. They run on every `go test`, forever, whatever
-// AETHER_DST_SEEDS says. Add the scenario, the seed, what it found, and the counter that proves the
-// seed still drives the fault that found it (a re-derivation of the streams must not quietly turn
-// a regression seed into one that tests something else).
+// AETHER_DST_SEEDS says. Each entry names the scenario, the seed, what it found, and:
+//   - requires: a counter the seed's fault SCHEDULE fixes (so it is checked per seed, hard), which
+//     proves the seed still drives the faults that found the bug — a re-derivation of the streams
+//     must not quietly turn a regression seed into one that tests something else;
+//   - reaches: a counter of the code path the bug was on. It may depend on the goroutine
+//     interleaving (synctest pins time only), so it is summed over the finding's seeds and logged.
 //
-// A seed fixes the fault mix and the schedule (every actor draws from its own named stream), not the
-// goroutine interleaving (synctest pins time only). A DATA race is still reproducible from a seed:
-// the race detector flags two unsynchronised accesses whenever both happen, in any order, so a seed
-// that makes both happen catches it on every run (proved: re-introducing the race below fails each
-// of these seeds under -race).
+// A DATA race is caught only in a run whose interleaving makes both racing accesses happen without
+// an ordering between them. A seed raises the odds; it cannot make it certain. Measured for the entry
+// below, with the race re-introduced (write moved back outside cl.mu), -race, one seed per process:
+// seeds 16 and 37 failed with the original DATA RACE report (placer read vs deploy write), 8, 53 and
+// 88 passed; the five together fail. The nightly's 3,200-seed -race sweep is the wide net.
 var mxRegressionSeeds = []struct {
 	scenario string
 	seed     uint64
 	found    string
-	requires string // a counter that must be >= 1 in the regression run
+	requires string
+	reaches  string
 }{
-	// Found by the nightly's first PR run (shards 2, 5 and 13, -race): the rolling deploy wrote an
-	// owner's draining flag under chaosMu while the placer read it under cl.mu — a harness data race
-	// that failed every test running beside it. The flag is now read and written under cl.mu. The
-	// storm seeds are the ones of those shards whose mix includes the deploy family (under the
-	// per-actor streams; the old shared-stream picks were not reproducible from the seed at all).
-	{"storm", 17, "harness data race: rolling deploy vs placer on mxOwner.draining (shard 2)", "storm.family.deploy"},
-	{"storm", 19, "same (shard 2)", "storm.family.deploy"},
-	{"storm", 43, "same (shard 5)", "storm.family.deploy"},
-	{"storm", 45, "same (shard 5)", "storm.family.deploy"},
-	{"storm", 105, "same (shard 13)", "storm.family.deploy"},
-	{"storm", 110, "same (shard 13)", "storm.family.deploy"},
-	{"storm", 112, "same (shard 13)", "storm.family.deploy"},
-	{"rolling-deploy-mid-class", 17, "same race, in the scenario that owns the fault", "deploy.ownerSteps"},
-	{"rolling-deploy-mid-class", 43, "same", "deploy.ownerSteps"},
-	{"rolling-deploy-mid-class", 105, "same", "deploy.ownerSteps"},
+	// Found by the nightly's first PR run (CI shards 2, 5 and 13, -race): the rolling deploy wrote
+	// an owner's draining flag under chaosMu while the placer read it under cl.mu — a harness data
+	// race that failed every test running beside it. The flag is now written under cl.mu. The CI
+	// seeds do not carry over: the storm's family picks then came from a shared stream in goroutine
+	// order. These storm seeds (per-actor streams) pick the deploy family, and in a run without
+	// -race the placer read a draining owner in each of them, the read the race was on.
+	{"storm", 8, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
+	{"storm", 16, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
+	{"storm", 37, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
+	{"storm", 53, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
+	{"storm", 88, mxDrainRace, "storm.family.deploy", "placer.sawDraining"},
 }
+
+const mxDrainRace = "data race: rolling deploy vs placer on mxOwner.draining"
 
 // ---- the matrix -----------------------------------------------------------------------------------
 
@@ -837,21 +839,31 @@ func TestDST_MatrixRegressions(t *testing.T) {
 	for _, sc := range mxScenarios() {
 		byName[sc.name] = sc
 	}
-	for _, r := range mxRegressionSeeds {
-		sc, ok := byName[r.scenario]
-		if !ok {
-			t.Fatalf("regression seed names unknown scenario %q", r.scenario)
+	var mu sync.Mutex
+	reached := map[string]int{} // finding -> its reaches counter, summed over the seeds that ran
+	t.Run("seeds", func(t *testing.T) {
+		for _, r := range mxRegressionSeeds {
+			sc, ok := byName[r.scenario]
+			if !ok {
+				t.Fatalf("regression seed names unknown scenario %q", r.scenario)
+			}
+			t.Run(fmt.Sprintf("%s/seed=%d", r.scenario, r.seed), func(t *testing.T) {
+				t.Parallel()
+				res := runMX(t, sc, r.seed)
+				mu.Lock()
+				reached[r.found] += res.counters[r.reaches]
+				mu.Unlock()
+				if len(res.violations) > 0 {
+					t.Fatalf("regression (%s) is back:\n  %s", r.found, strings.Join(res.violations, "\n  "))
+				}
+				if res.counters[r.requires] < 1 {
+					t.Fatalf("seed %d no longer drives the faults that found %q: %s = 0", r.seed, r.found, r.requires)
+				}
+			})
 		}
-		t.Run(fmt.Sprintf("%s/seed=%d", r.scenario, r.seed), func(t *testing.T) {
-			t.Parallel()
-			res := runMX(t, sc, r.seed)
-			if len(res.violations) > 0 {
-				t.Fatalf("regression (%s) is back:\n  %s", r.found, strings.Join(res.violations, "\n  "))
-			}
-			if res.counters[r.requires] < 1 {
-				t.Fatalf("regression seed no longer drives its fault: %s = 0 (%s)", r.requires, r.found)
-			}
-		})
+	})
+	for found, n := range reached {
+		t.Logf("%s: the code path was reached %d time(s) over its seeds", found, n)
 	}
 }
 

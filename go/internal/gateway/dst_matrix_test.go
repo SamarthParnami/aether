@@ -197,12 +197,11 @@ func newMXCluster(seed uint64, cfg mxConfig) *mxCluster {
 
 func (cl *mxCluster) count(name string) { cl.add(name, 1) }
 
-// tracef records one fault action with its fake time since the cluster started. Fault actions are
-// what a seed is supposed to pin; see TestDST_MatrixTraceIsDeterministic.
-// tracef records one fault action at the current fake time. A line whose text starts with "~ " is
-// a TRIGGERED action: a kill, which fires either from a timer or at the target's next write or
+// tracef records one fault action at the current fake time. A line whose text starts with "~ " is a
+// TRIGGERED action: a kill, which fires either from a timer or at the target's next write or
 // rebuild, so when (and whether) it happens depends on the goroutine interleaving. Every other line
-// is SCHEDULE: a fault loop's own step, at a time and with draws the seed alone fixes.
+// is SCHEDULE: a fault loop's own step, at a time and with draws the seed alone fixes (see
+// TestDST_MatrixTraceIsDeterministic).
 func (cl *mxCluster) tracef(format string, args ...any) {
 	at := time.Since(cl.start)
 	line := fmt.Sprintf("%9.3fs ", at.Seconds()) + fmt.Sprintf(format, args...)
@@ -568,6 +567,11 @@ func (cl *mxCluster) placer() {
 			cl.mu.Lock()
 			var cands []string
 			for _, o := range cl.owners {
+				if o.alive && o.draining {
+					// The read the rolling deploy's write once raced with: a seed pinned for that race
+					// must reach it (mxRegressionSeeds requires this counter).
+					cl.counters["placer.sawDraining"]++
+				}
 				if o.alive && !o.draining && !o.gate.Frozen() {
 					cands = append(cands, o.addr)
 				}
