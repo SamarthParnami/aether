@@ -558,8 +558,9 @@ var originProbes = []string{
 // wildcard, so a pattern like *.com or *com cannot match a domain someone else owns. A one-label
 // host (localhost) and a bracketed IPv6 literal count as literal; the port is not a label.
 func literalSite(host string) bool {
-	if strings.HasPrefix(host, "[") {
-		return !strings.ContainsAny(host[:strings.LastIndex(host, "]")+1], "*?[\\")
+	if strings.HasPrefix(host, "[") { // [IPv6]:port: the address inside the brackets must be literal
+		end := strings.Index(host, "]")
+		return end > 1 && !strings.ContainsAny(host[1:end], "*?[\\")
 	}
 	h, _, _ := strings.Cut(host, ":")
 	labels := strings.Split(h, ".")
