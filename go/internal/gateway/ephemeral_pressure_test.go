@@ -13,13 +13,6 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
 )
 
-func sendBroadcast(t *testing.T, c *framePipe, room, val string) {
-	t.Helper()
-	writePipe(context.Background(), t, c, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{
-		Broadcast: &aetherv1.Broadcast{RoomId: room, Body: ephemeral("cursor", val)},
-	}})
-}
-
 // A cursor flood against a frozen owner (W16 with one very busy client) must neither disconnect the
 // client nor lose its Commits. Before, each Broadcast held the ops worker for the full 5s owner-call
 // bound and the flood filled all 64 slots of the ops queue, so the client's next Commit found the
@@ -52,10 +45,10 @@ func TestCursorFloodOnAFrozenOwnerNeitherDisconnectsNorLosesACommit(t *testing.T
 
 		ownerA.freeze()
 		start := time.Now()
-		sendBroadcast(t, client, "room-a", "0")
+		drainSendBroadcast(t, client, "room-a", "0")
 		synctest.Wait() // the worker has taken it and is parked on the frozen owner
 		for i := 1; i < 200; i++ {
-			sendBroadcast(t, client, "room-a", fmt.Sprint(i)) // a pointer moving at full speed
+			drainSendBroadcast(t, client, "room-a", fmt.Sprint(i)) // a pointer moving at full speed
 		}
 		synctest.Wait()
 		sendCommit(t, client, "room-a", 1, "frozen")
@@ -110,7 +103,7 @@ func TestBroadcastBoundHoldsWithTheOwnerCallBoundDisabled(t *testing.T) {
 		joinFresh(t, client, "room")
 		owner.freeze()
 		start := time.Now()
-		sendBroadcast(t, client, "room", "1")
+		drainSendBroadcast(t, client, "room", "1")
 		sendCommit(t, client, "elsewhere", 1, "v") // queued behind the broadcast
 
 		if nack := readWithin(t, client, time.Minute).GetNack(); nack.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED {
