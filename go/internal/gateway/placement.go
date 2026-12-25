@@ -86,6 +86,7 @@ type placement struct {
 	fetchedAt time.Time // the now the view was read at; zero means no view has ever loaded
 	reads     uint64    // refreshes started so far; each takes the next number before it reads
 	viewRead  uint64    // the number of the refresh that produced view
+	answered  uint64    // the number of the newest refresh to have reported (it set the flags below)
 	failing   bool      // last refresh errored (logged on the transition only)
 	empty     bool      // last successful refresh returned an empty fleet (logged on the transition only)
 	unloaded  bool      // a placement was refused because no view has ever loaded (logged once)
@@ -143,51 +144,62 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if errors.Is(err, membership.ErrFleetExpired) {
-		// Not a failed read: every registration has lapsed. That is a fleet-wide heartbeat stall or
-		// this gateway's clock running ahead of the fleet's, and either way no node in the last good
-		// view is known to be live, so do not keep asking them for ViewMaxAge. Freeze, loudly.
-		if read >= p.viewRead {
-			if !p.expired {
-				log.Printf("gateway: placement view EXPIRED — every registration has lapsed (a fleet-wide heartbeat stall, or this gateway's clock runs ahead of the fleet); unowned rooms freeze: %v", err)
+	// Two refreshes can be in flight at once (the loop and a direct call), and either can finish
+	// first. Both orderings below go by when each read STARTED, not by clock: a clock stepped
+	// backward (skew corrected) would otherwise make every later read look older than the cached
+	// one and pin a view the fleet has left.
+	//   - The flags (and so the transition log lines) follow the newest read to have reported.
+	//   - The view follows the newest read to have produced one; an older read that finishes late
+	//     never overwrites a newer view.
+	newest := read >= p.answered
+	if newest {
+		p.answered = read
+	}
+	// ErrFleetExpired is not a failed read: the registry answered that every registration has
+	// lapsed. That is a fleet-wide heartbeat stall or this gateway's clock running ahead of the
+	// fleet's, and either way no node in the last good view is known to be live, so do not keep
+	// asking them for ViewMaxAge. Freeze, loudly.
+	expired := errors.Is(err, membership.ErrFleetExpired)
+	if err != nil && !expired {
+		if newest {
+			if !p.failing {
+				log.Printf("gateway: placement view refresh failing, keeping the last good view: %v", err)
 			}
-			p.expired, p.failing = true, false
-			p.view, p.fetchedAt, p.viewRead = membership.View{}, now, read
+			p.failing = true
 		}
 		return fmt.Errorf("gateway: refresh placement view: %w", err)
 	}
-	if p.expired {
-		log.Printf("gateway: placement view no longer expired")
-		p.expired = false
-	}
-	if err != nil {
-		if !p.failing {
-			log.Printf("gateway: placement view refresh failing, keeping the last good view: %v", err)
+	if newest {
+		if p.failing {
+			log.Printf("gateway: placement view refresh recovered")
 		}
-		p.failing = true
+		p.failing = false
+		if p.expired != expired {
+			if expired {
+				log.Printf("gateway: placement view EXPIRED — every registration has lapsed (a fleet-wide heartbeat stall, or this gateway's clock runs ahead of the fleet); unowned rooms freeze: %v", err)
+			} else {
+				log.Printf("gateway: placement view no longer expired")
+			}
+			p.expired = expired
+		}
+		if empty := v.Len() == 0 && !expired; empty != p.empty {
+			if empty {
+				// "No rows", or only drained ones: a genuinely empty fleet. Worth a line on the
+				// transition rather than a graph that stopped moving.
+				log.Printf("gateway: placement view is EMPTY — unowned rooms will freeze until a node registers")
+			}
+			p.empty = empty
+		}
+	}
+	if read >= p.viewRead {
+		if expired {
+			v = membership.View{}
+		}
+		p.view, p.fetchedAt, p.viewRead = v, now, read
+	}
+	if expired {
 		return fmt.Errorf("gateway: refresh placement view: %w", err)
 	}
-	if p.failing {
-		log.Printf("gateway: placement view refresh recovered")
-	}
-	p.failing = false
-	// Two refreshes can be in flight at once (the loop and a direct call). Never let an older read
-	// that finished late overwrite a newer one. Ordered by when each read STARTED, not by clock: a
-	// clock stepped backward (skew corrected) would otherwise make every later read look older than
-	// the cached one and pin a view the fleet has left.
-	if read < p.viewRead {
-		return nil
-	}
-	if empty := v.Len() == 0; empty != p.empty {
-		if empty {
-			// The silent failure membership's doc warns about: "no rows" and "rows, all expired" (a
-			// reader whose clock runs ahead of the fleet) look the same from here, and both freeze
-			// every new room. Worth a line on the transition rather than a graph that stopped moving.
-			log.Printf("gateway: placement view is EMPTY — unowned rooms will freeze until a node registers")
-		}
-		p.empty = empty
-	}
-	p.view, p.fetchedAt, p.viewRead = v, now, read
 	return nil
 }
 

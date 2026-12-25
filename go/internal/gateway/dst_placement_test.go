@@ -464,7 +464,7 @@ func (cl *dstClient) connect(ctx context.Context, srv *Server, gw int) {
 	client, server := newFramePipe()
 	connCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	go func() { defer close(done); newConn(srv, Principal{ID: cl.name}, server).run(connCtx) }()
+	go func() { defer close(done); newConn(srv, Principal{ID: cl.name, Rooms: []string{AllRooms}}, server).run(connCtx) }()
 	cl.mu.Lock()
 	cl.gen++
 	gen := cl.gen
