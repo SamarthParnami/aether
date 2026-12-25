@@ -61,6 +61,35 @@ func TestTrackerExpiresAtExactlyTheDeadline(t *testing.T) {
 	}
 }
 
+// The boundary to the nanosecond: present 1 ns before 3 × interval + 10 s, gone at it.
+func TestTrackerBoundaryToTheNanosecond(t *testing.T) {
+	for stated, after := range map[uint32]int{0: 100, 30: 100, 60: 190, 20: 70, 120: 370} {
+		tr := NewTracker(DefaultIntervals())
+		tr.Observe(beatP("alice", stated), at(0))
+		if got := tr.Expire(at(after).Add(-time.Nanosecond)); got != nil {
+			t.Fatalf("stated %d: gone 1 ns before %d s: %v", stated, after, got)
+		}
+		if got := tr.Expire(at(after)); !slices.Equal(got, []string{"alice"}) {
+			t.Fatalf("stated %d: Expire(%d s) = %v, want [alice]", stated, after, got)
+		}
+	}
+}
+
+// A leave drops the entry whatever interval it states (the gateway does not range-check leaves).
+func TestTrackerLeaveIgnoresItsInterval(t *testing.T) {
+	for _, sec := range []uint32{0, 5, 30, 121, ^uint32(0)} {
+		tr := NewTracker(DefaultIntervals())
+		tr.Observe(beatP("alice", 30), at(0))
+		tr.Observe(&aetherv1.Presence{ParticipantId: "alice", Leaving: true, IntervalSeconds: sec}, at(1))
+		if tr.Len() != 0 {
+			t.Fatalf("leave stating %d s kept the entry", sec)
+		}
+		if got := tr.Expire(at(10_000)); got != nil {
+			t.Fatalf("leave stating %d s: later server leave %v", sec, got)
+		}
+	}
+}
+
 func TestTrackerSixtySecondBeater(t *testing.T) {
 	tr := NewTracker(DefaultIntervals())
 	tr.Observe(beatP("alice", 60), at(0))
