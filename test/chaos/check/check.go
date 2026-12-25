@@ -4,11 +4,13 @@
 //
 // The guarantees it asserts are the backbone's load-bearing invariants, phrased as observations:
 //
-//   - the log is room_seq 1..N with no gaps and every row decodes (log-gap, log-corrupt);
+//   - the log is room_seq 1..N with no gaps, every seq written once and every row decodes
+//     (log-gap, duplicate-seq, log-corrupt);
 //   - each (client_id, client_seq) is in a room's log at most once (duplicate-commit), and a client
 //     never finds in the log a commit attributed to it that it did not submit (unsubmitted-commit);
 //   - every commit a client saw confirmed is in the log (lost-confirmed), and none it saw refused
-//     with a terminal Nack is (nacked-durable);
+//     with a terminal Nack is (nacked-durable); a terminal Nack the scenario did not expect is itself
+//     a terminal error the app sees (terminal-error);
 //   - every event a client received is the log's event at that room_seq (phantom-event,
 //     divergent-event), so everyone sees the same order;
 //   - each client applies room_seq strictly cursor+1 — never twice, never past a gap (re-applied,
@@ -17,19 +19,27 @@
 //   - a client recovers by resuming from its cursor, never by reloading from zero or rewinding
 //     (reload), keeps one client_id across reconnects (client-id-changed), and any snapshot it
 //     adopts is the log's state at that seq (snapshot-mismatch);
-//   - writer epochs never go backwards along a room's log — no two owners interleaving writes
-//     (epoch-regression);
+//   - every row carries its writer's fencing epoch, and epochs never go backwards along a room's
+//     log (epoch-regression). That is all of I4 the log alone can show: two writers holding the SAME
+//     epoch leave a log indistinguishable from one writer's, so epoch-shared is detectable only
+//     when rows carry the optional `writer` attribute (which the log store does not write today);
+//     a deposed same-epoch owner that fans out an unpersisted event still shows up as
+//     divergent-event at the clients;
 //   - a client refused a room (Error PERMISSION_DENIED to its Join) receives none of that room's
-//     events until it is admitted by a Joined (unauthorized-delivery);
+//     events until it is admitted by a Joined (unauthorized-delivery); a client refused a room it
+//     had already been admitted to is a legitimate member locked out (terminal-error) unless the
+//     scenario refuses it on purpose ([Options.Denied]);
 //   - no node panicked, hit a fatal runtime error or a data race (node-crash), and every client
-//     finished its run (missing-final).
+//     joined the rooms it was meant to (never-joined) and finished its run (missing-final);
+//   - the input itself is well-formed (harness): no unknown record kind, no options naming a
+//     client that does not exist, no log body the harness reducer cannot fold. A checker that
+//     skipped what it cannot read would pass what it never judged.
 //
 // Every violation kind has a negative test that feeds a crafted broken history and expects exactly
 // that kind: a checker that cannot fail proves nothing.
 package check
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"fmt"
@@ -70,6 +80,7 @@ type ViolationKind string
 const (
 	LogGap               ViolationKind = "log-gap"
 	LogCorrupt           ViolationKind = "log-corrupt"
+	DuplicateSeq         ViolationKind = "duplicate-seq"
 	DuplicateCommit      ViolationKind = "duplicate-commit"
 	UnsubmittedCommit    ViolationKind = "unsubmitted-commit"
 	LostConfirmed        ViolationKind = "lost-confirmed"
@@ -90,20 +101,23 @@ const (
 	NodeCrash            ViolationKind = "node-crash"
 	MissingFinal         ViolationKind = "missing-final"
 	UnauthorizedDelivery ViolationKind = "unauthorized-delivery"
+	NeverJoined          ViolationKind = "never-joined"
+	HarnessError         ViolationKind = "harness"
 )
 
 // AllKinds lists every violation kind (for coverage checks in tests and the scenario table).
 var AllKinds = []ViolationKind{
-	LogGap, LogCorrupt, DuplicateCommit, UnsubmittedCommit, LostConfirmed, NackedDurable,
+	LogGap, LogCorrupt, DuplicateSeq, DuplicateCommit, UnsubmittedCommit, LostConfirmed, NackedDurable,
 	PhantomEvent, DivergentEvent, ReApplied, OutOfOrder, NotCaughtUp, Reload, ClientIDChanged,
 	EpochRegression, EpochShared, StateDivergence, SnapshotMismatch, TerminalError, UnresolvedCommit,
-	NodeCrash, MissingFinal, UnauthorizedDelivery,
+	NodeCrash, MissingFinal, UnauthorizedDelivery, NeverJoined, HarnessError,
 }
 
 // Invariant names the guarantee (WORST-CASES.md) a violation kind breaks: I1 no confirmed event
 // lost · I2 nothing applied twice · I3 the same order for everyone · I4 no two owners writing ·
 // I5 every client catches up without a reload or terminal error. AUTH and NODE are outside the five:
-// a room's data reaching a principal refused it, and a node crashing or racing.
+// a room's data reaching a principal refused it, and a node crashing or racing. HARNESS is the
+// checker refusing to judge input it cannot read.
 func (k ViolationKind) Invariant() string {
 	switch k {
 	case LostConfirmed, LogGap, LogCorrupt:
@@ -112,15 +126,17 @@ func (k ViolationKind) Invariant() string {
 		return "I2"
 	case DivergentEvent, OutOfOrder, PhantomEvent:
 		return "I3"
-	case EpochRegression, EpochShared:
+	case EpochRegression, EpochShared, DuplicateSeq:
 		return "I4"
 	case NotCaughtUp, StateDivergence, SnapshotMismatch, Reload, ClientIDChanged, MissingFinal, TerminalError,
-		UnresolvedCommit:
+		UnresolvedCommit, NeverJoined:
 		return "I5"
 	case UnauthorizedDelivery:
 		return "AUTH"
 	case NodeCrash:
 		return "NODE"
+	case HarnessError:
+		return "HARNESS"
 	}
 	return "?"
 }
@@ -152,16 +168,43 @@ func (v Violation) String() string {
 	return b.String()
 }
 
-// Options tune what the checker demands.
+// Options tune what the checker demands. The zero value is the strictest setting except for
+// StrictAttribution; every excuse must be spelled out by the scenario.
 type Options struct {
-	// RequireEpoch makes a log row without an `epoch` attribute a violation (epoch-regression),
-	// for scenarios against a build known to write it.
-	RequireEpoch bool
+	// AllowMissingEpoch accepts log rows without an `epoch` attribute. By default such a row is a
+	// violation (epoch-regression): the log store writes the writer's fencing epoch on every row
+	// (#61), so a row without one was written around the fence. Set it only for a build that
+	// predates #61.
+	AllowMissingEpoch bool
 	// Abandoned names clients expected not to finish normally — deliberately killed and never
 	// brought back, or refused on purpose (a forged sign-in): they are excused from finishing
-	// (missing-final), catching up and terminal errors, but everything they observed is checked.
+	// (missing-final), catching up, joining (never-joined) and terminal errors, but everything they
+	// observed is checked.
 	Abandoned map[string]bool
+	// Denied names the (client, room) pairs the scenario refuses on purpose AFTER admitting them —
+	// access revoked mid-session, a deliberately stale token on a resume. Otherwise a client that
+	// was admitted to a room and is later refused it (Error PERMISSION_DENIED) is a terminal error:
+	// a gateway that wrongly refuses every resume must not pass. A refusal of a room the client was
+	// never admitted to needs no entry: that is the authorization check working.
+	Denied map[ClientRoom]bool
+	// AllowNack lists the terminal Nack reasons the scenario expects (e.g. "RATE_LIMITED" in a
+	// rate-limit scenario, "PERMISSION_DENIED" in a role-policy one), by enum name with or without
+	// the NACK_REASON_ prefix, or by number. Any other terminal Nack is a terminal error: a write the
+	// app saw fail. A PERMISSION_DENIED to a commit for a room the client was never admitted to
+	// needs no entry.
+	AllowNack map[string]bool
+	// ExpectRooms names, per client, the rooms it must have been admitted to (received a Joined).
+	// A client that never got into one is a violation (never-joined), so a driver pointed at the
+	// wrong room cannot pass by finishing cleanly somewhere else.
+	ExpectRooms map[string][]string
+	// StrictAttribution makes every log row's origin_client_id one that a recorded client was
+	// given in a Joined: a row from an unknown writer is a violation (unsubmitted-commit). Use it
+	// when every client of the scenario is recorded.
+	StrictAttribution bool
 }
+
+// ClientRoom is one client (by history name) in one room.
+type ClientRoom struct{ Client, Room string }
 
 // Input is everything a scenario produced.
 type Input struct {
@@ -189,9 +232,16 @@ type Stats struct {
 	Dials, Reconnects int
 	// Gaps counts room_seq gaps clients detected.
 	Gaps int
-	// Epochs is the number of distinct writer epochs summed over rooms; Takeovers the number of
-	// epoch changes along the logs (each one an ownership hand-over that wrote).
+	// Nacks counts the Nacks clients received, by canonical reason (the NackReason enum name; an
+	// unrecognized reason under itself, an unrecorded one under ""), transient ones included.
+	Nacks map[string]int
+	// Epochs is the number of distinct writer epochs summed over rooms. Takeovers counts the rows
+	// whose epoch is higher than every earlier row's in the room: each is a new owner's first write
+	// (a regression back to an old epoch is epoch-regression, not a takeover).
 	Epochs, Takeovers int
+	// WriterRows counts rows carrying the optional `writer` attribute: epoch-shared can fire only
+	// when this is > 0.
+	WriterRows int
 }
 
 // Report is the checker's verdict.
@@ -247,9 +297,12 @@ func (r Report) Kinds() []ViolationKind {
 func (r Report) String() string {
 	s := r.Stats
 	head := fmt.Sprintf("rooms=%d entries=%d clients=%d applied=%d replays=%d confirms=%d unconfirmed=%d "+
-		"resumes=%d fresh=%d snapshots=%d dials=%d reconnects=%d gaps=%d epochs=%d takeovers=%d",
+		"resumes=%d fresh=%d snapshots=%d dials=%d reconnects=%d gaps=%d epochs=%d takeovers=%d writer-rows=%d",
 		s.Rooms, s.LogEntries, s.Clients, s.Applied, s.Replays, s.Confirms, s.Unconfirmed,
-		s.Resumes, s.FreshJoins, s.Snapshots, s.Dials, s.Reconnects, s.Gaps, s.Epochs, s.Takeovers)
+		s.Resumes, s.FreshJoins, s.Snapshots, s.Dials, s.Reconnects, s.Gaps, s.Epochs, s.Takeovers, s.WriterRows)
+	for _, r := range slices.Sorted(maps.Keys(s.Nacks)) {
+		head += fmt.Sprintf(" nack[%s]=%d", cmp.Or(r, "?"), s.Nacks[r])
+	}
 	if err := r.Err(); err != nil {
 		return head + "\n" + err.Error()
 	}
@@ -259,19 +312,29 @@ func (r Report) String() string {
 // Check judges a scenario. It never stops at the first violation: the full list (sorted by room,
 // client, seq, kind) is what makes a failing seed diagnosable, and its order is stable per seed.
 func Check(in Input) Report {
-	c := &checker{rooms: map[string]*roomLog{}}
+	c := &checker{rooms: map[string]*roomLog{}, opts: in.Options, allowNack: map[string]bool{}}
 	c.stats.Clients = len(in.Clients)
+	c.stats.Nacks = map[string]int{}
+	c.checkInput(in)
 	for room, entries := range in.Logs {
-		c.rooms[room] = c.indexLog(room, entries, in.RequireEpoch)
+		c.rooms[room] = c.indexLog(room, entries)
 	}
 	c.stats.Rooms = len(c.rooms)
 
 	submitted := submittedCommits(in.Clients)
+	known := map[string]bool{}
+	for _, cl := range in.Clients {
+		for _, r := range cl.Records {
+			if r.Kind == history.Joined && r.ClientID != "" {
+				known[r.ClientID] = true
+			}
+		}
+	}
 	for _, rl := range c.rooms {
-		c.checkAttribution(rl, submitted)
+		c.checkAttribution(rl, submitted, known)
 	}
 	for _, cl := range in.Clients {
-		c.checkClient(cl, in.Abandoned[cl.Name])
+		c.checkClient(cl)
 	}
 	c.checkNodes(in.NodeLogs)
 
@@ -299,14 +362,53 @@ type roomLog struct {
 }
 
 type checker struct {
-	rooms map[string]*roomLog
-	out   []Violation
-	stats Stats
+	rooms     map[string]*roomLog
+	opts      Options
+	allowNack map[string]bool // canonical NackReason names the scenario expects
+	out       []Violation
+	stats     Stats
 }
 
 func (c *checker) add(v Violation) { c.out = append(c.out, v) }
 
-func (c *checker) indexLog(room string, entries []LogEntry, requireEpoch bool) *roomLog {
+// checkInput flags input the checker cannot judge as given: two clients under one name (their
+// records would be judged as one client's), and options naming clients or reasons that do not
+// exist (a typo in Abandoned would silently excuse nobody — or, worse, the wrong client).
+func (c *checker) checkInput(in Input) {
+	names := map[string]bool{}
+	for _, cl := range in.Clients {
+		if names[cl.Name] {
+			c.add(Violation{Kind: HarnessError, Client: cl.Name, Detail: "two client histories share this name"})
+		}
+		names[cl.Name] = true
+	}
+	unknown := func(opt, name string) {
+		if !names[name] {
+			c.add(Violation{Kind: HarnessError, Client: name, Detail: opt + " names a client with no history"})
+		}
+	}
+	for _, n := range slices.Sorted(maps.Keys(in.Abandoned)) {
+		unknown("Abandoned", n)
+	}
+	for _, n := range slices.Sorted(maps.Keys(in.ExpectRooms)) {
+		unknown("ExpectRooms", n)
+	}
+	for _, cr := range slices.SortedFunc(maps.Keys(in.Denied), func(a, b ClientRoom) int {
+		return cmp.Or(cmp.Compare(a.Client, b.Client), cmp.Compare(a.Room, b.Room))
+	}) {
+		unknown("Denied", cr.Client)
+	}
+	for _, r := range slices.Sorted(maps.Keys(in.AllowNack)) {
+		canon, terminal := terminalNack(r)
+		if _, known := aetherv1.NackReason_value[canon]; !known || !terminal {
+			c.add(Violation{Kind: HarnessError, Detail: fmt.Sprintf("AllowNack %q is not a terminal NackReason", r)})
+			continue
+		}
+		c.allowNack[canon] = in.AllowNack[r]
+	}
+}
+
+func (c *checker) indexLog(room string, entries []LogEntry) *roomLog {
 	rl := &roomLog{
 		room:    room,
 		bySeq:   map[uint64]*aetherv1.Event{},
@@ -327,11 +429,18 @@ func (c *checker) indexLog(room string, entries []LogEntry, requireEpoch bool) *
 	epochs := map[uint64]bool{}
 	epochWriter := map[uint64]string{} // epoch → its first writer
 	reported := map[string]bool{}      // "epoch/writer" intrusions already flagged
-	for _, e := range rl.entries {
+	scratch := reducer.Empty()         // the running fold, to find bodies the reducer cannot fold
+	for i, e := range rl.entries {
 		v := Violation{Room: room, Seq: e.Seq}
 		switch {
 		case e.Seq < next: // only possible as a repeated seq: rows are sorted
-			c.add(withKind(v, LogCorrupt, "room_seq appears more than once"))
+			// Two rows at one room_seq: two writers both won the conditional append (I4). Only the
+			// first is indexed and folded, so the rest of the log is still judged once.
+			detail := "room_seq written twice"
+			if prev := rl.entries[i-1]; !proto.Equal(prev.Event, e.Event) {
+				detail += ", with different events"
+			}
+			c.add(withKind(v, DuplicateSeq, detail))
 			continue
 		case e.Seq > next:
 			c.add(withKind(Violation{Room: room, Seq: next}, LogGap,
@@ -358,6 +467,9 @@ func (c *checker) indexLog(room string, entries []LogEntry, requireEpoch bool) *
 				c.add(withKind(v, LogCorrupt, fmt.Sprintf("ev.room_id=%q stored under room %q", ev.GetRoomId(), room)))
 			}
 			rl.bySeq[e.Seq] = ev
+			if err := reducer.Fold(scratch, ev.GetBody()); err != nil {
+				c.add(withKind(v, HarnessError, "the harness reducer cannot fold this event: "+err.Error()))
+			}
 			if cid := ev.GetOriginClientId(); cid != "" {
 				k := commitKey{cid, ev.GetOriginClientSeq()}
 				if prev := rl.commits[k]; len(prev) > 0 {
@@ -374,12 +486,16 @@ func (c *checker) indexLog(room string, entries []LogEntry, requireEpoch bool) *
 				c.add(withKind(v, EpochRegression, fmt.Sprintf("epoch %d written after epoch %d: two owners interleaved writes",
 					e.Epoch, lastEpoch)))
 			}
+			if hadEpoch && e.Epoch > lastEpoch {
+				c.stats.Takeovers++
+			}
 			if !hadEpoch || e.Epoch > lastEpoch {
 				lastEpoch = e.Epoch
 			}
 			hadEpoch = true
 			epochs[e.Epoch] = true
 			if e.Writer != "" {
+				c.stats.WriterRows++
 				first, ok := epochWriter[e.Epoch]
 				key := fmt.Sprintf("%d/%s", e.Epoch, e.Writer)
 				switch {
@@ -391,14 +507,11 @@ func (c *checker) indexLog(room string, entries []LogEntry, requireEpoch bool) *
 						e.Epoch, e.Writer, first)))
 				}
 			}
-		case requireEpoch:
-			c.add(withKind(v, EpochRegression, "row has no epoch (RequireEpoch)"))
+		case !c.opts.AllowMissingEpoch && e.Problem == "": // a corrupt row is already reported
+			c.add(withKind(v, EpochRegression, "row has no epoch: written around the fence (set AllowMissingEpoch only for a pre-#61 build)"))
 		}
 	}
 	c.stats.Epochs += len(epochs)
-	if len(epochs) > 1 {
-		c.stats.Takeovers += len(epochs) - 1
-	}
 	return rl
 }
 
@@ -430,7 +543,7 @@ func (rl *roomLog) fold(upTo uint64) *aetherv1.RoomState {
 			break
 		}
 		if e.Event != nil {
-			reducer.Fold(state, e.Event.GetBody())
+			_ = reducer.Fold(state, e.Event.GetBody()) // an unfoldable body is reported by indexLog
 		}
 	}
 	rl.folds[upTo] = state
@@ -564,6 +677,10 @@ type submitted struct {
 
 // submittedCommits gathers Commit records. A Commit is recorded before the client knows its
 // client_id, so it is attributed to the client_id of that client's Joined in the same room.
+//
+// A commit to a room the client never got a Joined in (e.g. one it is not permitted in) is
+// attributed to its client_id from any room: the gateway derives the id from the principal and the
+// session nonce, not the room, so a write of it that leaked into that room's log is still judged.
 func submittedCommits(clients []history.Client) submitted {
 	s := submitted{byKey: map[roomCommit][]byte{}, clients: map[roomCommit]bool{}}
 	for _, cl := range clients {
@@ -573,11 +690,12 @@ func submittedCommits(clients []history.Client) submitted {
 				ids[r.Room] = r.ClientID
 			}
 		}
+		anyID := firstClientID(cl)
 		for _, r := range cl.Records {
 			if r.Kind != history.Commit {
 				continue
 			}
-			cid := cmp.Or(r.ClientID, ids[r.Room])
+			cid := cmp.Or(r.ClientID, ids[r.Room], anyID)
 			if cid == "" {
 				continue
 			}
@@ -588,11 +706,28 @@ func submittedCommits(clients []history.Client) submitted {
 	return s
 }
 
+// firstClientID is the first client_id the client was given in any room ("" if none).
+func firstClientID(cl history.Client) string {
+	for _, r := range cl.Records {
+		if r.Kind == history.Joined && r.ClientID != "" {
+			return r.ClientID
+		}
+	}
+	return ""
+}
+
 // checkAttribution flags log entries attributed to a recorded client that it never submitted, or
-// whose body differs from what it submitted.
-func (c *checker) checkAttribution(rl *roomLog, s submitted) {
+// whose body differs from what it submitted; with StrictAttribution, also entries attributed to a
+// client_id no recorded client was given.
+func (c *checker) checkAttribution(rl *roomLog, s submitted, known map[string]bool) {
 	for _, e := range rl.entries {
 		ev := e.Event
+		if ev != nil && c.opts.StrictAttribution && !known[ev.GetOriginClientId()] {
+			c.add(Violation{Kind: UnsubmittedCommit, Room: rl.room, Seq: e.Seq, Detail: fmt.Sprintf(
+				"log attributes (client_id=%q, client_seq=%d) to a writer no recorded client is (StrictAttribution)",
+				ev.GetOriginClientId(), ev.GetOriginClientSeq())})
+			continue
+		}
 		if ev == nil || !s.clients[roomCommit{room: rl.room, commitKey: commitKey{clientID: ev.GetOriginClientId()}}] {
 			continue
 		}
@@ -616,19 +751,32 @@ func (c *checker) checkAttribution(rl *roomLog, s submitted) {
 
 // clientRoom is one client's progress in one room, replayed from its records.
 type clientRoom struct {
-	joined   bool
+	joined   bool // admitted: a Joined for this room was ever received
 	clientID string
 	cursor   uint64
-	final    *history.Record
+	finals   []final
 
-	joinSent  bool // a Join for this room was ever sent
-	denied    bool // refused (Error PERMISSION_DENIED) and not admitted by a Joined since
+	joinSent bool // a Join for this room was ever sent
+	// refused: the gateway refused the room (Error PERMISSION_DENIED to a Join, or a
+	// PERMISSION_DENIED Nack in a room never joined) and has not admitted the client since. Anything
+	// of the room it receives meanwhile is unauthorized-delivery.
+	refused bool
+	// nonMember: refused, and the refusal is excused (never admitted, Abandoned or Options.Denied).
+	// A non-member has nothing to finish or catch up with in the room.
+	nonMember bool
 	confirmed map[commitKey]bool
 	nacked    map[commitKey]string // terminal Nacks: commit → reason
 	pending   map[uint64]bool      // client_seqs submitted and not yet resolved
 }
 
-func (c *checker) checkClient(cl history.Client, abandoned bool) {
+// final is a Final record and the cursor the driver had actually applied up to when it wrote it.
+type final struct {
+	rec     *history.Record
+	applied uint64
+}
+
+func (c *checker) checkClient(cl history.Client) {
+	abandoned := c.opts.Abandoned[cl.Name]
 	rooms := map[string]*clientRoom{}
 	var order []string
 	get := func(room string) *clientRoom {
@@ -643,15 +791,24 @@ func (c *checker) checkClient(cl history.Client, abandoned bool) {
 	dials := 0
 	for i := range cl.Records {
 		r := &cl.Records[i]
-		if r.Kind == history.Dial {
-			dials++
+		if err := r.Validate(); err != nil {
+			c.add(Violation{Kind: HarnessError, Room: r.Room, Client: cl.Name, Seq: r.Seq, Detail: fmt.Sprintf("record %d: %v", i, err)})
 			continue
 		}
-		if r.Room == "" {
+		v := Violation{Room: r.Room, Client: cl.Name, Seq: r.Seq}
+		switch {
+		case r.Kind == history.Dial:
+			dials++
+			continue
+		case r.Kind == history.Fatal && r.Room == "":
+			if !abandoned {
+				c.add(withKind(v, TerminalError, fmt.Sprintf("stopped recovering: %s %s", r.Code, r.Msg)))
+			}
+			continue
+		case r.Room == "": // Drop, Note, a connection-level Error: informational
 			continue
 		}
 		st := get(r.Room)
-		v := Violation{Room: r.Room, Client: cl.Name, Seq: r.Seq}
 		switch r.Kind {
 		case history.Join:
 			c.checkJoin(st, r, v)
@@ -665,13 +822,10 @@ func (c *checker) checkClient(cl history.Client, abandoned bool) {
 			delete(st.pending, r.ClientSeq)
 			c.checkConfirm(st, r, v)
 		case history.Nack:
-			if reason, terminal := terminalNack(r.Reason); terminal {
-				delete(st.pending, r.ClientSeq)
-				st.nacked[commitKey{cmp.Or(r.ClientID, st.clientID), r.ClientSeq}] = reason
-			}
+			c.checkNack(st, r, v, abandoned)
 		case history.Error:
 			if r.Code == "PERMISSION_DENIED" && st.joinSent {
-				st.denied = true
+				c.refuse(cl.Name, st, r, v, abandoned)
 			}
 		case history.Unconfirmed:
 			delete(st.pending, r.ClientSeq)
@@ -685,10 +839,16 @@ func (c *checker) checkClient(cl history.Client, abandoned bool) {
 			}
 		case history.Gap:
 			c.stats.Gaps++
-		case history.Final:
-			if st.final == nil {
-				st.final = r
+		case history.Ephemeral:
+			if st.refused {
+				c.add(withKind(v, UnauthorizedDelivery, "received an ephemeral of a room it was refused (PERMISSION_DENIED) and not since admitted to"))
 			}
+		case history.Final:
+			st.finals = append(st.finals, final{rec: r, applied: st.cursor})
+		case history.Drop, history.Note, history.Resend, history.Status:
+			// informational
+		default:
+			c.add(withKind(v, HarnessError, fmt.Sprintf("record %d: kind %q has no check", i, r.Kind)))
 		}
 	}
 	c.stats.Dials += dials
@@ -696,21 +856,67 @@ func (c *checker) checkClient(cl history.Client, abandoned bool) {
 		c.stats.Reconnects += dials - 1
 	}
 
+	if !abandoned {
+		for _, room := range c.opts.ExpectRooms[cl.Name] {
+			if st := rooms[room]; st == nil || !st.joined {
+				c.add(Violation{Kind: NeverJoined, Room: room, Client: cl.Name, Detail: "the scenario put it in this room, but it was never admitted (no Joined)"})
+			}
+		}
+	}
 	if len(order) == 0 && !abandoned {
 		c.add(Violation{Kind: MissingFinal, Client: cl.Name, Detail: "history has no room records at all"})
 	}
+	anyID := firstClientID(cl)
 	for _, room := range order {
-		c.checkNacks(cl.Name, room, rooms[room])
+		c.checkNacks(cl.Name, room, rooms[room], anyID)
 		c.checkEnd(cl.Name, room, rooms[room], abandoned)
+	}
+}
+
+// refuse handles a PERMISSION_DENIED to a Join. A refusal of a room the client was never admitted
+// to is the authorization check doing its job, and so is one the scenario asked for (Abandoned,
+// Options.Denied): the client is then not a member there. A refusal of a room it had been admitted
+// to is a legitimate member locked out — exactly what a gateway that wrongly refuses every resume
+// looks like — and it stays a member, judged at the end like any other.
+func (c *checker) refuse(client string, st *clientRoom, r *history.Record, v Violation, abandoned bool) {
+	st.refused = true
+	if !st.joined || abandoned || c.opts.Denied[ClientRoom{client, r.Room}] {
+		st.nonMember = true
+		return
+	}
+	c.add(withKind(v, TerminalError, "refused PERMISSION_DENIED after it had been admitted to the room "+
+		"(a member locked out; list the pair in Options.Denied if the scenario refuses it on purpose)"))
+}
+
+// checkNack counts a Nack and, if it is terminal, resolves the commit as refused. A terminal Nack
+// is a write the app saw fail: a terminal error unless the scenario expects that reason
+// (Options.AllowNack), the client is Abandoned, or it is a PERMISSION_DENIED to a commit for a room
+// the client was never admitted to (the authorization check working, e.g. W25).
+func (c *checker) checkNack(st *clientRoom, r *history.Record, v Violation, abandoned bool) {
+	reason, terminal := terminalNack(r.Reason)
+	c.stats.Nacks[reason]++
+	if !terminal {
+		return
+	}
+	delete(st.pending, r.ClientSeq)
+	st.nacked[commitKey{cmp.Or(r.ClientID, st.clientID), r.ClientSeq}] = reason
+	switch {
+	case reason == aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED.String() && !st.joined:
+		st.refused, st.nonMember = true, true
+	case abandoned || c.allowNack[reason]:
+	default:
+		c.add(withKind(v, TerminalError, fmt.Sprintf("commit client_seq=%d refused with %s, which the scenario does not expect (Options.AllowNack)",
+			r.ClientSeq, reason)))
 	}
 }
 
 // terminalNack canonicalizes a recorded NackReason (the Go enum name "NACK_REASON_X", the
 // TypeScript enum name "X", or its number) and reports whether it is terminal. UNAVAILABLE and
 // NOT_JOINED are transient — the commit stays buffered and is re-driven — so they say nothing about
-// durability; neither does an unrecorded reason.
+// durability; neither does an unrecorded reason (""). A reason that is none of these is returned
+// as recorded and treated as terminal: a refusal the checker cannot name is still a refusal.
 func terminalNack(reason string) (string, bool) {
-	canon := ""
+	canon := reason
 	if n, err := strconv.ParseInt(reason, 10, 32); err == nil {
 		canon = aetherv1.NackReason(n).String()
 	} else if _, ok := aetherv1.NackReason_value[reason]; ok {
@@ -727,24 +933,31 @@ func terminalNack(reason string) (string, bool) {
 
 // checkNacks flags a commit the client saw refused with a terminal Nack that is nevertheless in
 // the log, or that the client also saw confirmed: a refusal must mean "never applied".
-func (c *checker) checkNacks(client, room string, st *clientRoom) {
+//
+// A Nack in a room the client never got a Joined in carries no client_id of its own; it is judged
+// under the client's id from any other room (see submittedCommits).
+func (c *checker) checkNacks(client, room string, st *clientRoom, anyID string) {
 	keys := slices.SortedFunc(maps.Keys(st.nacked), func(a, b commitKey) int {
 		return cmp.Or(cmp.Compare(a.clientID, b.clientID), cmp.Compare(a.clientSeq, b.clientSeq))
 	})
 	rl := c.rooms[room]
 	for _, k := range keys {
+		reason := st.nacked[k]
+		if k.clientID == "" {
+			k.clientID = anyID
+		}
 		v := Violation{Kind: NackedDurable, Room: room, Client: client}
 		if rl != nil {
 			if seqs := rl.commits[k]; len(seqs) > 0 {
 				v.Seq = seqs[0]
 				v.Detail = fmt.Sprintf("(client_id=%s, client_seq=%d) was refused with %s, yet it is durable at room_seq %d",
-					k.clientID, k.clientSeq, st.nacked[k], seqs[0])
+					k.clientID, k.clientSeq, reason, seqs[0])
 				c.add(v)
 			}
 		}
 		if st.confirmed[k] {
 			v.Detail = fmt.Sprintf("(client_id=%s, client_seq=%d) was both confirmed and refused with %s",
-				k.clientID, k.clientSeq, st.nacked[k])
+				k.clientID, k.clientSeq, reason)
 			c.add(v)
 		}
 	}
@@ -776,7 +989,7 @@ func (c *checker) checkJoined(st *clientRoom, r *history.Record, v Violation) {
 		st.clientID = r.ClientID
 	}
 	st.joined = true
-	st.denied = false
+	st.refused, st.nonMember = false, false
 	rl := c.rooms[r.Room]
 	head := uint64(0)
 	if rl != nil {
@@ -819,7 +1032,7 @@ func (c *checker) checkEvent(st *clientRoom, r *history.Record, v Violation) {
 	if rl != nil {
 		logEv = rl.bySeq[r.Seq]
 	}
-	if st.denied {
+	if st.refused {
 		c.add(withKind(v, UnauthorizedDelivery, "received an event for a room its Join was refused (PERMISSION_DENIED) and not since admitted to"))
 	}
 	switch {
@@ -883,13 +1096,13 @@ func (c *checker) checkConfirm(st *clientRoom, r *history.Record, v Violation) {
 }
 
 func (c *checker) checkEnd(client, room string, st *clientRoom, abandoned bool) {
-	// A client refused the room is not a member: nothing to finish or catch up with there (what it
-	// must NOT have seen is unauthorized-delivery's business).
-	if abandoned || st.denied {
+	// A client that is not a member of the room has nothing to finish or catch up with there (what
+	// it must NOT have seen is unauthorized-delivery's business).
+	if abandoned || st.nonMember {
 		return
 	}
 	v := Violation{Room: room, Client: client}
-	if st.final == nil {
+	if len(st.finals) == 0 {
 		c.add(withKind(v, MissingFinal, "no final record: the driver never reported quiescent state"))
 		return
 	}
@@ -903,17 +1116,26 @@ func (c *checker) checkEnd(client, room string, st *clientRoom, abandoned bool) 
 	for _, cseq := range slices.Sorted(maps.Keys(st.pending)) {
 		c.add(withKind(v, UnresolvedCommit, fmt.Sprintf("commit client_seq=%d still unanswered (no confirm, refusal or give-up) at the end", cseq)))
 	}
-	f := st.final
-	v.Seq = f.Seq
-	if f.Seq != head || st.cursor != head {
-		c.add(withKind(v, NotCaughtUp, fmt.Sprintf("final cursor %d (applied up to %d), durable head %d", f.Seq, st.cursor, head)))
-	}
-	var want *aetherv1.RoomState
-	if rl != nil {
-		want = rl.fold(min(f.Seq, head))
-	}
-	if d := clientStateDiff(f, want); d != "" {
-		c.add(withKind(v, StateDivergence, fmt.Sprintf("final state is not the log folded to %d: %s", min(f.Seq, head), d)))
+	// Every Final is judged: each must report the cursor the driver had actually applied up to and
+	// the log's state there, and the last one must be at the durable head. Trusting the first (or
+	// only the reported cursor) would pass a driver that claims a head it never applied.
+	for i, f := range st.finals {
+		v.Seq = f.rec.Seq
+		last := i == len(st.finals)-1
+		switch {
+		case f.rec.Seq != f.applied:
+			c.add(withKind(v, NotCaughtUp, fmt.Sprintf("final reports cursor %d but the driver had applied up to %d (durable head %d)",
+				f.rec.Seq, f.applied, head)))
+		case last && f.rec.Seq != head:
+			c.add(withKind(v, NotCaughtUp, fmt.Sprintf("final cursor %d (applied up to %d), durable head %d", f.rec.Seq, f.applied, head)))
+		}
+		var want *aetherv1.RoomState
+		if rl != nil {
+			want = rl.fold(min(f.rec.Seq, head))
+		}
+		if d := clientStateDiff(f.rec, want); d != "" {
+			c.add(withKind(v, StateDivergence, fmt.Sprintf("final state is not the log folded to %d: %s", min(f.rec.Seq, head), d)))
+		}
 	}
 }
 
@@ -922,29 +1144,35 @@ func (c *checker) checkEnd(client, room string, st *clientRoom, abandoned bool) 
 var crashMarkers = []string{"panic:", "fatal error:", "WARNING: DATA RACE", "concurrent map", "http: panic serving"}
 
 func (c *checker) checkNodes(logs map[string][]byte) {
-	nodes := make([]string, 0, len(logs))
-	for n := range logs {
-		nodes = append(nodes, n)
-	}
-	slices.Sort(nodes)
-	for _, n := range nodes {
+	for _, n := range slices.Sorted(maps.Keys(logs)) {
 		seen := map[string]bool{}
-		sc := bufio.NewScanner(bytes.NewReader(logs[n]))
-		sc.Buffer(make([]byte, 0, 64<<10), 16<<20)
-		for line := 1; sc.Scan(); line++ {
-			text := sc.Text()
+		// Split in memory: there is no line-length limit to stop at (a bufio.Scanner gives up on a
+		// line over its buffer, and every crash after it would go unread) and nothing to fail reading.
+		rest := logs[n]
+		for line := 1; len(rest) > 0; line++ {
+			text, after, _ := bytes.Cut(rest, []byte("\n"))
+			rest = after
 			for _, m := range crashMarkers {
-				if !strings.Contains(text, m) {
+				if !bytes.Contains(text, []byte(m)) {
 					continue
 				}
 				// One violation per marker per node (a crash prints many matching lines) and per
 				// line (a "fatal error: concurrent map writes" is one crash, not two).
 				if !seen[m] {
 					seen[m] = true
-					c.add(Violation{Kind: NodeCrash, Node: n, Detail: fmt.Sprintf("line %d: %s", line, strings.TrimSpace(text))})
+					c.add(Violation{Kind: NodeCrash, Node: n, Detail: fmt.Sprintf("line %d: %s", line, clip(bytes.TrimSpace(text)))})
 				}
 				break
 			}
 		}
 	}
+}
+
+// clip bounds a log line quoted in a violation.
+func clip(b []byte) string {
+	const maxQuoted = 512
+	if len(b) > maxQuoted {
+		return string(b[:maxQuoted]) + fmt.Sprintf("… (%d bytes)", len(b))
+	}
+	return string(b)
 }
