@@ -307,3 +307,72 @@ func TestARefusedTermIsNeverServedEvenIfItsReleaseFails(t *testing.T) {
 		})
 	}
 }
+
+// A restarted process must come back as a NEW holder. Its node id is unique per process start (the
+// binary suffixes the pod name), so its Claim waits out or follows the old lease and takes a
+// strictly higher token, and its first serve fences the log there. The old process — frozen, then
+// woken (W16) — still holds the old epoch, and the log refuses it on both write paths.
+func TestARestartUnderANewNodeIDFencesTheOldProcess(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(t *testing.T, c *cluster, old *roomruntime.Runtime)
+	}{
+		{"after its lease expired", func(_ *testing.T, c *cluster, _ *roomruntime.Runtime) {
+			c.clk.advance(testTTL) // the boundary is exclusive: at expiry the lease is free
+		}},
+		{"after it released", func(t *testing.T, _ *cluster, old *roomruntime.Runtime) {
+			if err := old.Release(context.Background(), "room"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mem := logstore.NewMemory()
+			c := &cluster{log: &countingLog{LogStore: mem}, co: coord.NewMemory(), clk: &fakeClock{t: time.Unix(1000, 0)}}
+			old := c.node("pod-a.start-1")
+			mustCommit(t, old, "room", "x", 1)
+			oldEpoch := old.FencedEpoch("room")
+
+			tc.end(t, c, old)
+			restarted := c.node("pod-a.start-2")
+			mustCommit(t, restarted, "room", "x", 2)
+			if got := restarted.FencedEpoch("room"); got <= oldEpoch {
+				t.Fatalf("restarted process serves at epoch %d, want above the old process's %d", got, oldEpoch)
+			}
+
+			// The old process wakes and writes at the epoch it was granted.
+			ev := &aetherv1.Event{RoomId: "room", RoomSeq: 3}
+			if err := mem.Append(ctx, "room", 3, oldEpoch, ev); !errors.Is(err, logstore.ErrFenced) {
+				t.Fatalf("old process's Append at epoch %d = %v, want ErrFenced", oldEpoch, err)
+			}
+			if err := mem.WriteSnapshot(ctx, "room", 2, oldEpoch, []byte("stale")); !errors.Is(err, logstore.ErrFenced) {
+				t.Fatalf("old process's WriteSnapshot at epoch %d = %v, want ErrFenced", oldEpoch, err)
+			}
+		})
+	}
+}
+
+// Why the id must be unique per process start: a process that restarts with the SAME node id inside
+// the TTL re-claims its predecessor's live lease, and a holder's re-claim keeps the token. Both
+// processes then write at one epoch, and the log cannot tell them apart. This pins the hazard the
+// coord and runtime docs describe; if a same-holder re-claim ever bumps the token, revisit both.
+func TestReusingANodeIDAcrossRestartsCannotBeFenced(t *testing.T) {
+	ctx := context.Background()
+	mem := logstore.NewMemory()
+	c := &cluster{log: &countingLog{LogStore: mem}, co: coord.NewMemory(), clk: &fakeClock{t: time.Unix(1000, 0)}}
+	old := c.node("pod-a")
+	mustCommit(t, old, "room", "x", 1)
+	oldEpoch := old.FencedEpoch("room")
+
+	c.clk.advance(time.Second) // a fast restart, well inside the TTL
+	restarted := c.node("pod-a")
+	mustCommit(t, restarted, "room", "x", 2)
+	if got := restarted.FencedEpoch("room"); got != oldEpoch {
+		t.Fatalf("same-id restart serves at epoch %d, want the predecessor's %d (a holder's re-claim keeps the token)", got, oldEpoch)
+	}
+	ev := &aetherv1.Event{RoomId: "room", RoomSeq: 3}
+	if err := mem.Append(ctx, "room", 3, oldEpoch, ev); err != nil {
+		t.Fatalf("predecessor's Append at the shared epoch = %v; the log accepts it — that is the hazard", err)
+	}
+}

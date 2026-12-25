@@ -3,6 +3,7 @@ package roomruntime
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"sync"
 	"time"
@@ -55,6 +56,21 @@ func WithLeaseParallelism(n int) Option {
 	}
 }
 
+// WithLogger sets where the runtime reports what an operator must act on. Defaults to
+// slog.Default(); nil keeps the default.
+func WithLogger(l *slog.Logger) Option {
+	return func(r *Runtime) {
+		if l != nil {
+			r.logger = l
+		}
+	}
+}
+
+// WithManualRenewal declares that the caller drives RenewOwned itself, on its own schedule, instead
+// of calling Start: a seeded simulator does. It only silences the report of a missing renewal loop
+// (see Start); renewal itself is whatever the caller makes it.
+func WithManualRenewal() Option { return func(r *Runtime) { r.manualRenewal = true } }
+
 // RenewStats reports what one RenewOwned pass did — for tests, the simulator's teeth checks, and the
 // counters observability will want.
 //
@@ -77,7 +93,12 @@ type RenewStats struct {
 // The loop is what keeps a room with readers and no writers owned. Without it ownership is renewed
 // only by claim-on-serve on the request paths, so such a room lapses one TTL after its last write
 // while this node keeps streaming it — and the capacity cap stops seeing it. The binary must call
-// Start; a simulator calls RenewOwned on its own schedule instead.
+// Start; a simulator calls RenewOwned on its own schedule instead (and says so, WithManualRenewal).
+//
+// Forgetting Start is loud, not quiet: the first stream opened on a runtime whose loop is not
+// running, and that was not built WithManualRenewal, is reported once at ERROR on the logger
+// (WithLogger). Nothing is refused — the node still serves, and claim-on-serve still renews rooms
+// that are written to — because refusing reads would turn a deploy mistake into an outage.
 //
 // TTL/3 leaves room for two missed renewals before a held lease lapses, and the ticker reads the
 // monotonic clock, as the coord package note asks of renewal scheduling. It costs one coord write per
@@ -100,6 +121,7 @@ func (r *Runtime) Start() {
 	done := make(chan struct{})
 	tick := r.newTicker(interval)
 	r.loopStop, r.loopDone = cancel, done
+	r.loopRunning.Store(true)
 
 	go func() {
 		defer close(done)
@@ -127,6 +149,7 @@ func (r *Runtime) Stop() {
 	r.loopStop()
 	<-r.loopDone
 	r.loopStop, r.loopDone = nil, nil
+	r.loopRunning.Store(false)
 }
 
 // RenewOwned runs one renewal pass, synchronously: it extends, via coord.Renew, the lease of every
@@ -271,7 +294,23 @@ func (r *Runtime) openStream(ctx context.Context, roomID string) (*streamSet, er
 		r.active[roomID] = set
 	}
 	set.n++
+	r.reportMissingRenewalLocked(roomID)
 	return set, nil
+}
+
+// reportMissingRenewalLocked reports, once per runtime, a stream opened while nothing renews the
+// leases of rooms that only readers hold: the renewal loop is not running and the caller has not
+// said it drives RenewOwned itself. Without it such a room lapses one lease TTL after its last write,
+// and another node can take it while this one keeps streaming it. Caller must hold r.mu.
+func (r *Runtime) reportMissingRenewalLocked(roomID string) {
+	if r.manualRenewal || r.renewalReported || r.loopRunning.Load() {
+		return
+	}
+	r.renewalReported = true
+	r.logger.Error("roomruntime: a stream opened but the lease renewal loop is not running; "+
+		"call Start after New (or build the runtime WithManualRenewal if the caller runs RenewOwned). "+
+		"Rooms held only by readers will lapse one lease TTL after their last write",
+		slog.String("node", r.nodeID), slog.String("room", roomID), slog.Duration("lease_ttl", r.ttl))
 }
 
 func (r *Runtime) closeStream(roomID string, set *streamSet) {

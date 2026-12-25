@@ -12,6 +12,15 @@
 // the lease item would), or the next owner gets a token the log is already past and the
 // room is refused for good.
 //
+// Owner ids must be unique per PROCESS START, not per pod. A holder's re-claim keeps the
+// token, so a process that restarts under its predecessor's id inside the TTL re-claims the
+// live lease at the SAME token. A frozen predecessor that wakes up (it never knew it was
+// replaced) then writes at an epoch the log still accepts, and fencing cannot separate the
+// two. With a fresh id the new process is another holder: it waits out or follows the old
+// lease, and its Claim takes a strictly higher token. (A same-id Claim after a Release or an
+// expiry also bumps the token, since the row is free; only the re-claim of a live lease does
+// not, and that is what serve-path coalescing relies on.)
+//
 // Time (`now`) and the TTL are passed in explicitly so the layer is deterministic and
 // testable — there is no hidden wall clock. Using time.Time / time.Duration (rather than an
 // abstract unit) means callers express TTLs the same way in tests and prod (e.g. 6*time.Second)

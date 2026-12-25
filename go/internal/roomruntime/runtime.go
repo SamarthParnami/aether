@@ -32,7 +32,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -182,6 +184,14 @@ type Runtime struct {
 
 	newTicker        func(time.Duration) Ticker
 	leaseParallelism int
+	logger           *slog.Logger
+
+	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
+	// manualRenewal says the caller drives RenewOwned itself (WithManualRenewal), and
+	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
+	loopRunning     atomic.Bool
+	manualRenewal   bool
+	renewalReported bool
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
@@ -202,7 +212,11 @@ type Runtime struct {
 // in-memory coordinator, node id "local", the wall clock, and defaultLeaseTTL.
 type Option func(*Runtime)
 
-// WithNodeID sets this node's lease-owner identity. Each node in a cluster needs a distinct id.
+// WithNodeID sets this node's lease-owner identity. Each node in a cluster needs a distinct id, and
+// so does each START of a process: the binary suffixes the pod name with a random per-start id.
+// Reusing an id across a restart defeats fencing. A holder's re-claim keeps the lease token, so the
+// restarted process would serve under its predecessor's token, and a predecessor that froze and then
+// woke up would write at an epoch the log still accepts (see coord's package doc).
 func WithNodeID(id string) Option { return func(r *Runtime) { r.nodeID = id } }
 
 // WithAddr sets this node's dialable RPC address, published into the lease on each claim so the
@@ -281,6 +295,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
+		logger:           slog.Default(),
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -705,8 +720,9 @@ func (r *Runtime) deposedLocked(ctx context.Context, roomID string, cause error)
 	}
 	rec.fenced, rec.releasing = 0, true // never serve or renew this term again
 	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
-		// Reported, not wrapped: the caller's action is ErrNotOwner's, whatever the store said.
-		return fmt.Errorf("%w: %w (release: %v)", ErrNotOwner, cause, err)
+		// Reported, not wrapped: the caller's action is ErrNotOwner's, whatever the store said, so
+		// the release error must not also match ErrCoordUnavailable.
+		return fmt.Errorf("%w: %w (release: %s)", ErrNotOwner, cause, err.Error())
 	}
 	delete(r.owned, roomID)
 	return fmt.Errorf("%w: %w", ErrNotOwner, cause)
