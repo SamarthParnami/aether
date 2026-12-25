@@ -7,8 +7,8 @@ import (
 )
 
 // Memory is an in-memory Coordinator for tests and local development. Safe for concurrent
-// use. The durable implementation (DynamoDB conditional writes + TTL) lands later behind
-// this same interface.
+// use. The durable implementation is coord/dynamo (DynamoDB conditional writes, rows never
+// deleted), behind this same interface.
 //
 // It honours ctx like any other implementation: a cancelled context returns ctx.Err() rather than
 // an answer. An in-memory map cannot BLOCK, but that is a different question from whether the
@@ -53,7 +53,15 @@ func (m *Memory) Claim(
 		return l, true, nil
 	case cur.Owner == owner:
 		// Re-claim by the current holder acts like a renew: extend, keep the token, re-affirm addr.
+		// A re-claim whose now+ttl falls short of the stored expiry is a late or stale call from
+		// the holder itself (a delayed request, a clock stepped back). It is granted, because the
+		// caller does hold the room, but it changes nothing: the store keeps the longer lease and
+		// the addr that went with it, so a late call can never shorten the term (requirement 3).
 		l := Lease{Owner: owner, Addr: addr, Expiry: now.Add(ttl), Token: cur.Token}
+		if l.Expiry.Before(cur.Expiry) {
+			l.Addr = cur.Addr
+			return l, true, nil
+		}
 		m.leases[roomID] = l
 		return l, true, nil
 	default:
@@ -80,7 +88,11 @@ func (m *Memory) Renew(
 	// Keep the published Addr — the serve path re-affirms it via Claim; a future background
 	// renewal loop that wants to update addr should re-Claim rather than rely on Renew.
 	l := Lease{Owner: owner, Addr: cur.Addr, Expiry: now.Add(ttl), Token: cur.Token}
-	m.leases[roomID] = l
+	// Never shorten: a late Renew (an earlier now that lands after a later one) is granted with
+	// the caller's own now+ttl, but the stored lease keeps the further expiry.
+	if l.Expiry.After(cur.Expiry) {
+		m.leases[roomID] = l
+	}
 	return l, true, nil
 }
 
