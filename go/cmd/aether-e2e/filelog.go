@@ -66,7 +66,7 @@ const (
 )
 
 func (r record) encode() []byte {
-	b := make([]byte, headerSize, headerSize+fixedSize+len(r.data))
+	b := make([]byte, headerSize)
 	b = append(b, byte(r.kind))
 	b = binary.LittleEndian.AppendUint64(b, r.epoch)
 	b = binary.LittleEndian.AppendUint64(b, r.seq)
