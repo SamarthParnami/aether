@@ -38,8 +38,7 @@ export class FakeServer {
   commits = true;
   /** While false, dials fail. */
   up = true;
-  /** What `Joined` tells clients about presence; 0 is an older server that says nothing. */
-  /** 0 is a server from before the interval: it refuses a presence message that carries one. */
+  /** Named in `Joined`. 0 is an older server: it refuses a presence message that carries one. */
   presenceIntervalSeconds = 30;
   longestPresenceInterval = 120;
   /** While true, every sign-in is refused for good. */

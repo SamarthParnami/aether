@@ -529,6 +529,28 @@ describe('presence', () => {
     expect(said().at(-1)).toBe(120); // that was about something else
   });
 
+  it('after a refusal, tries the next interval that the app asks for', async () => {
+    server.longestPresenceInterval = 90;
+    let intervalSeconds = 120;
+    const { rerender, unmount } = renderHook(useParticipants, {
+      wrapper: ({ children }) =>
+        inRoom({
+          children: (
+            <PresenceProvider me={person('a')} intervalSeconds={intervalSeconds}>
+              {children}
+            </PresenceProvider>
+          ),
+        }),
+    });
+    await settle(100);
+    expect(said()).toEqual([120, 30]);
+    intervalSeconds = 60;
+    rerender();
+    await settle(100);
+    expect(said()).toEqual([120, 30, 60]);
+    unmount();
+  });
+
   it('whoever does not say is judged by the interval of the server', async () => {
     server.presenceIntervalSeconds = 60;
     const a = renderHook(useParticipants, as(person('a'), { intervalSeconds: 30 }));
