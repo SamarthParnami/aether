@@ -10,8 +10,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-
-	"github.com/SamarthParnami/aether/go/internal/membership"
 )
 
 // Drain step names, in order. Exported through the step log so tests and operators read the same
@@ -55,8 +53,8 @@ type drainPlan struct {
 //  2. stop the membership loop — cancel the Heartbeat or Register in flight and wait for it, so
 //     nothing lands after step 3 (a late Register would put the node back in the fleet);
 //  3. Deregister the registration's epoch — peers' next view refresh stops ranking this node for
-//     new rooms. If that epoch was superseded, or the loop never learned one, Register once more and
-//     Deregister the epoch it returns (see deregister). Steps 2 and 3 are each capped at storeBound and abandoned rather than waited out,
+//     new rooms. If that epoch was superseded by this node's own late Register, drain the epoch the
+//     refusal names; never Register (see deregisterOwn). Steps 2 and 3 are each capped at storeBound and abandoned rather than waited out,
 //     so a wedged registry costs at most that, never the view wait or the close spread;
 //  4. wait 2× the view refresh — every gateway's view has caught up, so nothing places rooms here;
 //  5. SetDraining — whatever slipped through 4 is refused (RESOURCE_EXHAUSTED → next candidate),
@@ -143,7 +141,7 @@ func (n *Node) plan() drainPlan {
 			epoch.Store(e)
 			return err
 		},
-		deregister: func(ctx context.Context) error { return n.deregister(ctx, epoch.Load()) },
+		deregister:    func(ctx context.Context) error { return n.deregister(ctx, epoch.Load()) },
 		storeBound:    drainStoreBound,
 		viewWait:      2 * n.cfg.ViewRefresh,
 		setDraining:   func() { n.rt.SetDraining(true) },
@@ -158,31 +156,12 @@ func (n *Node) plan() drainPlan {
 	}
 }
 
-// deregister drains this node's registration: epoch, the one the membership loop left (0 if it
-// holds none). If the registry refuses it with ErrNotRegistered — another epoch is current — or the
-// loop never learned an epoch, a Register write may have landed after its caller gave up on it (a
-// timed-out call whose write still went through), and the node is registered under an epoch nobody
-// here knows. The drain has then not happened, so this Registers once more to learn the current
-// epoch and Deregisters that, as membership.Registry's type doc requires. Publishing the node for
-// that moment is safe: it still serves every room until step 5. Cost: two more writes, on a drain
-// that would otherwise leave the node placeable for a membership TTL.
+// deregister drains this node's registration: epoch is the one the membership loop left, 0 if it
+// holds none (every reply lost, or it lapsed). See deregisterOwn for how a superseding
+// registration is followed. It never Registers: a Register to "learn the epoch" would, if another
+// process held the id, overwrite that process's row and then drain it.
 func (n *Node) deregister(ctx context.Context, epoch uint64) error {
-	if epoch != 0 {
-		err := n.b.Members.Deregister(ctx, n.cfg.NodeID, epoch, n.now())
-		if !errors.Is(err, membership.ErrNotRegistered) {
-			return err
-		}
-		n.log.Warn("deregister: another registration epoch is current; registering once more to drain it",
-			"epoch", epoch, "err", err)
-	}
-	current, err := n.b.Members.Register(ctx, n.self, n.now(), n.cfg.MembershipTTL)
-	if err != nil {
-		return fmt.Errorf("register to learn the epoch to drain: %w", err)
-	}
-	if err := n.b.Members.Deregister(ctx, n.cfg.NodeID, current, n.now()); err != nil {
-		return fmt.Errorf("deregister epoch %d: %w", current, err)
-	}
-	return nil
+	return deregisterOwn(ctx, n.b.Members, n.self, epoch, n.now, n.log)
 }
 
 // drainStoreBound caps each membership call in the drain. A healthy store answers in milliseconds;
@@ -286,13 +265,14 @@ func (n *Node) finish() {
 
 // Run serves until the first SIGTERM/SIGINT on sigs, then drains with a fresh context bounded by
 // AETHER_DRAIN_TIMEOUT. It returns the process exit code: 0 for a clean drain; 1 for a drain error
-// or timeout, a second signal (the operator insisting), or a listener failure.
+// or timeout, a second signal (the operator insisting), a listener failure, or another process
+// found serving under this node id.
 func Run(n *Node, sigs <-chan os.Signal) int {
 	select {
 	case sig := <-sigs:
 		n.log.Info("signal received; draining", "signal", sig.String())
 	case err := <-n.Failed():
-		n.log.Error("listener failed; draining", "err", err)
+		n.log.Error("node failed; draining", "err", err)
 		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.DrainTimeout)
 		defer cancel()
 		_ = n.Drain(ctx)

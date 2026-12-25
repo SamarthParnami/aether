@@ -137,7 +137,7 @@ func TestSmokeJoinCommitDrain(t *testing.T) {
 	}
 
 	lease, held, err := leases.Current(ctx, "room-1", time.Now())
-	if err != nil || !held || lease.Owner != "node-1" || lease.Addr != n.AdvertisedRPC() {
+	if err != nil || !held || lease.Owner != n.ID() || lease.Addr != n.AdvertisedRPC() {
 		t.Fatalf("lease = %+v held=%v err=%v, want owned by node-1 at %s", lease, held, err, n.AdvertisedRPC())
 	}
 	if view, _ := registry.View(ctx, time.Now()); view.Len() != 1 {
@@ -380,8 +380,8 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 	if j := student.mustRecv(ctx).GetJoined(); j == nil {
 		t.Fatal("student did not join through node-2")
 	}
-	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != "node-1" {
-		t.Fatalf("class owner = %+v, want node-1", l)
+	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != n1.ID() {
+		t.Fatalf("class owner = %+v, want node-1 (%s)", l, n1.ID())
 	}
 
 	student.commit(ctx, "class", 1, "hand", "up")
@@ -441,8 +441,8 @@ func TestClusterDrainHandsTheRoomOver(t *testing.T) {
 	if statuses[len(statuses)-1] != aetherv1.RoomStatus_STATUS_LIVE {
 		t.Fatalf("room statuses after the drain = %v, want LIVE before room_seq 2", statuses)
 	}
-	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != "node-2" {
-		t.Fatalf("after drain the class is owned by %+v, want node-2", l)
+	if l, ok, _ := b.Coord.Current(ctx, "class", time.Now()); !ok || l.Owner != n2.ID() {
+		t.Fatalf("after drain the class is owned by %+v, want node-2 (%s)", l, n2.ID())
 	}
 	if !slices.Equal(seqs, []uint64{1, 2}) {
 		t.Fatalf("student saw room_seqs %v, want exactly [1 2]", seqs)
@@ -785,4 +785,67 @@ func TestDrainDeregistersARegisterWhoseReplyWasLost(t *testing.T) {
 	if inViewAt(t, reg, n.ID(), time.Now()) {
 		t.Fatal("the drained node is still in the fleet view under a registration whose reply was lost")
 	}
+}
+
+// A drain whose Deregister is refused because ANOTHER process holds the id leaves that process's
+// registration alone. The old "Register once more and Deregister" would have overwritten it and
+// then drained it.
+func TestDrainLeavesAnotherProcesssRegistrationAlone(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	n := startNode(t, testConfig(t, "node-1", map[string]string{"AETHER_HEARTBEAT_INTERVAL": "1h", "AETHER_MEMBERSHIP_TTL": "3h"}), WithBackends(b))
+	eventually(t, 2*time.Second, "registered", func() bool { return n.hb.currentEpoch() != 0 })
+	other := membership.Node{ID: n.ID(), Addr: "10.0.0.9:9090"}
+	if _, err := b.Members.Register(ctx, other, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Drain(ctx); err != nil {
+		t.Fatalf("drain: %v", err)
+	}
+	v, err := b.Members.View(ctx, time.Now())
+	if err != nil || v.Len() != 1 || v.Nodes()[0].Addr != other.Addr {
+		t.Fatalf("view after the drain = %v (%v), want the other process still at %s", v.Nodes(), err, other.Addr)
+	}
+}
+
+// A node that finds another process serving under its id stops serving and exits non-zero, and
+// leaves that process's registration as it found it.
+func TestANodeSupersededByAnotherProcessExitsNonZero(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	b := MemoryBackends()
+	n := startNode(t, testConfig(t, "node-1", nil), WithBackends(b))
+	eventually(t, 2*time.Second, "registered", func() bool { return n.hb.currentEpoch() != 0 })
+	other := membership.Node{ID: n.ID(), Addr: "10.0.0.9:9090"}
+	if _, err := b.Members.Register(ctx, other, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan int, 1)
+	go func() { exited <- Run(n, make(chan os.Signal)) }()
+	select {
+	case code := <-exited:
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+	case <-ctx.Done():
+		t.Fatal("the node kept serving under an id another process holds")
+	}
+	v, err := b.Members.View(ctx, time.Now())
+	if err != nil || v.Len() != 1 || v.Nodes()[0].Addr != other.Addr {
+		t.Fatalf("view = %v (%v), want the other process untouched at %s", v.Nodes(), err, other.Addr)
+	}
+}
+
+// The in-memory registry is swept by the node that made it, on the process's real clock — the
+// stand-in for DynamoDB's TTL deleter on AWS time — never on the node's own lease clock, which can
+// be skewed (chaos) or faked (tests). Seen from a node whose clock lags 3h, its own fresh row is
+// past retention on the real clock, so the sweep deletes it and the loop registers again.
+func TestTheMemoryRegistryIsSweptOnTheRealClock(t *testing.T) {
+	lagging := func() time.Time { return time.Now().Add(-3 * time.Hour) }
+	n := startNode(t, testConfig(t, "node-1", nil), WithClock(lagging),
+		func(o *options) { o.reapEvery = 20 * time.Millisecond })
+	eventually(t, 5*time.Second, "the sweep to reap the lagging row and the loop to rejoin", func() bool {
+		return n.m.registrations.Load() >= 2
+	})
 }

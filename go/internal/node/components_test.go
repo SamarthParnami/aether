@@ -153,7 +153,7 @@ func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Disca
 func TestHeartbeatStopWaitsForTheBeatInFlight(t *testing.T) {
 	reg := &slowRegistry{Registry: membership.NewMemory(), gate: make(chan struct{})}
 	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Second,
-		time.Now, discardLogger(), newMetrics("n", time.Now))
+		time.Now, discardLogger(), newMetrics("n", time.Now), nil)
 	eventually(t, 2*time.Second, "a heartbeat in flight", func() bool { return reg.inFlight.Load() == 1 })
 
 	stopped := make(chan struct{})
@@ -179,7 +179,7 @@ func TestHeartbeatStopIsBounded(t *testing.T) {
 	reg := &slowRegistry{Registry: membership.NewMemory(), gate: make(chan struct{})}
 	defer close(reg.gate)
 	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Second,
-		time.Now, discardLogger(), newMetrics("n", time.Now))
+		time.Now, discardLogger(), newMetrics("n", time.Now), nil)
 	eventually(t, 2*time.Second, "a heartbeat in flight", func() bool { return reg.inFlight.Load() == 1 })
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -224,7 +224,7 @@ func TestHeartbeatRejoinsAfterTheRegistrationLapses(t *testing.T) {
 	reg := &refusingRegistry{Registry: membership.NewMemory()}
 	m := newMetrics("n", time.Now)
 	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 20*time.Millisecond, 200*time.Millisecond,
-		time.Now, discardLogger(), m)
+		time.Now, discardLogger(), m, nil)
 	defer func() { _, _ = h.stop(context.Background()) }()
 	inView := func() bool { v, err := reg.View(ctx, time.Now()); return err == nil && v.Len() == 1 }
 	// The row is in the view as soon as Register writes it, a moment before the loop records the
@@ -254,7 +254,7 @@ func TestHeartbeatNeverRegistersAfterStop(t *testing.T) {
 	reg := &refusingRegistry{Registry: membership.NewMemory()}
 	m := newMetrics("n", time.Now)
 	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, 50*time.Millisecond,
-		time.Now, discardLogger(), m)
+		time.Now, discardLogger(), m, nil)
 	eventually(t, 2*time.Second, "registered", func() bool { return m.registrations.Load() == 1 })
 	epoch, err := h.stop(context.Background())
 	if err != nil || epoch == 0 {
@@ -406,7 +406,7 @@ func (b *blockedRegisterRegistry) Register(ctx context.Context, n membership.Nod
 func TestALateRegisterDuringTheDrainIsUndone(t *testing.T) {
 	reg := &blockedRegisterRegistry{Registry: membership.NewMemory(), gate: make(chan struct{})}
 	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Hour,
-		time.Now, discardLogger(), newMetrics("n", time.Now))
+		time.Now, discardLogger(), newMetrics("n", time.Now), nil)
 	eventually(t, 2*time.Second, "a Register in flight", func() bool { return reg.inFlight.Load() == 1 })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -419,5 +419,72 @@ func TestALateRegisterDuringTheDrainIsUndone(t *testing.T) {
 	}
 	if v, err := reg.View(context.Background(), time.Now()); err != nil || v.Len() != 0 {
 		t.Fatalf("view after a late Register: %d nodes (%v), want the draining node out", v.Len(), err)
+	}
+}
+
+// Another process registered under this node id (a different address, live): the loop must leave
+// that registration alone — no Register, no Deregister — stop, and report it as fatal. Before
+// SupersededError it re-registered, took the row back, and the two processes flipped the published
+// address on every beat.
+func TestHeartbeatStopsWhenAnotherProcessHoldsTheID(t *testing.T) {
+	ctx := context.Background()
+	reg := membership.NewMemory()
+	m := newMetrics("n", time.Now)
+	fatal := make(chan error, 1)
+	h := startHeartbeat(reg, membership.Node{ID: "n", Addr: "127.0.0.1:1"}, 10*time.Millisecond, time.Second,
+		time.Now, discardLogger(), m, func(err error) { fatal <- err })
+	defer func() { _, _ = h.stop(context.Background()) }()
+	eventually(t, 2*time.Second, "registered", func() bool { return m.registrations.Load() == 1 && h.currentEpoch() != 0 })
+
+	other := membership.Node{ID: "n", Addr: "10.0.0.9:9090"}
+	if _, err := reg.Register(ctx, other, time.Now(), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-fatal:
+		if !errors.Is(err, membership.ErrSuperseded) {
+			t.Fatalf("fatal error = %v, want ErrSuperseded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the loop never reported the other process")
+	}
+	if _, err := h.stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.registrations.Load(); got != 1 {
+		t.Fatalf("registrations = %d, want 1: the loop re-registered over another process", got)
+	}
+	v, err := reg.View(ctx, time.Now())
+	if err != nil || v.Len() != 1 || v.Nodes()[0].Addr != other.Addr {
+		t.Fatalf("view = %v (%v), want only the other process at %s", v.Nodes(), err, other.Addr)
+	}
+}
+
+// Superseded by a registration at this node's OWN address — its own Register, landed after the
+// call gave up — the loop reclaims the id with a fresh Register and carries on.
+func TestHeartbeatReclaimsItsOwnLateRegister(t *testing.T) {
+	ctx := context.Background()
+	reg := membership.NewMemory()
+	m := newMetrics("n", time.Now)
+	self := membership.Node{ID: "n", Addr: "127.0.0.1:1"}
+	fatal := make(chan error, 1)
+	h := startHeartbeat(reg, self, 10*time.Millisecond, time.Second, time.Now, discardLogger(), m,
+		func(err error) { fatal <- err })
+	defer func() { _, _ = h.stop(context.Background()) }()
+	eventually(t, 2*time.Second, "registered", func() bool { return m.registrations.Load() == 1 && h.currentEpoch() != 0 })
+	first := h.currentEpoch()
+
+	late, err := reg.Register(ctx, self, time.Now(), time.Second) // the late write, at our own address
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, 2*time.Second, "re-registered", func() bool { return m.registrations.Load() == 2 && h.currentEpoch() > late })
+	select {
+	case err := <-fatal:
+		t.Fatalf("reported fatal for its own late registration: %v", err)
+	default:
+	}
+	if h.currentEpoch() <= first {
+		t.Fatalf("epoch %d, want above %d", h.currentEpoch(), first)
 	}
 }

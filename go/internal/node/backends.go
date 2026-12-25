@@ -6,6 +6,8 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
@@ -44,12 +46,26 @@ func MemoryBackends() Backends {
 	}
 }
 
-// openBackends builds the configured store and delivery buses.
-func openBackends(_ context.Context, cfg Config) (Backends, error) {
+// memoryReapInterval is how often a node sweeps the in-memory registry it owns. Reaping only deletes
+// rows past the registry's retention (an hour by default), so a minute is plenty.
+const memoryReapInterval = time.Minute
+
+// openBackends builds the configured store and delivery buses. reapEvery is the in-memory
+// registry's sweep interval (memoryReapInterval outside tests).
+func openBackends(_ context.Context, cfg Config, reapEvery time.Duration) (Backends, error) {
 	var b Backends
 	switch cfg.Store {
 	case StoreMemory:
 		b = MemoryBackends()
+		// This node made the registry, so this node sweeps it — the in-memory stand-in for
+		// DynamoDB's TTL deleter. On time.Now, never on the node's lease clock: that clock can be
+		// skewed (chaos builds) or faked (tests), and a sweep that runs ahead of a node's clock by
+		// more than the retention deletes live rows (membership.Memory.Reap). Injected Backends
+		// (WithBackends) are swept by whoever made them.
+		if mem, ok := b.Members.(*membership.Memory); ok {
+			stop := startReaper(mem, reapEvery)
+			b.Close = func(context.Context) error { stop(); return nil }
+		}
 	case StoreDynamoDB:
 		// Seam: the DynamoDB logstore, coord and membership adapters land in their own lanes; each
 		// becomes one constructor call here over cfg.AWS / cfg.DynamoDB.
@@ -91,4 +107,29 @@ func redisURL(cfg Config) (string, error) {
 		u.User = url.UserPassword("", pw)
 	}
 	return u.String(), nil
+}
+
+// startReaper sweeps mem every interval on the process's real clock until the returned stop is
+// called (idempotent).
+func startReaper(mem *membership.Memory, interval time.Duration) (stop func()) {
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				mem.Reap(time.Now())
+			}
+		}
+	}()
+	var once sync.Once
+	return func() {
+		once.Do(func() { close(quit) })
+		<-done
+	}
 }

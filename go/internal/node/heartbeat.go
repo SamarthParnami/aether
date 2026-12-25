@@ -16,14 +16,23 @@ import (
 //   - Register once at start, which returns the registration EPOCH every later call names;
 //   - Heartbeat that epoch every interval, each call bounded by the interval so a slow store cannot
 //     stack them up;
-//   - when the registry answers ErrNotRegistered — the row LAPSED (a store blip longer than the TTL,
-//     or this process froze past it) or was reaped — Register again at once, for a new epoch.
+//   - when the registry answers a plain ErrNotRegistered — the row LAPSED (a store blip longer than
+//     the TTL, or this process froze past it) or was reaped — Register again at once, for a new
+//     epoch;
+//   - when it answers a *membership.SupersededError — another registration holds this id — Register
+//     again only if MayReclaim says so (that registration is drained, lapsed, or published at this
+//     node's own address: its own Register, landed after the call gave up). Otherwise another
+//     process is serving under this id: touch nothing, stop, and report it through fatal, which
+//     makes the node exit non-zero. Re-registering would overwrite that process's address and the
+//     two would take the row from each other on every beat (membership.Registry, "Lifecycle").
 //
 // The re-Register is what brings a healthy node back after a long store blip without a restart;
 // without it, every node would drop out of placement for good the first time the store was down
 // for longer than the membership TTL. It never happens once stop has been called: a draining node
-// stays out (membership.Registry: "a heartbeat loop that gets ErrNotRegistered must STOP ... if it is
-// draining it stays out").
+// stays out.
+//
+// With a per-start node id (processNodeID) "another process under this id" takes a 32-bit suffix
+// collision or a registry bug, so the fatal branch is a guard, not a path a deploy exercises.
 //
 // stop cancels the call in flight and waits for it — bounded, because a registry that ignores its
 // context (a wedged store client) must not hold the drain hostage. A Register that outlives that wait
@@ -37,6 +46,7 @@ type heartbeater struct {
 	now      func() time.Time
 	log      *slog.Logger
 	m        *metrics
+	fatal    func(error) // another process holds this id; the node must stop serving and exit non-zero
 
 	mu    sync.Mutex
 	epoch uint64 // the live registration epoch; 0 = not registered
@@ -54,10 +64,10 @@ var errStopping = errors.New("membership loop stopping")
 
 func startHeartbeat(
 	reg membership.Registry, self membership.Node, interval, ttl time.Duration,
-	now func() time.Time, log *slog.Logger, m *metrics,
+	now func() time.Time, log *slog.Logger, m *metrics, fatal func(error),
 ) *heartbeater {
 	h := &heartbeater{
-		reg: reg, self: self, interval: interval, ttl: ttl, now: now, log: log, m: m,
+		reg: reg, self: self, interval: interval, ttl: ttl, now: now, log: log, m: m, fatal: fatal,
 		quit: make(chan struct{}), done: make(chan struct{}),
 	}
 	go h.run()
@@ -104,6 +114,21 @@ func (h *heartbeater) run() {
 			}
 		case h.stopping():
 			return
+		case errors.Is(err, membership.ErrSuperseded):
+			var se *membership.SupersededError
+			if errors.As(err, &se) && se.MayReclaim(h.self.Addr, h.now()) {
+				h.log.Warn("membership registration superseded by one this node may reclaim; registering again",
+					"err", err, "drained", se.Current.Drained, "addr", se.Current.Node.Addr)
+				h.setEpoch(0)
+				continue
+			}
+			h.log.Error("another process is serving under this node id; leaving its registration alone and stopping",
+				"err", err)
+			h.setEpoch(0)
+			if h.fatal != nil {
+				h.fatal(fmt.Errorf("membership: %w", err))
+			}
+			return
 		case errors.Is(err, membership.ErrNotRegistered):
 			// Lapsed or reaped while we could not reach the store (or while frozen). Rejoin now
 			// rather than a tick from now: every interval out of the view is placement lost.
@@ -142,11 +167,7 @@ func (h *heartbeater) register(ctx context.Context) error {
 		// or the draining node sits in every view until the new registration lapses.
 		dctx, dcancel := context.WithTimeout(context.Background(), h.interval)
 		defer dcancel()
-		switch derr := h.reg.Deregister(dctx, h.self.ID, epoch, h.now()); {
-		case errors.Is(derr, membership.ErrNotRegistered):
-			// A newer epoch is current: the drain's own Register-then-Deregister superseded this one.
-			h.log.Info("a registration that landed during the drain was already superseded", "epoch", epoch)
-		case derr != nil:
+		if derr := deregisterOwn(dctx, h.reg, h.self, epoch, h.now, h.log); derr != nil {
 			h.log.Warn("could not deregister a registration that landed during the drain", "epoch", epoch, "err", derr)
 		}
 		return errStopping
@@ -191,4 +212,41 @@ func (h *heartbeater) stop(ctx context.Context) (uint64, error) {
 	case <-ctx.Done():
 		return h.currentEpoch(), errHeartbeatStuck
 	}
+}
+
+// deregisterOwnAttempts bounds how often deregisterOwn follows a superseding registration of this
+// node's own: each one is a Register of this process that landed late, and there are at most as
+// many as the loop made.
+const deregisterOwnAttempts = 4
+
+// deregisterOwn drains this node's registration, starting from epoch (0 when the caller never
+// learned one). A refusal naming another registration (*membership.SupersededError) is followed
+// only when that registration is this node's own — published at self.Addr, not drained: a Register
+// of this process that landed after its call gave up. Then the epoch the error names is drained
+// instead, with no Register. A registration at any other address belongs to another process and
+// is left alone, and one already drained needs nothing (membership.Registry, "Lifecycle"). Epoch 0
+// works because every live row holds a real, non-zero epoch: the registry answers with the
+// registration it holds, or nil when it holds none.
+func deregisterOwn(
+	ctx context.Context, reg membership.Registry, self membership.Node, epoch uint64,
+	now func() time.Time, log *slog.Logger,
+) error {
+	for range deregisterOwnAttempts {
+		err := reg.Deregister(ctx, self.ID, epoch, now())
+		var se *membership.SupersededError
+		if !errors.As(err, &se) {
+			return err
+		}
+		switch {
+		case se.Current.Drained:
+			return nil
+		case se.Current.Node.Addr != self.Addr:
+			log.Warn("deregister: another process holds this node id; leaving its registration alone",
+				"epoch", epoch, "holder_epoch", se.Current.Epoch, "holder_addr", se.Current.Node.Addr)
+			return nil
+		}
+		log.Info("deregister: draining this node's own late registration", "epoch", epoch, "late_epoch", se.Current.Epoch)
+		epoch = se.Current.Epoch
+	}
+	return fmt.Errorf("deregister: still superseded by this node's own registrations after %d attempts", deregisterOwnAttempts)
 }

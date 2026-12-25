@@ -46,7 +46,10 @@ const (
 type Config struct {
 	Dev bool // -dev / AETHER_DEV=1: single node, in-memory store, dev auth, loopback listeners
 
-	NodeID string // lease owner id and membership id
+	// NodeID is the configured name: AETHER_NODE_ID, else POD_NAME, else the hostname. Start
+	// appends a per-start suffix to it (processNodeID); that full id is the lease owner and the
+	// membership id.
+	NodeID string
 	Zone   string // availability-zone label (topology only)
 
 	HTTPAddr    string // client WebSocket + /healthz /readyz (the only listener the client LB targets)
