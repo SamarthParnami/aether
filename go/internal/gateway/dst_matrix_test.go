@@ -855,7 +855,7 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 	// What is unsettled, read while the clients still run (cancelling them ends every session).
 	stuck := ""
 	if !converged {
-		stuck = cl.stuckReport(settledAt)
+		stuck = cl.stuckReport(settledAt) + "; " + bubbleStacks(t.Name())
 	}
 
 	// Stop the clients, judge, then tear down. The verdict is taken before the teardown so nothing
