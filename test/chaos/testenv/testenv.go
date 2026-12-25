@@ -137,8 +137,9 @@ func DynamoDBLocalCommand(javaPath, dir, workDir string, port int) *exec.Cmd {
 		"-jar", filepath.Join(dir, "DynamoDBLocal.jar"),
 		"-inMemory", "-sharedDb", "-disableTelemetry", "-port", strconv.Itoa(port))
 	cmd.Dir = workDir
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "DDB_LOCAL_TELEMETRY=") })
-	cmd.Env = append(env, "DDB_LOCAL_TELEMETRY=0") // an inherited value never overrides the guard
+	// An inherited DDB_LOCAL_TELEMETRY never overrides the guard: drop it, then set the guard.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "DDB_LOCAL_TELEMETRY=") })
+	cmd.Env = append(cmd.Env, "DDB_LOCAL_TELEMETRY=0")
 	return cmd
 }
 
