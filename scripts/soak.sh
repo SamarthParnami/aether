@@ -57,8 +57,7 @@ nice -n "${NICE:-10}" "$out/bin/aether-load" -url "ws://$http/v1/ws" -pid "$pid"
 	-lock-file "${LOCK_FILE:-/tmp/dreambox-heavy.lock}" -max-p99 "${MAX_P99:-1s}" -json-out "$out/report.json" \
 	${EXTRA_ARGS:-} >"$out/summary.txt" 2>"$out/load.stderr" || rc=$?
 cat "$out/summary.txt"
-kill -TERM "$pid" || true
-wait "$pid" || true
+cleanup
 pid=
 {
 	echo "load average after: $(cut -d' ' -f1-3 /proc/loadavg); finished $(date -Is); aether-load exit $rc"
