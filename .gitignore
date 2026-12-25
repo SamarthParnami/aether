@@ -33,3 +33,6 @@ packages/*/src/gen/
 .env
 .env.*
 !.env.example
+
+# Local demo server and its rooms
+.dev/
