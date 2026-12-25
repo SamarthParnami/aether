@@ -1,8 +1,28 @@
 # Offline: a mock provider, plan only. Nothing reaches AWS and no credentials are needed.
-# The table ARNs are overridden at plan time with distinct, realistic values, so these runs prove
-# the root wires each table (and the KMS key, namespace, service account and auth mode) into the
-# node role, not just that the modules work on their own.
-mock_provider "aws" {}
+# The table ARNs (and the Redis endpoint) are overridden at plan time with distinct, realistic
+# values, so these runs prove the root wires each table (and the KMS key, namespace, service
+# account, auth mode and Redis) through, not just that the modules work on their own.
+mock_provider "aws" {
+  override_during = plan
+
+  mock_resource "aws_elasticache_serverless_cache" {
+    defaults = {
+      endpoint = [{ address = "aether-fanout.serverless.example.aps1.cache.amazonaws.com", port = 6379 }]
+    }
+  }
+
+  mock_resource "aws_elasticache_replication_group" {
+    defaults = {
+      primary_endpoint_address = "master.aether-fanout.example.aps1.cache.amazonaws.com"
+    }
+  }
+}
+
+override_resource {
+  target          = module.fanout_redis[0].aws_secretsmanager_secret.auth[0]
+  override_during = plan
+  values          = { arn = "arn:aws:secretsmanager:ap-south-1:123456789012:secret:aether-fanout/valkey-auth-token-AbCdEf" }
+}
 
 override_resource {
   target          = module.dynamodb.aws_dynamodb_table.this["log"]
@@ -45,8 +65,170 @@ run "node_config_uses_contract_names" {
       AETHER_DYNAMODB_SNAPSHOT_TABLE   = "aether-snapshots"
       AETHER_DYNAMODB_LEASE_TABLE      = "aether-leases"
       AETHER_DYNAMODB_MEMBERSHIP_TABLE = "aether-members"
+      AETHER_REDIS_ADDR                = ""
     }
-    error_message = "node_config must carry the NODE-CONTRACT env names and default table names."
+    error_message = "node_config must carry the NODE-CONTRACT env names and default table names, and no Redis by default."
+  }
+}
+
+run "redis_is_off_by_default" {
+  command = plan
+
+  assert {
+    condition     = output.redis_auth_secret_arn == null && !strcontains(output.node_role_policy, "secretsmanager")
+    error_message = "With the cache off there is no AUTH secret and no Secrets Manager grant."
+  }
+
+  assert {
+    condition     = output.redis_addr == "" && output.redis_security_group_id == null
+    error_message = "With redis_enabled unset there must be no cache (the node is correct without it, and today it buys nothing)."
+  }
+}
+
+run "redis_enabled_feeds_the_node_config" {
+  command = plan
+
+  variables {
+    redis_enabled           = true
+    vpc_id                  = "vpc-0123456789abcdef0"
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = output.node_config["AETHER_REDIS_ADDR"] == "master.aether-fanout.example.aps1.cache.amazonaws.com:6379"
+    error_message = "With the cache on, AETHER_REDIS_ADDR must be the primary endpoint host:port (cluster mode off)."
+  }
+}
+
+run "redis_root_defaults_reach_the_cache" {
+  command = plan
+
+  variables {
+    redis_enabled           = true
+    vpc_id                  = "vpc-0123456789abcdef0"
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].node_type == "cache.m7g.large"
+    error_message = "The root default node type must be cache.m7g.large: cache.t4g.small runs out of CPU credits and is for dev/staging only."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].auth_token_version == 1
+    error_message = "The first apply must use AUTH token version 1."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].cache_nodes == 2
+    error_message = "The costed default is one primary + one replica (Multi-AZ failover needs the replica)."
+  }
+}
+
+run "redis_root_overrides_reach_the_cache" {
+  command = plan
+
+  variables {
+    redis_enabled            = true
+    redis_node_type          = "cache.r7g.large"
+    redis_auth_token_version = 2
+    redis_replicas           = 2
+    vpc_id                   = "vpc-0123456789abcdef0"
+    private_subnet_ids       = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids  = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].node_type == "cache.r7g.large"
+    error_message = "redis_node_type must reach the replication group."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].auth_token_version == 2
+    error_message = "redis_auth_token_version must reach the cache, or bumping it never rotates the token."
+  }
+
+  assert {
+    condition     = module.fanout_redis[0].cache_nodes == 3
+    error_message = "redis_replicas must reach the replication group (1 primary + 2 replicas)."
+  }
+}
+
+run "redis_auth_secret_reaches_the_node_role" {
+  command = plan
+
+  variables {
+    redis_enabled           = true
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+    vpc_id                  = "vpc-0123456789abcdef0"
+  }
+
+  assert {
+    condition     = output.redis_auth_secret_arn == "arn:aws:secretsmanager:ap-south-1:123456789012:secret:aether-fanout/valkey-auth-token-AbCdEf"
+    error_message = "redis_auth_secret_arn must be the module's Secrets Manager secret."
+  }
+
+  assert {
+    condition = jsonencode([for st in jsondecode(output.node_role_policy).Statement : st if st.Sid == "AetherRedisAuthSecret"]) == jsonencode([{
+      Action   = ["secretsmanager:DescribeSecret", "secretsmanager:GetSecretValue"]
+      Effect   = "Allow"
+      Resource = ["arn:aws:secretsmanager:ap-south-1:123456789012:secret:aether-fanout/valkey-auth-token-AbCdEf"]
+      Sid      = "AetherRedisAuthSecret"
+    }])
+    error_message = "With the cache on, the pods may read exactly its AUTH secret, and nothing else in Secrets Manager."
+  }
+}
+
+run "serverless_redis_is_refused_with_the_current_client" {
+  command = plan
+
+  variables {
+    redis_enabled           = true
+    redis_deployment        = "serverless"
+    vpc_id                  = "vpc-0123456789abcdef0"
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  expect_failures = [var.redis_serverless_client_verified]
+}
+
+run "redis_enabled_needs_a_vpc" {
+  command = plan
+
+  variables {
+    redis_enabled           = true
+    private_subnet_ids      = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids = ["sg-0123456789abcdef0"]
+  }
+
+  expect_failures = [var.vpc_id]
+}
+
+run "serverless_redis_has_no_token" {
+  command = plan
+
+  variables {
+    redis_enabled                    = true
+    redis_deployment                 = "serverless"
+    redis_serverless_client_verified = true
+    redis_serverless_user_group_id   = "aether-fanout-users"
+    vpc_id                           = "vpc-0123456789abcdef0"
+    private_subnet_ids               = ["subnet-0aaaaaaaaaaaaaaa1", "subnet-0bbbbbbbbbbbbbbb2", "subnet-0ccccccccccccccc3"]
+    node_security_group_ids          = ["sg-0123456789abcdef0"]
+  }
+
+  assert {
+    condition     = output.node_config["AETHER_REDIS_ADDR"] == "aether-fanout.serverless.example.aps1.cache.amazonaws.com:6379"
+    error_message = "With Serverless, AETHER_REDIS_ADDR must be the Serverless endpoint host:port."
+  }
+
+  assert {
+    condition     = output.redis_auth_secret_arn == null && !strcontains(output.node_role_policy, "secretsmanager")
+    error_message = "Serverless has no AUTH token, so no secret and no Secrets Manager grant."
   }
 }
 
