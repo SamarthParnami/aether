@@ -55,8 +55,15 @@ locals {
     # the room's META row (room_seq 0) plus a Put (the event here, or the snapshot below); Fence is
     # an UpdateItem of META; Head is a GetItem of META; Read/ReadWithEpochs are Queries.
     log = { sid = "AetherLog", actions = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"] }
-    # The Put half of WriteSnapshot; ReadSnapshot is a Query. Add DeleteItem when pruning lands.
-    snapshots = { sid = "AetherSnapshots", actions = ["dynamodb:PutItem", "dynamodb:Query"] }
+    # The Put half of WriteSnapshot; ReadSnapshot is a Query; PruneSnapshots (#123) deletes every
+    # snapshot of a room but the newest `keep` with DeleteItem. This table and the members table are
+    # the only places DeleteItem is granted (tests/node_iam.tftest.hcl). No condition key narrows
+    # it: dynamodb:LeadingKeys would have to list every room id. The scope is this table's ARN, with
+    # no index ARN and no wildcard. Cost: a delete is billed like a write of the deleted item, 1 WRU
+    # per KB, so a 4 KB snapshot (≈ 5 KB row) costs 5 WRU, or 10 inside a transaction. Pruning 4
+    # snapshots per class-hour is ≈ $2.6/month at 1,000 classes ($5.1 if fenced in a transaction),
+    # and stops ≈ 3.6 GB/month of growth (≈ $1.8/month more each month in storage and PITR).
+    snapshots = { sid = "AetherSnapshots", actions = ["dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:Query"] }
     # coord/dynamo: Claim, Renew and Release are conditional UpdateItems; Current is a GetItem.
     # No PutItem or DeleteItem: a lease row is never replaced or deleted, because its token is the
     # log's fencing epoch and must rise forever.
