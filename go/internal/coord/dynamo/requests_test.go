@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
@@ -122,5 +124,115 @@ func TestEveryWriteIsConditional(t *testing.T) {
 		if in.ConditionExpression == nil || *in.ConditionExpression == "" {
 			t.Fatalf("write %d (%v) has no ConditionExpression", i, in.UpdateExpression)
 		}
+	}
+}
+
+// deadlineRec records how much time the ctx of each request has left when it is sent.
+type deadlineRec struct {
+	recorder
+	left []time.Duration // -1: no deadline at all
+}
+
+func (d *deadlineRec) UpdateItem(
+	ctx context.Context, in *dynamodb.UpdateItemInput, o ...func(*dynamodb.Options),
+) (*dynamodb.UpdateItemOutput, error) {
+	d.note(ctx)
+	return d.recorder.UpdateItem(ctx, in, o...)
+}
+
+func (d *deadlineRec) GetItem(
+	ctx context.Context, in *dynamodb.GetItemInput, o ...func(*dynamodb.Options),
+) (*dynamodb.GetItemOutput, error) {
+	d.note(ctx)
+	return d.recorder.GetItem(ctx, in, o...)
+}
+
+func (d *deadlineRec) note(ctx context.Context) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	dl, ok := ctx.Deadline()
+	if !ok {
+		d.left = append(d.left, -1)
+		return
+	}
+	d.left = append(d.left, time.Until(dl))
+}
+
+// TestDefaultBudgetReachesTheStore pins requirement 1 for the adapter production builds: one made
+// with no options bounds every request it sends by DefaultCallTimeout. Each request's ctx carries a
+// deadline, in the future, no further away than the default. The other budget tests all set their
+// own WithCallTimeout, so without this one a default of zero (every call fails at once) or of none
+// (a stalled store hangs the caller) would pass them all.
+func TestDefaultBudgetReachesTheStore(t *testing.T) {
+	rec := &deadlineRec{}
+	c := dynamo.New(rec, "aether-leases")
+	ctx := context.Background()
+	if _, _, err := c.Claim(ctx, "room", "node-a", "10.0.0.1:9090", at(0), ttl); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Renew(ctx, "room", "node-a", at(0), ttl); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Release(ctx, "room", "node-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := c.Current(ctx, "room", at(0)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.left) != 4 {
+		t.Fatalf("recorded %d requests, want 4 (one per method)", len(rec.left))
+	}
+	for i, l := range rec.left {
+		if l <= 0 || l > dynamo.DefaultCallTimeout {
+			t.Fatalf("request %d: time left on its ctx = %v, want in (0, %v]", i, l, dynamo.DefaultCallTimeout)
+		}
+	}
+	// The default must leave room for a retry inside the renewal interval: TTL/3 = 2 s at the
+	// production TTL of 6 s (AETHER_LEASE_TTL).
+	if dynamo.DefaultCallTimeout > 2*time.Second {
+		t.Fatalf("DefaultCallTimeout = %v, want well under the 2 s renewal interval", dynamo.DefaultCallTimeout)
+	}
+}
+
+// TestRefusedInputsNeverReachTheStore — an empty owner id (a node with no AETHER_NODE_ID) and a
+// clock before 1970 are refused with an error that names the adapter, the method and the room, and
+// with no request sent. An empty owner would be stored as "no owner", so the claimant would "win" a
+// room nobody could see it holding. A pre-1970 now would seed a negative token, which no reader
+// could parse back: the room would answer every later call with an error.
+func TestRefusedInputsNeverReachTheStore(t *testing.T) {
+	rec := &recorder{}
+	c := dynamo.New(rec, "aether-leases")
+	ctx := context.Background()
+	before1970 := time.Unix(0, 0).Add(-time.Millisecond)
+
+	check := func(what, method string, err error) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("%s: nil error", what)
+		}
+		if want := `coord/dynamo: ` + method + ` "room": `; !strings.HasPrefix(err.Error(), want) {
+			t.Fatalf("%s: error %q, want it to start %q", what, err, want)
+		}
+	}
+	_, _, err := c.Claim(ctx, "room", "", "10.0.0.1:9090", at(0), ttl)
+	check("Claim with an empty owner", "claim", err)
+	_, _, err = c.Renew(ctx, "room", "", at(0), ttl)
+	check("Renew with an empty owner", "renew", err)
+	check("Release with an empty owner", "release", c.Release(ctx, "room", ""))
+
+	_, _, err = c.Claim(ctx, "room", "node-a", "10.0.0.1:9090", before1970, ttl)
+	check("Claim before 1970", "claim", err)
+	_, _, err = c.Renew(ctx, "room", "node-a", before1970, ttl)
+	check("Renew before 1970", "renew", err)
+	_, _, err = c.Current(ctx, "room", before1970)
+	check("Current before 1970", "current", err)
+
+	if len(rec.updates)+len(rec.gets) != 0 {
+		t.Fatalf("refused calls reached the store: %d UpdateItem, %d GetItem", len(rec.updates), len(rec.gets))
+	}
+
+	// 1970 itself is a valid instant (if an unlikely one); only BEFORE it is refused.
+	if _, _, err := c.Current(ctx, "room", time.Unix(0, 0)); err != nil {
+		t.Fatalf("Current at the Unix epoch: %v", err)
 	}
 }

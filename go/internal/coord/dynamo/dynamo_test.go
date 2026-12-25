@@ -237,8 +237,34 @@ func TestStoredItemShape(t *testing.T) {
 	}
 }
 
+// TestSubMillisecondRoundingIsConservative — the store keeps whole milliseconds and the callers do
+// not. Rounding the stored expiry UP and the compared now DOWN means the store never thinks a lease
+// lapsed before its holder does: A's lease ends at +10.0015 s by A's clock, so B at +10.0012 s (the
+// same millisecond, before A's own expiry) is refused; and a Renew at a sub-millisecond instant
+// stores its expiry rounded up.
+func TestSubMillisecondRoundingIsConservative(t *testing.T) {
+	api, table, _ := local(t)
+	c := dynamo.New(api, table, semantic)
+	ctx := context.Background()
+	a, ok, err := c.Claim(ctx, "room", "node-a", "addr-a", at(1500*time.Microsecond), ttl)
+	if err != nil || !ok {
+		t.Fatalf("Claim: %v %v", ok, err)
+	}
+	bNow := at(ttl + 1200*time.Microsecond)
+	if l, ok, err := c.Claim(ctx, "room", "node-b", "addr-b", bNow, ttl); err != nil || ok {
+		t.Fatalf("B's claim at %s, before A's own expiry %s = %+v %v %v, want refused",
+			bNow.Sub(base), a.Expiry.Sub(base), l, ok, err)
+	}
+	renewAt := at(5*time.Second + 1500*time.Microsecond)
+	if _, ok, err := c.Renew(ctx, "room", "node-a", renewAt, ttl); err != nil || !ok {
+		t.Fatalf("Renew: %v %v", ok, err)
+	}
+	assertN(t, rawItem(t, api, table, "room"), "expiry_ms",
+		renewAt.Add(ttl).Truncate(time.Millisecond).Add(time.Millisecond).UnixMilli())
+}
+
 // TestTokenOutranksALostRow — rows are never deleted by the adapter, and the table carries no TTL,
-// but a row can still be lost (a manual delete, a restore from an old backup). The next claim must
+// but a row can still go missing (a manual delete). The next claim must
 // still outrank every token the lost row issued: the first token of a row is seeded from the
 // claimant's clock, so a later claim starts above anything an earlier row could have reached.
 func TestTokenOutranksALostRow(t *testing.T) {
@@ -490,6 +516,35 @@ func TestSlowStoreIsBoundedByTheCallTimeout(t *testing.T) {
 	}
 }
 
+// TestSlowButAnsweringStoreBoundsTheWholeClaim — requirement 1 bounds the whole METHOD, not each
+// request. A store that answers every request, but slowly, must not let Claim's two round trips
+// (the refused re-claim, then the takeover) add up past the budget: a budget applied per request
+// would let a Claim of a free room take twice the budget, and a Claim looping on its own racing
+// sibling up to six times. Each request is delayed 300 ms at the proxy, the budget is 400 ms, so a
+// Claim of a free room (600 ms of delay at the least) must fail with the deadline, whatever the
+// machine's speed.
+func TestSlowButAnsweringStoreBoundsTheWholeClaim(t *testing.T) {
+	const budget = 400 * time.Millisecond
+	c, truth, p := proxied(t, []dynamo.Option{dynamo.WithCallTimeout(budget)}, noRetries)
+	p.set(func(string, string) fault { time.Sleep(300 * time.Millisecond); return pass })
+	start := time.Now()
+	l, ok, err := c.Claim(context.Background(), "free", "node-a", "addr", at(0), ttl)
+	if err == nil {
+		t.Fatalf("Claim of a free room (2 round trips × 300 ms) = %+v %v after %s, under a %s budget for the whole call",
+			l, ok, time.Since(start), budget)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Claim error = %v, want it to wrap context.DeadlineExceeded", err)
+	}
+	p.set(nil)
+	// The re-claim may have been answered; the takeover, sent with what was left of the budget,
+	// may or may not have landed. Either way the room holds at most node-a's lease, and a claim
+	// with a budget that suffices settles it.
+	if _, ok, err := truth.Claim(context.Background(), "free", "node-a", "addr", at(time.Second), ttl); err != nil || !ok {
+		t.Fatalf("node-a's claim after the slow store recovered = %v %v", ok, err)
+	}
+}
+
 // TestWriteThatLandedButWasNotAcknowledged — the response to a takeover is lost after the store
 // applied it. Whatever the adapter answers (the SDK may retry and meet its own lease, or give up),
 // the room must end up owned by the claimant exactly once: one token bump, not two; no other node
@@ -560,7 +615,7 @@ func TestWriteThatLandedButWasNotAcknowledged(t *testing.T) {
 func TestStaleRequestLandingLateChangesNothing(t *testing.T) {
 	for _, op := range []string{"renew", "reclaim", "release"} {
 		t.Run(op, func(t *testing.T) {
-			zombie, truth, p := proxied(t, []dynamo.Option{dynamo.WithCallTimeout(200 * time.Millisecond)}, noRetries)
+			zombie, truth, p := proxied(t, []dynamo.Option{semantic}, noRetries)
 			ctx := context.Background()
 			a, ok, err := truth.Claim(ctx, "room", "node-a", "addr-a", at(0), ttl)
 			if err != nil || !ok {
@@ -570,15 +625,20 @@ func TestStaleRequestLandingLateChangesNothing(t *testing.T) {
 			// A sends its request at its own now (inside its lease) — and it is held in flight.
 			p.hold(func(op, _ string) bool { return op == "UpdateItem" })
 			aNow := at(5 * time.Second)
-			switch op {
-			case "renew":
-				_, _, err = zombie.Renew(ctx, "room", "node-a", aNow, ttl)
-			case "reclaim":
-				_, _, err = zombie.Claim(ctx, "room", "node-a", "addr-a-moved", aNow, ttl)
-			case "release":
-				err = zombie.Release(ctx, "room", "node-a")
-			}
-			mustErr(t, "the held "+op, err) // A gave up waiting: outcome unknown
+			giveUp := inFlight(func(ctx context.Context) error {
+				var err error
+				switch op {
+				case "renew":
+					_, _, err = zombie.Renew(ctx, "room", "node-a", aNow, ttl)
+				case "reclaim":
+					_, _, err = zombie.Claim(ctx, "room", "node-a", "addr-a-moved", aNow, ttl)
+				case "release":
+					err = zombie.Release(ctx, "room", "node-a")
+				}
+				return err
+			})
+			p.waitHeld(1)
+			mustErr(t, "the held "+op, giveUp()) // A gives up waiting: outcome unknown
 			if got := p.heldCount(); got != 1 {
 				t.Fatalf("held %d requests, want 1", got)
 			}
@@ -590,10 +650,78 @@ func TestStaleRequestLandingLateChangesNothing(t *testing.T) {
 			}
 
 			// A's stale request finally lands.
-			p.releaseHeld()
+			if n := p.releaseHeld(); n != 1 {
+				t.Fatalf("delivered %d held requests, want 1", n)
+			}
 			cur, held, err := truth.Current(ctx, "room", at(ttl+2*time.Second))
 			if err != nil || !held || cur.Owner != b.Owner || cur.Addr != b.Addr || cur.Token != b.Token || !cur.Expiry.Equal(b.Expiry) {
 				t.Fatalf("after A's late %s landed: Current = %+v %v %v, want B's lease %+v untouched", op, cur, held, err, b)
+			}
+		})
+	}
+}
+
+// TestDelayedOwnRequestNeverShortensTheLease is the holder's OWN calls landing out of order on the
+// wire, inside one term: A's renew (or re-claim) stamped +2s is delayed in the network until after
+// A's next call, stamped +5s, was granted until +15s. If the late request pulled expiry_ms back to
+// +12s, B would take the room at +12s while A, told it holds until +15s, still serves it: two
+// owners, which the lease exists to prevent. coordtest's DelayedRenewOrReclaimNeverShortensTheLease
+// states the same rule through the interface; here the late call is a real HTTP request that
+// reaches DynamoDB after its sender gave up, as a renewal loop with two renewals in flight (#101)
+// can produce.
+func TestDelayedOwnRequestNeverShortensTheLease(t *testing.T) {
+	for _, op := range []string{"renew", "reclaim"} {
+		t.Run(op, func(t *testing.T) {
+			a, truth, p := proxied(t, []dynamo.Option{semantic}, noRetries)
+			ctx := context.Background()
+			first, ok, err := truth.Claim(ctx, "room", "node-a", "addr-a", at(0), ttl)
+			if err != nil || !ok {
+				t.Fatalf("setup: %v %v", ok, err)
+			}
+			call := func(ctx context.Context, now time.Time, addr string) (coord.Lease, bool, error) {
+				if op == "renew" {
+					return a.Renew(ctx, "room", "node-a", now, ttl)
+				}
+				return a.Claim(ctx, "room", "node-a", addr, now, ttl)
+			}
+
+			// A's call stamped +2s is held in the network, and A gives up on it: outcome unknown.
+			p.hold(func(op, _ string) bool { return op == "UpdateItem" })
+			giveUp := inFlight(func(ctx context.Context) error {
+				_, _, err := call(ctx, at(2*time.Second), "addr-a-late")
+				return err
+			})
+			p.waitHeld(1)
+			p.hold(nil) // park only that one; the parked request stays parked
+			mustErr(t, "the held "+op, giveUp())
+
+			// A's next call, stamped +5s, goes straight through: A holds the room until +15s.
+			fresh, ok, err := call(ctx, at(5*time.Second), "addr-a")
+			if err != nil || !ok || !fresh.Expiry.Equal(at(5*time.Second+ttl)) || fresh.Token != first.Token {
+				t.Fatalf("A's %s at +5s = %+v %v %v, want granted until +15s at token %d", op, fresh, ok, err, first.Token)
+			}
+
+			// The +2s request lands now.
+			if n := p.releaseHeld(); n != 1 {
+				t.Fatalf("delivered %d held requests, want 1", n)
+			}
+
+			// The store still holds A's +5s lease: until +15s, at A's addr and token. B is refused
+			// at +12s (where the late request's lease would have ended) and just before +15s.
+			cur, held, err := truth.Current(ctx, "room", at(12*time.Second))
+			if err != nil || !held || cur.Owner != "node-a" || cur.Addr != "addr-a" || cur.Token != first.Token ||
+				!cur.Expiry.Equal(at(5*time.Second+ttl)) {
+				t.Fatalf("after A's late %s landed: Current at +12s = %+v %v %v, want A's lease until +15s untouched",
+					op, cur, held, err)
+			}
+			for _, d := range []time.Duration{12 * time.Second, 15*time.Second - time.Millisecond} {
+				if l, ok, err := truth.Claim(ctx, "room", "node-b", "addr-b", at(d), ttl); err != nil || ok {
+					t.Fatalf("B's claim at +%s = %+v %v %v, want refused: A was granted until +15s", d, l, ok, err)
+				}
+			}
+			b, ok, err := truth.Claim(ctx, "room", "node-b", "addr-b", at(5*time.Second+ttl), ttl)
+			if err != nil || !ok || b.Token <= first.Token {
+				t.Fatalf("B's takeover at +15s = %+v %v %v, want granted above token %d", b, ok, err, first.Token)
 			}
 		})
 	}
@@ -629,7 +757,10 @@ func TestChaoticRacers(t *testing.T) {
 	nodes := make([]*dynamo.Coordinator, racers)
 	for i := range nodes {
 		c, _ := newClient(t, p.URL())
-		nodes[i] = dynamo.New(c, table, dynamo.WithCallTimeout(10*time.Second))
+		// The semantic budget, not a short one: this test is about what the grants and the store
+		// say under faults, and a budget a loaded machine can miss would only add errors (which
+		// the checks below tolerate) and starve the test of grants.
+		nodes[i] = dynamo.New(c, table, semantic)
 	}
 
 	var last uint64
@@ -669,6 +800,10 @@ func TestChaoticRacers(t *testing.T) {
 	}
 	t.Logf("%d rounds: %d granted, %d racer errors; proxy: pass=%d throttle=%d 500=%d applyAndDrop=%d",
 		rounds, grants, racerErrs, p.count(pass), p.count(throttle), p.count(serverError), p.count(applyAndDrop))
+	// The floor is a signal check, not a safety one. A round with no grant passes every check above
+	// vacuously, so a fault mix (or an adapter change) that turned every claim into an error would
+	// leave this test green and proving nothing. With 8 racers and 55% clean passes nearly every
+	// round has a winner; a quarter of the rounds is far below that and far above zero.
 	if grants < rounds/4 {
 		t.Fatalf("only %d of %d rounds produced a grant — the fault mix starved the test of signal", grants, rounds)
 	}

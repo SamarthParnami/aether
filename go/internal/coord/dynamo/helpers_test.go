@@ -72,8 +72,10 @@ func newTable(t *testing.T, api *dynamodb.Client) string {
 	}
 	name = fmt.Sprintf("coord-%d-%d-%s", os.Getpid(), tableSeq.Add(1), name)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	// No deadline of its own: how fast a loaded DynamoDB Local creates a table is not what any test
+	// here is about, and a fixed budget only turns a slow machine into a failure. A store that never
+	// answers still fails the run, at the package -timeout.
+	ctx := context.Background()
 	_, err := api.CreateTable(ctx, &dynamodb.CreateTableInput{
 		TableName:            aws.String(name),
 		BillingMode:          types.BillingModePayPerRequest,
@@ -83,7 +85,7 @@ func newTable(t *testing.T, api *dynamodb.Client) string {
 	if err != nil {
 		t.Fatalf("CreateTable %s: %v", name, err)
 	}
-	if err := dynamodb.NewTableExistsWaiter(api).Wait(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(name)}, 30*time.Second); err != nil {
+	if err := dynamodb.NewTableExistsWaiter(api).Wait(ctx, &dynamodb.DescribeTableInput{TableName: aws.String(name)}, time.Hour); err != nil {
 		t.Fatalf("waiting for table %s: %v", name, err)
 	}
 	t.Cleanup(func() {
@@ -143,10 +145,11 @@ type faultProxy struct {
 	target *url.URL
 	fwd    *http.Client
 
-	mu     sync.Mutex
-	choose func(op, body string) fault // decides per request; nil = pass
-	held   []heldRequest
-	holdIf func(op, body string) bool // requests matching this are parked until releaseHeld
+	mu          sync.Mutex
+	choose      func(op, body string) fault // decides per request; nil = pass
+	held        []heldRequest
+	holdIf      func(op, body string) bool // requests matching this are parked until releaseHeld
+	heldChanged chan struct{}              // closed (and replaced) each time a request is parked
 
 	counts sync.Map // fault -> *atomic.Int64
 }
@@ -154,7 +157,6 @@ type faultProxy struct {
 type heldRequest struct {
 	header http.Header
 	body   []byte
-	done   chan struct{} // closed once the late request has reached the store and been answered
 }
 
 func newFaultProxy(t *testing.T, endpoint string) *faultProxy {
@@ -165,7 +167,9 @@ func newFaultProxy(t *testing.T, endpoint string) *faultProxy {
 	}
 	tr := &http.Transport{MaxIdleConnsPerHost: 64}
 	t.Cleanup(tr.CloseIdleConnections)
-	p := &faultProxy{t: t, target: u, fwd: &http.Client{Transport: tr, Timeout: 30 * time.Second}}
+	// No client Timeout: a forwarded request lives exactly as long as the inbound request it serves
+	// (forward is given r.Context()), so the SENDER's budget is what bounds it, as on a real network.
+	p := &faultProxy{t: t, target: u, fwd: &http.Client{Transport: tr}, heldChanged: make(chan struct{})}
 	p.srv = httptest.NewServer(http.HandlerFunc(p.serve))
 	t.Cleanup(p.srv.Close)
 	return p
@@ -196,8 +200,10 @@ func (p *faultProxy) serve(w http.ResponseWriter, r *http.Request) {
 
 	p.mu.Lock()
 	if p.holdIf != nil && p.holdIf(op, string(body)) {
-		h := heldRequest{header: r.Header.Clone(), body: body, done: make(chan struct{})}
+		h := heldRequest{header: r.Header.Clone(), body: body}
 		p.held = append(p.held, h)
+		close(p.heldChanged)
+		p.heldChanged = make(chan struct{})
 		p.mu.Unlock()
 		// The sender is left hanging: from its side the request is in flight, as a delayed packet is.
 		<-r.Context().Done()
@@ -296,6 +302,35 @@ func (p *faultProxy) heldCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.held)
+}
+
+// waitHeld blocks until at least n requests are parked. It waits on the proxy's own signal, not on
+// a clock: a test that holds a request and then cancels its sender knows the request did reach the
+// proxy, however slowly the machine got it there. (A request that never arrives hangs the test
+// until the package -timeout, which reports where.)
+func (p *faultProxy) waitHeld(n int) {
+	for {
+		p.mu.Lock()
+		got, changed := len(p.held), p.heldChanged
+		p.mu.Unlock()
+		if got >= n {
+			return
+		}
+		<-changed
+	}
+}
+
+// inFlight starts call on its own goroutine with a context the test cancels, so a test can leave a
+// request parked at the proxy (its sender still waiting, as for a delayed packet) and then make the
+// sender give up at a moment of the test's choosing rather than when a timer fires.
+func inFlight(call func(ctx context.Context) error) (cancel func() error) {
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- call(ctx) }()
+	return func() error {
+		stop()
+		return <-done
+	}
 }
 
 func awsError(w http.ResponseWriter, status int, code, msg string) {

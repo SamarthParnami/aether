@@ -19,19 +19,30 @@
 // Each write is one UpdateItem whose ConditionExpression the store checks against the item it holds
 // when the write lands:
 //
-//	Claim, re-claim  owner = me AND expiry_ms > now             → SET addr, expiry_ms
+//	Claim, re-claim  owner = me AND now < expiry_ms <= new      → SET addr, expiry_ms = new
 //	Claim, takeover  no item OR no owner OR expiry_ms <= now    → SET owner, addr, expiry_ms, token+1
-//	Renew            owner = me AND expiry_ms > now             → SET expiry_ms
+//	Renew            owner = me AND now < expiry_ms <= new      → SET expiry_ms = new
 //	Release          owner = me                                 → REMOVE owner, addr; expiry_ms = 0
 //
-// A known limit, from the interface (kept as it is by decision; follow-up "Release/Renew take the
-// token"): Renew and Release name the holder by node id, not by token, because they are not given
-// one. A Release or Renew delayed in the network from this node's EARLIER term can land after the
-// same node took the room again, and then frees, or re-dates, the later term's lease. A Release, or
-// a Renew that pulls the expiry back, costs at most one early failover. A Renew with a longer ttl
-// than the current term used would delay one failover instead. Neither is unsafe: the hard guards
-// are unchanged. The log's epoch fence and conditional Append refuse a term whose token has been
-// superseded, whatever the lease says. (Renew has no production caller today.)
+// A Renew or re-claim NEVER SHORTENS the holder's lease (requirement 3 on coord.Coordinator). Its
+// condition also requires the stored expiry to be no later than the new one. If it is later, the
+// request is stale: a call from earlier in this term that the network delayed until a later call
+// had landed, or a clock that stepped back. The refusal returns the stored item, and when that item
+// is the caller's own live lease reaching at least as far, the call is answered as a grant. It
+// returns the caller's now+ttl, while the store keeps the later expiry, addr and token, all with no
+// extra request. Without this, the delayed request would move expiry_ms backwards. Another node
+// would then take the room over while the holder, told it held the room until the later expiry,
+// still served it: an overlap. #101's renewal loop relies on this.
+//
+// A known limit, from the interface (kept as it is by decision; follow-up: an expected token on all
+// three writes, Release(token), Renew(token) and Claim(expectedToken), designed together with
+// threading the token into logstore.Append, before the first production deploy): Renew and Release
+// name the holder by node id, not by token, because they are not given one. A Release delayed in
+// the network from this node's EARLIER term can land after the same node took the room again, and
+// then frees the later term; a delayed Renew from that earlier term can only extend it (it never
+// shortens, above). The cost is at most one early or one late failover. It is never unsafe, because
+// the hard guards are unchanged: the log's epoch fence and conditional Append refuse a term whose
+// token has been superseded, whatever the lease says. (Renew has no production caller today.)
 //
 // # Time
 //
@@ -53,13 +64,19 @@
 // fencing. The cost of keeping them is storage: ~100 bytes per room ever used, so 1M rooms ≈ 100 MB
 // ≈ $0.03/month at $0.25/GB-month.
 //
-// Belt and braces, should a row be lost anyway (a manual delete, a table restored from an old
-// backup): a row's FIRST token is seeded from the claimant's clock in milliseconds,
+// Belt and braces, should a row go MISSING anyway (a manual delete): a row's FIRST token is seeded
+// from the claimant's clock in milliseconds,
 // if_not_exists(token, now_ms) + 1. A seeded token outranks every token the lost row issued as long
 // as the claimant's clock is not behind the lost row's FIRST claim by more than the number of
 // takeovers that row saw, in milliseconds — e.g. a room re-taken 10,000 times still has 10 s of slack
 // against a clock running behind. Tokens are therefore large and opaque: compare them, never
-// interpret them.
+// interpret them. The seed does NOT protect against restoring the table from a backup: a restore
+// rewinds rows that still exist, and if_not_exists keeps their old, lower tokens. The lease table
+// must never be restored (07-design-placement.md §11.11; it has no PITR).
+//
+// A claimant's clock before 1970 is refused with an error before any request is made. Its seed
+// would be negative, and the row's token could not be read back again: one bad clock would brick
+// the room for everyone.
 //
 // # Bounded calls
 //
@@ -82,6 +99,9 @@
 //     Takeover of a free/lapsed room: 2 writes (the failed re-claim, then the takeover). A refused
 //     claim against a live holder: 1 write. Failed conditional writes are billed like successful ones.
 //   - Current: 1 strongly consistent read (1 RRU).
+//   - Item size: a write costs 1 WRU per KB of item. Rows are ~100 B plus the room id, so an id
+//     up to ~900 B stays at 1 WRU; the 2,048-byte maximum costs ~3 WRU per write. The gateway caps
+//     room ids at 128 B, which keeps every write at 1 WRU.
 //   - Renewal is the term that scales: writes/s = rooms / renew interval. At AETHER_LEASE_TTL=6s
 //     renewed every TTL/3 = 2s, 1,000 concurrently live rooms ≈ 500 writes/s; for a class day of
 //     8 h × 30 days that is ≈ 432M writes ≈ $270/month (≈ $810/month if those rooms were live 24×7).
@@ -180,7 +200,12 @@ func New(api API, table string, opts ...Option) *Coordinator {
 	return c
 }
 
-var errEmptyOwner = errors.New("coord/dynamo: empty owner id")
+var (
+	errEmptyOwner = errors.New("empty owner id")
+	errClock      = errors.New("now is before 1970: the caller's clock is broken")
+)
+
+var unixEpoch = time.Unix(0, 0)
 
 // Claim implements coord.Coordinator.
 //
@@ -203,7 +228,10 @@ func (c *Coordinator) Claim(
 		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: claim %q: %w", roomID, err)
 	}
 	if owner == "" {
-		return coord.Lease{}, false, fmt.Errorf("claim %q: %w", roomID, errEmptyOwner)
+		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: claim %q: %w", roomID, errEmptyOwner)
+	}
+	if now.Before(unixEpoch) {
+		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: claim %q: %w", roomID, errClock)
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -219,7 +247,7 @@ func (c *Coordinator) Claim(
 	for range maxClaimRounds {
 		item, old, ok, err := c.update(ctx, roomID,
 			"SET #addr = :addr, #exp = :exp",
-			"#owner = :me AND #exp > :now",
+			"#owner = :me AND #exp > :now AND #exp <= :exp",
 			vals, pAddr, pExp, pOwner)
 		if err != nil {
 			return coord.Lease{}, false, fmt.Errorf("coord/dynamo: claim %q (re-claim): %w", roomID, err)
@@ -229,6 +257,9 @@ func (c *Coordinator) Claim(
 		}
 		if held, err := heldByOther(old, owner, now); err != nil || held {
 			return coord.Lease{}, false, wrapIf(err, "coord/dynamo: claim %q", roomID)
+		}
+		if heldLonger(old, owner, now, expiry) {
+			return c.granted(old, roomID, expiry) // a stale re-claim: never shorten (package doc)
 		}
 
 		takeover := withVals(vals, map[string]types.AttributeValue{":one": num(1), ":seed": num(floorMillis(now))})
@@ -260,15 +291,18 @@ func (c *Coordinator) Renew(
 		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: renew %q: %w", roomID, err)
 	}
 	if owner == "" {
-		return coord.Lease{}, false, fmt.Errorf("renew %q: %w", roomID, errEmptyOwner)
+		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: renew %q: %w", roomID, errEmptyOwner)
+	}
+	if now.Before(unixEpoch) {
+		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: renew %q: %w", roomID, errClock)
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
 	expiry := now.Add(ttl)
-	item, _, ok, err := c.update(ctx, roomID,
+	item, old, ok, err := c.update(ctx, roomID,
 		"SET #exp = :exp",
-		"#owner = :me AND #exp > :now",
+		"#owner = :me AND #exp > :now AND #exp <= :exp",
 		map[string]types.AttributeValue{
 			":me":  &types.AttributeValueMemberS{Value: owner},
 			":now": num(floorMillis(now)),
@@ -277,21 +311,34 @@ func (c *Coordinator) Renew(
 	if err != nil {
 		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: renew %q: %w", roomID, err)
 	}
-	if !ok {
-		return coord.Lease{}, false, nil
+	if ok {
+		return c.granted(item, roomID, expiry)
 	}
-	return c.granted(item, roomID, expiry)
+	if heldLonger(old, owner, now, expiry) {
+		return c.granted(old, roomID, expiry) // a stale renew: never shorten (package doc)
+	}
+	return coord.Lease{}, false, nil
+}
+
+// heldLonger reports whether old (the item a refused re-claim or Renew saw) is owner's own lease,
+// live at now and already reaching at least as far as expiry. A later call of owner's landed first,
+// so the store already holds the room for owner at least as long as this caller will believe: the
+// answer is a grant, and nothing needs writing.
+func heldLonger(old map[string]types.AttributeValue, owner string, now, expiry time.Time) bool {
+	l, live, err := decode(old, now)
+	return err == nil && live && l.Owner == owner && l.Expiry.UnixMilli() >= ceilMillis(expiry)
 }
 
 // Release implements coord.Coordinator. It removes owner and addr and zeroes the expiry, but keeps
-// the row and its token, so the next claim — by anyone, the releasing node included — is token+1. Conditional on owner being the holder of record, live or lapsed — the same rule
-// coord.Memory applies — so a zombie cannot free the room of the node that took it over.
+// the row and its token, so the next claim (by anyone, the releasing node included) is token+1.
+// It is conditional on owner being the holder of record, live or lapsed, which is the rule
+// coord.Memory applies, so a zombie cannot free the room of the node that took it over.
 func (c *Coordinator) Release(ctx context.Context, roomID, owner string) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("coord/dynamo: release %q: %w", roomID, err)
 	}
 	if owner == "" {
-		return fmt.Errorf("release %q: %w", roomID, errEmptyOwner)
+		return fmt.Errorf("coord/dynamo: release %q: %w", roomID, errEmptyOwner)
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -314,6 +361,9 @@ func (c *Coordinator) Release(ctx context.Context, roomID, owner string) error {
 func (c *Coordinator) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: current %q: %w", roomID, err)
+	}
+	if now.Before(unixEpoch) {
+		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: current %q: %w", roomID, errClock)
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -374,10 +424,10 @@ func (c *Coordinator) update(
 func (c *Coordinator) granted(item map[string]types.AttributeValue, roomID string, expiry time.Time) (coord.Lease, bool, error) {
 	l, err := decodeLease(item)
 	if err != nil {
-		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: %q: written item unreadable: %w", roomID, err)
+		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: %q: stored item unreadable: %w", roomID, err)
 	}
 	if l.Owner == "" || l.Token == 0 {
-		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: %q: written item has no owner or token: %v", roomID, item)
+		return coord.Lease{}, false, fmt.Errorf("coord/dynamo: %q: stored item has no owner or token: %v", roomID, item)
 	}
 	l.Expiry = expiry
 	return l, true, nil
