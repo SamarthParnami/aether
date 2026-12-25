@@ -661,6 +661,27 @@ func TestJWTClaimShapes(t *testing.T) {
 	}
 }
 
+// A refused role claim is not echoed into the error: the claim is the issuer's (or an attacker's)
+// free text, and an error can reach a log or a response. Both the token path (Verify) and
+// ParseRole itself are checked, with a role carrying a bidi override and markup.
+func TestRoleErrorsDoNotEchoTheClaim(t *testing.T) {
+	const role = "Admin\u202e<x>"
+	k := mustKeys(t)
+	_, err := edAuth(t).Verify(context.Background(),
+		sign(t, jwt.SigningMethodEdDSA, k.edPriv, with(func(c jwt.MapClaims) { c["role"] = role })))
+	if err == nil {
+		t.Fatalf("role %q accepted", role)
+	}
+	if msg := err.Error(); strings.Contains(msg, role) || strings.Contains(msg, "<x>") || strings.Contains(msg, "\u202e") {
+		t.Errorf("Verify error echoes the role claim: %q", msg)
+	}
+	if _, err := gateway.ParseRole(role); err == nil {
+		t.Fatalf("ParseRole(%q) accepted", role)
+	} else if msg := err.Error(); strings.Contains(msg, role) || strings.Contains(msg, "<x>") || strings.Contains(msg, "\u202e") {
+		t.Errorf("ParseRole error echoes its input: %q", msg)
+	}
+}
+
 // ValidRoomID is the one room-id rule, shared by the rooms claim, the gateway's Join and the
 // sign-in mint: printable, no whitespace, at most 128 bytes, valid UTF-8, never "*" (that is the
 // AllRooms grant, not a room).
