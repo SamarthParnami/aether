@@ -71,15 +71,32 @@ jobs:
           echo "seeds $((base + 1))..$((base + SEEDS)) of every scenario"
           AETHER_DST_SEED_BASE=$base AETHER_DST_SEEDS=$SEEDS \
             go test -race -count=1 -timeout 55m -run "$RUN" ./internal/gateway/ 2>&1 | tee ../dst-sweep.log
+      # The Sweep step already failed the job (pipefail): a violation, a DATA RACE, a panic or any
+      # other --- FAIL all make go test exit non-zero. This only collects what to replay and puts it in
+      # the run summary. A failure with no seed line (a race, a timeout, a build error) still lands
+      # there, with the race report or the log's tail, so nothing fails silently.
       - name: Collect failing seeds
         if: failure()
         shell: bash
         run: |
+          pat='--- FAIL|DATA RACE|violation|tooth|replay:|failing seeds|panic:|did not converge|^FAIL'
           {
             echo "shard ${{ matrix.shard }}, seeds_per_shard $SEEDS, commit $GITHUB_SHA"
-            grep -E 'violation|tooth|replay:|failing seeds|panic:|did not converge' dst-sweep.log || true
+            grep -E -- "$pat" dst-sweep.log || true
+            # Each race report in full (up to 3), from its WARNING line to its closing rule.
+            awk '/^WARNING: DATA RACE/ {on=1; n++} on && n<=3 {print} on && /^==================$/ {on=0}' dst-sweep.log
+            if ! grep -qE -- "$pat" dst-sweep.log; then
+              echo "(no failure line matched; the last 60 lines of the log follow)"
+              tail -n 60 dst-sweep.log
+            fi
           } > failing-seeds.txt
           cat failing-seeds.txt
+          {
+            echo "### dst sweep shard ${{ matrix.shard }} failed"
+            echo '```'
+            head -c 60000 failing-seeds.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -115,6 +132,17 @@ jobs:
           go test -race -count=10 -timeout 55m -run 'TestDST_|TestSynctest' \
             -skip 'TestDST_Matrix$|TestDST_LongClassSoak' \
             ./internal/roomruntime/ ./internal/gateway/ 2>&1 | tee ../dst-repeat.log
+      - name: Summarize the failure
+        if: failure()
+        shell: bash
+        run: |
+          pat='--- FAIL|DATA RACE|violation|panic:|did not converge|^FAIL'
+          {
+            echo "### dst repeat failed"
+            echo '```'
+            { grep -E -- "$pat" dst-repeat.log || tail -n 60 dst-repeat.log; } | head -c 60000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -158,7 +186,10 @@ jobs:
   mutation:
     name: mutation proofs
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # run.sh runs each distinct test command unmutated first, then every mutant, all under -race; a
+    # matrix mutant is a whole -race matrix run (about 2 min on an idle 8-core machine), so 14
+    # mutants and 2 baselines outgrow the 90 minutes this job had without -race.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
