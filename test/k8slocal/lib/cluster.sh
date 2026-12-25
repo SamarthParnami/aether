@@ -87,8 +87,10 @@ start_services() {
     echo "DDB_PORT=$DDB_PORT" >>"$STATE/ports.env"
     wait_for dynamodb-local 60 python3 -I -c "import socket;socket.create_connection(('127.0.0.1',$DDB_PORT),1)"
     log "create tables"
-    AETHER_STORE=dynamodb AETHER_DYNAMODB_ENDPOINT="http://127.0.0.1:$DDB_PORT" AWS_REGION=ap-south-1 \
-      "$IMG_A" -create-tables >"$STATE/logs/create-tables.log" 2>&1 || die "create tables (log $STATE/logs/create-tables.log)"
+    # -dev only so the one-shot passes config validation (loopback listeners, dev auth); the store
+    # settings are explicit and win.
+    AETHER_STORE=dynamodb AETHER_DYNAMODB_ENDPOINT="http://127.0.0.1:$DDB_PORT" AWS_REGION=ap-south-1 AETHER_ALLOW_DEV_AUTH=1 \
+      "$IMG_A" -dev -create-tables >"$STATE/logs/create-tables.log" 2>&1 || die "create tables (log $STATE/logs/create-tables.log)"
   fi
   if [ "$REDIS" = 1 ]; then
     REDIS_PORT=$(free_port)
@@ -215,7 +217,7 @@ cmd_rollout() {
     log "run $n/$runs: classes ${ROOMS:-20}x${CLIENTS:-5} every ${INTERVAL:-1s} (load1 $load) -> $out"
     nice -n 10 "$bin" -url "ws://127.0.0.1:$LB_PORT/v1/ws" -rooms "${ROOMS:-20}" -clients "${CLIENTS:-5}" \
       -interval "${INTERVAL:-1s}" -ddb "http://127.0.0.1:$DDB_PORT" -out "$out" -seed "$n" \
-      -node-logs "$STATE/pods/*/aether-node.log" >"$out/classes.log" 2>&1 &
+      -node-logs "$STATE/pods/*/aether-node.log" >"$out/classes.log" 2>&1 9>&- &
     local cpid=$!
     echo "classes-$n $cpid" >>"$STATE/pids"
     local i

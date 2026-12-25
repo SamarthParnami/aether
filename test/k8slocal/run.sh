@@ -50,7 +50,8 @@ start_bg() {
   local name=$1
   shift
   mkdir -p "$STATE/logs"
-  nohup nice -n 10 "$@" >"$STATE/logs/$name.log" 2>&1 &
+  # 9>&-: the per-state run lock must not be inherited by long-lived servers.
+  nohup nice -n 10 "$@" >"$STATE/logs/$name.log" 2>&1 9>&- &
   local pid=$!
   echo "$name $pid" >>"$STATE/pids"
   log "started $name pid $pid (log $STATE/logs/$name.log)"
@@ -77,6 +78,12 @@ k() { "$KUBECTL" --kubeconfig "$STATE/kubeconfig" "$@"; }
 
 cmd=${1:-}
 shift || true
+# One up/rollout per state dir at a time.
+if [ "$cmd" = up ] || [ "$cmd" = rollout ]; then
+  mkdir -p "$STATE"
+  exec 9>"$STATE/.run.lock"
+  flock -n 9 || die "another run.sh up/rollout is using $STATE"
+fi
 case "$cmd" in
   up) cmd_up "$@" ;;
   rollout) cmd_rollout "$@" ;;
