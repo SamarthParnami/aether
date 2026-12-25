@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -47,7 +48,8 @@ type mxConfig struct {
 	emptyRooms              bool // no bootstrap commit: clients first join an EMPTY room (cursor 0)
 	slowWatchers            int
 	slowDelay               time.Duration
-	sockBuf                 int // frames the gateway-side socket buffer holds (default 256, about 50 KB)
+	sockBuf                 int           // frames the gateway-side socket buffer holds (default 256, about 50 KB)
+	sampleEvery             time.Duration // >0: read goroutines and heap this often during chaos (soak)
 	ephemeral, malformed    bool
 }
 
@@ -545,6 +547,14 @@ type mxResult struct {
 	counters   map[string]int
 	heads      []uint64
 	wall       time.Duration
+	samples    []mxSample // with cfg.sampleEvery: the process over the chaos phase (see the soak test)
+}
+
+// mxSample is one reading of the whole test process, taken after a forced GC.
+type mxSample struct {
+	at         time.Duration // fake time since the chaos phase started
+	goroutines int
+	heapBytes  uint64
 }
 
 type mxScenario struct {
@@ -622,6 +632,19 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 	if sc.chaos != nil {
 		sc.chaos(cl)
 	}
+	var samples []mxSample
+	if cfg.sampleEvery > 0 {
+		chaosStart := time.Now()
+		for time.Until(cl.chaosEnd) > cfg.sampleEvery {
+			time.Sleep(cfg.sampleEvery)
+			runtime.GC()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			samples = append(samples, mxSample{
+				at: time.Since(chaosStart), goroutines: runtime.NumGoroutine(), heapBytes: ms.HeapAlloc,
+			})
+		}
+	}
 	time.Sleep(time.Until(cl.chaosEnd))
 
 	// HEAL + CONVERGE.
@@ -667,7 +690,9 @@ func runMXInBubble(t *testing.T, sc mxScenario, seed uint64) mxResult {
 	cl.mu.Unlock()
 	cl.wg.Wait()
 
-	return cl.verdict(converged)
+	res := cl.verdict(converged)
+	res.samples = samples
+	return res
 }
 
 func (cl *mxCluster) heads() map[string]uint64 {

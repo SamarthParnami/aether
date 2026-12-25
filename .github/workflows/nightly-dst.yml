@@ -1,0 +1,179 @@
+name: nightly-dst
+
+# Many-seed deterministic-simulation (DST) sweeps of the in-process cluster, plus the mutation
+# proofs. No services needed: everything runs in testing/synctest bubbles on fake time. The
+# real-services chaos suite (test/chaos) has its own nightly in chaos.yml.
+#
+# A PR runs each DST scenario on 4 seeds. This runs AETHER_DST_SEEDS per shard over SHARDS shards
+# with -race (16 × 200 = 3200 seeds of every scenario by default), so a rare interleaving gets
+# thousands of chances a night. A failing shard uploads its log and the failing seeds, each with
+# the exact command that replays it. A failing seed then goes into mxRegressionSeeds
+# (go/internal/gateway/dst_matrix_scenarios_test.go), where every PR runs it.
+#
+# Cost: public-repo GitHub-hosted runners are free. At about 25 s of race CPU per seed of the full
+# matrix, a 200-seed shard is ~85 CPU-min, about 25 min on a 4-vCPU runner; the job timeout is 60.
+on:
+  schedule:
+    - cron: "7 21 * * *" # 02:37 IST, after chaos.yml's nightly has started
+  workflow_dispatch:
+    inputs:
+      seeds_per_shard:
+        description: Seeds per scenario per shard
+        default: "200"
+      run:
+        description: go test -run filter (default every DST matrix scenario)
+        default: "TestDST_Matrix"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-dst
+  cancel-in-progress: false
+
+jobs:
+  dst-sweep:
+    name: dst sweep (shard ${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    env:
+      SEEDS: ${{ inputs.seeds_per_shard || '200' }}
+      RUN: ${{ inputs.run || 'TestDST_Matrix' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      - name: Sweep
+        working-directory: go
+        shell: bash
+        run: |
+          set -o pipefail
+          base=$(( ${{ matrix.shard }} * SEEDS ))
+          echo "seeds $((base + 1))..$((base + SEEDS)) of every scenario"
+          AETHER_DST_SEED_BASE=$base AETHER_DST_SEEDS=$SEEDS \
+            go test -race -count=1 -timeout 55m -run "$RUN" ./internal/gateway/ 2>&1 | tee ../dst-sweep.log
+      - name: Collect failing seeds
+        if: failure()
+        shell: bash
+        run: |
+          {
+            echo "shard ${{ matrix.shard }}, seeds_per_shard $SEEDS, commit $GITHUB_SHA"
+            grep -E 'violation|tooth|replay:|failing seeds|panic:|did not converge' dst-sweep.log || true
+          } > failing-seeds.txt
+          cat failing-seeds.txt
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: dst-failure-shard-${{ matrix.shard }}
+          path: |
+            dst-sweep.log
+            failing-seeds.txt
+          retention-days: 30
+
+  # The existing DST sweeps (owner failover in the sim, gateway chaos and commit chaos) run their own
+  # fixed seed sets; repeating them catches scheduling-dependent failures a single CI run misses.
+  dst-repeat:
+    name: dst repeat
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      - name: Repeat
+        working-directory: go
+        shell: bash
+        run: |
+          set -o pipefail
+          # The matrix has its own sweep above and the soak its own job below.
+          go test -race -count=10 -timeout 55m -run 'TestDST_|TestSynctest' \
+            -skip 'TestDST_Matrix$|TestDST_LongClassSoak' \
+            ./internal/roomruntime/ ./internal/gateway/ 2>&1 | tee ../dst-repeat.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: dst-repeat-failure
+          path: dst-repeat.log
+          retention-days: 30
+
+  # W18 as a leak check: an 8-hour class on fake time, sampled every 10 fake minutes after a forced
+  # GC. Goroutines and live heap must stay flat (dst_soak_test.go). No -race here: the sweep has it,
+  # and the race detector's own shadow memory would blur the heap readings. About 4 min of wall time.
+  soak:
+    name: long-class soak (8 h fake time)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      - name: Soak
+        working-directory: go
+        shell: bash
+        env:
+          AETHER_DST_SOAK_HOURS: "8"
+        run: |
+          set -o pipefail
+          go test -count=1 -timeout 40m -run 'TestDST_LongClassSoak$' -v ./internal/gateway/ 2>&1 | tee ../soak.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: soak-log
+          path: soak.log
+          retention-days: 30
+
+  mutation:
+    name: mutation proofs
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run every mutant; each must be caught
+        shell: bash
+        env:
+          AETHER_DST_SEEDS: "4"
+          MUTATION_LOG_DIR: ${{ runner.temp }}/mutation-logs
+        run: |
+          set -o pipefail
+          scripts/mutation/run.sh | tee mutation.md
+          cat mutation.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutation-logs
+          path: |
+            mutation.md
+            ${{ runner.temp }}/mutation-logs
+          retention-days: 30

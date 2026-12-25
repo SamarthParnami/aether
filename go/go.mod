@@ -9,3 +9,5 @@ require (
 	github.com/coder/websocket v1.8.15
 	pgregory.net/rapid v1.3.0
 )
+
+require go.uber.org/goleak v1.3.0
