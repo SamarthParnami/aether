@@ -41,6 +41,11 @@ func DefaultIntervals() Intervals {
 	return Intervals{Default: DefaultInterval, Min: DefaultMinInterval, Max: DefaultMaxInterval}
 }
 
+// HardMinInterval is the lowest Min that Validate accepts, whatever is configured: browsers run a
+// hidden tab's timers about once a minute and the client refuses to beat faster than every 20 s
+// (see DefaultMinInterval), so a server must never advertise or require anything below it.
+const HardMinInterval = 20 * time.Second
+
 // maxSeconds caps every setting so it fits Presence.interval_seconds (uint32) and 3 × interval
 // cannot overflow a time.Duration. A day is far beyond any useful beat.
 const maxSeconds = 24 * 60 * 60
@@ -49,7 +54,7 @@ const maxSeconds = 24 * 60 * 60
 var ErrInvalidIntervals = errors.New("presence: invalid beat intervals")
 
 // Validate reports whether iv is usable: every value a whole number of seconds from 1 s to a day,
-// and Min <= Default <= Max.
+// Min at least HardMinInterval, and Min <= Default <= Max.
 func (iv Intervals) Validate() error {
 	for _, f := range []struct {
 		name string
@@ -61,6 +66,11 @@ func (iv Intervals) Validate() error {
 		case f.d%time.Second != 0:
 			return fmt.Errorf("%w: %s %v is not a whole number of seconds", ErrInvalidIntervals, f.name, f.d)
 		}
+	}
+	if iv.Min < HardMinInterval {
+		return fmt.Errorf("%w: min %v is below %v: a browser runs a hidden tab's timers about once a minute, "+
+			"so 3 × min + 10s must stay above a minute, and clients refuse to beat faster than every %v",
+			ErrInvalidIntervals, iv.Min, HardMinInterval, HardMinInterval)
 	}
 	if iv.Min > iv.Default || iv.Default > iv.Max {
 		return fmt.Errorf("%w: want min %v <= default %v <= max %v", ErrInvalidIntervals, iv.Min, iv.Default, iv.Max)

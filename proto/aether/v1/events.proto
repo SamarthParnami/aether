@@ -101,8 +101,10 @@ message Presence {
   bool leaving = 4;
   // interval_seconds is how often this sender beats. 0 means not stated: the server's default
   // (Joined.presence_interval_seconds, 30 s unless configured). A value outside the server's bounds
-  // (20–120 s unless configured) is refused with Nack{INVALID, client_seq 0}. The latest beat's
-  // value wins.
+  // (20–120 s unless configured; never below 20 s) is refused with Nack{INVALID, client_seq 0,
+  // room_id}; the client then falls back to Joined.presence_interval_seconds and beats again at
+  // once. A leave (leaving: true) is never refused for its interval. The latest beat's value wins.
+  // When Joined.presence_interval_seconds is 0 (an older server), leave this 0: see Joined.
   uint32 interval_seconds = 5;
 }
 

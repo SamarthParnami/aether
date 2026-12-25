@@ -93,7 +93,13 @@ message Joined {
   // presence_interval_seconds is the server's default Presence beat interval (30 s unless the
   // operator configured another). A client beats at this interval unless it is configured with its
   // own value inside the server's bounds; either way each beat states the interval it uses
-  // (Presence.interval_seconds). 0 means an older server that does not say: use 30 s.
+  // (Presence.interval_seconds). A non-zero value is always inside the server's accepted range
+  // (the server validates min <= default <= max at startup), so a client that beats at it is
+  // never refused.
+  //
+  // 0 means an older server that does not say: beat every 30 s and leave Presence.interval_seconds
+  // 0, because an older gateway refuses the unknown field (PERMISSION_DENIED). Decide again on
+  // every Joined, fresh or resume: a reconnect can land on an older gateway.
   uint32 presence_interval_seconds = 6;
 }
 
@@ -114,7 +120,7 @@ message Ephemeral {
 
 message Nack {
   string room_id = 1;
-  uint64 client_seq = 2; // which Commit was rejected
+  uint64 client_seq = 2; // which Commit was rejected; 0 = a refused Broadcast (it has no client_seq)
   NackReason reason = 3;
 }
 

@@ -790,8 +790,9 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	// 0: a broadcast has none). The check is here, not in the Authorizer, because an Authorizer can
 	// only allow or deny, and a deny is answered PERMISSION_DENIED: a client must be able to tell
 	// "you may not" from "this frame is malformed". It runs before the Authorizer, so a malformed frame
-	// costs no authorization work (which may do I/O). 0 means not stated and is always accepted.
-	if p := b.GetBody().GetPresence(); p != nil && !c.srv.presence.Accepts(p.GetIntervalSeconds()) {
+	// costs no authorization work (which may do I/O). 0 means not stated and is always accepted, and
+	// a leave is never refused for its interval: losing it would keep the person listed until expiry.
+	if p := b.GetBody().GetPresence(); p != nil && !p.GetLeaving() && !c.srv.presence.Accepts(p.GetIntervalSeconds()) {
 		c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_INVALID))
 		return
 	}
