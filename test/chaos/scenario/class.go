@@ -153,7 +153,8 @@ func (c *Class) client(name, url string, slow, tokenTTL time.Duration) *goclient
 		cfg.URLs = []string{url}
 		cfg.Header = nil
 		cfg.HeaderFunc = func() http.Header { // a fresh token on every dial
-			h := bearer(c.Auth.Student(name, tokenTTL, c.cfg.Room))
+			// The writers commit kv_set, which the classroom policy allows staff only.
+			h := bearer(c.Auth.Tutor(name, tokenTTL, c.cfg.Room))
 			h.Set(faultproxy.StreamHeader, name)
 			return h
 		}

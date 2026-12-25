@@ -231,7 +231,9 @@ func (c *Cluster) student(name string, slot int) *goclient.Client {
 	stream := http.Header{faultproxy.StreamHeader: {name}}
 	if c.Auth != nil {
 		cfg.HeaderFunc = func() http.Header { // a fresh token on every dial, as an app refreshes it
-			h := bearer(c.Auth.Student(name, 10*time.Minute, c.cfg.Room))
+			// Every writer commits kv_set, which the classroom policy allows staff only: sign in as
+			// a tutor. (W24/W25 test student sign-in itself.)
+			h := bearer(c.Auth.Tutor(name, 10*time.Minute, c.cfg.Room))
 			h.Set(faultproxy.StreamHeader, name)
 			return h
 		}

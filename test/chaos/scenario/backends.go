@@ -377,6 +377,13 @@ func (j *Issuer) ForgedToken(c Claims) string {
 	return signHS256([]byte(hex.EncodeToString(other)), j.claims(c))
 }
 
+// Tutor is a valid tutor token for sub scoped to rooms, minted now, valid for d. The classroom
+// policy keeps kv_set staff-only, so a scenario whose writers commit kv_set signs them in as tutors.
+func (j *Issuer) Tutor(sub string, d time.Duration, rooms ...string) string {
+	now := time.Now()
+	return j.Token(Claims{Sub: sub, Role: "tutor", Rooms: rooms, IssuedAt: now, Expires: now.Add(d)})
+}
+
 // Student is a valid student token for sub scoped to rooms, minted now, valid for d.
 func (j *Issuer) Student(sub string, d time.Duration, rooms ...string) string {
 	now := time.Now()

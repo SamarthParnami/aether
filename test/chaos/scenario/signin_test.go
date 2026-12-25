@@ -143,7 +143,9 @@ func TestW25_WrongClassSignInIsDenied(t *testing.T) {
 	c := New(t, Config{Seed: 1, Students: 2, JWT: true})
 	c.WarmUp()
 	room := c.cfg.Room
-	tok := c.Auth.Student("s0", time.Minute, "another-class") // s0's own sub: only the room differs
+	// s0's own sub and role (a tutor, who may commit kv_set): only the room differs, so a denial
+	// can only be about the room.
+	tok := c.Auth.Tutor("s0", time.Minute, "another-class")
 
 	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 	defer cancel()
