@@ -227,6 +227,18 @@ func TestFileLogTakesAnyDirectoryAndRoomName(t *testing.T) {
 	}
 }
 
+func TestFileLogRefusesAFileItDidNotName(t *testing.T) {
+	for _, name := range []string{"72.log", "r.log"} { // "72" decodes, but no room is written that way
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openFileLog(dir); err == nil || !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 // After a failed write nobody knows what the file holds, so nothing may be acknowledged on top.
 func TestFileLogStopsAfterAFailedWrite(t *testing.T) {
 	ctx, l := context.Background(), openT(t, t.TempDir())
