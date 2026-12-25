@@ -174,6 +174,13 @@ it.each([
   expect(page.getByText('In class (1)')).toBeTruthy();
 });
 
+it('a very long name is cut short, and everyone still sees the person', async () => {
+  const tara = await join('Tara', 'Teacher');
+  await join('𠮷'.repeat(20_000), 'Student');
+  expect(tara.page.getByText('In class (2)')).toBeTruthy();
+  expect(tara.page.getAllByText('𠮷'.repeat(64)).length).toBeGreaterThan(0);
+});
+
 it('a teacher who is still joining cannot move the class to a guessed slide', async () => {
   const sam = await join('Sam', 'Student');
   const tara = await join('Tara', 'Teacher');
