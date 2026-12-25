@@ -49,7 +49,16 @@ import (
 //
 // It must stay comfortably above the renewal interval plus the worst inter-node clock skew and pause:
 // a lease survives two missed renewals with 2s of absolute slack left, and skew and GC pauses consume
-// absolute time, not a fraction of the TTL. Raise it before tolerating more skew than about a second.
+// absolute time, not a fraction of the TTL.
+//
+// CLOCK-SKEW SLO: every node's wall clock within 250ms of its time source, so any two nodes within
+// 500ms of each other. Two bounds set it (07-design-placement.md §11.3, point 11): the soft guard
+// holds only while skew < TTL/2 (3s; past that a deposed owner can serve from acquire's fast path
+// until the log refuses it), and a single missed renewal costs no failover only while skew plus the
+// coord call bound < TTL/3 (2s). Alert on the node's NTP offset (node_exporter
+// node_timex_offset_seconds, or chrony's): warn above 100ms, page above 250ms or when unsynchronised,
+// and drain the node rather than keep it serving. The bounds scale with the TTL; raise it before
+// tolerating more skew.
 //
 // COST AND FAILOVER pull opposite ways. Each read-held room costs one conditional coord write per
 // renewal interval whether or not anyone writes — at 6s, 0.5 writes/s, ≈$0.0011 per class-hour at
@@ -657,7 +666,9 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
 		// only writers is extended by the first request past the halfway mark, at most one Claim per
 		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
-		// the log's conditional append is still the backstop if that belief is wrong.
+		// the log's conditional append is still the backstop if that belief is wrong. This is what
+		// puts the clock-skew SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead
+		// than that could take the room while this one is still inside this branch.
 		return nil
 	}
 	if !held {

@@ -136,9 +136,10 @@ func ephemeral(key, val string) *aetherv1.EphemeralBody {
 	}
 }
 
-func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string) *roomruntime.Runtime {
-	return roomruntime.New(log, fanout.NewMemory(),
-		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co))
+func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string, opts ...roomruntime.Option) *roomruntime.Runtime {
+	return roomruntime.New(log, fanout.NewMemory(), append([]roomruntime.Option{
+		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co),
+	}, opts...)...)
 }
 
 // dialGateway runs a gateway connection for principal over a frame pipe and returns the client end

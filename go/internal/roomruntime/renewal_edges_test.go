@@ -218,11 +218,14 @@ func TestConcurrentRenewalsAndClaimsKeepTheBeliefWithinTheStore(t *testing.T) {
 					}
 				})
 			}
-			for range st.iterations {
+			var problem string
+			for i := 0; i < st.iterations && problem == ""; i++ {
 				c.clk.advance(testTTL / 7) // never a whole lease between passes: the rooms stay owned
 				if !st.shortens {
 					for _, room := range rooms {
-						checkBelief(t, c, room, "while passes and claims race", nodes)
+						if p := beliefProblem(c, room, nodes); p != "" {
+							problem = fmt.Sprintf("step %d: %s", i, p)
+						}
 					}
 				}
 				goruntime.Gosched()
@@ -230,6 +233,9 @@ func TestConcurrentRenewalsAndClaimsKeepTheBeliefWithinTheStore(t *testing.T) {
 			}
 			close(stop)
 			wg.Wait()
+			if problem != "" {
+				t.Fatalf("while passes and claims race: %s", problem)
+			}
 			for _, room := range rooms {
 				checkBelief(t, c, room, "once every call has been answered", nodes)
 			}

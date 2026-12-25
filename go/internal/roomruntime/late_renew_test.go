@@ -211,23 +211,35 @@ func (s *stalledRenew) Renew(
 // is the owner the store names — belief never outruns the store.
 func checkBelief(t *testing.T, c *cluster, roomID, step string, nodes map[string]*roomruntime.Runtime) {
 	t.Helper()
-	l, held, err := c.co.Current(context.Background(), roomID, c.clk.now())
-	if err != nil {
-		t.Fatalf("%s: coord.Current: %v", step, err)
+	if problem := beliefProblem(c, roomID, nodes); problem != "" {
+		t.Fatalf("%s: %s", step, problem)
 	}
+}
+
+// beliefProblem is checkBelief's test, returning what is wrong ("" if nothing). Beliefs are read
+// before the store: with calls still in flight (the concurrent test) the store can only move on in
+// a node's favour between the two reads — a grant lands — so reading it second never reports a
+// belief the store had not yet confirmed.
+func beliefProblem(c *cluster, roomID string, nodes map[string]*roomruntime.Runtime) string {
+	now := c.clk.now()
 	var believers []string
 	for id, rt := range nodes {
 		if rt.HoldsLease(roomID) {
 			believers = append(believers, id)
 		}
 	}
+	l, held, err := c.co.Current(context.Background(), roomID, now)
+	if err != nil {
+		return fmt.Sprintf("coord.Current: %v", err)
+	}
 	if len(believers) > 1 {
-		t.Fatalf("%s: %v all believe they own %s", step, believers, roomID)
+		return fmt.Sprintf("%v all believe they own %s", believers, roomID)
 	}
 	if len(believers) == 1 && (!held || l.Owner != believers[0]) {
-		t.Fatalf("%s: %s believes it owns %s, but the store names %q (held=%v, expiry %v, now %v)",
-			step, believers[0], roomID, l.Owner, held, l.Expiry, c.clk.now())
+		return fmt.Sprintf("%s believes it owns %s, but the store names %q (held=%v, expiry %v, now %v)",
+			believers[0], roomID, l.Owner, held, l.Expiry, now)
 	}
+	return ""
 }
 
 // lateRenewAfterClaim drives the B1 reproduction (TTL 10s): commit at t=1000, a pass's Renew stalls
