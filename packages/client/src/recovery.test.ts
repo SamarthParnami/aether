@@ -99,11 +99,12 @@ const nonceOf = (m: ClientMessage) => (m.body.case === 'join' ? m.body.value.ses
 describe('Room recovery', () => {
   it('reconnects, resumes from the cursor, and re-sends the outstanding commit (exactly-once)', async () => {
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
 
     await waitForServer(servers, 1);
-    expect(fromSeqOf(await recvClient(serverAt(servers, 0)))).toBe(0n); // fresh join
+    const join = await recvClient(serverAt(servers, 0));
+    expect(fromSeqOf(join)).toBe(0n); // fresh join
     sendServer(serverAt(servers, 0), joinedSnapshot(2n, { slide: '7' }));
     await connected;
 
@@ -119,7 +120,7 @@ describe('Room recovery', () => {
     // The nonce MUST be the one we joined with: the gateway derives client_id = HMAC(principal,
     // session_nonce), so a fresh nonce here would mint a new client_id, miss the owner's
     // (client_id, client_seq) dedup high-water, and apply the re-sent commit A SECOND TIME.
-    expect(nonceOf(rejoin)).toBe('n');
+    expect(nonceOf(rejoin)).toBe(nonceOf(join));
     sendServer(serverAt(servers, 1), joinedResume(2n));
     expect(room.clientId()).toBe('c1');
     expect(commitSeqOf(await recvClient(serverAt(servers, 1)))).toBe(1n); // same client_seq re-sent
@@ -135,7 +136,7 @@ describe('Room recovery', () => {
 
   it('adopts a fresh snapshot on a deep resume', async () => {
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
 
     await waitForServer(servers, 1);
@@ -158,7 +159,7 @@ describe('Room recovery', () => {
 
   it('close() stops reconnection and rejects outstanding commits', async () => {
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
 
     await waitForServer(servers, 1);
@@ -178,7 +179,7 @@ describe('Room recovery', () => {
 
   it('buffers a commit issued while disconnected and sends it on reconnect', async () => {
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
 
     await waitForServer(servers, 1);
@@ -206,7 +207,6 @@ describe('Room recovery', () => {
     const room = new Room({
       dial,
       roomId: 'r',
-      sessionNonce: 'n',
       reconnectDelayMs: (a) => {
         attempts.push(a);
         return 0;
@@ -230,8 +230,7 @@ describe('Room recovery', () => {
     room.close();
   });
 
-  it('reuses a generated session nonce across reconnects', async () => {
-    // Same invariant as above, for the path where the SDK mints the nonce itself.
+  it('keeps its session nonce across reconnects', async () => {
     const { dial, servers } = harness();
     const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
@@ -249,6 +248,16 @@ describe('Room recovery', () => {
     room.close();
   });
 
+  it('two Rooms never share a nonce: the owner would take the writes of one for the other', async () => {
+    const { dial, servers } = harness();
+    const rooms = [0, 1].map(() => new Room({ dial, roomId: 'r' }));
+    for (const room of rooms) void room.connect().catch(() => undefined);
+    await waitForServer(servers, 2);
+    const nonces = await Promise.all(servers.map(async (s) => nonceOf(await recvClient(s))));
+    expect(new Set(nonces).size).toBe(2);
+    for (const room of rooms) room.close();
+  });
+
   it('retries the Join when the gateway answers it with a transient Error (socket stays open)', async () => {
     // The gateway's no-owner path replies Error{UNAVAILABLE} and returns WITHOUT starting a relay,
     // leaving the WebSocket open — so no onClose fires and nothing else would ever retry.
@@ -257,7 +266,6 @@ describe('Room recovery', () => {
     const room = new Room({
       dial,
       roomId: 'r',
-      sessionNonce: 'n',
       reconnectDelayMs: () => 0,
       onError: (c) => codes.push(c),
     });
@@ -281,7 +289,7 @@ describe('Room recovery', () => {
   it('fails connect() and stops retrying when the Join is rejected as INVALID', async () => {
     // INVALID = malformed frame / bad or mismatched session_nonce. Retrying cannot help.
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
 
     await waitForServer(servers, 1);
@@ -298,7 +306,7 @@ describe('Room recovery', () => {
     // handlers, so its eventual drop cleared the pointer to the HEALTHY connection — writes went
     // nowhere and the app was told FROZEN over a live link.
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
 
     const a = room.connect();
     const b = room.connect();
@@ -319,7 +327,7 @@ describe('Room recovery', () => {
     // onServerError's INVALID branch marks the Room terminal WITHOUT the app calling close(), so a
     // later commit() had nothing left to re-drive it and parked forever.
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
 
     await waitForServer(servers, 1);
@@ -338,7 +346,6 @@ describe('Room recovery', () => {
     const room = new Room({
       dial,
       roomId: 'r',
-      sessionNonce: 'n',
       reconnectDelayMs: () => 0,
       commitRetryMs: 5,
     });
@@ -374,7 +381,6 @@ describe('Room recovery', () => {
     const room = new Room({
       dial,
       roomId: 'r',
-      sessionNonce: 'n',
       reconnectDelayMs: () => 60_000, // park the reconnect so we stay disconnected
     });
     const connected = room.connect();
@@ -402,7 +408,6 @@ describe('Room recovery', () => {
     const room = new Room({
       dial,
       roomId: 'r',
-      sessionNonce: 'n',
       reconnectDelayMs: () => 0,
       commitRetryMs: 1,
       commitMaxAttempts: 3,
@@ -438,7 +443,7 @@ describe('Room recovery', () => {
     /** Three commits on a room we joined empty; the first reaches the server, then the link drops. */
     async function rejoin(reply: { roomSeq: bigint; lastClientSeq: bigint; snapshot?: boolean }) {
       const { dial, servers } = harness();
-      const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+      const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
       const connected = room.connect();
       await waitForServer(servers, 1);
       await recvClient(serverAt(servers, 0));
@@ -481,56 +486,7 @@ describe('Room recovery', () => {
       room.close();
     });
 
-    /** A new Room with the nonce of a session that has already written `mark` events. */
-    async function reopened(mark: bigint, onLive?: (room: Room) => void) {
-      const { dial, servers } = harness();
-      const room: Room = new Room({
-        dial,
-        roomId: 'r',
-        sessionNonce: 'n',
-        onStatus: (live) => live && onLive?.(room),
-      });
-      const settled: string[] = [];
-      const write = (v: string): void =>
-        void room.commit(kvBody('slide', v)).then(
-          () => settled.push(v),
-          () => undefined,
-        );
-      write('a'); // before the first Join
-      const connected = room.connect();
-      await waitForServer(servers, 1);
-      await recvClient(serverAt(servers, 0));
-      const joined = joinedSnapshot(5n, { slide: 'x' });
-      if (joined.body.case !== 'joined') throw new Error('not a Joined');
-      joined.body.value.lastClientSeq = mark;
-      sendServer(serverAt(servers, 0), joined);
-      await connected;
-      return { room, settled, write, server: serverAt(servers, 0) };
-    }
-
-    it('a new Room with an old nonce goes on counting, and takes no new write for a saved one', async () => {
-      const { room, settled, write, server } = await reopened(2n);
-      expect(commitSeqOf(await recvClient(server))).toBe(3n);
-      expect(settled).toEqual([]);
-      sendServer(server, ackEvent(6n, 3n, 'slide', 'a'));
-      write('b');
-      expect(commitSeqOf(await recvClient(server))).toBe(4n);
-      expect(settled).toEqual(['a']);
-      room.close();
-    });
-
-    it('counts on before the app hears of the Join, and may write at once', async () => {
-      const { room, server } = await reopened(2n, (r) => {
-        r.commit(kvBody('slide', 'b')).catch(() => undefined);
-      });
-      expect(commitSeqOf(await recvClient(server))).toBe(3n);
-      expect(commitSeqOf(await recvClient(server))).toBe(3n); // sent again after the Join; harmless
-      sendServer(server, ackEvent(6n, 3n, 'slide', 'a'));
-      expect(commitSeqOf(await recvClient(server))).toBe(4n);
-      room.close();
-    });
-
-    it('a write never sent is not confirmed, even if another Room with our nonce got that far', async () => {
+    it('a write never sent is not confirmed, whatever the mark says', async () => {
       const { room, settled } = await rejoin({ roomSeq: 9n, lastClientSeq: 9n });
       expect(settled).toEqual(['1']); // the only one that ever left
       room.close();
@@ -559,7 +515,7 @@ describe('Room recovery', () => {
   // tests.
   it('resolves an outstanding commit subsumed by a deep-resume snapshot, if the owner re-fans it', async () => {
     const { dial, servers } = harness();
-    const room = new Room({ dial, roomId: 'r', sessionNonce: 'n', reconnectDelayMs: () => 0 });
+    const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
     const connected = room.connect();
 
     await waitForServer(servers, 1);
