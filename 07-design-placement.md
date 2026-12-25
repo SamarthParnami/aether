@@ -752,10 +752,12 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
 
 - **P2's coalescing** answers "does *this serve* need a coord write?" `acquire` skips the `Claim`
   while `now` is before `owned[room] − claimSkew`. That caps serve-driven writes at one per room per
-  (TTL − skew), however many Commits, Joins or ticks arrive.
+  (TTL − skew), however many Commits, Joins or ticks arrive. [code: #101 fixes `claimSkew` at TTL/2:
+  a held lease with more than TTL/2 left is served from memory, with no option to tune it.]
 - **The renewal loop** answers "does a room that nobody writes to stay owned?" One loop per runtime,
-  not one per stream, walks the rooms that have a live stream and calls `coord.Renew` on each room
-  whose recorded expiry falls within `claimSkew` of now.
+  not one per stream, walks the rooms that have a live stream and calls `coord.Renew` on each, every
+  TTL/3 (2s at the 6s TTL). *Decided: every pass renews every such room, not only rooms whose expiry
+  is within `claimSkew` of now. The reason is in point 5.* [code: #101]
 
 **How they fit.** [inferred, apart from the tagged items]
 
@@ -799,10 +801,15 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
    released row: the release-undo that #53's "RENEW, never TAKE" guard exists to stop. The renewal
    loop being built already does this: its `renewal.go` skips a room whose record is gone or carries
    a different token (`rec == nil || rec.token != j.token` → `continue`). [code: unmerged]
-5. **The timing constraint.** For a renewal to land before the lease lapses on *any* node's clock,
-   `claimSkew` must exceed the loop period plus the maximum inter-node clock skew plus the coord call
-   bound (§11.4, rule 1). The loop period can be short, because a tick with nothing due makes no coord
-   call. The write rate is set by `claimSkew`, not by the period.
+5. **The timing constraint, and the cadence chosen.** For a renewal to land before the lease lapses
+   on *any* node's clock, it must arrive before expiry minus the maximum inter-node clock skew and
+   the coord call bound (§11.4, rule 1). *Decided: renew every read-held room on every pass, every
+   TTL/3 (2s at 6s).* Renewing only when the expiry is within `claimSkew` works out to every 4s at a
+   6s TTL with a 2s skew, which would save about $115/mo at 1,000 classes (about 3% of 09's
+   recommended total). But it leaves one retry before the lease lapses, where TTL/3 leaves two, so a
+   single throttled or unanswered `Renew` would cost the room a failover. A little more money buys a
+   lot more reliability, so TTL/3. The write rate is then set by the period: one `Renew` per
+   read-held room per TTL/3, $230/mo at 1,000 classes (09 §3.1). [decided; code: #101]
 6. **What it renews.** Rooms with at least one live `Tail` or `TailEphemeral` stream. A room with no
    streams and no serves lapses, as §10 intended, and should then leave `r.rooms` as well (§11.8,
    item 6). `Renew` preserves the token and the addr, so watched rooms keep their token. That answers
