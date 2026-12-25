@@ -55,11 +55,17 @@ func (c *fakeTime) AfterFunc(d time.Duration, f func()) func() bool {
 	}
 }
 
+// timerStorm is how many timers may fire at one instant before Advance gives up: a timer that
+// re-arms itself at "now" forever (a busy loop in production) fails fast instead of hanging.
+const timerStorm = 10_000
+
 // Advance moves the clock forward by d, firing due timers on the way.
 func (c *fakeTime) Advance(d time.Duration) {
 	c.mu.Lock()
 	target := c.now.Add(d)
 	c.mu.Unlock()
+	var last time.Time
+	same := 0
 	for {
 		c.mu.Lock()
 		var due *fakeTimer
@@ -79,6 +85,13 @@ func (c *fakeTime) Advance(d time.Duration) {
 		due.stopped = true
 		c.now = due.at
 		c.mu.Unlock()
+		if due.at.Equal(last) {
+			if same++; same > timerStorm {
+				panic("fakeTime: more than 10000 timers fired at " + due.at.String() + ": a timer re-arms itself at now")
+			}
+		} else {
+			last, same = due.at, 0
+		}
 		due.f()
 	}
 }
