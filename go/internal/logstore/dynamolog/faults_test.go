@@ -477,7 +477,10 @@ func TestRefusedWritesWriteNothing(t *testing.T) {
 		flt       *synthetic
 		transient bool // a server error clears with time (ErrUnavailable); a bad request does not
 	}{
-		{internalError, true}, {unavailable, true}, {accessDenied, false}, {cancelled("ValidationError", "None"), false},
+		{internalError, true},
+		{unavailable, true},
+		{accessDenied, false},
+		{cancelled("ValidationError", "None"), false},
 		// META failed validation: nothing is known about the head, whatever the event item says.
 		{cancelled("ValidationError", "ConditionalCheckFailed"), false},
 	} {
