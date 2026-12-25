@@ -466,8 +466,10 @@ func TestDevAllowsAnyOrigin(t *testing.T) {
 // ones that leave the registrable domain open (a whole TLD or public suffix, a wildcard label in
 // the site) are refused.
 func TestOriginPatternsMustNameASite(t *testing.T) {
-	for _, good := range []string{"*.example.com", "https://class.example.com", "localhost:*", "class.example.com:8443",
-		"https://*.example.co.uk", "[::1]:*", "http://localhost:5173"} {
+	for _, good := range []string{
+		"*.example.com", "https://class.example.com", "localhost:*", "class.example.com:8443",
+		"https://*.example.co.uk", "[::1]:*", "http://localhost:5173",
+	} {
 		if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_ALLOWED_ORIGINS": good}))); err != nil {
 			t.Errorf("%q refused: %v", good, err)
 		}
