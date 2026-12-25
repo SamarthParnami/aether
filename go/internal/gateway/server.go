@@ -67,9 +67,20 @@ type Server struct {
 	locator *OwnerLocator
 	secret  []byte     // HMAC key for client_id derivation (cluster-wide)
 	rng     jitterRand // source for the relay backoff jitter; injectable so DST can seed it
+	obs     Observer   // optional metrics hooks
 	// presence is the beat interval policy: the default advertised in Joined, and the range a
 	// Presence broadcast may state (see presence.Intervals).
 	presence presence.Intervals
+}
+
+// Observer receives gateway events for metrics. Every field is optional. Hooks run on the
+// connection's own goroutines, so they must be cheap and must not block (a counter increment).
+type Observer struct {
+	// RoomStatus is called for every RoomStatus frame queued to a client: FROZEN when a relay loses
+	// its owner feed, LIVE when it recovers.
+	RoomStatus func(roomID string, status aetherv1.RoomStatus_Status)
+	// SlowClient is called once per connection dropped because its outbound queue filled up.
+	SlowClient func()
 }
 
 // jitterRand is the randomness the relay backoff jitter draws from. Production uses the global
@@ -111,6 +122,9 @@ func WithOriginPatterns(patterns ...string) ServerOption {
 // WithRand injects the source for the relay backoff jitter. Defaults to the global math/rand/v2
 // pool; DST passes a seeded source so relay retry timing is reproducible under a chaos seed.
 func WithRand(r jitterRand) ServerOption { return func(s *Server) { s.rng = r } }
+
+// WithObserver installs metrics hooks (see Observer).
+func WithObserver(o Observer) ServerOption { return func(s *Server) { s.obs = o } }
 
 // WithPresenceIntervals sets the Presence beat intervals: the default every Joined advertises
 // (presence_interval_seconds) and the inclusive range a Presence broadcast may state. Default:
@@ -217,6 +231,7 @@ type conn struct {
 	wg    sync.WaitGroup                // writeLoop + pingLoop + opsLoop + per-room relays
 	rooms map[string]context.CancelFunc // joined room -> its relay's cancel (ops-worker goroutine only)
 
+	slowOnce   sync.Once // reports a slow-client disconnect to the observer once, not per dropped frame
 	expireOnce sync.Once // the credential-expiry close runs once (authz.go: expire)
 }
 
@@ -668,6 +683,9 @@ func (c *conn) signalRoomStatus(ctx context.Context, roomID string, status aethe
 		RoomId: roomID,
 		Status: status,
 	}}})
+	if h := c.srv.obs.RoomStatus; h != nil {
+		h(roomID, status)
+	}
 }
 
 // freeze emits RoomStatus{FROZEN} once on the live→frozen transition (idempotent while frozen, so a
@@ -792,7 +810,9 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	// broadcastCallTimeout. The earlier of the two deadlines wins.
 	ctx, cancel := context.WithTimeout(ctx, broadcastCallTimeout)
 	defer cancel()
-	owner, addr, err := c.srv.locator.Owner(ctx, room)
+	// Lookup only: an ephemeral must never place an unowned room (07-design-placement §2 — the lossy
+	// tier never drives durable-tier work).
+	owner, addr, err := c.srv.locator.Owner(withLookupOnly(ctx), room)
 	if err != nil {
 		return // no reachable owner — drop the ephemeral (best-effort)
 	}
@@ -853,6 +873,9 @@ func (c *conn) send(m *aetherv1.ServerMessage) {
 	select {
 	case c.out <- m:
 	default:
+		if c.srv != nil && c.srv.obs.SlowClient != nil {
+			c.slowOnce.Do(c.srv.obs.SlowClient)
+		}
 		c.cancel()
 	}
 }
