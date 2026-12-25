@@ -82,3 +82,24 @@ func TestAStaleSnapshotThatAnswersOurJoinStartsOver(t *testing.T) {
 		t.Fatalf("cursor after the next event = %d, want 3", got)
 	}
 }
+
+// The copy may carry no snapshot (a resume's Joined, duplicated): there is nothing to rewind, but it
+// is still not an answer. It must not count as a join, nor re-send the commit already on the wire.
+func TestASecondResumeJoinedChangesNothing(t *testing.T) {
+	o := newOffline(t)
+	o.connect(snapJoined(0, 0))
+	o.c.Commit(kv("a"))
+	if got := o.write(); !equal(got, []uint64{1}) {
+		t.Fatalf("written = %v, want [1]", got)
+	}
+	o.again(&aetherv1.Joined{ClientId: "cid", CurrentSeq: 0})
+	if got := o.write(); len(got) != 0 {
+		t.Fatalf("after a second, snapshot-less Joined the client wrote %v again, want nothing", got)
+	}
+	if got := len(records(o.c.History(), history.Joined)); got != 1 {
+		t.Fatalf("Joined records = %d, want 1", got)
+	}
+	if notes(o.c.History(), "ignored a second Joined") != 1 {
+		t.Fatal("the ignored Joined left no note")
+	}
+}
