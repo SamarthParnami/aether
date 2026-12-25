@@ -1,13 +1,13 @@
 # guarantee: I4 one owner writing: a takeover bumps the fencing token
 # run: TestDST_Matrix
 diff --git a/go/internal/coord/memory.go b/go/internal/coord/memory.go
-index c9318b3..5b7b727 100644
+index d617c50..a3cd7da 100644
 --- a/go/internal/coord/memory.go
 +++ b/go/internal/coord/memory.go
 @@ -48,7 +48,7 @@ func (m *Memory) Claim(
  	case !held:
- 		// Free (unowned or expired): take it as a fresh ownership and bump the token so any
- 		// stale writes from a previous owner are fenced out.
+ 		// Free (unowned or expired): take it as a fresh ownership and bump the token, so a
+ 		// previous owner's stale writes can be fenced out once the token is the log's epoch.
 -		l := Lease{Owner: owner, Addr: addr, Expiry: now.Add(ttl), Token: cur.Token + 1}
 +		l := Lease{Owner: owner, Addr: addr, Expiry: now.Add(ttl), Token: cur.Token} // MUTANT
  		m.leases[roomID] = l

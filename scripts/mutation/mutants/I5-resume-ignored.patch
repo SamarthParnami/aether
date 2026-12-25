@@ -1,15 +1,15 @@
 # guarantee: I5 catch up without a reload: a re-Join with a cursor resumes and never re-snapshots
 # run: TestDST_Matrix
 diff --git a/go/internal/gateway/server.go b/go/internal/gateway/server.go
-index 527e3bd..71d6056 100644
+index dbdac3a..a7f260e 100644
 --- a/go/internal/gateway/server.go
 +++ b/go/internal/gateway/server.go
-@@ -285,7 +285,7 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
+@@ -286,7 +286,7 @@ func (c *conn) handleJoin(ctx context.Context, join *aetherv1.Join) {
  
  	// fromSeq is the cursor the relay streams events after. Fresh join sets it from the snapshot;
  	// resume takes the client's supplied cursor and skips the snapshot entirely.
 -	fromSeq := join.GetFromSeq()
 +	fromSeq := uint64(0) // MUTANT: every join is a fresh join
  	if fromSeq == 0 {
- 		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: room}))
- 		if err != nil {
+ 		// client_id is the HMAC-derived id above, never one from the frame: the mark it returns
+ 		// tells the client which of its commits are durable, so it may only ever be the caller's own.
