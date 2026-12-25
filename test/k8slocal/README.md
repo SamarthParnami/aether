@@ -74,7 +74,7 @@ each pod), `REPLICAS`, `REDIS=1` (local redis-server, `AETHER_REDIS_ADDR`), `ROO
 | RollingUpdate maxSurge 1 / maxUnavailable 0, minReadySeconds 20, progressDeadlineSeconds | **yes** | the real Deployment controller. minReadySeconds counts from the Ready condition's lastTransitionTime that the proclet writes. |
 | terminationGracePeriodSeconds 40 | **yes** | the proclet sends SIGTERM, then SIGKILL at the deadline |
 | readiness `/readyz` 2 s × 2 (timeout 1 s), liveness `/healthz` 10 s × 3, startup `/healthz` 1 s × 30 | **yes** | the proclet's prober, with the same thresholds |
-| topology spread on zone, DoNotSchedule, `nodeTaintsPolicy: Honor`, `matchLabelKeys: pod-template-hash` | **yes** | the real scheduler; nodes `k8slocal-a/b/c` carry `topology.kubernetes.io/zone` a/b/c |
+| topology spread on zone, DoNotSchedule, `nodeTaintsPolicy: Honor`, `matchLabelKeys: pod-template-hash` | **yes** | the real scheduler; nodes `k8slocal-a/b/c` carry `topology.kubernetes.io/zone` a/b/c. Checked: a cordoned node drops out of the spread (Honor), so drained pods land in the remaining zones; with two nodes cordoned all 3 pods sit in zone c, and nothing moves them back after uncordon (the descheduler addon would). |
 | hostname spread (ScheduleAnyway), preferred podAntiAffinity, nodeAffinity NotIn spot | **yes** | the scheduler; the nodes have no capacity-type label, so NotIn matches |
 | tolerations not-ready / unreachable 30 s | **yes, not exercised** | the node lifecycle controller would taint a proclet node that stops its Lease and evict after 30 s |
 | `AETHER_ZONE` from `metadata.labels['topology.kubernetes.io/zone']` | **yes** | 1.38's PodTopologyLabelsAdmission copies the node's zone label onto the pod at binding (observed: `zone: a`) |
@@ -84,7 +84,7 @@ each pod), `REPLICAS`, `REDIS=1` (local redis-server, `AETHER_REDIS_ADDR`), `ROO
 | resources: memory limit 512Mi, emptyDir sizeLimit | **no** | no cgroups. `GOMEMLIMIT=460MiB` still applies inside Go. |
 | configMapGenerator hash (a config change rolls the pods) | **yes** | |
 | Secret volume `defaultMode: 0440` | partly | files are written with the owner read bit forced on (the process is the owner, not fsGroup) |
-| PodDisruptionBudget maxUnavailable 1, unhealthyPodEvictionPolicy | **computed, not exercised by a rollout** | the disruption controller keeps its status; only the Eviction API (`kubectl drain`) enforces it. A rolling update is not an eviction. |
+| PodDisruptionBudget maxUnavailable 1, unhealthyPodEvictionPolicy | **yes, under `kubectl drain`** (checked) | a drain of a node holding 2 of the 3 pods evicted one, was refused the second ("Cannot evict pod as it would violate the pod's disruption budget") until the replacement was Ready, then finished (12.4 s). A rolling update is not an eviction: the Deployment's maxUnavailable 0 governs it. |
 | Service (ClusterIP) | via k8slb | there is no kube-proxy. k8slb proxies the `http` port's ready endpoints from a fixed local port. |
 | headless `aether-node-rpc`, publishNotReadyAddresses | published, unused | peers dial the lease's address, not the Service |
 | NetworkPolicy | **no** | accepted by the API server, but no CNI enforces it |
