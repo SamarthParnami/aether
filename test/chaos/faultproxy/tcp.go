@@ -26,9 +26,12 @@ const (
 //   - [TCPProxy.RefuseNew]: new connections are reset as soon as they are accepted.
 //   - [TCPProxy.ResetAll]: every live connection is reset (RST) on both sides.
 //   - [TCPProxy.Blackhole]: a partition. Bytes already in flight and bytes sent from now on are
-//     held, not delivered; new connections are accepted but not connected upstream. The proxy
-//     keeps reading only until its per-direction buffer is full, then the sender sees TCP
-//     backpressure, as it would on a real partition.
+//     held, not delivered, and so is the end of a stream: a FIN (half-close) or an abort (RST) from
+//     one side does not reach the other until Heal, exactly like bytes. New connections are
+//     accepted but not connected upstream: connect() itself SUCCEEDS during a blackhole (the
+//     proxy's kernel completes the handshake), then nothing flows — a client sees a hung
+//     connection, not a refused one. The proxy keeps reading only until its per-direction buffer
+//     is full, then the sender sees TCP backpressure, as it would on a real partition.
 //   - [TCPProxy.Heal] ends a blackhole and a refusal: held bytes are delivered in order and
 //     waiting connections are dialled upstream. Latency is a separate knob ([TCPProxy.Clear]
 //     resets everything).
@@ -65,6 +68,11 @@ type TCPStats struct {
 
 // NewTCP starts a proxy listening on listen (e.g. "127.0.0.1:0") that forwards to target.
 // name labels its fault decisions and must be unique within a scenario.
+//
+// Replay caveat: a connection's decision streams are named by accept order (a byte stream carries
+// no client identity to key them by), so a seed replays a connection's faults only when its
+// clients connect in the same order. Give each (client process, target) link its own TCPProxy:
+// then accept order is that one process's dial order, which is usually deterministic.
 func NewTCP(name, listen, target string, rng *Rand) (*TCPProxy, error) {
 	ln, err := net.Listen("tcp", listen)
 	if err != nil {
@@ -108,7 +116,8 @@ func (p *TCPProxy) RefuseNew(on bool) {
 	p.refuse = on
 }
 
-// Blackhole partitions the link: nothing is delivered in either direction until Heal.
+// Blackhole partitions the link: nothing is delivered in either direction until Heal — no bytes,
+// no half-close and no reset. New connections still complete connect() (see [TCPProxy]).
 func (p *TCPProxy) Blackhole() { p.hole.Close() }
 
 // Heal ends a Blackhole and a RefuseNew.
@@ -283,7 +292,10 @@ func (c *tcpConn) reset() {
 type chunk struct {
 	data []byte
 	at   time.Time // when it was read
-	err  error     // non-nil marks the end of the stream (io.EOF = orderly half-close)
+	// err, when non-nil, marks the end of the stream (io.EOF = orderly half-close, anything else
+	// an abort). It travels through the delay line and the partition gate like data, so a peer
+	// never learns of a close sooner than it would learn of a byte sent at the same moment.
+	err error
 }
 
 // pipe copies src → dst through a delay line. A reader goroutine timestamps chunks into a bounded
@@ -305,7 +317,7 @@ func (c *tcpConn) pipe(src, dst net.Conn, counter *atomic.Int64, r *Rand) {
 			}
 			if err != nil {
 				select {
-				case q <- chunk{err: err}:
+				case q <- chunk{err: err, at: time.Now()}:
 				case <-c.ctx.Done():
 				}
 				return
@@ -316,6 +328,11 @@ func (c *tcpConn) pipe(src, dst net.Conn, counter *atomic.Int64, r *Rand) {
 	// One goroutine writes the chunks in queue order, so a short delay drawn for a later chunk can
 	// never deliver it before an earlier one: jitter changes timing, never order.
 	for ch := range q {
+		due := ch.at.Add(c.p.delay(r))
+		if !sleepCtx(c.ctx, time.Until(due)) || !c.p.hole.Wait(c.ctx.Done()) {
+			drain(q)
+			return
+		}
 		if ch.err != nil {
 			if errors.Is(ch.err, io.EOF) {
 				// Orderly close: pass the half-close on and let the other direction finish.
@@ -326,11 +343,6 @@ func (c *tcpConn) pipe(src, dst net.Conn, counter *atomic.Int64, r *Rand) {
 				return
 			}
 			c.reset() // the source failed abruptly: fail the other side the same way
-			drain(q)
-			return
-		}
-		due := ch.at.Add(c.p.delay(r))
-		if !sleepCtx(c.ctx, time.Until(due)) || !c.p.hole.Wait(c.ctx.Done()) {
 			drain(q)
 			return
 		}

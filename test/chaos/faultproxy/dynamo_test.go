@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,7 @@ type fakeDynamo struct {
 	mu   sync.Mutex
 	hits map[string]int
 	host string // Host header of the last request
+	enc  string // Accept-Encoding header of the last request
 }
 
 func newFakeDynamo(t *testing.T) *fakeDynamo {
@@ -39,6 +41,7 @@ func newFakeDynamo(t *testing.T) *fakeDynamo {
 		f.mu.Lock()
 		f.hits[op]++
 		f.host = r.Host
+		f.enc = r.Header.Get("Accept-Encoding")
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
 		_, _ = fmt.Fprintf(w, `{"op":%q}`, op)
@@ -94,6 +97,30 @@ func TestDynamoPassThrough(t *testing.T) {
 	}
 }
 
+// The proxy relays the client's request as it came: its transport must not add the Accept-Encoding
+// (and transparent gunzip) Go's http.Transport adds by default.
+func TestDynamoAddsNoAcceptEncoding(t *testing.T) {
+	noLeak(t)
+	f := newFakeDynamo(t)
+	p := newDynamo(t, f.srv.URL, 1)
+	req, _ := http.NewRequest(http.MethodPost, p.URL(), strings.NewReader(`{}`))
+	req.Header.Set("X-Amz-Target", "DynamoDB_20120810.GetItem")
+	tr := &http.Transport{DisableCompression: true} // the client itself asks for no encoding
+	defer tr.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: tr}).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	f.mu.Lock()
+	enc := f.enc
+	f.mu.Unlock()
+	if enc != "" {
+		t.Fatalf("upstream saw Accept-Encoding %q; the client sent none", enc)
+	}
+}
+
 func TestDynamoFaultShapes(t *testing.T) {
 	noLeak(t)
 	f := newFakeDynamo(t)
@@ -144,6 +171,11 @@ func TestDynamoResetAndHang(t *testing.T) {
 	if d := time.Since(start); d < 140*time.Millisecond {
 		t.Fatalf("Hang returned after %s, before the client gave up", d)
 	}
+	// The hang ends with the client's request, not only at Close: a proxy that held every
+	// abandoned request until Close would pile up goroutines through a long scenario.
+	eventually(t, soon, "the hung handler to return once its client gave up", func() bool {
+		return goroutinesIn("faultproxy.(*DynamoProxy).inject") == 0
+	})
 	st := p.Stats()
 	if st["PutItem"].Faults[Reset] != 1 || st["GetItem"].Faults[Hang] != 1 {
 		t.Fatalf("stats = %+v", st)
@@ -301,13 +333,19 @@ func TestDynamoAgainstDynamoDBLocalWithSDK(t *testing.T) {
 	ctx := context.Background()
 	tr := &http.Transport{}
 	t.Cleanup(tr.CloseIdleConnections)
-	db := dynamodb.New(dynamodb.Options{
-		Region:           "ap-south-1",
-		BaseEndpoint:     aws.String(p.URL()),
-		Credentials:      credentials.NewStaticCredentialsProvider("chaos", "chaos", ""),
-		RetryMaxAttempts: 1, // observe each fault, not the SDK's retries of it
-		HTTPClient:       &http.Client{Transport: tr},
-	})
+	client := func(base string) *dynamodb.Client {
+		return dynamodb.New(dynamodb.Options{
+			Region:           "ap-south-1",
+			BaseEndpoint:     aws.String(base),
+			Credentials:      credentials.NewStaticCredentialsProvider("chaos", "chaos", ""),
+			RetryMaxAttempts: 1, // observe each fault, not the SDK's retries of it
+			HTTPClient:       &http.Client{Transport: tr},
+		})
+	}
+	db := client(p.URL())
+	// direct reads DynamoDB Local itself, so what a fault did to the table is checked without
+	// trusting the proxy that injected it. Same key and region: CI's DynamoDB Local has no -sharedDb.
+	direct := client(endpoint)
 	table := fmt.Sprintf("faultproxy-%d", time.Now().UnixNano())
 	_, err := db.CreateTable(ctx, &dynamodb.CreateTableInput{
 		TableName:            aws.String(table),
@@ -326,7 +364,7 @@ func TestDynamoAgainstDynamoDBLocalWithSDK(t *testing.T) {
 		})
 		return err
 	}
-	exists := func(k string) bool {
+	existsVia := func(db *dynamodb.Client, k string) bool {
 		out, err := db.GetItem(ctx, &dynamodb.GetItemInput{
 			TableName:      aws.String(table),
 			Key:            map[string]types.AttributeValue{"k": &types.AttributeValueMemberS{Value: k}},
@@ -337,6 +375,7 @@ func TestDynamoAgainstDynamoDBLocalWithSDK(t *testing.T) {
 		}
 		return out.Item != nil
 	}
+	exists := func(k string) bool { return existsVia(direct, k) }
 
 	if err := put("a"); err != nil {
 		t.Fatalf("clean PutItem: %v", err)
@@ -347,8 +386,11 @@ func TestDynamoAgainstDynamoDBLocalWithSDK(t *testing.T) {
 	if err := put("b"); !errors.As(err, &thr) {
 		t.Fatalf("throttled PutItem: %v, want ProvisionedThroughputExceededException", err)
 	}
-	if exists("b") { // reads still work while writes are refused
+	if exists("b") {
 		t.Fatal("throttled write was applied")
+	}
+	if existsVia(db, "b") || !existsVia(db, "a") { // reads still pass the proxy while writes are refused
+		t.Fatal("a read through the write-throttling proxy saw the wrong table")
 	}
 
 	p.Set(DynamoConfig{Rules: []Rule{{Ops: []string{"PutItem"}, Prob: 1, Fault: InternalError, After: true}}})
@@ -388,7 +430,75 @@ func TestDynamoAgainstDynamoDBLocalWithSDK(t *testing.T) {
 		t.Fatalf("GetItem across a blackhole: %v, want a timeout", err)
 	}
 	p.Heal()
-	if !exists("a") {
-		t.Fatal("after Heal: item a missing")
+	if !existsVia(db, "a") {
+		t.Fatal("after Heal: item a missing through the proxy")
+	}
+}
+
+func TestStreamKeyNamesTheAddressedPartition(t *testing.T) {
+	for _, tc := range []struct{ op, body, want string }{
+		{"PutItem", `{"TableName":"aether-log","Item":{"room_id":{"S":"r1"},"room_seq":{"N":"7"}}}`, "PutItem/aether-log/room_id=r1"},
+		{"UpdateItem", `{"TableName":"aether-leases","Key":{"room_id":{"S":"r2"}}}`, "UpdateItem/aether-leases/room_id=r2"},
+		{"PutItem", `{"TableName":"aether-members","Item":{"node_id":{"S":"n1"}}}`, "PutItem/aether-members/node_id=n1"},
+		{"TransactWriteItems", `{"TransactItems":[{"Put":{"TableName":"aether-log","Item":{"room_id":{"S":"r3"}}}}]}`, "TransactWriteItems/aether-log/room_id=r3"},
+		{"Query", `{"TableName":"aether-log","ExpressionAttributeValues":{":s":{"N":"4"},":r":{"S":"r4"}}}`, "Query/aether-log/:r=r4"},
+		{"Scan", `{"TableName":"aether-members"}`, "Scan/aether-members/"},
+		{"PutItem", `not json`, "PutItem//"},
+	} {
+		if got := StreamKey(tc.op, []byte(tc.body)); got != tc.want {
+			t.Errorf("StreamKey(%s, %s) = %q, want %q", tc.op, tc.body, got, tc.want)
+		}
+	}
+}
+
+// Each room's requests meet the same faults for a seed however rooms interleave, so one room's
+// append sequence replays even when other rooms' traffic arrives in a different order.
+func TestDynamoKeyedStreamsReplayWhateverTheInterleaving(t *testing.T) {
+	noLeak(t)
+	f := newFakeDynamo(t)
+	put := func(ctx context.Context, url, room string) int {
+		body := `{"TableName":"aether-log","Item":{"room_id":{"S":"` + room + `"}}}`
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+		req.Header.Set("X-Amz-Target", "DynamoDB_20120810.PutItem")
+		req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		resp, err := (&http.Client{Transport: &http.Transport{DisableKeepAlives: true}}).Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	run := func(order []string) map[string][]int {
+		p, err := NewDynamo("keyed", "127.0.0.1:0", f.srv.URL, NewRand(3))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+		p.AddRule(Rule{Ops: WriteOps, Prob: 0.4, Fault: Throttle})
+		out := map[string][]int{}
+		for _, room := range order {
+			out[room] = append(out[room], put(context.Background(), p.URL(), room))
+		}
+		return out
+	}
+	var grouped, interleaved []string
+	for i := range 30 {
+		grouped = append(grouped, "a")
+		interleaved = append(interleaved, []string{"a", "b"}[i%2], []string{"b", "a"}[i%2])
+	}
+	for range 30 {
+		grouped = append(grouped, "b")
+	}
+	g, il := run(grouped), run(interleaved)
+	for _, room := range []string{"a", "b"} {
+		if !slices.Equal(g[room], il[room]) {
+			t.Fatalf("room %s's faults changed with the interleaving:\n%v\n%v", room, g[room], il[room])
+		}
+		if !slices.Contains(g[room], 400) || !slices.Contains(g[room], 200) {
+			t.Fatalf("room %s: outcomes did not mix: %v", room, g[room])
+		}
+	}
+	if slices.Equal(g["a"], g["b"]) {
+		t.Fatal("two rooms drew the same faults")
 	}
 }

@@ -7,7 +7,9 @@
 // re-runs the same fault schedule from its seed. Each independent stream of decisions (one TCP
 // connection, one WebSocket direction, the DynamoDB request stream) gets its own sub-source derived
 // from the seed and a stable label, so concurrency between streams does not reshuffle the decisions
-// inside any one of them.
+// inside any one of them. Labels name the client where the protocol allows: a WebSocket session by
+// its [StreamHeader], a DynamoDB request by its [StreamKey]. A TCP connection has no such identity
+// and is named by accept order (see [NewTCP]).
 package faultproxy
 
 import (

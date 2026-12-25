@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -431,5 +433,183 @@ func TestTCPFrontsRealRedis(t *testing.T) {
 	p.ResetAll()
 	if _, err := ping(soon); err == nil || isTimeout(err) {
 		t.Fatalf("PING after reset: %v, want a reset", err)
+	}
+}
+
+// endpoint is a target that accepts one connection and reports what its reads return: the bytes
+// that arrive, then how the stream ended (io.EOF for a FIN, ECONNRESET for an abort).
+type endpoint struct {
+	ln    net.Listener
+	conn  chan net.Conn
+	data  chan []byte
+	ended chan error
+}
+
+func newEndpoint(t *testing.T) *endpoint {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &endpoint{ln: ln, conn: make(chan net.Conn, 1), data: make(chan []byte, 1024), ended: make(chan error, 1)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		e.conn <- c
+		for {
+			buf := make([]byte, 64<<10)
+			n, err := c.Read(buf)
+			if n > 0 {
+				e.data <- buf[:n]
+			}
+			if err != nil {
+				e.ended <- err
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		select {
+		case c := <-e.conn:
+			_ = c.Close()
+		default:
+		}
+		<-done
+	})
+	return e
+}
+
+func (e *endpoint) addr() string { return e.ln.Addr().String() }
+
+// read returns the next n bytes the endpoint received.
+func (e *endpoint) read(t *testing.T, n int) []byte {
+	t.Helper()
+	var got []byte
+	for len(got) < n {
+		select {
+		case b := <-e.data:
+			got = append(got, b...)
+		case <-time.After(soon):
+			t.Fatalf("endpoint got %d of %d bytes", len(got), n)
+		}
+	}
+	return got
+}
+
+// Under a partition the end of a stream is held like its bytes: a peer that learned of a FIN or a
+// reset at once would find dead peers far more easily than it can across a real partition.
+func TestTCPBlackholeHoldsCloseAndAbortUntilHeal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		end   func(c *net.TCPConn) error
+		check func(err error) bool
+	}{
+		{
+			"half-close", func(c *net.TCPConn) error { return c.CloseWrite() },
+			func(err error) bool { return errors.Is(err, io.EOF) },
+		},
+		{
+			"abort", func(c *net.TCPConn) error { _ = c.SetLinger(0); return c.Close() },
+			func(err error) bool { return errors.Is(err, syscall.ECONNRESET) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noLeak(t)
+			up := newEndpoint(t)
+			p := newTCP(t, up.addr())
+			c := dial(t, p.Addr()).(*net.TCPConn)
+			if _, err := c.Write([]byte("hi")); err != nil {
+				t.Fatal(err)
+			}
+			if got := up.read(t, 2); string(got) != "hi" {
+				t.Fatalf("upstream got %q", got)
+			}
+
+			p.Blackhole()
+			if err := tc.end(c); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-up.ended:
+				t.Fatalf("upstream learned of the %s across a partition: %v", tc.name, err)
+			case <-time.After(300 * time.Millisecond):
+			}
+
+			p.Heal()
+			select {
+			case err := <-up.ended:
+				if !tc.check(err) {
+					t.Fatalf("after Heal the upstream saw %v, want the %s", err, tc.name)
+				}
+			case <-time.After(soon):
+				t.Fatalf("the %s never reached the upstream after Heal", tc.name)
+			}
+		})
+	}
+}
+
+// The other direction: the target's abort is held from the client the same way.
+func TestTCPBlackholeHoldsTargetAbortUntilHeal(t *testing.T) {
+	noLeak(t)
+	up := newEndpoint(t)
+	p := newTCP(t, up.addr())
+	c := dial(t, p.Addr())
+	if _, err := c.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	up.read(t, 2)
+	target := (<-up.conn).(*net.TCPConn)
+
+	p.Blackhole()
+	_ = target.SetLinger(0)
+	_ = target.Close()
+	_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := c.Read(make([]byte, 1)); !isTimeout(err) {
+		t.Fatalf("client learned of the target's abort across a partition: %v", err)
+	}
+
+	p.Heal()
+	_ = c.SetReadDeadline(time.Now().Add(soon))
+	if _, err := c.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("after Heal the client read %v, want the abort", err)
+	}
+}
+
+// Heal delivers everything a partition held, in the order it was sent, however many chunks it was.
+func TestTCPHealDeliversHeldChunksInOrder(t *testing.T) {
+	noLeak(t)
+	up := newEndpoint(t)
+	p := newTCP(t, up.addr())
+	p.SetLatency(0, 3*time.Millisecond) // per-chunk delays, so order cannot come from timing alone
+	c := dial(t, p.Addr())
+	if _, err := c.Write([]byte("<")); err != nil {
+		t.Fatal(err)
+	}
+	up.read(t, 1)
+
+	p.Blackhole()
+	var want []byte
+	for i := range 40 { // separate writes with gaps, so the proxy reads them as separate chunks
+		b := bytes.Repeat([]byte{byte('A' + i%26)}, 512+i)
+		want = append(want, b...)
+		if _, err := c.Write(b); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case b := <-up.data:
+		t.Fatalf("%d bytes crossed the partition", len(b))
+	default:
+	}
+	p.Heal()
+	if got := up.read(t, len(want)); !bytes.Equal(got, want) {
+		t.Fatal("held chunks were delivered out of order")
 	}
 }

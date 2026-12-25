@@ -427,6 +427,37 @@ func TestWSRelaysCloseCodes(t *testing.T) {
 	<-closed
 }
 
+// A close frame with no status code (what browser and Node ws.close() send) is a clean close, not a
+// vanished peer: it must arrive as the same status-less close (1005), in both directions.
+func TestWSRelaysStatuslessClose(t *testing.T) {
+	noLeak(t)
+	up := newWSUpstream(t)
+	p := newWSProxy(t, up.url(), 1)
+
+	c := wsDial(t, p.URL(), nil)
+	send(t, c, "x")
+	recvN(t, c, 1, soon)
+	_ = c.Close(websocket.StatusNoStatusRcvd, "") // an empty close payload on the wire
+	s := up.session(t, 0)
+	<-s.done
+	if code := websocket.CloseStatus(s.err()); code != websocket.StatusNoStatusRcvd {
+		t.Fatalf("upstream saw %v (%v), want a status-less close (1005), not an abort", code, s.err())
+	}
+
+	c2 := wsDial(t, p.URL(), nil)
+	send(t, c2, "x")
+	recvN(t, c2, 1, soon)
+	s2 := up.session(t, 1)
+	closed := make(chan struct{})
+	go func() { defer close(closed); _ = s2.conn.Close(websocket.StatusNoStatusRcvd, "") }()
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
+	defer cancel()
+	if _, _, err := c2.Read(ctx); websocket.CloseStatus(err) != websocket.StatusNoStatusRcvd {
+		t.Fatalf("client saw %v, want a status-less close (1005)", err)
+	}
+	<-closed
+}
+
 // An oversized message must reach the gateway so the gateway's own limit is what is tested.
 func TestWSPassesLargeMessages(t *testing.T) {
 	noLeak(t)
@@ -557,5 +588,109 @@ func TestWSCloseSeversSessions(t *testing.T) {
 	defer cancel()
 	if _, _, err := c.Read(ctx); err == nil {
 		t.Fatal("session survived Close")
+	}
+}
+
+// A frame still waiting out its Delay when the session ends was never delivered: it counts as
+// Dropped, so Frames + Duplicated == Delivered + Dropped once the session is over.
+// The same accounting when the Delay and Reorder timers fire around the moment the session ends:
+// a frame whose timer fires as the session closes must be counted once, as delivered or dropped.
+func TestWSAccountingHoldsWhenTimersFireAsTheSessionEnds(t *testing.T) {
+	noLeak(t)
+	up := newWSUpstream(t)
+	p := newWSProxy(t, up.url(), 1)
+	p.SetFaults(ServerToClient, FrameFaults{
+		Delay: 0.5, MinDelay: 0, MaxDelay: 3 * time.Millisecond,
+		Duplicate: 0.3, Reorder: 0.5, ReorderWindow: 2 * time.Millisecond,
+	})
+	msgs := make([]string, 40)
+	for i := range msgs {
+		msgs[i] = fmt.Sprintf("m%d", i)
+	}
+	for i := range 40 {
+		c := wsDial(t, p.URL(), nil)
+		send(t, c, msgs...)
+		time.Sleep(time.Duration(i%8) * 500 * time.Microsecond) // cut at a spread of moments
+		p.Cut()
+		eventually(t, soon, "the session to end", func() bool { return p.Stats().Live == 0 })
+		_ = c.CloseNow()
+		if st := p.Stats().Dir[ServerToClient]; st.Frames+st.Duplicated != st.Delivered+st.Dropped {
+			t.Fatalf("after session %d: server→client stats %+v: frames+duplicated != delivered+dropped", i, st)
+		}
+	}
+}
+
+func TestWSFramesLostAtCloseCountAsDropped(t *testing.T) {
+	noLeak(t)
+	up := newWSUpstream(t)
+	p := newWSProxy(t, up.url(), 1)
+	p.SetFaults(ServerToClient, FrameFaults{Delay: 1, MinDelay: time.Hour, MaxDelay: time.Hour})
+	c := wsDial(t, p.URL(), nil)
+	send(t, c, "a", "b", "c")
+	s := up.session(t, 0)
+	eventually(t, soon, "3 frames upstream", func() bool { return len(s.received()) == 3 })
+	eventually(t, soon, "3 echoes held in their delay", func() bool { return p.Stats().Dir[ServerToClient].Delayed == 3 })
+	p.Cut()
+	eventually(t, soon, "the session to end", func() bool { return p.Stats().Live == 0 })
+	st := p.Stats().Dir[ServerToClient]
+	if st.Delivered != 0 || st.Dropped != 3 || st.Frames+st.Duplicated != st.Delivered+st.Dropped {
+		t.Fatalf("server→client stats %+v, want 3 frames, 0 delivered, 3 dropped", st)
+	}
+}
+
+// With a StreamHeader, a client's faults follow the client, not the order clients happened to
+// connect in, so a multi-client seed replays. Without one, sessions are named by accept order.
+func TestWSKeyedStreamsReplayWhateverTheConnectOrder(t *testing.T) {
+	noLeak(t)
+	up := newWSUpstream(t)
+	// run connects the named clients in order and returns what the upstream received from each.
+	run := func(keyed bool, order ...string) map[string][]string {
+		p, err := NewWS("keyed", "127.0.0.1:0", up.url(), NewRand(5))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = p.Close() }()
+		p.SetFaults(ClientToServer, FrameFaults{Drop: 0.3})
+		out := map[string][]string{}
+		for _, who := range order {
+			var hdr http.Header
+			if keyed {
+				hdr = http.Header{StreamHeader: {who}}
+			}
+			n, f0 := up.count(), p.Stats().Dir[ClientToServer].Frames
+			c := wsDial(t, p.URL()+"/v1/ws?who="+who, hdr)
+			send(t, c, seq(60)...)
+			eventually(t, soon, who+"'s 60 frames through the reader", func() bool {
+				return p.Stats().Dir[ClientToServer].Frames == f0+60
+			})
+			p.SetFaults(ClientToServer, FrameFaults{})
+			send(t, c, "end")
+			s := up.session(t, n)
+			if s.query != "who="+who || s.header.Get(StreamHeader) != "" {
+				t.Fatalf("upstream session: query %q, stream header %q (must not be forwarded)", s.query, s.header.Get(StreamHeader))
+			}
+			eventually(t, soon, who+"'s end marker", func() bool { return slices.Contains(s.received(), "end") })
+			got := s.received()
+			out[who] = got[:slices.Index(got, "end")]
+			_ = c.CloseNow()
+			p.SetFaults(ClientToServer, FrameFaults{Drop: 0.3})
+		}
+		return out
+	}
+	ab, ba := run(true, "alice", "bob"), run(true, "bob", "alice")
+	for _, who := range []string{"alice", "bob"} {
+		if !slices.Equal(ab[who], ba[who]) {
+			t.Fatalf("%s's faults changed with the connect order:\n%v\n%v", who, ab[who], ba[who])
+		}
+		if len(ab[who]) == 60 {
+			t.Fatalf("no faults fired for %s", who)
+		}
+	}
+	if slices.Equal(ab["alice"], ab["bob"]) {
+		t.Fatal("two keys drew the same faults")
+	}
+	// Unkeyed sessions are named by accept order: swapping the order swaps the faults.
+	if u1, u2 := run(false, "alice", "bob"), run(false, "bob", "alice"); slices.Equal(u1["alice"], u2["alice"]) {
+		t.Fatal("unkeyed sessions should follow accept order (this test would not notice keys being ignored)")
 	}
 }
