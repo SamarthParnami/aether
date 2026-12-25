@@ -1,4 +1,4 @@
-# guarantee: I1/I2 ack-after-persist: a commit is confirmed only once its append landed
+# guarantee: I1 no confirmed event lost: a commit is confirmed only once its append landed (ack-after-persist)
 # run: TestDST_Matrix
 diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
 index 2239c3f..4ab22da 100644

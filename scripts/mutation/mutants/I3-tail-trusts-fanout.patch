@@ -1,4 +1,4 @@
-# guarantee: I4 in order, gap-free: Tail reads events from the log; fan-out is only a wake-up
+# guarantee: I3 same order for everyone: Tail reads events from the log; fan-out is only a wake-up
 # run: TestDST_Matrix
 diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
 index 9cb129c..09bcae7 100644
