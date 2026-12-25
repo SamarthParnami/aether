@@ -69,6 +69,8 @@ means the machine failed (a port in use, a store that does not answer).
 | `AETHER_RPC_TIMEOUT` | `5s` | Deadline on each unary gateway→owner RPC (Commit, GetSnapshot, Broadcast), via `gateway.WithOwnerCallTimeout`; the owner sees it as `Connect-Timeout-Ms`. Streams are exempt. The default sits 1s under the 6s lease TTL, so a commit stuck on a frozen owner is Nacked UNAVAILABLE about when that owner's lease lapses; keep it below `AETHER_LEASE_TTL`. |
 | `AETHER_MAX_ROOMS` | `0` | Per-node room cap (`0` = unlimited). |
 | `AETHER_RPC_MAX_STREAMS` | `10000` | HTTP/2 concurrent streams per RPC connection. |
+| `AETHER_PRESENCE_INTERVAL` | `30s` | Presence beat interval every `Joined` advertises (`presence_interval_seconds`). The owner declares a participant gone after 3 × its stated interval + 10 s without a beat. |
+| `AETHER_PRESENCE_INTERVAL_MIN` / `_MAX` | `20s` / `120s` | The inclusive range a beat may state (`Presence.interval_seconds`). A beat outside it is refused `Nack{INVALID}`. Whole seconds; `min ≤ default ≤ max`, else the node exits 2. The 20 s floor covers browsers' once-a-minute hidden-tab timers (3 × 20 + 10 = 70 s). |
 | `AETHER_LOG_LEVEL` / `AETHER_LOG_FORMAT` | `info` / `json` (dev `text`) | |
 
 Seams that are not wired yet: `AETHER_STORE=dynamodb`, `AETHER_REDIS_ADDR` and

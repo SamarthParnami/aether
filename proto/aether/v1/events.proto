@@ -91,9 +91,11 @@ message Cursor {
 // Presence announces that a participant is here, or is leaving.
 //
 // A client repeats its Presence (a "beat") every interval_seconds while it is in the room. The room's
-// owner, and every other client, treats a participant as gone after 3 × interval_seconds + 10 s with
+// owner, and every other client, treats a connection as gone after 3 × interval_seconds + 10 s with
 // no beat (100 s at 30 s, 190 s at 60 s); the owner then broadcasts Presence{participant_id,
-// leaving: true} on their behalf.
+// leaving: true} on its behalf, with that connection's client id as Ephemeral.origin_client_id.
+// Presence is kept per connection (origin_client_id), not per participant: one person in two tabs
+// is two connections, and one tab falling silent does not remove the other.
 message Presence {
   string participant_id = 1;
   string display_name = 2;
