@@ -38,8 +38,13 @@ var semantic = dynamo.WithCallTimeout(2 * time.Minute)
 
 // TestConformance runs the shared suite against DynamoDB Local. One table serves every case:
 // coordtest.Run puts each case's rooms under a prefix of their own.
+//
+// Every HTTP attempt is timed: if a call runs out of budget, the log shows whether the store was
+// slow to answer one attempt or the SDK retried.
 func TestConformance(t *testing.T) {
-	api, table, _ := local(t)
+	ep := testinfra.DynamoDBEndpoint(t)
+	api, _ := newClient(t, ep, timed(t, &timing{}))
+	table := newTable(t, api)
 	c := dynamo.New(api, table, semantic)
 	coordtest.Run(t, func(*testing.T) coord.Coordinator { return c })
 }

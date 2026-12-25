@@ -325,3 +325,93 @@ func seeded(t *testing.T) func(n int) int {
 		return r.IntN(n)
 	}
 }
+
+// --- per-attempt timing ----------------------------------------------------------------------------
+
+// timing records every HTTP attempt a client makes, so a run that times out can show WHERE the time
+// went: one attempt the store was slow to answer (DynamoDB Local busy, or the machine stalling it)
+// or several attempts (SDK retries).
+type timing struct {
+	mu       sync.Mutex
+	attempts int
+	slowest  time.Duration
+	slow     []attempt // attempts that took longer than slowAttempt
+}
+
+type attempt struct {
+	at      time.Time
+	target  string // X-Amz-Target, e.g. DynamoDB_20120810.UpdateItem
+	room    string
+	took    time.Duration
+	outcome string
+}
+
+const slowAttempt = time.Second
+
+var roomInBody = regexp.MustCompile(`"room_id":\{"S":"([^"]*)"\}`)
+
+type timedTransport struct {
+	next http.RoundTripper
+	rec  *timing
+}
+
+func (tt timedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	var room string
+	if r.Body != nil {
+		body, err := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		if m := roomInBody.FindSubmatch(body); m != nil {
+			room = string(m[1])
+		}
+	}
+	start := time.Now()
+	resp, err := tt.next.RoundTrip(r)
+	took := time.Since(start)
+	outcome := "no response"
+	switch {
+	case err != nil:
+		outcome = err.Error()
+	case resp != nil:
+		outcome = resp.Status
+	}
+	tt.rec.mu.Lock()
+	tt.rec.attempts++
+	tt.rec.slowest = max(tt.rec.slowest, took)
+	if took > slowAttempt {
+		tt.rec.slow = append(tt.rec.slow, attempt{start, r.Header.Get("X-Amz-Target"), room, took, outcome})
+	}
+	tt.rec.mu.Unlock()
+	return resp, err
+}
+
+// timed makes a client record its attempts in rec, and report them when the test ends: a summary
+// always, and every slow attempt (up to 50) when the test failed.
+func timed(t *testing.T, rec *timing) clientOpt {
+	t.Cleanup(func() {
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		t.Logf("store attempts: %d, slowest %s, %d over %s", rec.attempts, rec.slowest, len(rec.slow), slowAttempt)
+		if !t.Failed() {
+			return
+		}
+		for i, a := range rec.slow {
+			if i == 50 {
+				t.Logf("… %d more", len(rec.slow)-50)
+				break
+			}
+			t.Logf("slow attempt at %s: %s room=%q took %s → %s",
+				a.at.Format("15:04:05.000"), a.target, a.room, a.took, a.outcome)
+		}
+	})
+	return func(o *dynamodb.Options) {
+		hc, ok := o.HTTPClient.(*http.Client)
+		if !ok {
+			t.Fatalf("timed: HTTPClient is %T, want *http.Client", o.HTTPClient)
+		}
+		o.HTTPClient = &http.Client{Transport: timedTransport{hc.Transport, rec}}
+	}
+}
