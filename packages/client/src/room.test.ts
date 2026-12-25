@@ -9,7 +9,7 @@ import {
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { describe, expect, it, vi } from 'vitest';
 
-import { MAX_BODY_BYTES, Room, type RoomOptions } from './room.js';
+import { MAX_BODY_BYTES, MAX_BROADCAST_BYTES, Room, type RoomOptions } from './room.js';
 import { memoryTransportPair, type ServerEnd } from './transport.js';
 
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -170,8 +170,7 @@ describe('Room', () => {
   });
 
   it('refuses a write that could never be delivered, so it cannot block the ones after it', async () => {
-    const onError = vi.fn();
-    const { room, server } = await joinedRoom({ onError });
+    const { room, server } = await joinedRoom();
     const kv = (value: Uint8Array) =>
       create(EventBodySchema, { kind: { case: 'kvSet', value: { key: 'k', value } } });
     const overhead = toBinary(EventBodySchema, kv(new Uint8Array(MAX_BODY_BYTES - 100))).length;
@@ -180,17 +179,35 @@ describe('Room', () => {
 
     await expect(room.commit(kv(new Uint8Array(largest + 1)))).rejects.toThrow(RangeError);
     await expect(room.commit(kv('text' as never))).rejects.toThrow(TypeError);
-    room.broadcast(
-      create(EphemeralBodySchema, {
-        kind: { case: 'kvSet', value: { key: 'k', value: new Uint8Array(MAX_BODY_BYTES) } },
-      }),
-    );
-    expect(onError).toHaveBeenCalledWith('bad_broadcast', expect.stringContaining('limit'));
     expect(room.pendingCommits()).toBe(0);
 
     void room.commit(kv(new Uint8Array(largest))).catch(() => undefined);
     const msg = await recvClient(server); // the first frame since the Join
     expect(msg.body.case === 'commit' && msg.body.value.clientSeq).toBe(1n);
+    room.close();
+  });
+
+  it('drops a broadcast over the limit and says so', async () => {
+    const onError = vi.fn();
+    const { room, server } = await joinedRoom({ onError });
+    const kv = (size: number) =>
+      create(EphemeralBodySchema, {
+        kind: { case: 'kvSet', value: { key: 'k', value: new Uint8Array(size) } },
+      });
+    const overhead = toBinary(EphemeralBodySchema, kv(MAX_BROADCAST_BYTES - 100)).length;
+    const largest = MAX_BROADCAST_BYTES - 100 + (MAX_BROADCAST_BYTES - overhead);
+    expect(toBinary(EphemeralBodySchema, kv(largest))).toHaveLength(MAX_BROADCAST_BYTES);
+
+    room.broadcast(kv(largest + 1));
+    expect(onError).toHaveBeenCalledExactlyOnceWith(
+      'bad_broadcast',
+      expect.stringContaining('limit'),
+    );
+    room.broadcast(kv(largest));
+    const { body } = await recvClient(server); // the first frame since the Join
+    const sent = body.case === 'broadcast' ? body.value.body?.kind : undefined;
+    expect(sent?.case === 'kvSet' && sent.value.value.length).toBe(largest);
+    expect(onError).toHaveBeenCalledOnce();
     room.close();
   });
 
