@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,17 +36,16 @@ func TestTCPForwardsBothWays(t *testing.T) {
 	c := dial(t, p.Addr())
 	msg := make([]byte, 200<<10) // spans many chunks
 	_, _ = rand.Read(msg)
-	got, err := roundTrip(c, msg, 5*time.Second)
+	got, err := roundTrip(c, msg, soon)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(got, msg) {
 		t.Fatal("echo through the proxy corrupted the stream")
 	}
-	st := p.Stats()
-	if st.BytesUp != int64(len(msg)) || st.BytesDown != int64(len(msg)) || st.Accepted != 1 || st.Live != 1 {
-		t.Fatalf("stats = %+v", st)
-	}
+	// Bytes are counted after their write returns, which can be just after the peer read them.
+	want := TCPStats{Accepted: 1, Live: 1, BytesUp: int64(len(msg)), BytesDown: int64(len(msg))}
+	eventually(t, soon, fmt.Sprintf("stats %+v", want), func() bool { return p.Stats() == want })
 }
 
 func TestTCPLatencyDelaysEachDirection(t *testing.T) {
@@ -55,7 +56,7 @@ func TestTCPLatencyDelaysEachDirection(t *testing.T) {
 
 	c := dial(t, p.Addr())
 	start := time.Now()
-	if _, err := roundTrip(c, []byte("ping"), 5*time.Second); err != nil {
+	if _, err := roundTrip(c, []byte("ping"), soon); err != nil {
 		t.Fatal(err)
 	}
 	// One delay up, one delay down.
@@ -63,13 +64,20 @@ func TestTCPLatencyDelaysEachDirection(t *testing.T) {
 		t.Fatalf("round trip took %s, want ≥ 160ms with 80ms each way", rtt)
 	}
 
+	// After Clear, the fastest of a few round trips must be under one injected delay pair. Taking
+	// the best of five keeps a scheduler stall on a loaded machine from passing for leftover delay;
+	// a Clear that left the latency in place makes every round trip ≥ 160ms.
 	p.Clear()
-	start = time.Now()
-	if _, err := roundTrip(c, []byte("ping"), 5*time.Second); err != nil {
-		t.Fatal(err)
+	best := time.Hour
+	for range 5 {
+		start = time.Now()
+		if _, err := roundTrip(c, []byte("ping"), soon); err != nil {
+			t.Fatal(err)
+		}
+		best = min(best, time.Since(start))
 	}
-	if rtt := time.Since(start); rtt > 150*time.Millisecond {
-		t.Fatalf("round trip after Clear took %s, want no injected delay", rtt)
+	if best > 150*time.Millisecond {
+		t.Fatalf("fastest round trip after Clear took %s, want no injected delay", best)
 	}
 }
 
@@ -99,7 +107,7 @@ func TestTCPJitterKeepsOrder(t *testing.T) {
 	for i := range 300 {
 		fmt.Fprintf(&want, "%05d;", i)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_ = c.SetReadDeadline(time.Now().Add(soon))
 	got := make([]byte, want.Len())
 	if _, err := io.ReadFull(c, got); err != nil {
 		t.Fatal(err)
@@ -118,15 +126,15 @@ func TestTCPRefuseNewResetsOnlyNewConnections(t *testing.T) {
 	p := newTCP(t, echo.addr())
 
 	old := dial(t, p.Addr())
-	if _, err := roundTrip(old, []byte("a"), 2*time.Second); err != nil {
+	if _, err := roundTrip(old, []byte("a"), soon); err != nil {
 		t.Fatal(err)
 	}
 	p.RefuseNew(true)
 	// The kernel completes the handshake and the proxy then resets it — so fast on loopback that
 	// the reset can beat connect() returning. Either way the client must see a reset, never a
 	// working connection or a hang.
-	if fresh, err := net.DialTimeout("tcp", p.Addr(), 2*time.Second); err == nil {
-		_, err = roundTrip(fresh, []byte("b"), 2*time.Second)
+	if fresh, err := net.DialTimeout("tcp", p.Addr(), soon); err == nil {
+		_, err = roundTrip(fresh, []byte("b"), soon)
 		_ = fresh.Close()
 		if err == nil || isTimeout(err) {
 			t.Fatalf("refused connection: err = %v, want a reset/EOF", err)
@@ -134,7 +142,7 @@ func TestTCPRefuseNewResetsOnlyNewConnections(t *testing.T) {
 	} else if !isReset(err) {
 		t.Fatalf("refused connection: dial err = %v, want a reset", err)
 	}
-	if _, err := roundTrip(old, []byte("c"), 2*time.Second); err != nil {
+	if _, err := roundTrip(old, []byte("c"), soon); err != nil {
 		t.Fatalf("existing connection broken by RefuseNew: %v", err)
 	}
 	if got := echo.accepted.Load(); got != 1 {
@@ -142,7 +150,7 @@ func TestTCPRefuseNewResetsOnlyNewConnections(t *testing.T) {
 	}
 	p.Heal()
 	again := dial(t, p.Addr())
-	if _, err := roundTrip(again, []byte("d"), 2*time.Second); err != nil {
+	if _, err := roundTrip(again, []byte("d"), soon); err != nil {
 		t.Fatalf("after Heal: %v", err)
 	}
 	if st := p.Stats(); st.Refused != 1 {
@@ -156,22 +164,22 @@ func TestTCPResetAllResetsBothSides(t *testing.T) {
 	p := newTCP(t, echo.addr())
 
 	c := dial(t, p.Addr())
-	if _, err := roundTrip(c, []byte("x"), 2*time.Second); err != nil {
+	if _, err := roundTrip(c, []byte("x"), soon); err != nil {
 		t.Fatal(err)
 	}
 	if n := p.ResetAll(); n != 1 {
 		t.Fatalf("ResetAll reset %d connections, want 1", n)
 	}
-	_, err := roundTrip(c, []byte("y"), 2*time.Second)
+	_, err := roundTrip(c, []byte("y"), soon)
 	if err == nil || isTimeout(err) {
 		t.Fatalf("client after reset: err = %v, want a reset", err)
 	}
-	eventually(t, 2*time.Second, "the target to see the reset", func() bool {
+	eventually(t, soon, "the target to see the reset", func() bool {
 		return len(echo.serverErrors()) == 1 && isReset(echo.serverErrors()[0])
 	})
-	eventually(t, 2*time.Second, "the proxy to forget the connection", func() bool { return p.Stats().Live == 0 })
+	eventually(t, soon, "the proxy to forget the connection", func() bool { return p.Stats().Live == 0 })
 	// The proxy itself keeps working.
-	if _, err := roundTrip(dial(t, p.Addr()), []byte("z"), 2*time.Second); err != nil {
+	if _, err := roundTrip(dial(t, p.Addr()), []byte("z"), soon); err != nil {
 		t.Fatalf("new connection after ResetAll: %v", err)
 	}
 }
@@ -182,7 +190,7 @@ func TestTCPBlackholeHoldsTrafficUntilHeal(t *testing.T) {
 	p := newTCP(t, echo.addr())
 
 	live := dial(t, p.Addr())
-	if _, err := roundTrip(live, []byte("before"), 2*time.Second); err != nil {
+	if _, err := roundTrip(live, []byte("before"), soon); err != nil {
 		t.Fatal(err)
 	}
 	p.Blackhole()
@@ -211,7 +219,7 @@ func TestTCPBlackholeHoldsTrafficUntilHeal(t *testing.T) {
 		c    net.Conn
 		want string
 	}{{live, "held"}, {fresh, "late"}} {
-		_ = tc.c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_ = tc.c.SetReadDeadline(time.Now().Add(soon))
 		got := make([]byte, len(tc.want))
 		if _, err := io.ReadFull(tc.c, got); err != nil {
 			t.Fatalf("after Heal: %v", err)
@@ -229,7 +237,7 @@ func TestTCPBlackholeBackpressures(t *testing.T) {
 	echo := newEchoServer(t)
 	p := newTCP(t, echo.addr())
 	c := dial(t, p.Addr())
-	if _, err := roundTrip(c, []byte("x"), 2*time.Second); err != nil {
+	if _, err := roundTrip(c, []byte("x"), soon); err != nil {
 		t.Fatal(err)
 	}
 	p.Blackhole()
@@ -275,7 +283,7 @@ func TestTCPHalfCloseIsForwarded(t *testing.T) {
 	if err := c.(*net.TCPConn).CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
-	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = c.SetReadDeadline(time.Now().Add(soon))
 	got, err := io.ReadAll(c) // the echo server sees EOF, echoes, closes; we read to EOF
 	if err != nil {
 		t.Fatal(err)
@@ -289,11 +297,11 @@ func TestTCPSetTargetRedirectsNewConnections(t *testing.T) {
 	noLeak(t)
 	a, b := newEchoServer(t), newEchoServer(t)
 	p := newTCP(t, a.addr())
-	if _, err := roundTrip(dial(t, p.Addr()), []byte("1"), 2*time.Second); err != nil {
+	if _, err := roundTrip(dial(t, p.Addr()), []byte("1"), soon); err != nil {
 		t.Fatal(err)
 	}
 	p.SetTarget(b.addr())
-	if _, err := roundTrip(dial(t, p.Addr()), []byte("2"), 2*time.Second); err != nil {
+	if _, err := roundTrip(dial(t, p.Addr()), []byte("2"), soon); err != nil {
 		t.Fatal(err)
 	}
 	if a.accepted.Load() != 1 || b.accepted.Load() != 1 {
@@ -351,7 +359,7 @@ func TestTCPProxiesH2C(t *testing.T) {
 		b, err := io.ReadAll(resp.Body)
 		return string(b), err
 	}
-	if body, err := get(2 * time.Second); err != nil || body != "proto=2" {
+	if body, err := get(soon); err != nil || body != "proto=2" {
 		t.Fatalf("h2c through the proxy: %q, %v", body, err)
 	}
 
@@ -379,7 +387,7 @@ func TestTCPProxiesH2C(t *testing.T) {
 	}()
 	select {
 	case <-errc:
-	case <-time.After(2 * time.Second):
+	case <-time.After(soon):
 		t.Fatal("stream survived a connection reset")
 	}
 	_ = resp.Body.Close()
@@ -390,7 +398,7 @@ func TestTCPProxiesH2C(t *testing.T) {
 		t.Fatal("call across a partition succeeded")
 	}
 	p.Heal()
-	if body, err := get(2 * time.Second); err != nil || body != "proto=2" {
+	if body, err := get(soon); err != nil || body != "proto=2" {
 		t.Fatalf("after Heal: %q, %v", body, err)
 	}
 }
@@ -410,7 +418,7 @@ func TestTCPFrontsRealRedis(t *testing.T) {
 		line, err := r.ReadString('\n')
 		return strings.TrimSpace(line), err
 	}
-	if got, err := ping(2 * time.Second); err != nil || got != "+PONG" {
+	if got, err := ping(soon); err != nil || got != "+PONG" {
 		t.Fatalf("PING = %q, %v", got, err)
 	}
 	p.Blackhole()
@@ -418,12 +426,190 @@ func TestTCPFrontsRealRedis(t *testing.T) {
 		t.Fatalf("PING across a partition: %v, want timeout", err)
 	}
 	p.Heal() // the held PING is delivered and answered
-	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(soon))
 	if line, err := r.ReadString('\n'); err != nil || strings.TrimSpace(line) != "+PONG" {
 		t.Fatalf("held PING after Heal = %q, %v", line, err)
 	}
 	p.ResetAll()
-	if _, err := ping(2 * time.Second); err == nil || isTimeout(err) {
+	if _, err := ping(soon); err == nil || isTimeout(err) {
 		t.Fatalf("PING after reset: %v, want a reset", err)
+	}
+}
+
+// endpoint is a target that accepts one connection and reports what its reads return: the bytes
+// that arrive, then how the stream ended (io.EOF for a FIN, ECONNRESET for an abort).
+type endpoint struct {
+	ln    net.Listener
+	conn  chan net.Conn
+	data  chan []byte
+	ended chan error
+}
+
+func newEndpoint(t *testing.T) *endpoint {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &endpoint{ln: ln, conn: make(chan net.Conn, 1), data: make(chan []byte, 1024), ended: make(chan error, 1)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		e.conn <- c
+		for {
+			buf := make([]byte, 64<<10)
+			n, err := c.Read(buf)
+			if n > 0 {
+				e.data <- buf[:n]
+			}
+			if err != nil {
+				e.ended <- err
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		select {
+		case c := <-e.conn:
+			_ = c.Close()
+		default:
+		}
+		<-done
+	})
+	return e
+}
+
+func (e *endpoint) addr() string { return e.ln.Addr().String() }
+
+// read returns the next n bytes the endpoint received.
+func (e *endpoint) read(t *testing.T, n int) []byte {
+	t.Helper()
+	var got []byte
+	for len(got) < n {
+		select {
+		case b := <-e.data:
+			got = append(got, b...)
+		case <-time.After(soon):
+			t.Fatalf("endpoint got %d of %d bytes", len(got), n)
+		}
+	}
+	return got
+}
+
+// Under a partition the end of a stream is held like its bytes: a peer that learned of a FIN or a
+// reset at once would find dead peers far more easily than it can across a real partition.
+func TestTCPBlackholeHoldsCloseAndAbortUntilHeal(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		end   func(c *net.TCPConn) error
+		check func(err error) bool
+	}{
+		{
+			"half-close", func(c *net.TCPConn) error { return c.CloseWrite() },
+			func(err error) bool { return errors.Is(err, io.EOF) },
+		},
+		{
+			"abort", func(c *net.TCPConn) error { _ = c.SetLinger(0); return c.Close() },
+			func(err error) bool { return errors.Is(err, syscall.ECONNRESET) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noLeak(t)
+			up := newEndpoint(t)
+			p := newTCP(t, up.addr())
+			c := dial(t, p.Addr()).(*net.TCPConn)
+			if _, err := c.Write([]byte("hi")); err != nil {
+				t.Fatal(err)
+			}
+			if got := up.read(t, 2); string(got) != "hi" {
+				t.Fatalf("upstream got %q", got)
+			}
+
+			p.Blackhole()
+			if err := tc.end(c); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-up.ended:
+				t.Fatalf("upstream learned of the %s across a partition: %v", tc.name, err)
+			case <-time.After(300 * time.Millisecond):
+			}
+
+			p.Heal()
+			select {
+			case err := <-up.ended:
+				if !tc.check(err) {
+					t.Fatalf("after Heal the upstream saw %v, want the %s", err, tc.name)
+				}
+			case <-time.After(soon):
+				t.Fatalf("the %s never reached the upstream after Heal", tc.name)
+			}
+		})
+	}
+}
+
+// The other direction: the target's abort is held from the client the same way.
+func TestTCPBlackholeHoldsTargetAbortUntilHeal(t *testing.T) {
+	noLeak(t)
+	up := newEndpoint(t)
+	p := newTCP(t, up.addr())
+	c := dial(t, p.Addr())
+	if _, err := c.Write([]byte("hi")); err != nil {
+		t.Fatal(err)
+	}
+	up.read(t, 2)
+	target := (<-up.conn).(*net.TCPConn)
+
+	p.Blackhole()
+	_ = target.SetLinger(0)
+	_ = target.Close()
+	_ = c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := c.Read(make([]byte, 1)); !isTimeout(err) {
+		t.Fatalf("client learned of the target's abort across a partition: %v", err)
+	}
+
+	p.Heal()
+	_ = c.SetReadDeadline(time.Now().Add(soon))
+	if _, err := c.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+		t.Fatalf("after Heal the client read %v, want the abort", err)
+	}
+}
+
+// Heal delivers everything a partition held, in the order it was sent, however many chunks it was.
+func TestTCPHealDeliversHeldChunksInOrder(t *testing.T) {
+	noLeak(t)
+	up := newEndpoint(t)
+	p := newTCP(t, up.addr())
+	p.SetLatency(0, 3*time.Millisecond) // per-chunk delays, so order cannot come from timing alone
+	c := dial(t, p.Addr())
+	if _, err := c.Write([]byte("<")); err != nil {
+		t.Fatal(err)
+	}
+	up.read(t, 1)
+
+	p.Blackhole()
+	var want []byte
+	for i := range 40 { // separate writes with gaps, so the proxy reads them as separate chunks
+		b := bytes.Repeat([]byte{byte('A' + i%26)}, 512+i)
+		want = append(want, b...)
+		if _, err := c.Write(b); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case b := <-up.data:
+		t.Fatalf("%d bytes crossed the partition", len(b))
+	default:
+	}
+	p.Heal()
+	if got := up.read(t, len(want)); !bytes.Equal(got, want) {
+		t.Fatal("held chunks were delivered out of order")
 	}
 }
