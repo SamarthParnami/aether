@@ -617,7 +617,9 @@ func (r *Runtime) heldCountLocked(now time.Time) int {
 // The granted lease is recorded in owned: its expiry (a capacity cap has to count live leases, not
 // rooms ever touched) and its fencing token, which a renewal pass uses to tell "the record I renewed"
 // from "a newer grant that replaced it while the Renew was in flight". The token is not yet used to
-// fence writes — the room_seq conditional Append is still the only hard guard here.
+// fence writes — the room_seq conditional Append is still the only hard guard here. The write that
+// needs it most is logstore.WriteSnapshot (keyed by room_seq with the highest winning, but not
+// fenced): once fenced, a deposed owner cannot write a snapshot at all.
 func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.
