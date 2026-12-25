@@ -7,6 +7,8 @@
 //     logstore.ErrConflict (matched with errors.Is), and a rejected Append changes nothing. This is
 //     the split-brain guard: of several writers racing for the same room_seq exactly one wins.
 //   - An event whose room_seq is not expectedSeq is logstore.ErrInvalidEvent and writes nothing.
+//   - An event (and, for now, a snapshot blob) up to logstore.MaxEventBytes is stored; one byte
+//     more is logstore.ErrTooLarge, an ErrInvalidEvent checked before the fence, and writes nothing.
 //   - Read(from) returns exactly the events with room_seq > from, ascending, equal to what was
 //     appended, isolated from later mutation by the caller — across any page boundary a backing
 //     store has (by item count or by bytes).
@@ -19,7 +21,8 @@
 //     particular, once a new owner's Fence returns the old owner cannot write even head+1.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
-//     that wraps the context's error, is never a lost-ownership error, and writes nothing — even
+//     that wraps the context's error, is never a lost-ownership error nor ErrUnavailable (the
+//     caller gave up; the store did not fail), and writes nothing — even
 //     when the write would also have failed (precedence: context, then the event's validity, then
 //     the fence, then the sequence).
 package logstoretest
@@ -102,6 +105,7 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 		{"ConcurrentRoomsDoNotInterfere", plain(testConcurrentRooms)},
 	}
 	cases = append(cases, fencingCases()...)
+	cases = append(cases, sizeCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -551,6 +555,9 @@ func checkCtxErr(t *testing.T, err, want error, what string) {
 	}
 	if isLostOwnership(err) {
 		t.Fatalf("%s: a context error must not read as lost ownership: %v", what, err)
+	}
+	if errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("%s: the caller giving up must not read as the store being unavailable: %v", what, err)
 	}
 }
 
