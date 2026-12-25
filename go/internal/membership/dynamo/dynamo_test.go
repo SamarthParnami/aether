@@ -141,9 +141,12 @@ func (e env) newTable(t *testing.T) string {
 }
 
 // functionalTimeout replaces the 1s production default in tests that are about BEHAVIOUR, not
-// timing: DynamoDB Local on a loaded CI box can take longer than a real table ever does, and a
-// contract test must not fail on that. Tests about timing set their own, short bound.
-const functionalTimeout = 20 * time.Second
+// timing: DynamoDB Local on a loaded box can take far longer than a real table ever does, and a
+// contract test must not fail on that. It is generous on purpose — on a dev box at load ~170
+// DynamoDB Local was seen taking 9s to answer a bare ListTables, and a Scan under the earlier 20s
+// bound timed out once in 30 runs. It only bounds how long a broken test hangs; a healthy run never
+// comes near it. Tests about timing set their own, short bound.
+const functionalTimeout = time.Minute
 
 func (e env) registry(t *testing.T, opts ...dynamo.Option) (*dynamo.Registry, string) {
 	t.Helper()
@@ -405,9 +408,16 @@ func TestWokenOldIncarnationIsFencedOutAcrossClients(t *testing.T) {
 // — never an empty view (that reads as "no nodes" and invites placement), never ErrNotRegistered
 // (that stops a healthy node's heartbeat loop for good) — and every call must return within its
 // bound. The faults go through the real SDK, so its retry policy is part of what is tested.
+//
+// The "slow" store holds each request for 30s, and a call must give up within its 300ms bound
+// plus 5s of scheduling slack: decisive either way, even on a box so loaded that returning from
+// a fired deadline takes seconds.
 func TestStoreFaultsAreErrorsNeverAnEmptyViewOrAnEviction(t *testing.T) {
 	e := newEnv(t)
-	const bound = 300 * time.Millisecond
+	const (
+		bound = 300 * time.Millisecond
+		slack = 5 * time.Second
+	)
 	setup, table := e.registry(t)
 	r := dynamo.New(e.client, table, dynamo.WithCallTimeout(bound))
 	epoch, err := setup.Register(t.Context(), nodeA, t0, ttl)
@@ -422,7 +432,7 @@ func TestStoreFaultsAreErrorsNeverAnEmptyViewOrAnEviction(t *testing.T) {
 		{"W13_refusing_everything", "5xx", ""},
 	} {
 		t.Run(fault.name, func(t *testing.T) {
-			e.faults.set(fault.mode, fault.target, 5*time.Second)
+			e.faults.set(fault.mode, fault.target, 30*time.Second)
 			defer e.faults.set("", "", 0)
 			ctx := t.Context()
 
@@ -441,28 +451,35 @@ func TestStoreFaultsAreErrorsNeverAnEmptyViewOrAnEviction(t *testing.T) {
 				if errors.Is(err, membership.ErrNotRegistered) {
 					t.Errorf("%s = %v: a store fault reported as ErrNotRegistered would stop a healthy node's heartbeat loop", name, err)
 				}
-				if elapsed > bound+2*time.Second {
+				if elapsed > bound+slack {
 					t.Errorf("%s took %s, want ≤ ~%s (the call timeout)", name, elapsed, bound)
 				}
 			}
 
-			start := time.Now()
-			v, err := r.View(ctx, t0.Add(time.Second))
-			elapsed := time.Since(start)
-			readsFail := fault.target == ""
-			switch {
-			case readsFail && err == nil:
-				t.Errorf("View succeeded through a %s store: (%v, nil) — an empty view here invites placement", fault.name, v.Nodes())
-			case readsFail && errors.Is(err, membership.ErrFleetExpired):
-				t.Errorf("View = %v: a store fault must not be reported as a lapsed fleet", err)
-			case !readsFail && (err != nil || v.Len() != 1):
-				t.Errorf("reads still work while writes are refused: View = (%v, %v), want node-a", v.Nodes(), err)
-			}
-			if elapsed > bound+2*time.Second {
-				t.Errorf("View took %s, want ≤ ~%s", elapsed, bound)
-			}
-			if fault.mode == "delay" && !errors.Is(err, context.DeadlineExceeded) {
-				t.Errorf("slow View error = %v, want it to wrap context.DeadlineExceeded", err)
+			if fault.target != "" {
+				// Reads still work while writes are refused. This View is expected to SUCCEED, so it
+				// runs with the functional timeout rather than the 300ms bound: on a loaded box a
+				// real Scan can outlast 300ms (it did in 10 of 30 runs at load ~170), and that
+				// timeout would be the test's failure, not the registry's.
+				if v, err := setup.View(ctx, t0.Add(time.Second)); err != nil || v.Len() != 1 {
+					t.Errorf("reads still work while writes are refused: View = (%v, %v), want node-a", v.Nodes(), err)
+				}
+			} else {
+				start := time.Now()
+				v, err := r.View(ctx, t0.Add(time.Second))
+				elapsed := time.Since(start)
+				switch {
+				case err == nil:
+					t.Errorf("View succeeded through a %s store: (%v, nil) — an empty view here invites placement", fault.name, v.Nodes())
+				case errors.Is(err, membership.ErrFleetExpired):
+					t.Errorf("View = %v: a store fault must not be reported as a lapsed fleet", err)
+				}
+				if elapsed > bound+slack {
+					t.Errorf("View took %s, want ≤ ~%s", elapsed, bound)
+				}
+				if fault.mode == "delay" && !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("slow View error = %v, want it to wrap context.DeadlineExceeded", err)
+				}
 			}
 			if e.faults.faulted() == 0 {
 				t.Fatalf("the fault was never exercised")
