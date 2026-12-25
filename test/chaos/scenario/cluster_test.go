@@ -121,8 +121,12 @@ func TestW03_GatewayKilledMidWrite(t *testing.T) {
 			c.Restart(gw)
 			c.Converge()
 			rep := c.Verify(check.Options{})
-			if now := c.Lease(); now.Token != l.Token {
-				t.Errorf("killing a gateway moved the room (token %d → %d)", l.Token, now.Token)
+			// The room must stay with its owner. Before the runtime renews its lease (#101), an idle
+			// lease lapses and the same owner claims it again with a new token: not a move.
+			if now := c.Lease(); now.Owner != l.Owner {
+				t.Errorf("killing a gateway moved the room from %s to %s (token %d → %d)", l.Owner, now.Owner, l.Token, now.Token)
+			} else if now.Token != l.Token {
+				t.Logf("lease re-claimed by its owner %s (token %d → %d)", now.Owner, l.Token, now.Token)
 			}
 			for _, i := range c.OnSlot(gw) {
 				if c.Students[i].Stats().Reconnects == 0 {
@@ -156,8 +160,12 @@ func TestW04_GatewayKilledAgain(t *testing.T) {
 			c.Restart(g2)
 			c.Converge()
 			c.Verify(check.Options{})
-			if now := c.Lease(); now.Token != l.Token {
-				t.Errorf("killing gateways moved the room (token %d → %d)", l.Token, now.Token)
+			// The room must stay with its owner. Before the runtime renews its lease (#101), an idle
+			// lease lapses and the same owner claims it again with a new token: not a move.
+			if now := c.Lease(); now.Owner != l.Owner {
+				t.Errorf("killing gateways moved the room from %s to %s (token %d → %d)", l.Owner, now.Owner, l.Token, now.Token)
+			} else if now.Token != l.Token {
+				t.Logf("lease re-claimed by its owner %s (token %d → %d)", now.Owner, l.Token, now.Token)
 			}
 		})
 	}
