@@ -487,9 +487,9 @@ func (r *Runtime) pruneOwnedLocked(now time.Time) int {
 // rooms ever touched). Its fencing Token is still intentionally discarded: in Phase 1 the only
 // thing fenced is the durable write, and that is fenced by the room_seq conditional Append, not
 // the token — so the token is not load-bearing here. The token's eventual job is fencing the
-// one durable write NOT conditioned on room_seq, logstore.WriteSnapshot (today an unconditional
-// overwrite), so a zombie owner can't clobber a fresher snapshot with a stale one. We thread
-// the token into snapshot writes when snapshots are added.
+// one durable write NOT conditioned on room_seq, logstore.WriteSnapshot (today keyed by room_seq
+// with the highest winning, but not fenced), so a zombie owner can't write a snapshot at all once
+// it has been deposed. We thread the token into snapshot writes when snapshots are added.
 func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.
