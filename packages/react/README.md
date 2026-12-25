@@ -68,7 +68,7 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
 
 | Interval | Class of 30 | 1,000 such classes at once, 6 hours a day, a month | Someone vanishes without a goodbye |
 |---|---|---|---|
-| **30 s** (default) | 1 message a second, 30 deliveries | about $366 | listed for up to 105 s (measured: 89 to 99) |
+| **30 s** (default) | 1 message a second, 30 deliveries | about $366 | listed for up to 105 s (measured: 85 to 99) |
 | 60 s | half of that | about $183 | listed for up to 195 s (measured: 159 to 180) |
 
 - The money is the ephemeral line of [the cost model](../../docs/09-cost.md): about $366 a month for
