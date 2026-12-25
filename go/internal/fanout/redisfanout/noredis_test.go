@@ -41,8 +41,8 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 		return roomruntime.New(log, n.ev, roomruntime.WithNodeID(id), roomruntime.WithCoordinator(co),
 			roomruntime.WithEphemeralFanout(n.eph), roomruntime.WithTailPollInterval(poll))
 	}
-	a := mk("A", nodeA, time.Minute)
-	bWake := mk("B", nodeB, time.Minute)
+	a := mk("A", nodeA, wakeOnlyPoll)
+	bWake := mk("B", nodeB, wakeOnlyPoll)
 	bPoll := mk("B", nodeB, 20*time.Millisecond)
 	const room = "room"
 	commit := func(rt *roomruntime.Runtime, client string, cseq uint64) {
@@ -93,7 +93,7 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 	pollB.upTo(t, "B polling reader (log poll, no Redis)", final, waitFor)
 	// The documented lag, which is exactly what Redis (or ending stranded streams) buys: B's
 	// wake-only reader is woken only by B's own bus, which no commit fires any more, and its poll
-	// is a minute away — so it still holds only what it had when the room moved.
+	// is an hour away — so it still holds only what it had when the room moved.
 	if got := wakeB.seqs.snapshot(); !slices.Equal(got, []uint64{1}) {
 		t.Fatalf("B's wake-only reader has %v without Redis; want exactly [1] (no wake reaches it)", got)
 	}

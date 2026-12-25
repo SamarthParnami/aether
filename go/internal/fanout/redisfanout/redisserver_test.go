@@ -175,12 +175,21 @@ func TestRedisServerKilledAndRestartedEmpty(t *testing.T) {
 
 // W10: Redis wiped. FLUSHALL (sync and async) removes every key — and this design keeps none, so
 // delivery carries on untouched: no reconnect, no breaker trip, and cross-node wakes keep flowing.
+//
+// The check compares each node's counters with their values just before the FLUSHALL, so it
+// counts only what happened from the wipe on, and the nodes get Redis timeouts far above anything
+// a starved runner produces (longTimeouts): at a load average of 113–148 the 2 s test timeouts
+// reconnected a node or tripped its breaker in 2 of 4 runs with no fault at all. A FLUSHALL that
+// dropped a connection or failed a publish still shows up as a new session or a breaker open.
 func TestRedisServerFlushAllIsHarmless(t *testing.T) {
 	srv := startRedisServer(t)
 	admin := srv.admin()
+	var before map[string]Stats
 	runOutageScenario(t, srv.addr(), srv.addr(), fault{
 		name: "flushall", wakesStop: false,
-		down: func(t *testing.T, _ faultEnv) {
+		optsA: longTimeouts(), optsB: longTimeouts(),
+		down: func(t *testing.T, env faultEnv) {
+			before = map[string]Stats{"A": env.a.Stats(), "B": env.b.Stats()}
 			ctx := context.Background()
 			if err := admin.Set(ctx, "someone-elses-key", "v", 0).Err(); err != nil {
 				t.Fatal(err)
@@ -198,9 +207,13 @@ func TestRedisServerFlushAllIsHarmless(t *testing.T) {
 		up: func(*testing.T, faultEnv) {},
 		check: func(t *testing.T, env faultEnv) {
 			for name, c := range map[string]*Client{"A": env.a, "B": env.b} {
-				if st := c.Stats(); st.Sessions != 1 || st.BreakerOpens != 0 {
-					t.Fatalf("node %s after FLUSHALL: sessions=%d breakerOpens=%d; want 1 and 0 (nothing to recover from)",
-						name, st.Sessions, st.BreakerOpens)
+				st, was := c.Stats(), before[name]
+				if was.Sessions == 0 {
+					t.Fatalf("node %s had no session before FLUSHALL (%+v): the wipe hit nothing", name, was)
+				}
+				if st.Sessions != was.Sessions || st.BreakerOpens != was.BreakerOpens {
+					t.Fatalf("node %s across FLUSHALL: sessions %d→%d, breakerOpens %d→%d; want both unchanged (nothing to recover from)",
+						name, was.Sessions, st.Sessions, was.BreakerOpens, st.BreakerOpens)
 				}
 			}
 		},
