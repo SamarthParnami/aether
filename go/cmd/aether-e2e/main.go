@@ -21,7 +21,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
@@ -116,7 +115,7 @@ func handlers(dir, rpcAddr string) (owner, client http.Handler, err error) {
 		roomruntime.WithNodeID(nodeID), roomruntime.WithAddr(rpcAddr),
 		roomruntime.WithCoordinator(leases), roomruntime.WithLeaseTTL(leaseTTL))
 	rpc := http.NewServeMux()
-	rpc.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
+	rpc.Handle(ownerrpc.NewHandler(rt)) // the owner's mount, request size limit included
 
 	mux := http.NewServeMux()
 	mux.Handle("/v1/ws", gateway.NewServer(auth, gateway.NewOwnerLocator(leases),
