@@ -22,6 +22,12 @@ import (
 	"time"
 )
 
+// Log retention bounds (AETHER_LOG_RETENTION).
+const (
+	defaultLogRetention = 15 * 24 * time.Hour
+	minLogRetention     = 24 * time.Hour
+)
+
 // Store backends.
 const (
 	StoreMemory   = "memory"
@@ -107,6 +113,12 @@ type Config struct {
 	// $1.1/node-month above). Buys: a joining or departing node is seen within 2s; the drain waits 2×
 	// this (4s) before refusing rooms.
 	ViewRefresh time.Duration
+	// LogRetention 360h (15 days): how long the DynamoDB log keeps a room's events (AETHER_LOG_RETENTION).
+	// COST (docs/09-cost.md §3 "Storage, PITR, TTL", Mumbai): the log grows ≈ 51 GB/month at 1,000
+	// classes, so 15 days hold ≈ 26 GB: ≈ $6/mo storage + PITR, against ≈ $19/mo at 30 days; TTL
+	// deletes are free. Buys: two weeks to replay or audit a class; a room older than this resumes
+	// from its snapshot.
+	LogRetention time.Duration
 	// DrainCloseSpread 5s: no running cost; turns a drained node's reconnects into a 5s trickle.
 	DrainCloseSpread time.Duration
 	RPCTimeout       time.Duration // bound on each unary gateway→owner RPC (Commit, GetSnapshot, Broadcast)
@@ -165,8 +177,9 @@ var ErrInvalidConfig = errors.New("invalid configuration")
 // Flags holds the command-line flags. The environment is the primary interface (NODE-CONTRACT.md);
 // flags exist for the two things a human types at a terminal.
 type Flags struct {
-	Dev     bool
-	Version bool
+	Dev          bool
+	Version      bool
+	CreateTables bool
 }
 
 // ParseFlags parses the command line. Usage and errors are written to out.
@@ -177,8 +190,10 @@ func ParseFlags(args []string, out io.Writer) (Flags, error) {
 	fs.BoolVar(&f.Dev, "dev", false,
 		"single-node development mode: in-memory store, dev auth allowed, loopback listeners (same as AETHER_DEV=1)")
 	fs.BoolVar(&f.Version, "version", false, "print the build version and exit")
+	fs.BoolVar(&f.CreateTables, "create-tables", false,
+		"create the DynamoDB tables in DynamoDB Local (needs AETHER_STORE=dynamodb and AETHER_DYNAMODB_ENDPOINT) and exit")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version]\n\n"+
+		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version] [-create-tables]\n\n"+
 			"aether-node is configured from the environment; see NODE-CONTRACT.md for every AETHER_* variable.\n\n")
 		fs.PrintDefaults()
 	}
@@ -279,6 +294,7 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 
 	c.LeaseTTL = p.duration("AETHER_LEASE_TTL", 6*time.Second)
 	c.DrainTimeout = p.duration("AETHER_DRAIN_TIMEOUT", 25*time.Second)
+	c.LogRetention = p.duration("AETHER_LOG_RETENTION", defaultLogRetention)
 	c.HeartbeatInterval = p.duration("AETHER_HEARTBEAT_INTERVAL", 2*time.Second)
 	c.MembershipTTL = p.duration("AETHER_MEMBERSHIP_TTL", 3*c.HeartbeatInterval)
 	c.ViewRefresh = p.duration("AETHER_VIEW_REFRESH", devDur(500*time.Millisecond, 2*time.Second))
@@ -421,6 +437,7 @@ func (c *Config) validate() []error {
 		"AETHER_MEMBERSHIP_TTL":     c.MembershipTTL,
 		"AETHER_VIEW_REFRESH":       c.ViewRefresh,
 		"AETHER_RPC_TIMEOUT":        c.RPCTimeout,
+		"AETHER_LOG_RETENTION":      c.LogRetention,
 	}
 	for key, d := range positive {
 		if d <= 0 {
@@ -430,6 +447,10 @@ func (c *Config) validate() []error {
 	if floor := c.minLeaseTTL(); c.LeaseTTL > 0 && c.LeaseTTL < floor {
 		bad("AETHER_LEASE_TTL", "(%v) is below %v: it is renewed every TTL/3, and a renewal faster than %v "+
 			"can be outrun by one slow store write, dropping the lease of a healthy owner", c.LeaseTTL, floor, floor/3)
+	}
+	if c.LogRetention > 0 && c.LogRetention < minLogRetention {
+		bad("AETHER_LOG_RETENTION", "(%v) is below %v: a room's log must outlive a whole class day, or a client "+
+			"resuming the next morning finds its cursor deleted", c.LogRetention, minLogRetention)
 	}
 	if c.DrainCloseSpread < 0 {
 		bad("AETHER_DRAIN_CLOSE_SPREAD", "must be >= 0 (got %v)", c.DrainCloseSpread)

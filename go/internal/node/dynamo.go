@@ -1,0 +1,201 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+
+	coorddynamo "github.com/SamarthParnami/aether/go/internal/coord/dynamo"
+	"github.com/SamarthParnami/aether/go/internal/fanout"
+	"github.com/SamarthParnami/aether/go/internal/logstore/dynamolog"
+	membershipdynamo "github.com/SamarthParnami/aether/go/internal/membership/dynamo"
+)
+
+// localAccessKey is the access key the node signs with when AETHER_DYNAMODB_ENDPOINT is set and the
+// environment names no credentials. DynamoDB Local accepts any letters-and-digits key (since v2 it
+// refuses others, e.g. with a hyphen) but scopes its tables by access key and region, so every node
+// of a local cluster — and -create-tables — must sign with the same one.
+const localAccessKey = "aetherlocal"
+
+// newDynamoDB builds the one DynamoDB client the three adapters share (one connection pool).
+//
+// Credentials come from the SDK's default chain (on EKS: the pod's IRSA web identity), except that
+// with an endpoint override (DynamoDB Local) and no AWS_ACCESS_KEY_ID the node signs with fixed local
+// credentials: a local cluster needs no AWS setup and never asks the instance metadata service. Each
+// adapter bounds its own calls well under the lease TTL (coord and membership 1s, log 2s), so the
+// SDK's standard retryer runs inside those bounds.
+func newDynamoDB(ctx context.Context, cfg Config, log *slog.Logger) (*dynamodb.Client, error) {
+	opts := []func(*awsconfig.LoadOptions) error{awsconfig.WithRegion(cfg.AWS.Region)}
+	if cfg.DynamoDB.Endpoint != "" {
+		if _, set := os.LookupEnv("AWS_ACCESS_KEY_ID"); !set {
+			opts = append(opts, awsconfig.WithCredentialsProvider(aws.CredentialsProviderFunc(
+				func(context.Context) (aws.Credentials, error) {
+					return aws.Credentials{AccessKeyID: localAccessKey, SecretAccessKey: localAccessKey, Source: localAccessKey}, nil
+				})))
+			log.Info("AETHER_DYNAMODB_ENDPOINT is set and the environment has no AWS credentials: signing with local static credentials",
+				"endpoint", cfg.DynamoDB.Endpoint)
+		}
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("AETHER_STORE=dynamodb: load AWS config: %w", err)
+	}
+	return dynamodb.NewFromConfig(awsCfg, func(o *dynamodb.Options) {
+		if cfg.DynamoDB.Endpoint != "" {
+			o.BaseEndpoint = aws.String(cfg.DynamoDB.Endpoint)
+		}
+	}), nil
+}
+
+// dynamoBackends opens the durable store on DynamoDB: the log (and snapshots), the lease table and
+// the membership table, on one client. The delivery buses stay in process (direct push to this
+// node's own streams; other nodes' streams catch up on their log poll) until Redis is configured.
+//
+// COST (docs/09-cost.md §3, Mumbai on-demand: $0.71 per M write units, $0.1425 per M read units). The
+// request mix is the runtime's, not this wiring's: Append 4 WRU (TransactWriteItems), each Tail
+// stream 1 RRU per wake and per idle 3s tick, 1 WRU per lease claim, membership ≈ $1.1 per
+// node-month. This wiring adds the startup probe — 3 reads per process start, nothing at fleet
+// scale — and shares one HTTP pool among the three adapters instead of opening three (fewer TLS
+// handshakes to the DynamoDB endpoint, no cost difference).
+func dynamoBackends(ctx context.Context, cfg Config, log *slog.Logger) (Backends, error) {
+	db, err := newDynamoDB(ctx, cfg, log)
+	if err != nil {
+		return Backends{}, err
+	}
+	// TODO(feat/logstore-retention, stacked on #108): pass the retention option to dynamolog.New
+	// once it lands. Until then AETHER_LOG_RETENTION is parsed and validated but not applied.
+	b := Backends{
+		Log:       dynamolog.New(db, dynamolog.Tables{Log: cfg.DynamoDB.LogTable, Snapshots: cfg.DynamoDB.SnapshotTable}),
+		Coord:     coorddynamo.New(db, cfg.DynamoDB.LeaseTable),
+		Members:   membershipdynamo.New(db, cfg.DynamoDB.MembershipTable),
+		Fanout:    fanout.NewMemory(),
+		Ephemeral: fanout.NewMemoryEphemeral(),
+	}
+	// TODO(#136): once membership.RunSweeper lands, delete dead member rows hourly instead of
+	// waiting days for DynamoDB TTL, stopped by b.Close:
+	//   go membership.RunSweeper(ctx, membership.DefaultSweepInterval, reg.Sweep, report)
+	if err := probeStore(ctx, b, cfg); err != nil {
+		return Backends{}, err
+	}
+	return b, nil
+}
+
+// probeRoom is the room the startup probe reads. It holds spaces, which gateway.ValidRoomID refuses,
+// so no client can ever name it and the probe can never touch a real room.
+const probeRoom = "aether startup probe"
+
+// probeTimeout bounds the whole startup probe.
+const probeTimeout = 10 * time.Second
+
+// errStoreUnreachable marks a startup probe failure: the machine or the account, not the
+// configuration's syntax, so Main exits 1.
+var errStoreUnreachable = errors.New("store not reachable")
+
+// probeStore reads each table once — the lease and log rows of a room nobody can name, and the
+// membership view — so a node with a wrong endpoint, a missing table or no credentials fails at
+// start, naming the table, instead of serving and failing every Join. Each read is one the node is
+// granted anyway (GetItem on leases, Query on the log, Scan on members).
+func probeStore(ctx context.Context, b Backends, cfg Config) error {
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	now := time.Now()
+	var errs []error
+	if _, _, err := b.Coord.Current(ctx, probeRoom, now); err != nil {
+		errs = append(errs, fmt.Errorf("lease table %q: %w", cfg.DynamoDB.LeaseTable, err))
+	}
+	if _, err := b.Log.Head(ctx, probeRoom); err != nil {
+		errs = append(errs, fmt.Errorf("log table %q: %w", cfg.DynamoDB.LogTable, err))
+	}
+	if _, err := b.Members.View(ctx, now); err != nil {
+		errs = append(errs, fmt.Errorf("membership table %q: %w", cfg.DynamoDB.MembershipTable, err))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("AETHER_STORE=dynamodb (%s): %w:\n%w", endpointName(cfg), errStoreUnreachable, errors.Join(errs...))
+	}
+	return nil
+}
+
+func endpointName(cfg Config) string {
+	if cfg.DynamoDB.Endpoint != "" {
+		return cfg.DynamoDB.Endpoint
+	}
+	return "region " + cfg.AWS.Region
+}
+
+// errCreateTablesNeedsLocal refuses -create-tables against real AWS: production tables come from
+// Terraform (PITR, IAM, deletion protection), never from the binary.
+var errCreateTablesNeedsLocal = errors.New("-create-tables needs AETHER_STORE=dynamodb and AETHER_DYNAMODB_ENDPOINT " +
+	"(DynamoDB Local); production tables come from Terraform")
+
+// CreateTables creates the four tables NODE-CONTRACT names (log, snapshots, leases, members),
+// on-demand, in the DynamoDB Local the configuration points at, and waits until they are active. A
+// table that exists is left alone, so it is safe to run before every local cluster start.
+//
+// It issues all four creates first and then waits with a short poll: the SDK's default waiter
+// sleeps 20s whenever a table is still CREATING, which made a cold DynamoDB Local take a minute.
+// dynamolog.CreateTables runs last as the log adapter's own check of its two tables (already
+// active, so it returns at once).
+func CreateTables(ctx context.Context, cfg Config, log *slog.Logger) error {
+	if cfg.Store != StoreDynamoDB || cfg.DynamoDB.Endpoint == "" {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, errCreateTablesNeedsLocal)
+	}
+	db, err := newDynamoDB(ctx, cfg, log)
+	if err != nil {
+		return err
+	}
+	attr := func(name string, t types.ScalarAttributeType) types.AttributeDefinition {
+		return types.AttributeDefinition{AttributeName: aws.String(name), AttributeType: t}
+	}
+	hash := types.KeySchemaElement{AttributeName: aws.String("room_id"), KeyType: types.KeyTypeHash}
+	tables := []*dynamodb.CreateTableInput{
+		{ // NODE-CONTRACT aether-log: room_id (S) + room_seq (N)
+			TableName:            aws.String(cfg.DynamoDB.LogTable),
+			AttributeDefinitions: []types.AttributeDefinition{attr("room_id", types.ScalarAttributeTypeS), attr("room_seq", types.ScalarAttributeTypeN)},
+			KeySchema:            []types.KeySchemaElement{hash, {AttributeName: aws.String("room_seq"), KeyType: types.KeyTypeRange}},
+		},
+		{ // aether-snapshots: room_id (S) + snap_seq (N)
+			TableName:            aws.String(cfg.DynamoDB.SnapshotTable),
+			AttributeDefinitions: []types.AttributeDefinition{attr("room_id", types.ScalarAttributeTypeS), attr("snap_seq", types.ScalarAttributeTypeN)},
+			KeySchema:            []types.KeySchemaElement{hash, {AttributeName: aws.String("snap_seq"), KeyType: types.KeyTypeRange}},
+		},
+		{ // aether-leases: room_id (S)
+			TableName:            aws.String(cfg.DynamoDB.LeaseTable),
+			AttributeDefinitions: []types.AttributeDefinition{attr("room_id", types.ScalarAttributeTypeS)},
+			KeySchema:            []types.KeySchemaElement{hash},
+		},
+		{ // aether-members: node_id (S)
+			TableName:            aws.String(cfg.DynamoDB.MembershipTable),
+			AttributeDefinitions: []types.AttributeDefinition{attr("node_id", types.ScalarAttributeTypeS)},
+			KeySchema:            []types.KeySchemaElement{{AttributeName: aws.String("node_id"), KeyType: types.KeyTypeHash}},
+		},
+	}
+	for _, in := range tables {
+		in.BillingMode = types.BillingModePayPerRequest
+		_, err := db.CreateTable(ctx, in)
+		var inUse *types.ResourceInUseException
+		if err != nil && !errors.As(err, &inUse) {
+			return fmt.Errorf("create table %q: %w", *in.TableName, err)
+		}
+	}
+	for _, in := range tables {
+		if err := dynamodb.NewTableExistsWaiter(db, func(o *dynamodb.TableExistsWaiterOptions) {
+			o.MinDelay, o.MaxDelay = 100*time.Millisecond, time.Second
+		}).Wait(ctx, &dynamodb.DescribeTableInput{TableName: in.TableName}, time.Minute); err != nil {
+			return fmt.Errorf("wait for table %q: %w", *in.TableName, err)
+		}
+	}
+	if err := dynamolog.CreateTables(ctx, db, dynamolog.Tables{Log: cfg.DynamoDB.LogTable, Snapshots: cfg.DynamoDB.SnapshotTable}); err != nil {
+		return err
+	}
+	log.Info("tables ready", "endpoint", cfg.DynamoDB.Endpoint, "log", cfg.DynamoDB.LogTable,
+		"snapshots", cfg.DynamoDB.SnapshotTable, "leases", cfg.DynamoDB.LeaseTable, "members", cfg.DynamoDB.MembershipTable)
+	return nil
+}

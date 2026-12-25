@@ -1,0 +1,451 @@
+package node
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	coorddynamo "github.com/SamarthParnami/aether/go/internal/coord/dynamo"
+	"github.com/SamarthParnami/aether/go/internal/logstore/dynamolog"
+	membershipdynamo "github.com/SamarthParnami/aether/go/internal/membership/dynamo"
+	"github.com/SamarthParnami/aether/go/internal/testinfra"
+)
+
+// AETHER_STORE=dynamodb through the real process (the test binary re-executed as node.Main) against
+// DynamoDB Local (AETHER_TEST_DYNAMODB_ENDPOINT; skipped when unset, failed under
+// AETHER_REQUIRE_INTEGRATION=1). Each test makes its own four tables with `aether-node
+// -create-tables`, so tests and packages sharing one DynamoDB Local never see each other's rows.
+
+const testRegion = "us-east-1"
+
+// ddbStore is one test's tables on DynamoDB Local and the environment that points a node at them.
+type ddbStore struct {
+	endpoint string
+	env      map[string]string
+	log      dynamolog.Tables
+	leases   string
+	members  string
+}
+
+func newDDBStore(t *testing.T) *ddbStore {
+	t.Helper()
+	ep := testinfra.DynamoDBEndpoint(t)
+	b := make([]byte, 4)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	p := "node-" + hex.EncodeToString(b) + "-"
+	s := &ddbStore{
+		endpoint: ep,
+		log:      dynamolog.Tables{Log: p + "log", Snapshots: p + "snapshots"},
+		leases:   p + "leases",
+		members:  p + "members",
+	}
+	s.env = map[string]string{
+		"AETHER_STORE":                     "dynamodb",
+		"AETHER_DYNAMODB_ENDPOINT":         ep,
+		"AWS_REGION":                       testRegion,
+		"AETHER_DYNAMODB_LOG_TABLE":        s.log.Log,
+		"AETHER_DYNAMODB_SNAPSHOT_TABLE":   s.log.Snapshots,
+		"AETHER_DYNAMODB_LEASE_TABLE":      s.leases,
+		"AETHER_DYNAMODB_MEMBERSHIP_TABLE": s.members,
+		// testEnv's 50ms heartbeat bounds each membership call by 50ms: fine in memory, shorter than
+		// one DynamoDB Local round trip on a busy machine. These are still 4× faster than production.
+		"AETHER_HEARTBEAT_INTERVAL": "500ms",
+		"AETHER_MEMBERSHIP_TTL":     "2s",
+		"AETHER_VIEW_REFRESH":       "250ms",
+	}
+	if code, out := runToExit(t, testEnv("create-tables", s.env), "-dev", "-create-tables"); code != 0 {
+		t.Fatalf("-create-tables: exit %d\n%s", code, out)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		db := s.client()
+		_ = dynamolog.DeleteTables(ctx, db, s.log)
+		for _, name := range []string{s.leases, s.members} {
+			_, _ = db.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: aws.String(name)})
+		}
+	})
+	return s
+}
+
+// with returns the store's environment plus extra.
+func (s *ddbStore) with(extra map[string]string) map[string]string {
+	env := map[string]string{}
+	for k, v := range s.env {
+		env[k] = v
+	}
+	for k, v := range extra {
+		env[k] = v
+	}
+	return env
+}
+
+// client is a DynamoDB client signing as the nodes do (local static credentials, same region), so
+// it sees the nodes' tables.
+func (s *ddbStore) client() *dynamodb.Client {
+	return dynamodb.New(dynamodb.Options{
+		Region:       testRegion,
+		BaseEndpoint: aws.String(s.endpoint),
+		Credentials: aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) {
+			return aws.Credentials{AccessKeyID: localAccessKey, SecretAccessKey: localAccessKey}, nil
+		}),
+	})
+}
+
+// events reads the room's whole log straight from DynamoDB.
+func (s *ddbStore) events(ctx context.Context, t *testing.T, room string) []*aetherv1.Event {
+	t.Helper()
+	evs, err := dynamolog.New(s.client(), s.log).Read(ctx, room, 0)
+	if err != nil {
+		t.Fatalf("read %s from DynamoDB: %v", room, err)
+	}
+	return evs
+}
+
+func (s *ddbStore) lease(ctx context.Context, t *testing.T, room string) (owner string, token uint64, ok bool) {
+	t.Helper()
+	l, ok, err := coorddynamo.New(s.client(), s.leases).Current(ctx, room, time.Now())
+	if err != nil {
+		t.Fatalf("lease %s: %v", room, err)
+	}
+	return l.Owner, l.Token, ok
+}
+
+// spawnDDB is spawn plus, when the test fails, the node's warnings and errors in the test log.
+func spawnDDB(t *testing.T, env map[string]string, args ...string) *child {
+	t.Helper()
+	c := spawn(t, env, args...)
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		for len(c.logs) > 0 {
+			if rec := <-c.logs; rec["level"] != "INFO" && rec["level"] != "DEBUG" {
+				t.Logf("%s: %v", env["AETHER_NODE_ID"], rec)
+			}
+		}
+	})
+	return c
+}
+
+// nodeID asks a running node for its process id (GET /node on the admin listener).
+func nodeID(t *testing.T, c *child) string {
+	t.Helper()
+	var id Identity
+	getJSON(t, "http://"+c.addrs["admin"]+PathNode, &id)
+	return id.NodeID
+}
+
+func getJSON(t *testing.T, rawURL string, v any) {
+	t.Helper()
+	resp, err := http.Get(rawURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", rawURL, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: %s", rawURL, resp.Status)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
+		t.Fatalf("GET %s: %v", rawURL, err)
+	}
+}
+
+// commitAndConfirm commits key=val and waits for its echo (the ack), returning the event. Like the
+// SDK, it re-sends the same client_seq after an UNAVAILABLE Nack (the room has no reachable owner
+// yet, e.g. while a dead owner's lease runs out): dedup makes the re-send safe. Any other Nack or
+// Error fails the test.
+func commitAndConfirm(ctx context.Context, t *testing.T, cl *wsClient, room string, seq uint64, key, val string) *aetherv1.Event {
+	t.Helper()
+	cl.commit(ctx, room, seq, key, val)
+	for {
+		m := cl.mustRecv(ctx)
+		if ev := m.GetEvent(); ev != nil && ev.GetOriginClientSeq() == seq {
+			return ev
+		}
+		if n := m.GetNack(); n != nil && n.GetClientSeq() == seq && n.GetReason() == aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
+			time.Sleep(200 * time.Millisecond)
+			cl.commit(ctx, room, seq, key, val)
+			continue
+		}
+		if m.GetNack() != nil || m.GetError() != nil {
+			t.Fatalf("commit %d: %v", seq, m)
+		}
+	}
+}
+
+func kv(ev *aetherv1.Event) string {
+	s := ev.GetBody().GetKvSet()
+	return s.GetKey() + "=" + string(s.GetValue())
+}
+
+// The log is the truth, and on DynamoDB it outlives the process: commit, drain (SIGTERM, exit 0),
+// start a new process on the same tables, and a fresh Join sees the room at the head, with every
+// confirmed event in DynamoDB exactly once, in order. W1/W21 at REAL: nothing confirmed is lost
+// across a node replacement.
+func TestProcessDynamoDBStoreOutlivesTheProcess(t *testing.T) {
+	s := newDDBStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	first := spawnDDB(t, s.with(nil), "-dev")
+	cl := dialAddr(ctx, t, first.addrs["http"], "alice")
+	cl.join(ctx, "room", "nonce", 0)
+	if m := cl.mustRecv(ctx); m.GetJoined() == nil {
+		t.Fatalf("join: %v", m)
+	}
+	for i := uint64(1); i <= 3; i++ {
+		if ev := commitAndConfirm(ctx, t, cl, "room", i, fmt.Sprint("k", i), fmt.Sprint("v", i)); ev.GetRoomSeq() != i {
+			t.Fatalf("commit %d got room_seq %d", i, ev.GetRoomSeq())
+		}
+	}
+	firstID := nodeID(t, first)
+	first.signal(t, syscall.SIGTERM)
+	if code := first.wait(t, 30*time.Second); code != 0 {
+		t.Fatalf("drain exit %d, want 0", code)
+	}
+	if owner, _, ok := s.lease(ctx, t, "room"); ok {
+		t.Fatalf("lease still held by %s after a clean drain (Release did not reach DynamoDB)", owner)
+	}
+
+	second := spawnDDB(t, s.with(nil), "-dev")
+	if id := nodeID(t, second); id == firstID {
+		t.Fatalf("the restarted process reuses id %s", id)
+	}
+	cl2 := dialAddr(ctx, t, second.addrs["http"], "bob")
+	cl2.join(ctx, "room", "nonce-2", 0)
+	j := cl2.mustRecv(ctx).GetJoined()
+	if j.GetCurrentSeq() != 3 || j.GetSnapshot() == nil {
+		t.Fatalf("fresh join on the new process: %v, want current_seq 3 with a snapshot", j)
+	}
+	if ev := commitAndConfirm(ctx, t, cl2, "room", 1, "k4", "v4"); ev.GetRoomSeq() != 4 {
+		t.Fatalf("first commit on the new process got room_seq %d, want 4", ev.GetRoomSeq())
+	}
+
+	var got []string
+	for i, ev := range s.events(ctx, t, "room") {
+		if ev.GetRoomSeq() != uint64(i+1) {
+			t.Fatalf("log gap: position %d holds room_seq %d", i, ev.GetRoomSeq())
+		}
+		got = append(got, kv(ev))
+	}
+	if strings.Join(got, " ") != "k1=v1 k2=v2 k3=v3 k4=v4" {
+		t.Fatalf("DynamoDB log = %v", got)
+	}
+	if owner, _, ok := s.lease(ctx, t, "room"); !ok || owner != nodeID(t, second) {
+		t.Fatalf("lease owner = %q (held %v), want the new process", owner, ok)
+	}
+}
+
+// Two processes on one set of tables are one cluster: both register in the DynamoDB membership
+// table, a room is owned by one of them (its lease in DynamoDB names that process and its RPC
+// address), and a client on the other gateway joins, commits and sees the first client's events —
+// routed through the lease directory to the owner over owner RPC.
+func TestProcessDynamoDBTwoNodesShareARoom(t *testing.T) {
+	s := newDDBStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	a := spawnDDB(t, s.with(map[string]string{"AETHER_NODE_ID": "a"}), "-dev")
+	b := spawnDDB(t, s.with(map[string]string{"AETHER_NODE_ID": "b"}), "-dev")
+	aID, bID := nodeID(t, a), nodeID(t, b)
+
+	eventually(t, 10*time.Second, "both nodes in the DynamoDB membership view", func() bool {
+		v, err := membershipdynamo.New(s.client(), s.members).View(ctx, time.Now())
+		if err != nil {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, n := range v.Nodes() {
+			seen[n.ID] = true
+		}
+		return seen[aID] && seen[bID]
+	})
+
+	alice := dialAddr(ctx, t, a.addrs["http"], "alice")
+	alice.join(ctx, "shared", "na", 0)
+	alice.mustRecv(ctx)
+	commitAndConfirm(ctx, t, alice, "shared", 1, "from", "alice")
+	owner, _, ok := s.lease(ctx, t, "shared")
+	if !ok || owner != aID {
+		t.Fatalf("lease owner = %q (held %v), want %s (the node alice committed through)", owner, ok, aID)
+	}
+
+	bob := dialAddr(ctx, t, b.addrs["http"], "bob")
+	bob.join(ctx, "shared", "nb", 0)
+	if j := bob.mustRecv(ctx).GetJoined(); j.GetCurrentSeq() != 1 {
+		t.Fatalf("bob joined through b at %v, want current_seq 1", j)
+	}
+	if ev := commitAndConfirm(ctx, t, bob, "shared", 1, "from", "bob"); ev.GetRoomSeq() != 2 {
+		t.Fatalf("bob's commit got room_seq %d, want 2", ev.GetRoomSeq())
+	}
+	for { // alice, on the owner, sees bob's commit
+		if ev := alice.mustRecv(ctx).GetEvent(); ev != nil && ev.GetRoomSeq() == 2 {
+			if kv(ev) != "from=bob" {
+				t.Fatalf("alice got %s at seq 2", kv(ev))
+			}
+			break
+		}
+	}
+	if owner, _, _ := s.lease(ctx, t, "shared"); owner != aID {
+		t.Fatalf("bob's commit moved the room to %s; the owner %s is alive", owner, aID)
+	}
+}
+
+// W1 + W16 at REAL on DynamoDB: the owner is SIGKILLed (no drain, no release), and a process
+// restarted under the same configured name is a NEW node — it cannot re-claim the dead process's
+// live lease, so the room moves only once that lease runs out, with a higher fencing token. A
+// client resuming from its cursor on another gateway keeps every confirmed event, exactly once.
+func TestProcessDynamoDBOwnerKilled(t *testing.T) {
+	s := newDDBStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	fast := map[string]string{"AETHER_LEASE_TTL": "2s"} // -dev floor is 300ms; 2s keeps the window visible
+	owner := spawnDDB(t, s.with(map[string]string{"AETHER_NODE_ID": "owner", "AETHER_LEASE_TTL": "2s"}), "-dev")
+	gw := spawnDDB(t, s.with(fast), "-dev")
+
+	alice := dialAddr(ctx, t, owner.addrs["http"], "alice")
+	alice.join(ctx, "room", "nonce", 0)
+	if m := alice.mustRecv(ctx); m.GetJoined() == nil {
+		t.Fatalf("join: %v", m)
+	}
+	for i := uint64(1); i <= 3; i++ {
+		commitAndConfirm(ctx, t, alice, "room", i, fmt.Sprint("k", i), "v")
+	}
+	deadID := nodeID(t, owner)
+	_, deadToken, _ := s.lease(ctx, t, "room")
+	if err := owner.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	owner.wait(t, 10*time.Second)
+
+	// A restart under the same configured name gets a new id; the dead process's lease still names
+	// the old one until it lapses.
+	restarted := spawnDDB(t, s.with(map[string]string{"AETHER_NODE_ID": "owner", "AETHER_LEASE_TTL": "2s"}), "-dev")
+	if id := nodeID(t, restarted); id == deadID {
+		t.Fatalf("restart reused the dead process's id %s", id)
+	}
+
+	// alice reconnects to another gateway and resumes from her cursor, re-sending nothing (all
+	// three were confirmed), then commits once more.
+	alice2 := dialAddr(ctx, t, gw.addrs["http"], "alice")
+	alice2.join(ctx, "room", "nonce", 3)
+	for {
+		m := alice2.mustRecv(ctx)
+		if j := m.GetJoined(); j != nil {
+			if j.GetCurrentSeq() != 3 {
+				t.Fatalf("resume after the kill: current_seq %d, want 3", j.GetCurrentSeq())
+			}
+			break
+		}
+		if m.GetError() != nil {
+			t.Fatalf("resume: %v", m)
+		}
+	}
+	ev := commitAndConfirm(ctx, t, alice2, "room", 4, "k4", "v")
+	if ev.GetRoomSeq() != 4 {
+		t.Fatalf("first commit after the kill got room_seq %d, want 4", ev.GetRoomSeq())
+	}
+	newOwner, newToken, ok := s.lease(ctx, t, "room")
+	if !ok || newOwner == deadID || newToken <= deadToken {
+		t.Fatalf("after the kill: lease %q token %d (held %v); want a live process other than %s with a token above %d",
+			newOwner, newToken, ok, deadID, deadToken)
+	}
+
+	evs := s.events(ctx, t, "room")
+	if len(evs) != 4 {
+		t.Fatalf("DynamoDB log holds %d events, want 4", len(evs))
+	}
+	for i, ev := range evs {
+		if ev.GetRoomSeq() != uint64(i+1) || ev.GetOriginClientSeq() != uint64(i+1) {
+			t.Fatalf("log position %d: room_seq %d client_seq %d", i, ev.GetRoomSeq(), ev.GetOriginClientSeq())
+		}
+	}
+}
+
+// A node whose tables are missing exits 1 at start, naming them, instead of serving and failing
+// every Join; -create-tables is idempotent.
+func TestProcessDynamoDBMissingTablesExitOne(t *testing.T) {
+	s := newDDBStore(t)
+	if code, out := runToExit(t, testEnv("again", s.env), "-dev", "-create-tables"); code != 0 {
+		t.Fatalf("second -create-tables: exit %d\n%s", code, out)
+	}
+	env := s.with(map[string]string{"AETHER_DYNAMODB_LEASE_TABLE": "no-such-leases", "AETHER_DYNAMODB_LOG_TABLE": "no-such-log"})
+	code, out := runToExit(t, testEnv("missing", env), "-dev")
+	if code != 1 {
+		t.Fatalf("exit %d, want 1; output:\n%s", code, out)
+	}
+	for _, want := range []string{"no-such-leases", "no-such-log", "store not reachable"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output does not name %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, s.members) {
+		t.Errorf("output blames the membership table, which exists:\n%s", out)
+	}
+}
+
+// An endpoint nobody listens on: exit 1 within the probe's bound. Needs no DynamoDB.
+func TestProcessDynamoDBUnreachableExitsOne(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := "http://" + ln.Addr().String()
+	_ = ln.Close()
+	start := time.Now()
+	code, out := runToExit(t, testEnv("unreachable", map[string]string{
+		"AETHER_STORE": "dynamodb", "AETHER_DYNAMODB_ENDPOINT": closed, "AWS_REGION": testRegion,
+	}), "-dev")
+	if code != 1 || !strings.Contains(out, "store not reachable") {
+		t.Fatalf("exit %d, want 1 naming the store; output:\n%s", code, out)
+	}
+	if d := time.Since(start); d > probeTimeout+10*time.Second {
+		t.Fatalf("took %v to give up; the probe is bounded by %v", d, probeTimeout)
+	}
+}
+
+// -create-tables never runs against real AWS: without an endpoint override (or with the memory
+// store) it exits 2 before building a client.
+func TestCreateTablesRefusesWithoutLocalEndpoint(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"no endpoint":  {"AETHER_STORE": "dynamodb", "AWS_REGION": testRegion},
+		"memory store": {"AETHER_STORE": "memory", "AETHER_DYNAMODB_ENDPOINT": "http://127.0.0.1:1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, out := runToExit(t, testEnv("create", env), "-dev", "-create-tables")
+			if code != 2 || !strings.Contains(out, "AETHER_DYNAMODB_ENDPOINT") {
+				t.Fatalf("exit %d, want 2 naming AETHER_DYNAMODB_ENDPOINT; output:\n%s", code, out)
+			}
+		})
+	}
+}
+
+func TestLogRetention(t *testing.T) {
+	cfg, err := Load(Flags{}, MapEnv(prodEnv(nil)))
+	if err != nil || cfg.LogRetention != 360*time.Hour {
+		t.Fatalf("default AETHER_LOG_RETENTION = %v (%v), want 360h", cfg.LogRetention, err)
+	}
+	if cfg, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_LOG_RETENTION": "720h"}))); err != nil || cfg.LogRetention != 720*time.Hour {
+		t.Fatalf("720h: %v, %v", cfg.LogRetention, err)
+	}
+	for _, bad := range []string{"1h", "23h59m", "0s", "-24h", "two weeks"} {
+		if _, err := Load(Flags{}, MapEnv(prodEnv(map[string]string{"AETHER_LOG_RETENTION": bad}))); err == nil ||
+			!strings.Contains(err.Error(), "AETHER_LOG_RETENTION") {
+			t.Errorf("AETHER_LOG_RETENTION=%q: err = %v, want refused", bad, err)
+		}
+	}
+}

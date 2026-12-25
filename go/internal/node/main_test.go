@@ -19,6 +19,28 @@ import (
 const execEnv = "AETHER_NODE_TEST_EXEC"
 
 func TestMain(m *testing.M) {
+	// No test may reach AWS. Every DynamoDB test names a loopback AETHER_DYNAMODB_ENDPOINT; on top of
+	// that, this process and every node it spawns find no shared AWS config or credentials and never
+	// ask the instance metadata service, so a test that forgot the endpoint fails instead of signing
+	// a request to a real account with a developer's profile.
+	for k, v := range map[string]string{
+		"AWS_CONFIG_FILE":                        os.DevNull,
+		"AWS_SHARED_CREDENTIALS_FILE":            os.DevNull,
+		"AWS_EC2_METADATA_DISABLED":              "true",
+		"AWS_PROFILE":                            "",
+		"AWS_ACCESS_KEY_ID":                      "",
+		"AWS_SECRET_ACCESS_KEY":                  "",
+		"AWS_SESSION_TOKEN":                      "",
+		"AWS_WEB_IDENTITY_TOKEN_FILE":            "",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI":     "",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "",
+	} {
+		if v == "" {
+			_ = os.Unsetenv(k)
+		} else {
+			_ = os.Setenv(k, v)
+		}
+	}
 	if os.Getenv(execEnv) == "1" {
 		os.Exit(Main(os.Args[1:], os.LookupEnv, os.Stderr))
 	}
