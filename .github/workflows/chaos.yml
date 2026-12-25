@@ -63,6 +63,8 @@ jobs:
       AETHER_REQUIRE_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the old-SDK client builds a pinned older revision from git history
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
@@ -130,6 +132,8 @@ jobs:
       AETHER_REQUIRE_INTEGRATION: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the old-SDK client builds a pinned older revision from git history
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
