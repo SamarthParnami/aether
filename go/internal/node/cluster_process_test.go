@@ -55,16 +55,7 @@ func TestProcessClusterOnDynamoDBAndRedis(t *testing.T) {
 	join := func(m *member, room string) {
 		t.Helper()
 		m.cl = dialAddr(ctx, t, nodes[m.node].addrs["http"], m.principal)
-		m.cl.join(ctx, room, m.nonce, m.cursor)
-		for {
-			msg := m.cl.mustRecv(ctx)
-			if msg.GetJoined() != nil {
-				return
-			}
-			if msg.GetError() != nil {
-				t.Fatalf("%s joining %s on %s: %v", m.principal, room, m.node, msg)
-			}
-		}
+		joinAndConfirm(ctx, t, m.cl, room, m.nonce, m.cursor) // UNAVAILABLE (an owner moving) is re-sent
 	}
 	commit := func(m *member, room string) {
 		t.Helper()

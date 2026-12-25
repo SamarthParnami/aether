@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -61,6 +63,16 @@ type child struct {
 	addrs  map[string]string // from the "aether-node serving" log line
 	logs   chan map[string]any
 	exited chan error
+
+	rawMu sync.Mutex
+	raw   []string // every stderr line, JSON or not, never dropped: what a secret scan reads
+}
+
+// stderr returns every line the process has written to stderr so far.
+func (c *child) stderr() []string {
+	c.rawMu.Lock()
+	defer c.rawMu.Unlock()
+	return slices.Clone(c.raw)
 }
 
 // spawn starts the test binary as a dev-mode aether-node on random ports and waits until it serves.
@@ -86,6 +98,9 @@ func spawn(t *testing.T, extra map[string]string, args ...string) *child {
 	go func() {
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
+			c.rawMu.Lock()
+			c.raw = append(c.raw, sc.Text())
+			c.rawMu.Unlock()
 			var rec map[string]any
 			if json.Unmarshal(sc.Bytes(), &rec) != nil {
 				continue // the gateway's stdlib-log warning predates the JSON handler

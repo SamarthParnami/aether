@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -223,11 +223,11 @@ func waitMetric(t *testing.T, c *child, name, want string, within time.Duration)
 // (which holds the password FILE's path, not the password).
 func noSecret(t *testing.T, c *child, secret string) {
 	t.Helper()
-	for len(c.logs) > 0 {
-		rec := <-c.logs
-		b, _ := json.Marshal(rec)
-		if strings.Contains(string(b), secret) {
-			t.Fatalf("the Redis password is in the node's log: %s", b)
+	// Every raw stderr line, not only the JSON records: a plain line from go-redis's own logger or
+	// the stdlib log would carry the password just as well.
+	for _, line := range c.stderr() {
+		if strings.Contains(line, secret) {
+			t.Fatalf("the Redis password is on the node's stderr: %s", line)
 		}
 	}
 	if runtime.GOOS != "linux" {
@@ -272,10 +272,7 @@ func TestProcessRedisFanoutSurvivesRedis(t *testing.T) {
 	wake := wakeups(ctx, t, admin, "room")
 
 	alice := dialAddr(ctx, t, node.addrs["http"], "alice")
-	alice.join(ctx, "room", "nonce", 0)
-	if m := alice.mustRecv(ctx); m.GetJoined() == nil {
-		t.Fatalf("join: %v", m)
-	}
+	joinAndConfirm(ctx, t, alice, "room", "nonce", 0)
 	commitAndConfirm(ctx, t, alice, "room", 1, "k", "1")
 	wantWakeup(t, wake, 1, "Redis up")
 
@@ -310,6 +307,49 @@ func TestProcessRedisFanoutSurvivesRedis(t *testing.T) {
 	noSecret(t, node, pw)
 }
 
+// A SIGTERM drain with Redis configured ends in exit 0 whether Redis is up or has died: closing the
+// Redis client is one step of the drain, and a dead Redis must not turn a clean drain into exit 1
+// or hang it past its budget.
+func TestProcessRedisDrainExitsZero(t *testing.T) {
+	for _, redisDown := range []bool{false, true} {
+		name := "redis up"
+		if redisDown {
+			name = "redis killed first"
+		}
+		t.Run(name, func(t *testing.T) {
+			pwFile, pw := redisPasswordFile(t)
+			srv := startRedis(t, pw)
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+
+			node := spawn(t, map[string]string{"AETHER_REDIS_ADDR": srv.addr(), "AETHER_REDIS_PASSWORD_FILE": pwFile}, "-dev")
+			waitMetric(t, node, "aether_redis_up", "1", 10*time.Second)
+			alice := dialAddr(ctx, t, node.addrs["http"], "alice")
+			joinAndConfirm(ctx, t, alice, "room", "nonce", 0)
+			commitAndConfirm(ctx, t, alice, "room", 1, "k", "v")
+			if redisDown {
+				srv.kill()
+				waitMetric(t, node, "aether_redis_up", "0", 10*time.Second)
+			}
+
+			node.signal(t, syscall.SIGTERM)
+			if code := node.wait(t, 20*time.Second); code != 0 {
+				t.Fatalf("exit code after SIGTERM with %s = %d, want 0", name, code)
+			}
+			drained := false
+			for _, line := range node.stderr() {
+				if strings.Contains(line, "drain complete") {
+					drained = true
+				}
+			}
+			if !drained {
+				t.Fatalf("no \"drain complete\" line on stderr with %s", name)
+			}
+			noSecret(t, node, pw)
+		})
+	}
+}
+
 // A wrong password costs only the Redis wake-ups: the node starts, serves and confirms commits by
 // direct push, reports aether_redis_up 0, and never prints either password.
 func TestProcessRedisWrongPasswordStillServes(t *testing.T) {
@@ -321,10 +361,7 @@ func TestProcessRedisWrongPasswordStillServes(t *testing.T) {
 
 	node := spawn(t, map[string]string{"AETHER_REDIS_ADDR": srv.addr(), "AETHER_REDIS_PASSWORD_FILE": wrongFile}, "-dev")
 	alice := dialAddr(ctx, t, node.addrs["http"], "alice")
-	alice.join(ctx, "room", "nonce", 0)
-	if m := alice.mustRecv(ctx); m.GetJoined() == nil {
-		t.Fatalf("join: %v", m)
-	}
+	joinAndConfirm(ctx, t, alice, "room", "nonce", 0)
 	commitAndConfirm(ctx, t, alice, "room", 1, "k", "v")
 	time.Sleep(time.Second)
 	if v := metric(t, node, "aether_redis_up"); v != "0" {
@@ -350,10 +387,7 @@ func TestProcessRedisFanoutPublishes(t *testing.T) {
 	node := spawn(t, map[string]string{"AETHER_REDIS_ADDR": addr}, "-dev")
 	waitMetric(t, node, "aether_redis_up", "1", 10*time.Second)
 	alice := dialAddr(ctx, t, node.addrs["http"], "alice")
-	alice.join(ctx, room, "nonce", 0)
-	if m := alice.mustRecv(ctx); m.GetJoined() == nil {
-		t.Fatalf("join: %v", m)
-	}
+	joinAndConfirm(ctx, t, alice, room, "nonce", 0)
 	for seq := uint64(1); seq <= 3; seq++ {
 		commitAndConfirm(ctx, t, alice, room, seq, "k", "v")
 		wantWakeup(t, wake, seq, "shared Redis")
@@ -391,10 +425,7 @@ func TestRedisAddressMistakesNeverShowThePassword(t *testing.T) {
 	node := spawn(t, map[string]string{"AETHER_REDIS_ADDR": closed, "AETHER_REDIS_PASSWORD_FILE": pwFile,
 		"AETHER_LOG_LEVEL": "debug"}, "-dev")
 	alice := dialAddr(ctx, t, node.addrs["http"], "alice")
-	alice.join(ctx, "room", "nonce", 0)
-	if m := alice.mustRecv(ctx); m.GetJoined() == nil {
-		t.Fatalf("join: %v", m)
-	}
+	joinAndConfirm(ctx, t, alice, "room", "nonce", 0)
 	commitAndConfirm(ctx, t, alice, "room", 1, "k", "v")
 	time.Sleep(time.Second) // a few failed dials' worth of logs
 	if v := metric(t, node, "aether_redis_up"); v != "0" {
