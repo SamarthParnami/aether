@@ -354,6 +354,95 @@ func TestMaxAttemptsCapsTransactionRetries(t *testing.T) {
 	}
 }
 
+// A plain Fence that meets an Append's transaction on META is answered
+// TransactionConflictException, which the SDK's retryer does not retry. The store retries it within
+// the call budget and the fence lands. Still conflicting after every attempt, it is ErrUnavailable
+// and nothing landed: an unknown outcome to retry, never a lost-ownership error, and never a plain
+// error (which the owner RPC would report as INTERNAL).
+func TestFenceRetriesTransactionConflict(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second), dynamolog.WithMaxAttempts(4))
+	conflicting := func(times int) func(string, int, []byte) fault {
+		return func(op string, n int, _ []byte) fault {
+			if op == "UpdateItem" && n <= times {
+				return fault{respond: txConflict}
+			}
+			return fault{}
+		}
+	}
+	rig.fh.setPlan(conflicting(3))
+	mustOK(t, rig.store.Fence(bg(t), "r", 5), "Fence after 3 transaction conflicts")
+	if got := rig.fh.count("UpdateItem"); got != 4 {
+		t.Fatalf("%d UpdateItem requests, want 4 (three conflicts, then the fence)", got)
+	}
+	if err := rig.clean.Append(bg(t), "r", 1, 4, logstoretest.Event("r", 1, "w")); !errors.Is(err, logstore.ErrFenced) {
+		t.Fatalf("Append at epoch 4 after the retried Fence(5) = %v, want ErrFenced (the fence landed)", err)
+	}
+
+	rig.fh.setPlan(conflicting(1 << 30))
+	wantUnavailable(t, rig.store.Fence(bg(t), "r", 9), "Fence conflicting on every attempt")
+	if got := rig.fh.count("UpdateItem"); got != 4 {
+		t.Fatalf("%d UpdateItem requests, want 4 (WithMaxAttempts)", got)
+	}
+	mustOK(t, rig.clean.Append(bg(t), "r", 1, 5, logstoretest.Event("r", 1, "w")),
+		"Append at epoch 5 after the failed Fence(9) (nothing landed)")
+
+	// Bounded by the call timeout too, whatever the attempt cap.
+	const budget = 300 * time.Millisecond
+	slow := newFaultRig(t, nil, dynamolog.WithCallTimeout(budget), dynamolog.WithMaxAttempts(1<<20))
+	slow.fh.setPlan(conflicting(1 << 30))
+	start := time.Now()
+	wantUnavailable(t, slow.store.Fence(context.Background(), "r", 1), "Fence conflicting for longer than the call timeout")
+	if took := time.Since(start); took > budget+time.Second {
+		t.Fatalf("Fence under persistent conflicts took %v (budget %v)", took, budget)
+	}
+}
+
+// A cancellation in which META was contended or throttled says nothing yet about fencing or the
+// head, even when the event's Put failed its condition next to it, so the store retries and only
+// META's own verdict classifies. A deposed writer whose seq is also taken gets ErrFenced, not
+// ErrConflict; a writer at the room's epoch gets ErrConflict; a free seq lands on the retry.
+func TestContendedMetaIsRetriedWhateverTheOtherItemSays(t *testing.T) {
+	t.Parallel()
+	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(15*time.Second))
+	a, b, c := logstoretest.Event("r", 1, "a"), logstoretest.Event("r", 1, "b"), logstoretest.Event("r", 2, "c")
+	mustOK(t, rig.clean.Append(bg(t), "r", 1, 3, a), "seed seq 1")
+	mustOK(t, rig.clean.Fence(bg(t), "r", 5), "Fence(5)")
+	firstAttempt := func(reasons ...string) {
+		rig.fh.setPlan(func(op string, n int, _ []byte) fault {
+			if op == "TransactWriteItems" && n == 1 {
+				return fault{respond: cancelled(reasons...)}
+			}
+			return fault{}
+		})
+	}
+	attempts := func(want int, what string) {
+		t.Helper()
+		if got := rig.fh.count("TransactWriteItems"); got != want {
+			t.Fatalf("%s: %d transaction attempts, want %d", what, got, want)
+		}
+	}
+	for _, meta := range []string{"TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded", "RequestLimitExceeded"} {
+		firstAttempt(meta, "ConditionalCheckFailed")
+		err := rig.store.Append(bg(t), "r", 1, 3, b)
+		if !errors.Is(err, logstore.ErrFenced) || errors.Is(err, logstore.ErrConflict) {
+			t.Fatalf("deposed Append after [%s, ConditionalCheckFailed] = %v, want ErrFenced only", meta, err)
+		}
+		attempts(2, "deposed Append after ["+meta+", ConditionalCheckFailed]")
+	}
+
+	firstAttempt("TransactionConflict", "ConditionalCheckFailed")
+	if err := rig.store.Append(bg(t), "r", 1, 5, b); !errors.Is(err, logstore.ErrConflict) || errors.Is(err, logstore.ErrFenced) {
+		t.Fatalf("Append of a taken seq at the room's epoch = %v, want ErrConflict only", err)
+	}
+	attempts(2, "taken seq at the room's epoch")
+
+	firstAttempt("TransactionConflict", "ConditionalCheckFailed")
+	mustOK(t, rig.store.Append(bg(t), "r", 2, 5, c), "Append of a free seq after [TransactionConflict, ConditionalCheckFailed]")
+	attempts(2, "free seq")
+	rig.assertLog(t, "r", a, c)
+}
+
 // ---- W13: DynamoDB refusing writes ----------------------------------------------------------
 
 // Writes refused outright (5xx after the SDK's retries, access denied, a cancellation for a reason

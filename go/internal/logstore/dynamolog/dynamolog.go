@@ -24,7 +24,10 @@
 // condition was actually evaluated against, so ErrFenced vs ErrConflict cannot be confused by a
 // write that lands in between. No old META item means there was no META: epoch and head 0.
 // TransactionConflict (another transaction on the same item at the same moment) is retried and,
-// when retries run out, is an unknown outcome — never ErrFenced or ErrConflict.
+// when retries run out, is ErrUnavailable — never ErrFenced or ErrConflict. A cancellation in which
+// META itself was contended is retried even if another item failed its condition: only META's own
+// verdict can tell ErrFenced from ErrConflict. Fence, a plain UpdateItem, meets the same contention
+// as TransactionConflictException while an Append is in flight, and is retried the same way.
 //
 // # A write whose answer was lost
 //
@@ -254,7 +257,8 @@ func unavailable(err error) bool {
 	}
 	switch api.ErrorCode() {
 	case "ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded",
-		"InternalServerError", "ServiceUnavailable", "TransactionInProgressException":
+		"InternalServerError", "ServiceUnavailable", "TransactionInProgressException",
+		"TransactionConflictException": // what retryConflicts gives up on
 		return true
 	}
 	var status interface{ HTTPStatusCode() int }
@@ -268,15 +272,18 @@ func (s *Store) Fence(ctx context.Context, roomID string, epoch uint64) error {
 	}
 	ctx, cancel := s.bounded(ctx)
 	defer cancel()
-	_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
-		TableName:                &s.tables.Log,
-		Key:                      metaKey(roomID),
-		UpdateExpression:         aws.String("SET #e = :e"),
-		ConditionExpression:      aws.String("attribute_not_exists(#e) OR #e <= :e"),
-		ExpressionAttributeNames: map[string]string{"#e": attrEpoch},
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":e": num(epoch),
-		},
+	err := s.retryConflicts(ctx, func() error {
+		_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+			TableName:                &s.tables.Log,
+			Key:                      metaKey(roomID),
+			UpdateExpression:         aws.String("SET #e = :e"),
+			ConditionExpression:      aws.String("attribute_not_exists(#e) OR #e <= :e"),
+			ExpressionAttributeNames: map[string]string{"#e": attrEpoch},
+			ExpressionAttributeValues: map[string]types.AttributeValue{
+				":e": num(epoch),
+			},
+		})
+		return err
 	})
 	var ccf *types.ConditionalCheckFailedException
 	switch {
@@ -286,6 +293,29 @@ func (s *Store) Fence(ctx context.Context, roomID string, epoch uint64) error {
 		return fmt.Errorf("dynamolog: fence %q at epoch %d: %w", roomID, epoch, logstore.ErrFenced)
 	default:
 		return fail(ctx, "fence "+roomID, err)
+	}
+}
+
+// retryConflicts runs call, a single-item write, again while it fails with
+// TransactionConflictException: DynamoDB's answer to a plain write of an item that a transaction is
+// changing at that moment — META, while another writer's Append is in flight, which is exactly the
+// old owner's Append at a hand-over Fence. The SDK's retryer does not retry that code. The write
+// was not applied, so it is retried with the same jittered backoff and attempt cap as a cancelled
+// transaction; still conflicting after the last attempt, it is returned as it is, and fail reports
+// it as ErrUnavailable. Any other result is returned at once, for the caller to classify.
+func (s *Store) retryConflicts(ctx context.Context, call func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := call()
+		var tce *types.TransactionConflictException
+		if !errors.As(err, &tce) {
+			return err
+		}
+		if attempt >= s.maxAttempts {
+			return fmt.Errorf("still conflicting after %d attempts: %w", attempt, err)
+		}
+		if serr := sleep(ctx, backoff(attempt)); serr != nil {
+			return serr
+		}
 	}
 }
 
@@ -426,16 +456,20 @@ func (s *Store) transact(
 			return fail(ctx, op, err)
 		}
 		reasons := tce.CancellationReasons
-		if reasonCode(reasons, 0) == codeConditionalCheckFailed {
+		switch meta := reasonCode(reasons, 0); {
+		case meta == codeConditionalCheckFailed:
 			rj.meta = reasons[0].Item
 			return rejected(op, rj)
-		}
-		if reasonCode(reasons, 1) == codeConditionalCheckFailed {
-			// META accepted the write but the event item already exists: the log and its head
+		case transientCode(meta):
+			// META was not evaluated (it was contended or throttled), so nothing is known yet about
+			// fencing or the head, whatever the other items say: retry. In particular a failed Put
+			// next to it must not be read as a conflict, which would answer a deposed writer
+			// ErrConflict where its due is ErrFenced.
+		case (meta == "" || meta == "None") && reasonCode(reasons, 1) == codeConditionalCheckFailed:
+			// META passed its condition but the event item already exists: the log and its head
 			// disagree, which only an out-of-band edit can cause. Refuse, as a conflict.
 			return fmt.Errorf("dynamolog: %s: event item exists past META head: %w", op, logstore.ErrConflict)
-		}
-		if !transient(reasons) {
+		case !transient(reasons):
 			return fmt.Errorf("dynamolog: %s: %w", op, err) // e.g. a validation reason: not retryable
 		}
 		if attempt >= s.maxAttempts {
@@ -461,15 +495,24 @@ func reasonCode(reasons []types.CancellationReason, i int) string {
 func transient(reasons []types.CancellationReason) bool {
 	retry := false
 	for _, r := range reasons {
-		switch aws.ToString(r.Code) {
-		case "", "None":
-		case "TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded", "RequestLimitExceeded":
+		switch code := aws.ToString(r.Code); {
+		case code == "" || code == "None":
+		case transientCode(code):
 			retry = true
 		default:
 			return false
 		}
 	}
 	return retry
+}
+
+// transientCode reports whether one item's cancellation reason is one a retry can clear.
+func transientCode(code string) bool {
+	switch code {
+	case "TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded", "RequestLimitExceeded":
+		return true
+	}
+	return false
 }
 
 func backoff(attempt int) time.Duration {

@@ -141,6 +141,8 @@ var (
 	internalError      = &synthetic{status: 500, typ: "com.amazonaws.dynamodb.v20120810#InternalServerError"}
 	unavailable        = &synthetic{status: 503, typ: "com.amazonaws.dynamodb.v20120810#ServiceUnavailable"}
 	accessDenied       = &synthetic{status: 400, typ: "com.amazonaws.dynamodb.v20120810#AccessDeniedException"}
+	// txConflict is DynamoDB's answer to a plain write of an item a transaction is changing.
+	txConflict = &synthetic{status: 400, typ: "com.amazonaws.dynamodb.v20120810#TransactionConflictException"}
 )
 
 // cancelled is a TransactionCanceledException whose items failed with the given codes.
