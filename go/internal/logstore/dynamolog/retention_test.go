@@ -239,8 +239,9 @@ func unix(t time.Time) uint64 { return uint64(t.Unix()) }
 func TestRetentionLongRunningClassLosesNothing(t *testing.T) {
 	t.Parallel()
 	r := newRetRig(t)
-	// Small refresh chunks, so a pass spans several writes and runs while the reaper does.
-	s := r.store(0, dynamolog.WithRefreshChunk(5))
+	// Refresh chunks of 20 (4 per write): once the log passes 80 events, a pass spans several
+	// writes and runs while the reaper does.
+	s := r.store(0, dynamolog.WithRefreshChunk(20))
 	const room = "long"
 	if err := s.Fence(bg(t), room, 1); err != nil {
 		t.Fatal(err)
