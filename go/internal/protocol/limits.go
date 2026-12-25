@@ -4,8 +4,9 @@ package protocol
 // the line in the same place (worst cases W26/W27).
 //
 // The body caps are measured on the ENCODED body, proto.Size(body), which is what the TS SDK
-// measures before it sends: its local cap (MAX_BODY_BYTES in packages/client) must equal these, so
-// an app is told at once, locally, and never has a commit on the wire that the server will refuse.
+// measures before it sends: its local caps (MAX_BODY_BYTES and MAX_BROADCAST_BYTES in
+// packages/client/src/room.ts) must equal these, so an app is told at once, locally, and never has
+// a commit on the wire that the server will refuse.
 // Over a cap the server answers with a definite refusal (a Nack or Error INVALID) on an open
 // connection, never a code anyone retries: the SDK keeps one commit on the wire and resends it after
 // every reconnect, so a retried refusal would wedge its client for good.
