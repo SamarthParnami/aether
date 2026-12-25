@@ -1,0 +1,58 @@
+# Local overlay for test/k8slocal: #104's base (infra/k8s/base) run by the local control plane and
+# the process kubelet. It swaps only what must differ on one machine; everything else (strategy,
+# probes, grace, spread, PDB, Pod Security label) is the base as written.
+#
+# - image: a tag the proclet maps to a locally built aether-node binary (-image aether-node:local-a=…).
+# - config: DynamoDB Local / redis-server on 127.0.0.1 and dev auth (the chaos clients sign in with
+#   ?principal=), from local.env, which run.sh writes per run (random ports; gitignored).
+# - listeners: every pod binds its own pod IP ($(POD_IP), a 127.244.x.y address on this host)
+#   instead of the wildcard ":8080": with no network namespaces, pods share one host's ports.
+#   The admin listener (default 127.0.0.1:6060) moves to the pod IP for the same reason.
+# - no IRSA annotation (nothing here talks to AWS).
+# - replicas 3 (the base's own value; run.sh scales to REPLICAS when that differs).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../../infra/k8s/base
+
+images:
+  - name: ghcr.io/example/aether-node
+    newName: aether-node
+    newTag: local-a
+
+replicas:
+  - name: aether-node
+    count: 3
+
+configMapGenerator:
+  - name: aether-node-config
+    behavior: merge
+    envs:
+      - local.env
+
+patches:
+  - target:
+      kind: ServiceAccount
+      name: aether-node
+    patch: |-
+      - op: remove
+        path: /metadata/annotations/eks.amazonaws.com~1role-arn
+  # JSON patch "add …/env/-" appends, so these come after POD_IP and $(POD_IP) expands (the kubelet
+  # expands only variables defined earlier in the list; a strategic merge would put them first).
+  - target:
+      kind: Deployment
+      name: aether-node
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: AETHER_HTTP_ADDR, value: "$(POD_IP):8080"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: AETHER_RPC_ADDR, value: "$(POD_IP):9090"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: AETHER_METRICS_ADDR, value: "$(POD_IP):9091"}
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: {name: AETHER_ADMIN_ADDR, value: "$(POD_IP):6060"}
