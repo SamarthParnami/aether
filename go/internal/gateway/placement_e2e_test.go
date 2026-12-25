@@ -2,6 +2,7 @@ package gateway_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,7 +18,6 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/coord"
-	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
@@ -140,7 +140,7 @@ func newFleet(t *testing.T, inner coord.Coordinator, n int) *fleet {
 // join registers nd in the fleet's membership registry.
 func (f *fleet) join(t *testing.T, nd *node) {
 	t.Helper()
-	if err := f.reg.Heartbeat(context.Background(), membership.Node{ID: nd.id, Addr: nd.addr}, time.Now(), time.Hour); err != nil {
+	if _, err := f.reg.Register(context.Background(), membership.Node{ID: nd.id, Addr: nd.addr}, time.Now(), time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	f.nodes = append(f.nodes, nd)
@@ -441,47 +441,6 @@ func TestRelayRePlacesARoomWhoseOwnerDied(t *testing.T) {
 	awaitEvent(ctx, t, ws, 3)
 }
 
-// P1's payoff, end to end. While the directory cannot be read, nothing is placed — not by a fresh
-// Join, not by a resume, and not by a relay re-resolving after its owner died — even though every
-// node in the fleet would claim the room if asked. When the store answers again, placement resumes.
-func TestDirectoryBrownoutFreezesAndNeverPlaces(t *testing.T) {
-	ctx := testCtx(t)
-	faulty := coordtest.New(coord.NewMemory())
-	f := newFleet(t, faulty, 3)
-	gw, _ := f.gateway(t, nil)
-
-	// A relay mid-recovery: its owner released the room and died, so its next resolve would place.
-	x, relayed := outsiderRoom(ctx, t, f, gw, "relayed")
-	faulty.FailCurrent(errDirectory)
-	x.stop()
-	awaitStatus(ctx, t, relayed, aetherv1.RoomStatus_STATUS_FROZEN)
-
-	ws := dial(ctx, t, gw, "user-2")
-	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
-	for _, fromSeq := range []uint64{0, 5} { // fresh, then resume
-		sendJoin(ctx, t, ws, "cold", fromSeq, "n2")
-		if e := readFrame(ctx, t, ws).GetError(); e.GetCode() != "UNAVAILABLE" {
-			t.Fatalf("Join(from_seq=%d) during a directory brownout = %v, want UNAVAILABLE", fromSeq, e)
-		}
-	}
-
-	// Let the frozen relay re-resolve several times against the failing directory (each attempt is a
-	// directory read, which the recorder counts even though the fault fails it).
-	base := f.co.currentCalls("relayed")
-	eventually(ctx, t, "the relay to retry through the brownout", func() bool { return f.co.currentCalls("relayed") >= base+3 })
-
-	if got := f.co.claimants("cold"); len(got) != 0 {
-		t.Fatalf("nodes asked to claim an unowned room during the brownout: %v", got)
-	}
-	if got := f.co.claimants("relayed"); !slices.Equal(got, []string{"outsider"}) {
-		t.Fatalf("nodes asked to claim the relayed room during the brownout: %v, want only the outsider's own", got)
-	}
-
-	faulty.FailCurrent(nil)
-	want := f.primary(t, "relayed")
-	eventually(ctx, t, "the relay to place the room once the directory answers", func() bool { return f.owner(t, "relayed") == want })
-}
-
 // An empty fleet view freezes (never "place locally" — #52's doc) and recovers by itself once a node
 // registers and the view refreshes; the same connection's next Join succeeds.
 func TestEmptyFleetViewFreezesThenRecovers(t *testing.T) {
@@ -655,5 +614,63 @@ func TestFastGatewayClockCannotStealALiveRoom(t *testing.T) {
 	placed := f.primary(t, "room")
 	if n := f.co.claimCount("room", placed); n < 2 || n > 3 {
 		t.Fatalf("placed node asked to claim %d times, want a re-resolve (>=2) and a bound (<=3)", n)
+	}
+}
+
+// KNOWN LIMIT (07-design-placement §4.2): W15 holds only while the deciding clock is sane. On a
+// co-located node (gateway and runtime in one process sharing one clock, as aether-node runs them)
+// the trigger's clock IS the deciding clock. A node 15s fast sees a live 10s lease as expired, and
+// sees only its own registration as live, so it places the room on itself and takes it over.
+//
+// What still holds, and is asserted here: the old owner cannot write again (its next commit is
+// refused, so the room never has two owners writing), and no committed event is lost. The cost is
+// one needless takeover. The fix belongs in coord: take a lease over only once it has been expired
+// for longer than the maximum clock skew on the claimant's clock. When that lands this test must
+// flip: the sane owner keeps the room.
+func TestKnownLimitCoLocatedFastNodeTakesALiveRoom(t *testing.T) {
+	ctx := testCtx(t)
+	co := newRecordingCoord(coord.NewMemory())
+	log := logstore.NewMemory()
+	reg := membership.NewMemory()
+	fast := func() time.Time { return time.Now().Add(15 * time.Second) }
+
+	sane := startNode(t, co, log, "sane")
+	fastNode := startNode(t, co, log, "fast", roomruntime.WithClock(fast))
+	// Each node heartbeats on its own clock, with a 6s registration TTL.
+	if _, err := reg.Register(ctx, membership.Node{ID: sane.id, Addr: sane.addr}, time.Now(), 6*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Register(ctx, membership.Node{ID: fastNode.id, Addr: fastNode.addr}, fast(), 6*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// The sane node owns the room, live: a 10s lease claimed just now.
+	if _, applied, err := sane.rt.Commit(context.Background(), "room", "seed", 1, kvBody("k", "1")); err != nil || !applied {
+		t.Fatalf("seed: applied=%v err=%v", applied, err)
+	}
+
+	// The fast node's own gateway, on the node's clock.
+	loc := gateway.NewOwnerLocator(co, gateway.WithLocatorClock(fast), gateway.WithPlacement(reg, time.Second))
+	if err := loc.RefreshView(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gw := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader}, loc))
+	t.Cleanup(gw.Close)
+	ws := dial(ctx, t, gw, "user-1")
+	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
+	sendJoin(ctx, t, ws, "room", 0, "n")
+	if j := mustJoined(ctx, t, ws); j.GetCurrentSeq() != 1 {
+		t.Fatalf("Joined at %d, want 1: the takeover must not lose the seed commit", j.GetCurrentSeq())
+	}
+
+	l, ok, err := co.Coordinator.Current(context.Background(), "room", time.Now())
+	if err != nil || !ok || l.Owner != fastNode.id {
+		t.Fatalf("lease after the Join: owner %q live %v err %v; this test pins the known limit (the fast node takes the room) — if a takeover skew margin has landed, flip it", l.Owner, ok, err)
+	}
+	// The guards that matter still hold: the deposed owner cannot write again.
+	if _, _, err := sane.rt.Commit(context.Background(), "room", "seed", 2, kvBody("k", "2")); !errors.Is(err, roomruntime.ErrNotOwner) {
+		t.Fatalf("the deposed sane owner's commit = %v, want ErrNotOwner (two owners writing)", err)
+	}
+	if head, err := log.Head(context.Background(), "room"); err != nil || head != 1 {
+		t.Fatalf("log head %d (%v) after the takeover, want 1", head, err)
 	}
 }

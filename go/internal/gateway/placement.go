@@ -61,6 +61,20 @@ const defaultViewRefresh = time.Second
 // but freezing is the answer the rest of this layer gives to "we do not know".
 const viewStaleRefreshes = 3
 
+// ViewMaxAge is the longest a gateway keeps placing new rooms on a fleet view after reading it, for a
+// locator built with WithPlacement(_, refresh): viewStaleRefreshes refresh intervals. A view whose
+// refreshes fail is kept that long, then dropped.
+//
+// A node leaving the fleet must therefore Deregister and then wait at least ViewMaxAge(refresh)
+// plus one refresh (a read in flight when it deregistered) before it refuses new rooms
+// (SetDraining): until then a gateway on its last good view may still ask it.
+func ViewMaxAge(refresh time.Duration) time.Duration {
+	if refresh <= 0 {
+		refresh = defaultViewRefresh
+	}
+	return viewStaleRefreshes * refresh
+}
+
 // placement is the locator's cached fleet view. The cache is refreshed off the request path
 // (RunPlacement, or RefreshView directly), so a resolve never waits on the registry.
 type placement struct {
@@ -70,8 +84,12 @@ type placement struct {
 	mu        sync.Mutex
 	view      membership.View
 	fetchedAt time.Time // the now the view was read at; zero means no view has ever loaded
+	reads     uint64    // refreshes started so far; each takes the next number before it reads
+	viewRead  uint64    // the number of the refresh that produced view
 	failing   bool      // last refresh errored (logged on the transition only)
 	empty     bool      // last successful refresh returned an empty fleet (logged on the transition only)
+	unloaded  bool      // a placement was refused because no view has ever loaded (logged once)
+	expired   bool      // last answer was membership.ErrFleetExpired (logged on the transition only)
 }
 
 // WithPlacement enables placement of unowned rooms over the live fleet in registry, refreshed every
@@ -85,6 +103,11 @@ type placement struct {
 // The fleet view's expiry is evaluated against the locator's clock (WithLocatorClock), the same
 // clock that judges lease expiry — see membership's package doc for why a reader running ahead of
 // the fleet by more than the registration TTL sees an empty fleet, and so freezes.
+//
+// Until P6 walks the ranking on a refusal, a node at its room cap (roomruntime.WithMaxRooms)
+// refuses a room placed on it with RESOURCE_EXHAUSTED, and the request fails rather than moving to
+// the next-ranked node: the Join answers UNAVAILABLE and the relay keeps asking the same node. Run
+// with no room cap (WithMaxRooms(0); AETHER_MAX_ROOMS=0 in aether-node) while placement is on.
 func WithPlacement(registry membership.Registry, refresh time.Duration) LocatorOption {
 	return func(l *OwnerLocator) {
 		if registry == nil {
@@ -100,7 +123,9 @@ func WithPlacement(registry membership.Registry, refresh time.Duration) LocatorO
 
 // RefreshView reads the fleet view from the registry once, synchronously, and caches it for
 // placement. On error the previous view is kept (it ages out after viewStaleRefreshes intervals) and
-// the error is returned. A no-op without WithPlacement.
+// the error is returned. The exception is membership.ErrFleetExpired: the registry did answer, and
+// its answer is that no registration is live, so the cached view becomes empty at once (placement
+// freezes) and the error is still returned so the caller can alert. A no-op without WithPlacement.
 //
 // It is the hook tests and the DST harness use to make the cache deterministic; production runs it
 // from RunPlacement.
@@ -110,10 +135,31 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 		return nil
 	}
 	now := l.now()
+	p.mu.Lock()
+	p.reads++
+	read := p.reads
+	p.mu.Unlock()
 	v, err := p.registry.View(ctx, now)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if errors.Is(err, membership.ErrFleetExpired) {
+		// Not a failed read: every registration has lapsed. That is a fleet-wide heartbeat stall or
+		// this gateway's clock running ahead of the fleet's, and either way no node in the last good
+		// view is known to be live, so do not keep asking them for ViewMaxAge. Freeze, loudly.
+		if read >= p.viewRead {
+			if !p.expired {
+				log.Printf("gateway: placement view EXPIRED — every registration has lapsed (a fleet-wide heartbeat stall, or this gateway's clock runs ahead of the fleet); unowned rooms freeze: %v", err)
+			}
+			p.expired, p.failing = true, false
+			p.view, p.fetchedAt, p.viewRead = membership.View{}, now, read
+		}
+		return fmt.Errorf("gateway: refresh placement view: %w", err)
+	}
+	if p.expired {
+		log.Printf("gateway: placement view no longer expired")
+		p.expired = false
+	}
 	if err != nil {
 		if !p.failing {
 			log.Printf("gateway: placement view refresh failing, keeping the last good view: %v", err)
@@ -126,8 +172,10 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 	}
 	p.failing = false
 	// Two refreshes can be in flight at once (the loop and a direct call). Never let an older read
-	// that finished late overwrite a newer one.
-	if now.Before(p.fetchedAt) {
+	// that finished late overwrite a newer one. Ordered by when each read STARTED, not by clock: a
+	// clock stepped backward (skew corrected) would otherwise make every later read look older than
+	// the cached one and pin a view the fleet has left.
+	if read < p.viewRead {
 		return nil
 	}
 	if empty := v.Len() == 0; empty != p.empty {
@@ -139,7 +187,7 @@ func (l *OwnerLocator) RefreshView(ctx context.Context) error {
 		}
 		p.empty = empty
 	}
-	p.view, p.fetchedAt = v, now
+	p.view, p.fetchedAt, p.viewRead = v, now, read
 	return nil
 }
 
@@ -202,11 +250,18 @@ func (l *OwnerLocator) OwnerOrPlace(
 }
 
 // usableView returns the cached fleet view, or the empty view if none has loaded or it is older
-// than viewStaleRefreshes refresh intervals at now.
+// than viewStaleRefreshes refresh intervals at now. A view read "in the future" (the clock has since
+// stepped backward) is stale too: its age is unknown, and the next refresh replaces it.
 func (p *placement) usableView(now time.Time) membership.View {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.fetchedAt.IsZero() || now.Sub(p.fetchedAt) >= viewStaleRefreshes*p.refresh {
+	if p.fetchedAt.IsZero() && !p.unloaded {
+		// The likely cause is wiring, not the fleet: nothing runs RunPlacement. Say so once.
+		log.Printf("gateway: placement asked before any fleet view has loaded — unowned rooms freeze until RunPlacement (or RefreshView) succeeds")
+		p.unloaded = true
+	}
+	age := now.Sub(p.fetchedAt)
+	if p.fetchedAt.IsZero() || age < 0 || age >= viewStaleRefreshes*p.refresh {
 		return membership.View{}
 	}
 	return p.view

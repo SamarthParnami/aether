@@ -168,7 +168,7 @@ func TestSynctestRelayDeliversInBubble(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			newConn(srv, Principal{ID: "user-1"}, server).run(ctx)
+			newConn(srv, Principal{ID: "user-1", Rooms: []string{AllRooms}}, server).run(ctx)
 		}()
 
 		// Join → GetSnapshot over the in-mem transport → Joined → the relay subscribes to the owner.

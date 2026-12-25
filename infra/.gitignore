@@ -1,0 +1,14 @@
+# Terraform working files and state: never committed.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfplan
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# Only the root module's lock file is committed; modules are validated with throwaway locks.
+terraform/modules/*/.terraform.lock.hcl

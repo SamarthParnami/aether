@@ -211,8 +211,8 @@ type writerLog struct {
 	rec  *appendRecorder
 }
 
-func (w *writerLog) Append(ctx context.Context, roomID string, expectedSeq uint64, ev *aetherv1.Event) error {
-	err := w.LogStore.Append(ctx, roomID, expectedSeq, ev)
+func (w *writerLog) Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, ev *aetherv1.Event) error {
+	err := w.LogStore.Append(ctx, roomID, expectedSeq, epoch, ev)
 	w.rec.mu.Lock()
 	defer w.rec.mu.Unlock()
 	switch {
@@ -232,6 +232,7 @@ type placedOwner struct {
 	rt       *roomruntime.Runtime
 	stop     func()
 	stopBeat context.CancelFunc
+	epoch    uint64 // its membership registration
 	dead     bool
 }
 
@@ -275,9 +276,11 @@ func newPlacedCluster(ctx context.Context, t *testing.T, seed uint64, cfg placed
 		rt := roomruntime.New(&writerLog{LogStore: c.log, node: id, rec: c.appends}, fanout.NewMemory(),
 			roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(c.claims))
 		o := &placedOwner{id: id, rt: rt, stop: c.net.serve(id, rt)}
-		if err := c.reg.Heartbeat(ctx, membership.Node{ID: id, Addr: id}, time.Now(), placedRegTTL); err != nil {
+		epoch, err := c.reg.Register(ctx, membership.Node{ID: id, Addr: id}, time.Now(), placedRegTTL)
+		if err != nil {
 			t.Fatal(err)
 		}
+		o.epoch = epoch
 		beatCtx, stopBeat := context.WithCancel(ctx)
 		o.stopBeat = stopBeat
 		go c.heartbeat(beatCtx, o)
@@ -374,7 +377,7 @@ func (c *placedCluster) heartbeat(ctx context.Context, o *placedOwner) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-			_ = c.reg.Heartbeat(ctx, membership.Node{ID: o.id, Addr: o.id}, time.Now(), placedRegTTL)
+			_ = c.reg.Heartbeat(ctx, o.id, o.epoch, time.Now(), placedRegTTL)
 		}
 	}
 }
@@ -713,6 +716,7 @@ type placedRun struct {
 	limit     uint64   // the presenter commits client_seq 1..limit
 	primaries []string // the room's expected primary after each fleet change, oldest first
 	divergent bool     // a non-primary may be ASKED to claim (and must be refused)
+	believers bool     // two nodes both believe they own the room: only the log's guard holds (see I4)
 }
 
 func (r *placedRun) upTo(cl *dstClient) uint64 {
@@ -786,7 +790,7 @@ func (r *placedRun) drain(grace time.Duration) (string, time.Time) {
 	id := r.c.ownerOf(r.room)
 	o := r.c.owner(id)
 	o.stopBeat()
-	if err := r.c.reg.Deregister(r.ctx, id, time.Now()); err != nil {
+	if err := r.c.reg.Deregister(r.ctx, id, o.epoch, time.Now()); err != nil {
 		r.t.Fatal(err)
 	}
 	r.idle(2 * placedRefresh)
@@ -985,6 +989,21 @@ func (r *placedRun) check(committed map[*dstClient]uint64) {
 		if len(runs) == 0 || runs[len(runs)-1] != w {
 			runs = append(runs, w)
 		}
+	}
+	if r.believers {
+		// With the soft guard broken on purpose, two nodes DO write by turns. What must hold is the
+		// hard guard: it refused the stale writer at least once (so it was exercised, not bypassed),
+		// and everything above (contiguous log, exactly once, one order for every client) held.
+		c.appends.mu.Lock()
+		total := 0
+		for _, n := range c.appends.refused {
+			total += n
+		}
+		c.appends.mu.Unlock()
+		if total == 0 || len(runs) < 2 {
+			t.Fatalf("two believers wrote in runs %v with %d appends refused: the hard guard never ran", runs, total)
+		}
+		return
 	}
 	if sorted := slices.Sorted(slices.Values(runs)); len(slices.Compact(sorted)) != len(runs) {
 		t.Fatalf("writers by room_seq run %v: a node wrote again after another took over (refused appends %s)", runs, refused)
@@ -1229,5 +1248,259 @@ func TestJoinRidesOutABriefGapButNotABrownout(t *testing.T) {
 		}
 		gapped.disconnect()
 		browned.disconnect()
+	})
+}
+
+// P1's payoff. While the directory cannot be read, nothing is placed — not by a fresh Join, not by
+// a resume, and not by a relay re-resolving after its owner released the room and died — even
+// though every node in the fleet would claim the room if asked. The relay keeps retrying at its
+// backoff pace, and places the room within one capped retry once the store answers again.
+//
+// On fake time: the relay's backoff grows to the 5s cap, and a wall-clock budget raced it on a
+// loaded machine (the real-TCP version of this test failed 2 of 3 -race runs there).
+func TestDirectoryBrownoutFreezesAndNeverPlaces(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		store := coord.NewMemory()
+		claims := &claimRecorder{Coordinator: store, log: map[string][]claimRecord{}}
+		faulty := coordtest.New(store)
+		dir := &countingDir{Coordinator: faulty, reads: map[string]int{}}
+		log := logstore.NewMemory()
+		reg := membership.NewMemory()
+		pn := newPartNet()
+		stops := map[string]func(){}
+		defer func() {
+			for _, stop := range stops {
+				stop()
+			}
+		}()
+		start := func(id string) *roomruntime.Runtime {
+			rt := roomruntime.New(log, fanout.NewMemory(),
+				roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(claims))
+			stops[id] = pn.serve(id, rt)
+			return rt
+		}
+		fleet := []string{"node-0", "node-1", "node-2"}
+		var nodes []membership.Node
+		for _, id := range fleet {
+			start(id)
+			nodes = append(nodes, membership.Node{ID: id, Addr: id})
+			if _, err := reg.Register(ctx, membership.Node{ID: id, Addr: id}, time.Now(), time.Hour); err != nil {
+				t.Fatal(err)
+			}
+		}
+		primary, _ := membership.NewView(nodes).Primary("relayed")
+		outsider := start("outsider") // serves, but is not in the fleet view
+
+		loc := NewOwnerLocator(dir, WithLocatorHTTPClient(pn.client("gw")), WithPlacement(reg, time.Second))
+		gwCtx, stopGW := context.WithCancel(ctx)
+		go loc.RunPlacement(gwCtx)
+		gw := NewServer(DevAuthenticator{Header: "X"}, loc, WithRand(newLockedRand(1)))
+		synctest.Wait()
+
+		// A relay mid-recovery: the outsider owns the room and serves a watcher, then releases the
+		// room and dies just as the directory fails. The relay's next resolve would place.
+		if _, _, err := outsider.Commit(ctx, "relayed", "teacher", 1, eventBody("k", "1")); err != nil {
+			t.Fatal(err)
+		}
+		watcher := newDSTClient("watcher", "relayed")
+		watcher.connect(ctx, gw, 0)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		watcher.mu.Lock()
+		at, frozenBefore := watcher.cursor, watcher.frozen
+		watcher.mu.Unlock()
+		if at != 1 || frozenBefore {
+			t.Fatalf("the watcher is at %d (frozen %v) before the fault, want LIVE at 1", at, frozenBefore)
+		}
+		faulty.FailCurrent(errors.New("store down"))
+		outsider.SetDraining(true)
+		if err := outsider.Release(ctx, "relayed"); err != nil {
+			t.Fatal(err)
+		}
+		stops["outsider"]()
+		since := time.Now()
+		readsBefore := dir.readsOf("relayed")
+
+		// A fresh Join and a resume into a room nobody owns: both refused at once.
+		fresh, resume := newDSTClient("fresh", "cold"), newDSTClient("resume", "cold")
+		resume.cursor = 5
+		fresh.connect(ctx, gw, 0)
+		resume.connect(ctx, gw, 0)
+
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		for _, cl := range []*dstClient{fresh, resume} {
+			cl.mu.Lock()
+			state, errs := cl.state, cl.joinErrors
+			cl.mu.Unlock()
+			if state != joinFailed || errs != 1 {
+				t.Fatalf("%s Join during a directory brownout: state %v after %d UNAVAILABLE answers, want refused once", cl.name, state, errs)
+			}
+		}
+		watcher.mu.Lock()
+		frozen := watcher.frozen
+		watcher.mu.Unlock()
+		if !frozen {
+			t.Fatal("the watcher is not FROZEN during the brownout")
+		}
+		// The relay kept trying at its backoff pace: 200ms doubling to the 5s cap is ~10 reads in 30s.
+		if n := dir.readsOf("relayed") - readsBefore; n < 3 || n > 15 {
+			t.Fatalf("the frozen relay read the directory %d times in 30s of brownout, want 3..15 (retrying, backing off)", n)
+		}
+		if got := claims.claimants("cold", false); len(got) != 0 {
+			t.Fatalf("nodes asked to claim an unowned room during the brownout: %v", got)
+		}
+		if got := claims.claimants("relayed", false); !slices.Equal(got, []string{"outsider"}) {
+			t.Fatalf("nodes asked to claim the relayed room during the brownout: %v, want only the outsider's own", got)
+		}
+		for _, id := range fleet {
+			if rpcs := pn.rpcsTo(id, since); len(rpcs) != 0 {
+				t.Fatalf("fleet node %s was asked %v during the brownout, want nothing", id, rpcs)
+			}
+		}
+
+		// The store answers again: the relay places the room on its primary within one capped retry.
+		faulty.FailCurrent(nil)
+		time.Sleep(relayRetryCap + time.Second)
+		synctest.Wait()
+		if l, ok, _ := store.Current(ctx, "relayed", time.Now()); !ok || l.Owner != primary.ID {
+			t.Fatalf("after the brownout the room is owned by %q (live %v), want its primary %s", l.Owner, ok, primary.ID)
+		}
+		watcher.mu.Lock()
+		frozen = watcher.frozen
+		watcher.mu.Unlock()
+		if frozen {
+			t.Fatal("the watcher is still FROZEN one capped retry after the directory came back")
+		}
+
+		for _, cl := range []*dstClient{watcher, fresh, resume} {
+			cl.disconnect()
+		}
+		stopGW()
+		synctest.Wait()
+	})
+}
+
+// rogueCoord is a node's lease view gone wrong: every claim it makes is granted, whatever the store
+// says, so the node believes it owns any room it is asked to serve.
+type rogueCoord struct{ coord.Coordinator }
+
+func (r rogueCoord) Claim(
+	ctx context.Context, roomID, owner, addr string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	l, ok, err := r.Coordinator.Claim(ctx, roomID, owner, addr, now, ttl)
+	if err != nil || ok {
+		return l, ok, err
+	}
+	return coord.Lease{Owner: owner, Addr: addr, Expiry: now.Add(ttl), Token: l.Token}, true, nil
+}
+
+// rogueDir is a gateway's directory gone wrong: it names one node as every room's owner.
+type rogueDir struct {
+	coord.Coordinator
+	node string
+}
+
+func (d rogueDir) Current(_ context.Context, _ string, now time.Time) (coord.Lease, bool, error) {
+	return coord.Lease{Owner: d.node, Addr: d.node, Expiry: now.Add(time.Hour)}, true, nil
+}
+
+// W14 with the soft guard broken (X13a): two nodes both believe they own the room, and both are
+// sent writes. "rogue" is granted every claim it makes whatever the store says, and gw-1's directory
+// names it as the owner, so gw-1's presenter writes through it while gw-0's presenter writes through
+// the real owner. Only the log's conditional Append stands between them. The run must still
+// converge with every commit in the log exactly once, a contiguous log, and every client applying
+// the same order by resume alone; and the guard must have refused a stale append at least once.
+func TestDST_PlacementTwoBelieversTheLogStillFences(t *testing.T) {
+	sweep(t, placedSeeds, func(t *testing.T, seed uint64) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			room := fmt.Sprintf("class-%d", seed)
+			store := coord.NewMemory()
+			c := &placedCluster{
+				t: t, store: store, claims: &claimRecorder{Coordinator: store, log: map[string][]claimRecord{}},
+				log:     logstore.NewMemory(),
+				appends: &appendRecorder{writers: map[string]map[uint64]string{}, refused: map[string]int{}},
+				reg:     membership.NewMemory(), net: newPartNet(),
+			}
+			for _, id := range []string{"real", "rogue"} {
+				var co coord.Coordinator = c.claims
+				if id == "rogue" {
+					co = rogueCoord{Coordinator: c.claims}
+				}
+				rt := roomruntime.New(&writerLog{LogStore: c.log, node: id, rec: c.appends}, fanout.NewMemory(),
+					roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(co))
+				c.owners = append(c.owners, &placedOwner{id: id, rt: rt, stop: c.net.serve(id, rt), stopBeat: func() {}})
+			}
+			// The real owner holds the room's lease before the class starts.
+			if _, _, err := c.owner("real").rt.Commit(ctx, room, "opener", 1, eventBody("k", "0")); err != nil {
+				t.Fatal(err)
+			}
+			for i, dir := range []coord.Coordinator{store, rogueDir{Coordinator: store, node: "rogue"}} {
+				loc := NewOwnerLocator(dir, WithLocatorHTTPClient(c.net.client(fmt.Sprintf("gw-%d", i))))
+				srv := NewServer(DevAuthenticator{Header: "X"}, loc, WithRand(newLockedRand(seed^uint64(i)+1)))
+				c.gws = append(c.gws, &placedGateway{name: fmt.Sprintf("gw-%d", i), srv: srv, stop: func() {}})
+			}
+			defer c.shutdown()
+
+			r := &placedRun{
+				t: t, ctx: ctx, c: c, rng: mathrand.New(mathrand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+				room: room, divergent: true, believers: true, primaries: []string{"real"},
+			}
+			p0, p1 := newDSTClient("presenter-0", room), newDSTClient("presenter-1", room)
+			r.clients = []*dstClient{p0, p1}
+			for i := range 2 + int(r.rng.Int64N(3)) {
+				r.clients = append(r.clients, newDSTClient(fmt.Sprintf("watcher-%d", i), room))
+			}
+			// Each client stays on its gateway: a reconnect must not move presenter-1 off the rogue.
+			for i, cl := range r.clients {
+				cl.connect(ctx, c.gws[i%2].srv, i%2)
+			}
+			n := uint64(3 + r.rng.Int64N(4)) // each presenter's commits; tick hands the limit over under the lock
+			upTo := func(cl *dstClient) uint64 {
+				if cl == p0 || cl == p1 {
+					return n
+				}
+				return 0
+			}
+			converged := func() bool {
+				if p0.numAcked() < int(n) || p1.numAcked() < int(n) {
+					return false
+				}
+				head := c.head(room)
+				for _, cl := range r.clients {
+					if cl.at() != head {
+						return false
+					}
+				}
+				return true
+			}
+			done := false
+			for deadline := time.Now().Add(placedBudget); !done && time.Now().Before(deadline); {
+				synctest.Wait()
+				if done = converged(); done {
+					break
+				}
+				for _, cl := range r.clients {
+					if !cl.connected() {
+						cl.connect(ctx, c.gws[cl.gw].srv, cl.gw)
+					}
+					cl.tick(ctx, upTo(cl))
+				}
+				time.Sleep(placedTick)
+			}
+			if !done {
+				t.Fatalf("seed %d did not converge: acked %d and %d of %d, head %d, cursors %v",
+					seed, p0.numAcked(), p1.numAcked(), n, c.head(room), cursors(r.clients))
+			}
+			for _, cl := range r.clients {
+				cl.disconnect()
+			}
+			synctest.Wait()
+			r.check(map[*dstClient]uint64{p0: n, p1: n})
+		})
 	})
 }
