@@ -683,7 +683,7 @@ func TestDefaultPagingCrossesTheOneMBPage(t *testing.T) {
 // ---- Defence in depth and request audit ----------------------------------------------------
 
 // If an event item exists past META's head (an out-of-band write), Append refuses rather than
-// overwriting it.
+// overwriting it, and Read does not return it: it is not part of the log.
 func TestEventItemPastHeadIsNotOverwritten(t *testing.T) {
 	t.Parallel()
 	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout))
@@ -712,6 +712,13 @@ func TestEventItemPastHeadIsNotOverwritten(t *testing.T) {
 	}
 	if b := out.Item["ev"].(*types.AttributeValueMemberB).Value; string(b) != "out-of-band" {
 		t.Fatalf("the existing item was overwritten: %q", b)
+	}
+	got, err := rig.store.Read(ctx, "r", 0)
+	if err != nil || len(got) != 1 || got[0].GetRoomSeq() != 1 {
+		t.Fatalf("Read(r, 0) = %d events, %v; want event 1 only (head 1)", len(got), err)
+	}
+	if got, err := rig.store.Read(ctx, "r", 1); err != nil || len(got) != 0 {
+		t.Fatalf("Read(r, 1) = %d events, %v; want none (from the head)", len(got), err)
 	}
 }
 
