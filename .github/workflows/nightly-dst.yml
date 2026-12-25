@@ -30,7 +30,7 @@ on:
         default: "200"
       run:
         description: go test -run filter (default every DST matrix scenario)
-        default: "TestDST_Matrix"
+        default: "^TestDST_Matrix$"
 
 permissions:
   contents: read
@@ -50,7 +50,7 @@ jobs:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     env:
       SEEDS: ${{ inputs.seeds_per_shard || (github.event_name == 'pull_request' && '8') || '200' }}
-      RUN: ${{ inputs.run || 'TestDST_Matrix' }}
+      RUN: ${{ inputs.run || '^TestDST_Matrix$' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
