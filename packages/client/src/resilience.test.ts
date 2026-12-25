@@ -111,7 +111,6 @@ function setup(opts: Partial<RoomOptions> = {}) {
       return t;
     },
     roomId: 'r',
-    sessionNonce: 'n',
     reconnectDelayMs: () => 100,
     onError: (code) => errors.push(code),
     ...opts,
