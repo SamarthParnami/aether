@@ -346,20 +346,28 @@ func New(addr string, opts ...Option) *Client {
 // password, database and TLS; anything else is refused rather than silently ignored — other
 // schemes (unix://) and query parameters (timeouts and pool settings are this package's own).
 // Options apply after the URL, so WithRedisOptions can still adjust what it set.
+//
+// An error never quotes the URL or any part of it, because the URL carries the AUTH password. The
+// parsers' own errors are not safe to wrap: url.Parse's prints the whole URL, and theirs quote
+// whatever fragment they choke on, which is part of the password whenever the password holds an
+// unescaped reserved character (a '/' makes the rest of it a "database path", a ':' a "port").
+// A typo in the node's AETHER_REDIS_ADDR would otherwise put the token in the startup log.
 func NewURL(rawURL string, opts ...Option) (*Client, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("redisfanout: %w", err)
+		return nil, errors.New("redisfanout: malformed Redis URL (not shown: it may hold the AUTH password; " +
+			"check the host and port, and percent-encode reserved characters in the user and password)")
 	}
 	if u.Scheme != "redis" && u.Scheme != "rediss" {
-		return nil, fmt.Errorf("redisfanout: unsupported URL scheme %q (want redis:// or rediss://)", u.Scheme)
+		return nil, errors.New("redisfanout: unsupported Redis URL scheme (want redis:// or rediss://)")
 	}
-	if u.RawQuery != "" {
-		return nil, fmt.Errorf("redisfanout: URL query parameters are not supported (%q)", u.RawQuery)
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, errors.New("redisfanout: Redis URL query parameters are not supported (set timeouts and pools with Options)")
 	}
 	o, err := redis.ParseURL(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("redisfanout: %w", err)
+		return nil, errors.New("redisfanout: Redis URL rejected: its host, port or database number is invalid " +
+			"(not shown: it may hold the AUTH password; percent-encode reserved characters in the password)")
 	}
 	fromURL := WithRedisOptions(func(r *redis.Options) {
 		r.Username, r.Password, r.DB, r.TLSConfig = o.Username, o.Password, o.DB, o.TLSConfig
