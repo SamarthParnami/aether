@@ -38,6 +38,9 @@ export class FakeServer {
   commits = true;
   /** While false, dials fail. */
   up = true;
+  /** Named in `Joined`. 0 is an older server: it refuses a presence message that carries one. */
+  presenceIntervalSeconds = 30;
+  longestPresenceInterval = 120;
   /** While true, every sign-in is refused for good. */
   refuseSignIn = false;
 
@@ -137,7 +140,8 @@ export class FakeSocket implements Transport {
         this.roomId = roomId;
         this.clientId = `c-${sessionNonce}`;
         const currentSeq = BigInt(log.length);
-        const base = { roomId, clientId: this.clientId, currentSeq };
+        const { presenceIntervalSeconds } = this.server;
+        const base = { roomId, clientId: this.clientId, currentSeq, presenceIntervalSeconds };
         if (fromSeq > 0n) {
           this.push({ case: 'joined', value: base });
           for (let seq = Number(fromSeq) + 1; seq <= log.length; seq++) this.sendEvent(seq);
@@ -172,10 +176,17 @@ export class FakeSocket implements Transport {
         if (!seen) this.server.append(roomId, event, this.clientId, clientSeq);
         break;
       }
-      case 'broadcast':
-        if (body.value.body)
-          this.server.ephemeral(body.value.roomId, this.clientId, body.value.body);
+      case 'broadcast': {
+        const { roomId, body: signal } = body.value;
+        if (!signal) break;
+        const seconds = signal.kind.case === 'presence' ? signal.kind.value.intervalSeconds : 0;
+        const { presenceIntervalSeconds: usual, longestPresenceInterval: longest } = this.server;
+        if (seconds > (usual && longest)) {
+          const reason = usual ? NackReason.INVALID : NackReason.PERMISSION_DENIED;
+          this.push({ case: 'nack', value: { roomId, clientSeq: 0n, reason } });
+        } else this.server.ephemeral(roomId, this.clientId, signal);
         break;
+      }
       default:
         break;
     }
