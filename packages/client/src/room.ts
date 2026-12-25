@@ -731,7 +731,8 @@ export class Room {
   private onJoined(j: Joined): void {
     // Only the Joined that answers this connection's Join counts. Any other — a duplicated or
     // delayed frame, or a late answer to a Join this Room no longer waits for — is dropped: adopting
-    // its snapshot would rewind state already applied. It touches nothing, timers included.
+    // its snapshot would rewind state already applied. It changes no state, identity, handshake
+    // timer or write; like every frame, it still counts as hearing from the server (receive()).
     if (!this.joinPending) return;
     this.clientIdValue = j.clientId;
     this.presenceIntervalValue = j.presenceIntervalSeconds;

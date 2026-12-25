@@ -107,6 +107,16 @@ async function liveAt(cursor: bigint) {
   return { ...h, room, errors };
 }
 
+/** A Joined without a snapshot, for another client_id and presence interval: one nobody asked for. */
+function strayResume(clientId: string): ServerMessage {
+  return create(ServerMessageSchema, {
+    body: {
+      case: 'joined',
+      value: { roomId: 'r', clientId, currentSeq: 4n, presenceIntervalSeconds: 77 },
+    },
+  });
+}
+
 describe('Joined guard', () => {
   it('drops a second copy of the Joined: no rewind, no reconnect, no error', async () => {
     const { room, servers, errors } = await liveAt(4n);
@@ -148,6 +158,25 @@ describe('Joined guard', () => {
     expect(dec(room.getState().get('slide'))).toBe('after');
     expect(errors).toHaveLength(1);
     expect(servers).toHaveLength(2);
+    room.close();
+  });
+
+  it('a Joined nobody asked for changes nothing on a live room: id, presence, status, writes', async () => {
+    const { room, servers, errors } = await liveAt(4n);
+    const before = { id: room.clientId(), pi: room.presenceIntervalSeconds(), st: room.status() };
+    void room.commit(kvBody('hand', 'up')).catch(() => undefined);
+    expect(commitSeqOf(await recv(at(servers, 0)))).toBe(1n);
+    send(at(servers, 0), strayResume('cX')); // no snapshot: nothing to rewind, and still not ours
+    send(at(servers, 0), event(5n, 'c2', 5n, '5'));
+    await vi.waitFor(() => expect(room.currentSeq()).toBe(5n));
+    expect({ id: room.clientId(), pi: room.presenceIntervalSeconds(), st: room.status() }).toEqual(
+      before,
+    );
+    // Write 1 was not re-sent: once it is acked, the next frame on the wire is write 2.
+    void room.commit(kvBody('hand', 'down')).catch(() => undefined);
+    send(at(servers, 0), event(6n, 'c1', 1n, 'up'));
+    expect(commitSeqOf(await recv(at(servers, 0)))).toBe(2n);
+    expect(errors).toEqual([]);
     room.close();
   });
 
@@ -263,6 +292,42 @@ describe('Joined guard: the handshake', () => {
       expect(connected).toBe(true);
       expect(room.status()).toBe('live');
       expect(errors).toEqual([]);
+      room.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('a snapshot-less Joined before our Join neither connects nor changes status or identity', async () => {
+    vi.useFakeTimers();
+    try {
+      const dials: HeldTransport[] = [];
+      const room = new Room({
+        dial: () => {
+          const t = new HeldTransport();
+          dials.push(t);
+          return t;
+        },
+        roomId: 'r',
+        responseTimeoutMs: 1000,
+        reconnectDelayMs: () => 100,
+      });
+      let connected = false;
+      void room.connect().then(
+        () => (connected = true),
+        () => undefined,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const first = dials[0];
+      if (!first) throw new Error('no dial');
+      const status = room.status();
+      first.deliver(strayResume('cX'));
+      await first.accept();
+      expect(connected).toBe(false);
+      expect(room.status()).toBe(status);
+      expect(room.clientId()).toBeUndefined();
+      expect(first.sent.map((m) => m.body.case)).toEqual(['join']);
+      await vi.advanceTimersByTimeAsync(1200); // the unanswered Join still times out
+      expect(first.closed).toBe(true);
       room.close();
     } finally {
       vi.useRealTimers();
