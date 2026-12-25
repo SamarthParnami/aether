@@ -1,5 +1,6 @@
-// Package coordtest holds test seams for the coord layer: fault injection today, and the home for
-// the shared conformance suite the durable adapter will be held to.
+// Package coordtest holds test seams for the coord layer: Faulty (fault injection) and Run (the
+// conformance suite every Coordinator implementation — coord.Memory and the durable adapter alike —
+// must pass).
 //
 // It is a separate package rather than a _test.go file because the interesting failures are not
 // coord's own — they are what the gateway and the room runtime DO with a coord that stops

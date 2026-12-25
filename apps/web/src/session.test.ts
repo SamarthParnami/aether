@@ -78,7 +78,7 @@ it('gets a new token after a dial that failed, since the token may be why', asyn
   expect(tokens()).toEqual(['t1', 't2']);
 });
 
-it.each([401, 403])('sign-in answered with %i is refused for good', async (status) => {
+it.each([400, 401, 403])('sign-in answered with %i is refused for good', async (status) => {
   minted.mockResolvedValue(new Response('no', { status }));
   await expect(open(createDialer(session))).rejects.toBeInstanceOf(SignInRefusedError);
   expect(FakeWebSocket.urls).toHaveLength(0);
