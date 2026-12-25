@@ -211,6 +211,36 @@ func TestPresenceIntervalResumeAdvertisesDefault(t *testing.T) {
 	})
 }
 
+// TestPresenceIntervalLeaveNeverRefused: a goodbye (leaving: true) goes through whatever interval it
+// states. Refusing it would keep the person listed until every client's expiry.
+func TestPresenceIntervalLeaveNeverRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newPresenceRig(t)
+		defer r.stop()
+		for _, sec := range []uint32{5, 19, 121, ^uint32(0), 0, 30} {
+			writePipe(context.Background(), t, r.client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
+				RoomId: "room",
+				Body: &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{Presence: &aetherv1.Presence{
+					ParticipantId: "user-1", Leaving: true, IntervalSeconds: sec,
+				}}},
+			}}})
+			var echoes int
+			for _, m := range r.drain() {
+				if m.GetNack() != nil || m.GetError() != nil {
+					t.Fatalf("leave stating %d s refused: %v", sec, m)
+				}
+				if e := m.GetEphemeral(); e != nil && e.GetBody().GetPresence().GetLeaving() {
+					echoes++
+				}
+			}
+			if echoes != 1 {
+				t.Fatalf("leave stating %d s: %d echoes, want 1", sec, echoes)
+			}
+		}
+		r.wantRefused(19) // a beat (not a leave) stating 19 is still refused
+	})
+}
+
 // A non-presence broadcast carries no interval and is never refused by the interval check.
 func TestPresenceIntervalCheckIgnoresOtherBroadcasts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
