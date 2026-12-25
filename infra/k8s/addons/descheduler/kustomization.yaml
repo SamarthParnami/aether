@@ -1,0 +1,13 @@
+# Cluster add-on, applied once per cluster (not part of the aether-node overlays): re-balances the
+# aether-node pods across AZs after HPA scale-down and rollouts, which delete pods without regard to
+# zone. The cross-zone-off NLB needs the AZs even (overlays/prod/service-public.yaml).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kube-system
+resources:
+  - rbac.yaml
+  - cronjob.yaml
+configMapGenerator:
+  - name: descheduler-policy
+    files:
+      - policy.yaml

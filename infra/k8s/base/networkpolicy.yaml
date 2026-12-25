@@ -1,0 +1,37 @@
+# Clients (via the load balancer) may reach the WebSocket port; only aether-node pods may reach
+# the owner RPC port; only the monitoring namespace may scrape /metrics. Egress is left open:
+# DynamoDB, Redis, the JWKS endpoint, DNS and peer RPC.
+#
+# This policy is the ONLY guard on the owner RPC (9090 is unauthenticated h2c), so the cluster must
+# enforce NetworkPolicy: the VPC CNI with enableNetworkPolicy=true, or Calico/Cilium. Without an
+# enforcing CNI the API server accepts this object and nothing happens (infra/README.md).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aether-node
+  labels:
+    app.kubernetes.io/name: aether-node
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: aether-node
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: aether-node
+      ports:
+        - port: rpc
+          protocol: TCP
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - port: metrics
+          protocol: TCP

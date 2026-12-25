@@ -144,5 +144,26 @@ jobs:
         with:
           path: ~/.terraform.d/plugin-cache
           key: terraform-plugins-${{ runner.os }}-${{ hashFiles('infra/terraform/.terraform.lock.hcl') }}
+      # kubectl (for kustomize) and kubeconform, pinned by version and checksum.
+      - name: Install kubectl and kubeconform
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSLo /tmp/kubectl https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl
+          echo "1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd  /tmp/kubectl" | sha256sum -c -
+          install -m 0755 /tmp/kubectl "$HOME/.local/bin/kubectl"
+          curl -fsSLo /tmp/kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  /tmp/kubeconform.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/kubeconform.tar.gz -C "$HOME/.local/bin" kubeconform
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/kubeconform
+          key: kubeconform-schemas-v0.8.0-k8s-1.33.0-1.35.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML (policy_check.py)
+        run: python -m pip install --disable-pip-version-check pyyaml==6.0.2
       - name: Validate infra (offline; no plan, no apply)
         run: infra/validate.sh

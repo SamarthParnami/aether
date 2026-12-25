@@ -1,0 +1,19 @@
+# Owner RPC (Connect RoomService over h2c). Gateways dial the address in the lease (pod IP), not
+# this Service; it exists for discovery and debugging. Headless, and it lists not-ready pods: a
+# draining node still serves RPC for the rooms it owns until it releases their leases.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aether-node-rpc
+  labels:
+    app.kubernetes.io/name: aether-node
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: aether-node
+  ports:
+    - name: rpc
+      port: 9090
+      targetPort: rpc
+      protocol: TCP
