@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -108,7 +109,16 @@ func TestDrainRunsEveryStepDespiteFailures(t *testing.T) {
 
 // When the early steps eat the whole budget, the reserved tail still gives the lease release a live
 // context. Without the reserve a wedged client close would leave every lease to lapse on its TTL.
+//
+// In a synctest bubble: the budget, the early deadline and the reserve run on the bubble's clock,
+// which moves only when every goroutine in it is blocked. On real time a loaded machine that
+// stalled the drain goroutine for the 150ms between the early and stop-rpc deadlines failed this
+// test (once, under -race at load ≈ 63) with nothing wrong in the drain.
 func TestDrainReservesBudgetForLeaseRelease(t *testing.T) {
+	synctest.Test(t, testDrainReservesBudgetForLeaseRelease)
+}
+
+func testDrainReservesBudgetForLeaseRelease(t *testing.T) {
 	rec, plan := newRecordingPlan()
 	plan.leaseReserve = 300 * time.Millisecond
 	plan.sleep = sleepCtx
@@ -164,8 +174,14 @@ func drainWithin(ctx context.Context, p drainPlan, log *slog.Logger, d time.Dura
 // A lease release that never returns — a lease store that ignores its context, or Runtime.Shutdown
 // waiting on the runtime lock behind a wedged log Append — is abandoned at the drain's deadline:
 // the drain returns ErrDrainTimeout with the release reported, instead of hanging past
-// AETHER_DRAIN_TIMEOUT.
+// AETHER_DRAIN_TIMEOUT. In a synctest bubble, so the budget is not wall-clock (see
+// TestDrainReservesBudgetForLeaseRelease): the wedged release is durably blocked, and the bubble's
+// clock jumps to each deadline.
 func TestDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
+	synctest.Test(t, testDrainAbandonsAWedgedLeaseRelease)
+}
+
+func testDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
 	rec, plan := newRecordingPlan()
 	wedged, called := make(chan struct{}), make(chan struct{})
 	defer close(wedged)
@@ -185,8 +201,8 @@ func TestDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
 	if !errors.Is(err, ErrDrainTimeout) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want ErrDrainTimeout with the abandoned release", err)
 	}
-	// The release runs on a goroutine nothing joins; on a loaded box it may not even have started
-	// when the drain gave up on it. It must have been called, once.
+	// The release runs on a goroutine nothing joins; it may not have started when the drain gave
+	// up on it. It must have been called, once.
 	select {
 	case <-called:
 	case <-time.After(5 * time.Second):
@@ -201,8 +217,12 @@ func TestDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
 
 // SetDraining waits on the runtime lock, which a log Append that ignores its context holds: the
 // drain abandons it at the early deadline and still runs every later step, instead of hanging
-// past AETHER_DRAIN_TIMEOUT.
+// past AETHER_DRAIN_TIMEOUT. In a synctest bubble, like TestDrainAbandonsAWedgedLeaseRelease.
 func TestDrainAbandonsAWedgedSetDraining(t *testing.T) {
+	synctest.Test(t, testDrainAbandonsAWedgedSetDraining)
+}
+
+func testDrainAbandonsAWedgedSetDraining(t *testing.T) {
 	rec, plan := newRecordingPlan()
 	wedged := make(chan struct{})
 	defer close(wedged)
