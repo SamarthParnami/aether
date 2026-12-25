@@ -178,7 +178,7 @@ var pinnedFields = map[protoreflect.FullName]string{
 	"aether.v1.AdminOverride":   "1 reason, 2 slide, 3 mute, 4 release",
 	"aether.v1.OverrideRelease": "1 slide, 2 mute_participant_id",
 	"aether.v1.Cursor":          "1 participant_id, 2 x, 3 y, 4 slide_index, 5 hidden",
-	"aether.v1.Presence":        "1 participant_id, 2 display_name, 3 role, 4 leaving",
+	"aether.v1.Presence":        "1 participant_id, 2 display_name, 3 role, 4 leaving, 5 interval_seconds",
 }
 
 // TestRuleMessageFieldsArePinned walks every message reachable from EventBody and EphemeralBody by

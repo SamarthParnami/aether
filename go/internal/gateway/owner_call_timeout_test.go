@@ -98,12 +98,11 @@ func serveOwnerHandler(n *dstNet, addr string, h aetherv1connect.RoomServiceHand
 	ln := newMemListener()
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(h))
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	stop := serveMem(ln, mux)
 	n.mu.Lock()
 	n.listeners[addr] = ln
 	n.mu.Unlock()
-	return func() { _ = srv.Close(); _ = ln.Close() }
+	return stop
 }
 
 // serveBlackHole registers addr on the in-mem network as an owner that accepts connections and then
