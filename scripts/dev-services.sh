@@ -33,8 +33,9 @@
 # command line (service + port) all match what start recorded, so a recycled pid or another agent's
 # DynamoDB/Redis is never touched. If the command and port match but the start time does not, the
 # script warns and keeps the state files rather than guess. start and stop hold an exclusive
-# per-user lock (flock(1), or perl's flock where flock(1) is missing, as on macOS), so concurrent
-# starts, from any worktree, cannot both launch a service.
+# per-user lock, /tmp/aether-dev-services-<uid>.lock (flock(1), or perl's flock where flock(1) is
+# missing, as on macOS), so concurrent starts, from any worktree and any shell environment, cannot
+# both launch a service. A lock file that is a symlink or belongs to another user is refused.
 #
 # Portable to macOS's bash 3.2: no associative arrays, no /proc, no setsid.
 set -euo pipefail
@@ -391,22 +392,47 @@ up() { running "$1" && [[ -n "$(state_port "$1")" ]] && ready "$1" "$(state_port
 
 # --- lock -----------------------------------------------------------------------------------
 # One lock per user, not per state dir: two worktrees starting the same fixed port must not both
-# launch (one would then read the other's answer as its own). The directory is per-user and
-# private where one exists ($XDG_RUNTIME_DIR on Linux, $TMPDIR on macOS).
-LOCK_FILE="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
-LOCK_FILE="${LOCK_FILE%/}/aether-dev-services-$(id -u).lock"
+# launch (one would then read the other's answer as its own). The path is fixed, never taken from
+# $TMPDIR or $XDG_RUNTIME_DIR: a terminal and a sandboxed agent often see different values of
+# those, and then they would not exclude each other.
+LOCK_FILE="/tmp/aether-dev-services-$(id -u).lock"
+# /tmp is shared by every user, so the lock file must be a plain file of ours: anyone can plant a
+# symlink or a file there under our name. Checked before the open (for a clear message, and so one
+# planted beforehand is never followed) and again after it, on the open file (so a swap in between
+# does not get through).
+lock_file_bad() { # lock_file_bad — print why LOCK_FILE must not be used, if it must not
+  if [[ -L "$LOCK_FILE" ]]; then
+    echo "it is a symlink"
+  elif [[ -e "$LOCK_FILE" && ! -f "$LOCK_FILE" ]]; then
+    echo "it is not a regular file"
+  elif [[ -e "$LOCK_FILE" && ! -O "$LOCK_FILE" ]]; then
+    echo "it belongs to another user"
+  fi
+}
 # An exclusive flock on fd 9 (LOCK_FILE). The lock belongs to the open file, so it outlives the
 # flock/perl helper that took it and goes away when this script exits, however it exits: there is
 # no stale lock to break. Daemons are started with 9>&- so they never inherit it (the docker CLI
 # keeps it on purpose, see ddb_docker). The wait covers both services' start timeouts plus a
 # first docker pull.
 lock() {
-  local wait=$((2 * START_TIMEOUT + 180))
+  local wait=$((2 * START_TIMEOUT + 180)) bad
+  bad="$(lock_file_bad)"
+  if [[ -n "$bad" ]]; then
+    log "refusing the lock file $LOCK_FILE: $bad (remove it if you know where it came from)"
+    return 1
+  fi
   if ! : 2>/dev/null >>"$LOCK_FILE"; then
     log "cannot open the lock file $LOCK_FILE"
     return 1
   fi
   exec 9>>"$LOCK_FILE"
+  bad="$(lock_file_bad)"
+  if [[ -z "$bad" ]] && ! [[ /dev/fd/9 -ef "$LOCK_FILE" ]]; then bad="it was replaced while being opened"; fi
+  if [[ -n "$bad" ]]; then
+    exec 9>&-
+    log "refusing the lock file $LOCK_FILE: $bad (remove it if you know where it came from)"
+    return 1
+  fi
   if command -v flock >/dev/null 2>&1; then
     flock -w "$wait" 9 && return 0
   elif command -v perl >/dev/null 2>&1; then
