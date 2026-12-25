@@ -5,7 +5,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { sleep } from './faultProxy.js';
+import { listen, sleep } from './faultProxy.js';
 
 /** The real server, as a process that can be killed and started again on the same data. */
 export class AetherServer {
@@ -13,11 +13,14 @@ export class AetherServer {
 
   private constructor(
     readonly port: number,
-    private readonly dataDir: string,
+    readonly dataDir: string,
   ) {}
 
-  static async start(): Promise<AetherServer> {
-    const server = new AetherServer(await freePort(), await mkdtemp(join(tmpdir(), 'aether-e2e-')));
+  static async start(dataDir?: string): Promise<AetherServer> {
+    const server = new AetherServer(
+      await freePort(),
+      dataDir ?? (await mkdtemp(join(tmpdir(), 'aether-e2e-'))),
+    );
     await server.up();
     return server;
   }
@@ -39,6 +42,12 @@ export class AetherServer {
     throw new Error('the server did not come up');
   }
 
+  /** Undefined while it is down. */
+  get pid(): number | undefined {
+    const { child } = this;
+    return child?.exitCode === null && child.signalCode === null ? child.pid : undefined;
+  }
+
   /** kill -9: no goodbye, no flush. */
   async kill(): Promise<void> {
     const { child } = this;
@@ -50,8 +59,7 @@ export class AetherServer {
 
 export async function freePort(): Promise<number> {
   const s = createServer();
-  await new Promise<void>((ok) => s.listen(0, '127.0.0.1', ok));
-  const { port } = s.address() as { port: number };
+  const port = await listen(s);
   await new Promise((done) => s.close(done));
   return port;
 }

@@ -99,10 +99,14 @@ export interface JoinOptions {
   browser?: Browser;
   /** Open as another tab of this client's browser window. */
   tabOf?: Client;
+  /** Runs in the page before its own code, on every load. */
+  script?: string;
 }
 
 export class Class {
   readonly clients: Client[] = [];
+  onPageError = (name: string, e: Error): void =>
+    expect.soft(e, `${name}'s page threw`).toBeUndefined();
   private readonly contexts: BrowserContext[] = [];
   private readonly nets: FaultProxy[] = [];
 
@@ -120,11 +124,12 @@ export class Class {
     if (!context) {
       context = await (opts.browser ?? this.browser).newContext();
       await context.addInitScript(COUNT_LOADS);
+      if (opts.script) await context.addInitScript(opts.script);
       this.contexts.push(context);
     }
     const client = new Client(name, role, await context.newPage(), net);
     if (process.env.AETHER_E2E_NET) logNetwork(client);
-    client.page.on('pageerror', (e) => expect.soft(e, `${name}'s page threw`).toBeUndefined());
+    client.page.on('pageerror', (e) => this.onPageError(name, e));
     const query = new URLSearchParams({ name, role, room: this.room });
     if (opts.ttl) query.set('ttl', String(opts.ttl));
     await client.page.goto(`http://127.0.0.1:${net.port}/?${query}`);

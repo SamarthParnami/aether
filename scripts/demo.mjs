@@ -1,5 +1,6 @@
 // `yarn demo`      the demo classroom: a real server and the web app, until Ctrl-C
 // `yarn e2e [...]` the browser tests; arguments go to Playwright
+// `yarn soak ...`  the same class for hours, with faults (see apps/web/README.md)
 //
 // Needs Go, Buf and Node. Everything runs on this machine and stays on loopback.
 import { spawn, spawnSync } from 'node:child_process';
@@ -125,6 +126,14 @@ function e2e(args) {
   });
 }
 
+async function soak() {
+  if (!process.env.AETHER_SERVER_BIN) build();
+  run('yarn', ['workspace', '@aether/web', 'build']);
+  process.env.AETHER_SERVER_BIN ??= server;
+  await import('../apps/web/e2e/soak/run.mjs');
+}
+
 const [mode, ...args] = process.argv.slice(2);
 if (mode === 'e2e') e2e(args);
+else if (mode === 'soak') await soak();
 else await demo();

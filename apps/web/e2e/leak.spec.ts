@@ -1,23 +1,9 @@
 import { sleep } from './faultProxy.js';
-import { type Client, expect, test } from './fixtures.js';
+import { expect, test } from './fixtures.js';
+import { type Usage, usage } from './usage.js';
 
 // A leak ends in a slow tab that somebody has to reload. Chromium only: it can say what is in use.
 const ROUNDS = Number(process.env.AETHER_E2E_ROUNDS ?? 60);
-
-interface Usage {
-  JSHeapUsedSize: number;
-  JSEventListeners: number;
-  Nodes: number;
-}
-
-async function usage(c: Client): Promise<Usage> {
-  const cdp = await c.page.context().newCDPSession(c.page);
-  await cdp.send('Performance.enable');
-  for (let i = 0; i < 3; i++) await cdp.send('HeapProfiler.collectGarbage');
-  const { metrics } = await cdp.send('Performance.getMetrics');
-  await cdp.detach();
-  return Object.fromEntries(metrics.map((m) => [m.name, m.value])) as unknown as Usage;
-}
 
 test('many reconnects and thousands of events leave nothing behind', async ({ lesson }) => {
   test.setTimeout(ROUNDS * 2000 + 90_000);

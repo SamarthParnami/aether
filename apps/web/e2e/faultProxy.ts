@@ -37,8 +37,7 @@ export class FaultProxy {
 
   static async start(targetPort: number): Promise<FaultProxy> {
     const server = createServer({ allowHalfOpen: false });
-    await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
-    const proxy = new FaultProxy(server, (server.address() as { port: number }).port);
+    const proxy = new FaultProxy(server, await listen(server));
     server.on('connection', (client) => proxy.accept(client, targetPort));
     return proxy;
   }
@@ -103,6 +102,24 @@ function delayOf(link: Link, bytes: number): number {
   const [min, max] = link.latencyMs;
   const stall = Math.random() < link.stallChance ? link.stallMs : 0;
   return min + Math.random() * (max - min) + (bytes / link.bytesPerSecond) * 1000 + stall;
+}
+
+let nextPort = Number(process.env.AETHER_E2E_PORT ?? 0);
+
+/** Listen on a free loopback port: any, or the next one from AETHER_E2E_PORT on. */
+export async function listen(server: Server): Promise<number> {
+  for (;;) {
+    const ok = await new Promise<boolean>((done, fail) => {
+      const onError = (e: NodeJS.ErrnoException): void =>
+        e.code === 'EADDRINUSE' ? done(false) : fail(e);
+      server.once('error', onError);
+      server.listen(nextPort && nextPort++, '127.0.0.1', () => {
+        server.off('error', onError);
+        done(true);
+      });
+    });
+    if (ok) return (server.address() as { port: number }).port;
+  }
 }
 
 export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
