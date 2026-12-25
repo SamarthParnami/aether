@@ -74,8 +74,30 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/dependency-review-action@v5.0.1
+      # The action needs the repository's dependency graph (a repo setting, off here today). When
+      # it is off, say so and pass, rather than fail every PR; once an owner turns it on (Settings
+      # -> Advanced Security -> Dependency graph), this job checks PRs with no change here.
+      - id: graph
+        name: Is the dependency graph on?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if gh api "repos/$REPO/dependency-graph/compare/$BASE...$HEAD" --silent 2>err.txt; then
+            echo "on=true" >> "$GITHUB_OUTPUT"
+          elif grep -q 'HTTP 403' err.txt; then
+            echo "::warning title=dependency-review not run::The dependency graph is off for this repository (HTTP 403). An owner can turn it on: Settings -> Advanced Security -> Dependency graph."
+            echo "on=false" >> "$GITHUB_OUTPUT"
+          else
+            cat err.txt >&2
+            exit 1
+          fi
+      - if: steps.graph.outputs.on == 'true'
+        uses: actions/checkout@v4
+      - if: steps.graph.outputs.on == 'true'
+        uses: actions/dependency-review-action@v5.0.1
         with:
           fail-on-severity: high
 
@@ -124,24 +146,28 @@ jobs:
             build-mode: none
     steps:
       - uses: actions/checkout@v4
-      - uses: github/codeql-action/init@v4
-        with:
-          languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
       # Go is built by hand: the generated protobuf code is not checked in, so autobuild can't.
+      # Go must be installed before init (CodeQL wraps the go binary it finds then), and with no
+      # build cache: a cached build compiles nothing, and CodeQL then sees no Go code at all.
       - if: matrix.language == 'go'
         uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
-          cache-dependency-path: go/go.sum
+          cache: false
       - if: matrix.language == 'go'
         uses: bufbuild/buf-setup-action@v1
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - if: matrix.language == 'go'
+        name: Generate protobuf code
+        run: buf generate
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: ${{ matrix.build-mode }}
+      - if: matrix.language == 'go'
         name: Build Go
         run: |
-          buf generate
           for mod in go test/chaos; do
             if [ -f "$mod/go.mod" ]; then (cd "$mod" && go build ./...); fi
           done
