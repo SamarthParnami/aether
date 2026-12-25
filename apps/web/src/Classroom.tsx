@@ -15,7 +15,7 @@ import {
   useRoomSelector,
   useSlide,
 } from '@aether/react';
-import { type ComponentProps, type PointerEvent, type ReactNode, useEffect } from 'react';
+import { type ComponentProps, type PointerEvent, type ReactNode, useEffect, useState } from 'react';
 
 import { DECK_ID, SLIDES } from './deck.js';
 import type { Session } from './session.js';
@@ -26,7 +26,9 @@ interface Props {
 }
 
 export function Classroom({ session, onLeave }: Props): ReactNode {
-  const { status, error } = useConnection();
+  const { status, error, pendingCommits } = useConnection();
+  const [unsaved, setUnsaved] = useState(0); // as it was before a refusal emptied the queue
+  if (status !== 'closed' && unsaved !== pendingCommits) setUnsaved(pendingCommits);
   const seq = useRoomSelector((room) => room.currentSeq());
   const clientId = useRoomSelector((room) => room.clientId());
 
@@ -46,6 +48,7 @@ export function Classroom({ session, onLeave }: Props): ReactNode {
             : error?.message.includes('PERMISSION_DENIED')
               ? 'Your account has no access to it.'
               : 'The server would not open it.'}
+          {unsaved > 0 ? ' Your last change may not have been saved.' : null}
         </p>
         <button onClick={onLeave}>Choose another class</button>
       </main>
