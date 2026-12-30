@@ -55,6 +55,7 @@ func TestLoadProductionDefaults(t *testing.T) {
 		DrainCloseSpread: 5 * time.Second, RPCTimeout: 5 * time.Second, RPCMaxStreams: defaultRPCMaxStreams,
 		LogRetention: 360 * time.Hour,
 		LogLevel:     "info", LogFormat: "json",
+		PresenceInterval: 30 * time.Second, PresenceIntervalMin: 20 * time.Second, PresenceIntervalMax: 120 * time.Second,
 	}
 	if !reflect.DeepEqual(cfg, want) { // Config holds a slice (AllowedOrigins): not comparable with !=
 		t.Fatalf("defaults:\n got %+v\nwant %+v", cfg, want)
