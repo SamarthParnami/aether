@@ -77,11 +77,9 @@ func dynamoBackends(ctx context.Context, cfg Config, log *slog.Logger) (Backends
 	if err != nil {
 		return Backends{}, err
 	}
-	// TODO(#149): pass dynamolog.WithRetention(cfg.LogRetention) to dynamolog.New once #149 lands
-	// (0 = keep forever, as AETHER_LOG_RETENTION). Until then the variable is parsed and validated
-	// but not applied.
 	b := Backends{
-		Log:       dynamolog.New(db, dynamolog.Tables{Log: cfg.DynamoDB.LogTable, Snapshots: cfg.DynamoDB.SnapshotTable}),
+		Log: dynamolog.New(db, dynamolog.Tables{Log: cfg.DynamoDB.LogTable, Snapshots: cfg.DynamoDB.SnapshotTable},
+			dynamolog.WithRetention(cfg.LogRetention)),
 		Coord:     coorddynamo.New(db, cfg.DynamoDB.LeaseTable),
 		Members:   membershipdynamo.New(db, cfg.DynamoDB.MembershipTable),
 		Fanout:    fanout.NewMemory(),
