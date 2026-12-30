@@ -65,6 +65,32 @@ type memAddr struct{}
 func (memAddr) Network() string { return "mem" }
 func (memAddr) String() string  { return "mem" }
 
+// serveMem serves h on ln and returns a stop func. stop closes the server and the listener and then
+// WAITS for every connection goroutine to finish. srv.Close alone does not wait: a connection can
+// still be in net/http's teardown (closeWriteAndWait sleeps 500ms), and inside a synctest bubble
+// time stops once the test's main goroutine has exited, so a goroutine left sleeping there fails
+// the test as "main bubble goroutine has exited but blocked goroutines remain". Waiting here, while
+// the main goroutine is still blocked, lets the bubble's clock run that sleep out.
+func serveMem(ln *memListener, h http.Handler) (stop func()) {
+	var open sync.WaitGroup
+	srv := &http.Server{Handler: h, ConnState: func(_ net.Conn, s http.ConnState) {
+		switch s {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed, http.StateHijacked:
+			open.Done()
+		}
+	}}
+	served := make(chan struct{})
+	go func() { _ = srv.Serve(ln); close(served) }()
+	return func() {
+		_ = srv.Close()
+		_ = ln.Close()
+		<-served    // no new connection can start after Serve has returned
+		open.Wait() // and every one already started has finished its teardown
+	}
+}
+
 // serveInMemOwner runs the ownerrpc handler for rt over in-memory net.Pipe connections and returns
 // the http.Client the gateway locator dials it through (WithLocatorHTTPClient), plus a stop func.
 // This is the gateway→owner transport for DST — the real Connect stack, but over pipes instead of
@@ -74,13 +100,12 @@ func serveInMemOwner(rt *roomruntime.Runtime) (*http.Client, func()) {
 	ln := newMemListener()
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	stop := serveMem(ln, mux)
 
 	httpClient := &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.dial(ctx) },
 	}}
-	return httpClient, func() { _ = srv.Close(); _ = ln.Close() }
+	return httpClient, stop
 }
 
 func eventBody(key, val string) *aetherv1.EventBody {

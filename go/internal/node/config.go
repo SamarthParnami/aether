@@ -20,6 +20,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SamarthParnami/aether/go/internal/presence"
+)
+
+// Log retention bounds (AETHER_LOG_RETENTION).
+const (
+	defaultLogRetention = 15 * 24 * time.Hour
+	minLogRetention     = 24 * time.Hour
 )
 
 // Store backends.
@@ -107,11 +115,29 @@ type Config struct {
 	// $1.1/node-month above). Buys: a joining or departing node is seen within 2s; the drain waits 2×
 	// this (4s) before refusing rooms.
 	ViewRefresh time.Duration
+	// LogRetention 360h (15 days): how long the DynamoDB log keeps a room's events (AETHER_LOG_RETENTION).
+	// COST (docs/09-cost.md §3 "Storage, PITR, TTL", Mumbai): the log grows ≈ 51 GB/month at 1,000
+	// classes, so 15 days hold ≈ 26 GB: ≈ $6/mo storage + PITR, against ≈ $19/mo at 30 days; TTL
+	// deletes are free. Buys: two weeks to replay or audit a class; a room older than this resumes
+	// from its snapshot. 0 keeps every event forever (no expiry written): storage then grows without
+	// bound, +$26/mo for every month kept at 1,000 classes (docs/09-cost.md §6).
+	LogRetention time.Duration
 	// DrainCloseSpread 5s: no running cost; turns a drained node's reconnects into a 5s trickle.
 	DrainCloseSpread time.Duration
 	RPCTimeout       time.Duration // bound on each unary gateway→owner RPC (Commit, GetSnapshot, Broadcast)
 	MaxRooms         int           // per-node room cap; 0 = unlimited
 	RPCMaxStreams    uint32        // HTTP/2 concurrent streams per gateway→owner connection
+
+	// Presence beat intervals (D-PRES). PresenceInterval (30s) is the default every Joined
+	// advertises; a beat may state any interval in [PresenceIntervalMin, PresenceIntervalMax]
+	// (20s–120s), and one outside it is refused Nack INVALID. The owner declares a participant gone
+	// after 3 × its interval + 10s without a beat. The floor is 20s because a browser runs a hidden
+	// tab's timers about once a minute: 3 × 20 + 10 = 70s still covers it, 15s (55s) would not.
+	// COST: no store traffic at all (the owner's table is memory only); 60s beats halve presence
+	// fan-out messages against 30s (docs/09-cost.md).
+	PresenceInterval    time.Duration
+	PresenceIntervalMin time.Duration
+	PresenceIntervalMax time.Duration
 
 	LogLevel  string // debug | info | warn | error
 	LogFormat string // json | text
@@ -165,8 +191,9 @@ var ErrInvalidConfig = errors.New("invalid configuration")
 // Flags holds the command-line flags. The environment is the primary interface (NODE-CONTRACT.md);
 // flags exist for the two things a human types at a terminal.
 type Flags struct {
-	Dev     bool
-	Version bool
+	Dev          bool
+	Version      bool
+	CreateTables bool
 }
 
 // ParseFlags parses the command line. Usage and errors are written to out.
@@ -177,8 +204,10 @@ func ParseFlags(args []string, out io.Writer) (Flags, error) {
 	fs.BoolVar(&f.Dev, "dev", false,
 		"single-node development mode: in-memory store, dev auth allowed, loopback listeners (same as AETHER_DEV=1)")
 	fs.BoolVar(&f.Version, "version", false, "print the build version and exit")
+	fs.BoolVar(&f.CreateTables, "create-tables", false,
+		"create the DynamoDB tables in DynamoDB Local (needs AETHER_STORE=dynamodb and AETHER_DYNAMODB_ENDPOINT) and exit")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version]\n\n"+
+		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version] [-create-tables]\n\n"+
 			"aether-node is configured from the environment; see NODE-CONTRACT.md for every AETHER_* variable.\n\n")
 		fs.PrintDefaults()
 	}
@@ -282,6 +311,7 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 
 	c.LeaseTTL = p.duration("AETHER_LEASE_TTL", 6*time.Second)
 	c.DrainTimeout = p.duration("AETHER_DRAIN_TIMEOUT", 25*time.Second)
+	c.LogRetention = p.duration("AETHER_LOG_RETENTION", defaultLogRetention)
 	c.HeartbeatInterval = p.duration("AETHER_HEARTBEAT_INTERVAL", 2*time.Second)
 	c.MembershipTTL = p.duration("AETHER_MEMBERSHIP_TTL", 3*c.HeartbeatInterval)
 	c.ViewRefresh = p.duration("AETHER_VIEW_REFRESH", devDur(500*time.Millisecond, 2*time.Second))
@@ -297,6 +327,10 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 
 	c.LogLevel = strings.ToLower(p.str("AETHER_LOG_LEVEL", "info"))
 	c.LogFormat = strings.ToLower(p.str("AETHER_LOG_FORMAT", devOr("text", "json")))
+
+	c.PresenceInterval = p.duration("AETHER_PRESENCE_INTERVAL", presence.DefaultInterval)
+	c.PresenceIntervalMin = p.duration("AETHER_PRESENCE_INTERVAL_MIN", presence.DefaultMinInterval)
+	c.PresenceIntervalMax = p.duration("AETHER_PRESENCE_INTERVAL_MAX", presence.DefaultMaxInterval)
 
 	if err := joinSorted(append(p.errs, c.validate()...)); err != nil {
 		return Config{}, err
@@ -314,6 +348,11 @@ func joinSorted(errs []error) error {
 // Validate checks the cross-field rules. Load calls it; tests that build a Config by hand should
 // too.
 func (c *Config) Validate() error { return joinSorted(c.validate()) }
+
+// PresenceIntervals is the presence beat setting the gateway and the owner are both given.
+func (c *Config) PresenceIntervals() presence.Intervals {
+	return presence.Intervals{Default: c.PresenceInterval, Min: c.PresenceIntervalMin, Max: c.PresenceIntervalMax}
+}
 
 func (c *Config) validate() []error {
 	var errs []error
@@ -439,6 +478,16 @@ func (c *Config) validate() []error {
 		bad("AETHER_LEASE_TTL", "(%v) is below %v: it is renewed every TTL/3, and a renewal faster than %v "+
 			"can be outrun by one slow store write, dropping the lease of a healthy owner", c.LeaseTTL, floor, floor/3)
 	}
+	if c.LogRetention < 0 {
+		bad("AETHER_LOG_RETENTION", "must be >= 0 (got %v); 0 keeps the log forever", c.LogRetention)
+	}
+	if c.LogRetention > 0 && c.LogRetention < minLogRetention {
+		bad("AETHER_LOG_RETENTION", "(%v) is below %v: a room's log must outlive a whole class day, or a client "+
+			"resuming the next morning finds its cursor deleted", c.LogRetention, minLogRetention)
+	}
+	if err := c.PresenceIntervals().Validate(); err != nil {
+		bad("AETHER_PRESENCE_INTERVAL{,_MIN,_MAX}", "%v", err)
+	}
 	if c.DrainCloseSpread < 0 {
 		bad("AETHER_DRAIN_CLOSE_SPREAD", "must be >= 0 (got %v)", c.DrainCloseSpread)
 	}
@@ -509,15 +558,43 @@ func checkOriginPattern(pat string, dev bool) error {
 		return fmt.Errorf("%q: an origin is [scheme://]host[:port], with no path", pat)
 	}
 	if !dev {
-		for _, probe := range []string{"attacker.invalid", "https://attacker.invalid", "http://attacker.invalid:8080"} {
+		for _, probe := range originProbes {
 			if target := originTarget(lower, probe); target != "" {
 				if ok, _ := path.Match(lower, target); ok {
-					return fmt.Errorf("%q matches every origin; list the web app's origins instead (allowed only with -dev)", pat)
+					return fmt.Errorf("%q matches origins anyone can register (%s); list the web app's origins instead (allowed only with -dev)", pat, probe)
 				}
 			}
 		}
+		if !literalSite(host) {
+			return fmt.Errorf("%q leaves the site open: its last two host labels must be literal (like *.example.com); allowed only with -dev", pat)
+		}
 	}
 	return nil
+}
+
+// originProbes are origins an attacker can register. A pattern outside -dev that matches any of
+// them lets that attacker's page open sockets with its visitors' tokens.
+var originProbes = []string{
+	"attacker.invalid", "https://attacker.invalid", "http://attacker.invalid:8080",
+	"attacker.com", "https://attacker.com", "https://attacker.co.uk", "https://attacker.io",
+}
+
+// literalSite reports whether host's last two labels (its site, roughly: example.com) hold no
+// wildcard, so a pattern like *.com or *com cannot match a domain someone else owns. A one-label
+// host (localhost) and a bracketed IPv6 literal count as literal; the port is not a label.
+func literalSite(host string) bool {
+	if strings.HasPrefix(host, "[") { // [IPv6]:port: the address inside the brackets must be literal
+		end := strings.Index(host, "]")
+		return end > 1 && !strings.ContainsAny(host[1:end], "*?[\\")
+	}
+	h, _, _ := strings.Cut(host, ":")
+	labels := strings.Split(h, ".")
+	for _, l := range labels[max(0, len(labels)-2):] {
+		if l == "" || strings.ContainsAny(l, "*?[\\") {
+			return false
+		}
+	}
+	return true
 }
 
 // originTarget is what coder/websocket matches pat against for the origin probe ("scheme://host"

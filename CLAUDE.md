@@ -54,6 +54,8 @@ cd go && go test -race ./internal/roomruntime/...  # one package
 cd go && go test -run TestDST_FailoverConvergence ./internal/roomruntime/  # the chaos sweep
 yarn install --immutable && yarn test              # TS (needs `buf generate` first)
 yarn lint && yarn typecheck && yarn format:check   # TS checks (mirror CI)
+yarn demo                                          # the demo classroom on a real local server
+yarn e2e                                           # its browser tests (see apps/web/README.md)
 yarn verify:dual-build                             # build both formats + load each via require()/import()
 ```
 
@@ -113,6 +115,12 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
   supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`.
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
+- **`presence`** — pure: the beat-interval settings (`Intervals`: default 30 s, accepted 20–120 s, 20 s
+  hard floor) and the owner's per-room leave table (`Tracker`: per connection, keyed by the beat's
+  origin client id as clients key peers; gone after 3 × interval + 10 s). The gateway range-checks
+  beats and advertises the default in `Joined`; `roomruntime` runs one timer per room on the injected
+  clock and broadcasts the owner's `Presence{leaving}` with the silent connection's id as its origin.
+  Memory only.
 - **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
   broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
 
