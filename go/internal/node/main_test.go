@@ -19,11 +19,42 @@ import (
 const execEnv = "AETHER_NODE_TEST_EXEC"
 
 func TestMain(m *testing.M) {
+	// No test may reach AWS. Every DynamoDB test names a loopback AETHER_DYNAMODB_ENDPOINT; on top of
+	// that, this process and every node it spawns find no shared AWS config or credentials and never
+	// ask the instance metadata service, so a test that forgot the endpoint fails instead of signing
+	// a request to a real account with a developer's profile. And should credentials appear anyway,
+	// every SDK client without an explicit endpoint dials a closed loopback port, not AWS (the
+	// node's own AETHER_DYNAMODB_ENDPOINT override is applied last, so it still wins).
+	for k, v := range map[string]string{
+		"AWS_ENDPOINT_URL":                       "http://127.0.0.1:1",
+		"AWS_ENDPOINT_URL_DYNAMODB":              "http://127.0.0.1:1",
+		"AWS_IGNORE_CONFIGURED_ENDPOINT_URLS":    "",
+		"AWS_CONFIG_FILE":                        os.DevNull,
+		"AWS_SHARED_CREDENTIALS_FILE":            os.DevNull,
+		"AWS_EC2_METADATA_DISABLED":              "true",
+		"AWS_PROFILE":                            "",
+		"AWS_ACCESS_KEY_ID":                      "",
+		"AWS_SECRET_ACCESS_KEY":                  "",
+		"AWS_SESSION_TOKEN":                      "",
+		"AWS_WEB_IDENTITY_TOKEN_FILE":            "",
+		"AWS_CONTAINER_CREDENTIALS_FULL_URI":     "",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "",
+	} {
+		if v == "" {
+			_ = os.Unsetenv(k)
+		} else {
+			_ = os.Setenv(k, v)
+		}
+	}
 	if os.Getenv(execEnv) == "1" {
 		os.Exit(Main(os.Args[1:], os.LookupEnv, os.Stderr))
 	}
 	os.Exit(m.Run())
 }
+
+// startWait bounds how long spawn waits for "aether-node serving": well past the startup probe's own
+// bound (probeTimeout), which a cold or loaded DynamoDB Local is allowed to use up by design.
+const startWait = probeTimeout + 20*time.Second
 
 type child struct {
 	cmd    *exec.Cmd
@@ -78,8 +109,8 @@ func spawn(t *testing.T, extra map[string]string, args ...string) *child {
 	case err := <-c.exited:
 		c.exited <- err
 		t.Fatalf("aether-node exited before serving: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("aether-node did not report serving within 10s")
+	case <-time.After(startWait):
+		t.Fatalf("aether-node did not report serving within %v", startWait)
 	}
 	return c
 }

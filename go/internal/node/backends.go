@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"strings"
@@ -52,7 +53,7 @@ const memoryReapInterval = time.Minute
 
 // openBackends builds the configured store and delivery buses. reapEvery is the in-memory
 // registry's sweep interval (memoryReapInterval outside tests).
-func openBackends(_ context.Context, cfg Config, reapEvery time.Duration) (Backends, error) {
+func openBackends(ctx context.Context, cfg Config, reapEvery time.Duration, log *slog.Logger) (Backends, error) {
 	var b Backends
 	switch cfg.Store {
 	case StoreMemory:
@@ -67,9 +68,13 @@ func openBackends(_ context.Context, cfg Config, reapEvery time.Duration) (Backe
 			b.Close = func(context.Context) error { stop(); return nil }
 		}
 	case StoreDynamoDB:
-		// Seam: the DynamoDB logstore, coord and membership adapters land in their own lanes; each
-		// becomes one constructor call here over cfg.AWS / cfg.DynamoDB.
-		return Backends{}, fmt.Errorf("AETHER_STORE=dynamodb: %w", errNotWired)
+		// All three durable pieces or none: a node with its log in DynamoDB but its leases in memory
+		// would let two nodes own one room, and one with leases in DynamoDB but its log in memory
+		// would lose every event on restart.
+		var err error
+		if b, err = dynamoBackends(ctx, cfg, log); err != nil {
+			return Backends{}, err
+		}
 	default:
 		return Backends{}, fmt.Errorf("AETHER_STORE: unknown store %q", cfg.Store)
 	}
