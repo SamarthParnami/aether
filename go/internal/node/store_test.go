@@ -690,6 +690,59 @@ func TestLogRetention(t *testing.T) {
 	}
 }
 
+// AETHER_LOG_RETENTION reaches the log adapter: an event appended through the node's own backends
+// expires that long after it was written, and 0 writes no expiry at all.
+func TestLogRetentionReachesTheLog(t *testing.T) {
+	s := newDDBStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for _, retention := range []time.Duration{48 * time.Hour, 0} {
+		t.Run(retention.String(), func(t *testing.T) {
+			cfg, err := Load(Flags{Dev: true}, MapEnv(testEnv("retention", s.with(map[string]string{"AETHER_LOG_RETENTION": retention.String()}))))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := dynamoBackends(ctx, cfg, slog.New(slog.DiscardHandler))
+			if err != nil {
+				t.Fatal(err)
+			}
+			room, before := "retention-"+retention.String(), time.Now()
+			if err := b.Log.Append(ctx, room, 1, 1, &aetherv1.Event{RoomSeq: 1}); err != nil {
+				t.Fatal(err)
+			}
+			row, err := s.client().GetItem(ctx, &dynamodb.GetItemInput{
+				TableName: aws.String(s.log.Log), ConsistentRead: aws.Bool(true),
+				Key: map[string]types.AttributeValue{
+					"room_id":  &types.AttributeValueMemberS{Value: room},
+					"room_seq": &types.AttributeValueMemberN{Value: "1"},
+				},
+			})
+			if err != nil || row.Item == nil {
+				t.Fatalf("event 1 of %s: %v, %v", room, row, err)
+			}
+			exp, stamped := row.Item["expires_at"].(*types.AttributeValueMemberN)
+			if retention == 0 {
+				if stamped {
+					t.Fatalf("expires_at = %s with retention 0; want none", exp.Value)
+				}
+				return
+			}
+			if !stamped {
+				t.Fatalf("no expires_at with retention %v", retention)
+			}
+			sec, err := strconv.ParseInt(exp.Value, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Whole seconds, rounded either way: allow one on each side.
+			lo, hi := before.Add(retention-time.Second), time.Now().Add(retention+time.Second)
+			if at := time.Unix(sec, 0); at.Before(lo) || at.After(hi) {
+				t.Fatalf("expires_at = %v, want %v after the write (%v to %v)", at, retention, lo, hi)
+			}
+		})
+	}
+}
+
 // Which credentials sign the node's DynamoDB requests. Nothing here sends a request: Retrieve only
 // resolves the provider, and TestMain leaves the default chain empty with metadata disabled.
 func TestDynamoDBCredentialSource(t *testing.T) {

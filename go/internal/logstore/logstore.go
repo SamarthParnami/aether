@@ -42,6 +42,15 @@ var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 // — and it is not a lost-ownership error.
 var ErrInvalidEvent = errors.New("logstore: invalid event")
 
+// ErrTooOld is returned by Read when events the reader needs are no longer stored. The cause is
+// retention: a store that expires rooms (dynamolog's WithRetention) has deleted them, or may have.
+// It is never a short read. A Read returns a contiguous range or ErrTooOld, and retrying the same
+// cursor can never succeed. A store with retention also returns it from a write to a room whose
+// oldest events may have expired while its META has not: the room can be neither replayed nor
+// restarted until it expires. Such a write is definite: nothing was written. (#123 extends this
+// to reads below the log floor.)
+var ErrTooOld = errors.New("logstore: events are no longer stored")
+
 // MaxEventBytes is the largest event, by the size of its protobuf encoding (proto.Size), that a
 // LogStore accepts. Every store enforces it, the in-memory one included, so a test against memory
 // refuses exactly what production would. It is DynamoDB's 400 KB item limit less room for the
