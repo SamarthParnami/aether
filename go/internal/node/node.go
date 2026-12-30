@@ -123,7 +123,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	var b Backends
 	if o.backends != nil {
 		b = *o.backends
-	} else if b, err = openBackends(ctx, cfg, cmp.Or(o.reapEvery, memoryReapInterval)); err != nil {
+	} else if b, err = openBackends(ctx, cfg, cmp.Or(o.reapEvery, memoryReapInterval), log); err != nil {
 		if errors.Is(err, errNotWired) {
 			err = fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
