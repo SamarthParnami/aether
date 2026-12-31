@@ -290,6 +290,15 @@ func (r *Runtime) RenewOwned(ctx context.Context) RenewStats {
 			// truth and this answer is about a lease it has already replaced.
 			continue
 		}
+		if a.err == nil && a.ok && a.lease.Token != j.token {
+			// The store renewed a LATER grant of ours than the one we know: a Claim that landed and
+			// whose answer was lost, after the lease lapsed and maybe served another node in between.
+			// That is a new term, and this node has not fenced or rebuilt the room under it. So the old
+			// one stops being served here, and the next request's Claim starts the new one properly.
+			rec.held = time.Time{}
+			stats.Unknown++
+			continue
+		}
 		switch {
 		case a.err != nil:
 			stats.Unknown++ // maybe already widened to until above; held stays as confirmed

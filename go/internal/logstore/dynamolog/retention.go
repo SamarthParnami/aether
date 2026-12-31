@@ -24,19 +24,26 @@ package dynamolog
 // along a log, and the expired part of a log is always a prefix of it. An owner write (Append,
 // Fence, WriteSnapshot) checks, for free, in its own condition, that live_exp is no more than the
 // refresh lag (WithRefreshLag, default 2 days) behind a fresh stamp. When it is, the write first
-// re-stamps the room's events, newest first, in transactions of up to WithRefreshChunk events (at
-// most refreshChunksPerWrite of them per write, so one write is never held up for long; the next
-// write continues the pass), each together with META's progress and, on the last one, the newest
-// live snapshot. Newest first, and each chunk atomic, keeps the expired part a prefix even if a
-// pass stops half way. WriteSnapshot finishes the whole pass whatever its length, and KeepAlive
-// does the same for a room that has no writes. So once a pass has completed, live_exp is within
+// re-stamps the room's events, newest first, in transactions of up to WithRefreshChunk events, each
+// together with META's progress and, on the last one, the newest live snapshot. Newest first, and
+// each chunk atomic, keeps the expired part a prefix even if a pass stops half way. An Append does at
+// most refreshChunksPerWrite of them, so a commit is never held up for long; the next write continues
+// the pass. Fence and WriteSnapshot finish the whole pass whatever its length, and KeepAlive does the
+// same for a room that has no writes. So once a pass has completed, live_exp is within
 // the refresh lag of META's expiry, and every item of the room expires within that lag of META.
 // While a pass is under way it is not: the pass raised META's expiry first, and its oldest events
-// keep theirs until the pass reaches them. The runtime ends every session with a snapshot (on
-// release, and every 100 events), which completes the pass; only an owner that crashes or is
-// evicted mid-pass, after which nobody writes or calls KeepAlive, leaves a room whose oldest
-// events can expire up to the retention period before META. Such a room is broken (ErrTooOld,
-// never a short read) until META expires, and then it starts over.
+// keep theirs until the pass reaches them.
+//
+// Fence has to finish it because a Fence may be the only write a term ever makes: the runtime fences
+// whenever it takes a room, also for somebody who only opens an old class to look at it. The fence is
+// what makes the room's events due, so a pass it started and left half done would break the room for
+// up to the retention period, with nobody writing who could finish it (#118 review M1). A pass too
+// long for one call's timeout keeps the chunks it did, the Fence fails as unavailable, and the
+// retry goes on from there; the room is not served until its Fence succeeds. An owner that stops
+// before that, or in the middle of a pass an Append began, after which nobody takes the room, writes
+// or calls KeepAlive, leaves a room whose oldest events can expire up to the retention period before
+// META. Such a room is broken (ErrTooOld, never a short read) until META expires, and then it
+// starts over.
 //
 // This deliberately refreshes earlier than "when the oldest expiry is within a 2-day margin of
 // now" (the D-RET text; the contract allows earlier): with that margin META could outlive the
@@ -105,8 +112,8 @@ const (
 	// maxRefreshChunk is the most events one refresh transaction stamps: DynamoDB allows 100
 	// actions in a transaction, and the chunk also carries META and the newest snapshot.
 	maxRefreshChunk = 98
-	// refreshChunksPerWrite bounds the refresh work one Append or Fence does before its own
-	// write. WriteSnapshot and KeepAlive finish the pass.
+	// refreshChunksPerWrite bounds the refresh work one Append does before its own write. Fence,
+	// WriteSnapshot and KeepAlive finish the pass.
 	refreshChunksPerWrite = 4
 	// maxReplans bounds how often one write re-issues itself after learning META's state.
 	maxReplans = 8
@@ -438,12 +445,13 @@ type writeReq struct {
 func (s *Store) write(ctx context.Context, w writeReq) error {
 	now := s.nowSec()
 	p := s.optimistic(now)
-	quota := refreshChunksPerWrite
-	if w.op == opSnapshot {
-		// A snapshot (the runtime writes one every 100 events and on release) finishes the whole
-		// pass: a pass left half done keeps its oldest events at their old expiry while META's is
-		// raised, and a room that then goes quiet would be broken long before META expires.
-		quota = math.MaxInt
+	quota := math.MaxInt
+	if w.op == opAppend {
+		// Only an Append may leave a pass half done: another write follows it in a running class.
+		// A Fence or a snapshot may be the room's last write for weeks, and a half-done pass keeps
+		// the oldest events at their old expiry while META's is raised, so the room would be broken
+		// long before META expires.
+		quota = refreshChunksPerWrite
 	}
 	for attempt := 1; ; attempt++ {
 		old, failed, err := w.try(ctx, p, now)
