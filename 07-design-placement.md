@@ -256,7 +256,7 @@ the moment either candidate claims, both gateways leave the hash branch entirely
 **Layer 2 — hard, the log. This is the layer that must carry the argument.** Suppose the lease is
 briefly wrong and two nodes both believe they own R, both restored to head H. Both accept a commit;
 both call `logstore.Append(ctx, R, H+1, ev)`. The conditional append (`logstore.go:24-26`) admits
-exactly one. The loser gets `ErrConflict`, `commitLocked` does `delete(r.rooms, roomID)`
+exactly one. The loser gets `ErrConflict`, `persist` does `delete(r.rooms, roomID)`
 (`runtime.go:184`) and rebuilds from the log on next access. Zero durable events lost, zero
 duplicated, `room_seq` contiguous. **Correctness rests here — not on the lease, and certainly not on
 the hash.** This is CLAUDE.md invariant 4's two guards, byte-identical after this change: placement

@@ -587,9 +587,10 @@ func (r *Runtime) stopServingLocked(roomID string) {
 // The releases go out up to WithLeaseParallelism at a time: one store round-trip per room serially
 // would spend the drain budget on latency rather than on rooms. Each takes its room's lock first, so
 // it waits for the request in flight on that room (ctx bounds the wait). That is what covers a Claim
-// already on its way to the store: its room is recorded before it is sent (acquire), so it is on the
+// already on its way to the store: its room is recorded before it is sent (admit), so it is on the
 // list here, and released after it is granted rather than before. Nothing can claim a room after
-// that, because closed is set first.
+// that, because closed is set first. Waiting takes up none of the parallelism, and the idle rooms go
+// first: rooms stuck in the store cost the others nothing.
 // The background renewal loop is stopped (and waited for) before any release goes out.
 //
 // PASS A FRESH, BOUNDED CONTEXT — never the signal context. The canonical wiring is a trap:
@@ -628,15 +629,35 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	// coord.Release is a no-op unless this node is the current holder, so releasing a room whose
 	// lease we already lost (or never got — an unanswered Claim) cannot revoke anyone else's claim.
 	errs := make([]error, len(rooms))
+	busy := make([]bool, len(rooms))
 	r.forEachBounded(len(rooms), func(i int) {
-		unlock, err := r.lockRoom(ctx, rooms[i])
-		if err != nil {
-			errs[i] = err
+		unlock, ok := r.tryLockRoom(rooms[i])
+		if !ok {
+			busy[i] = true
 			return
 		}
 		defer unlock()
 		errs[i] = r.coord.Release(ctx, rooms[i], r.nodeID)
 	})
+	var waiting sync.WaitGroup
+	calls := make(chan struct{}, r.leaseParallelism)
+	for i := range rooms {
+		if !busy[i] {
+			continue
+		}
+		waiting.Go(func() {
+			unlock, err := r.lockRoom(ctx, rooms[i])
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer unlock()
+			calls <- struct{}{}
+			defer func() { <-calls }()
+			errs[i] = r.coord.Release(ctx, rooms[i], r.nodeID)
+		})
+	}
+	waiting.Wait()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -729,7 +750,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) (token uint64, err
 	}
 	if claim {
 		lease, ok, err := r.coord.Claim(ctx, roomID, r.nodeID, r.addr, now, r.ttl)
-		if token, err = r.claimed(ctx, roomID, lease, ok, err); err != nil {
+		if token, err = r.claimed(ctx, roomID, now.Add(r.ttl), lease, ok, err); err != nil {
 			return 0, err
 		}
 	}
@@ -798,9 +819,10 @@ func (r *Runtime) servesLocked(roomID string, token uint64) bool {
 	return !r.closed && rec != nil && !rec.releasing && token != 0 && rec.token == token && rec.fenced == token
 }
 
-// claimed applies the answer to acquire's Claim and returns the granted token.
+// claimed applies the answer to acquire's Claim, which asked for a lease until asked, and returns the
+// granted token.
 func (r *Runtime) claimed(
-	ctx context.Context, roomID string, lease coord.Lease, ok bool, err error,
+	ctx context.Context, roomID string, asked time.Time, lease coord.Lease, ok bool, err error,
 ) (uint64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -816,6 +838,13 @@ func (r *Runtime) claimed(
 		// We do not know we WON it either — the write may have landed and only the answer been
 		// lost. So the room stays recorded as possibly ours until now+ttl (not held: nothing is
 		// served on it), which is what makes Shutdown release it rather than strand it for a full TTL.
+		//
+		// And a renewal pass that began after the Claim went out may have raised held past what the
+		// Claim asked for. If the Claim landed after that Renew, a store that lets the last write win
+		// has moved the expiry back, so an unanswered Claim caps the belief as an unanswered Renew does.
+		if asked.Before(rec.held) {
+			rec.held = asked
+		}
 		return 0, coordErr(ctx, "claim", roomID, err)
 	}
 	if !ok {
@@ -851,13 +880,18 @@ func (r *Runtime) claimed(
 // already fenced needs no store call, so it does not wait for the room's lock either: a cursor must
 // not queue behind a slow commit in its own room.
 func (r *Runtime) confirm(ctx context.Context, roomID string, then func()) error {
-	r.mu.Lock()
-	if r.freshLocked(roomID, r.now()) && r.servesLocked(roomID, r.owned[roomID].token) {
+	fast := func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !r.freshLocked(roomID, r.now()) || !r.servesLocked(roomID, r.owned[roomID].token) {
+			return false
+		}
 		then()
-		r.mu.Unlock()
+		return true
+	}
+	if fast() {
 		return nil
 	}
-	r.mu.Unlock()
 
 	unlock, err := r.lockRequest(ctx, roomID)
 	if err != nil {
@@ -976,7 +1010,7 @@ func (r *Runtime) dropTermLocked(roomID string) {
 		delete(r.owned, roomID)
 		return
 	}
-	*rec = leaseRecord{claiming: true, maybe: rec.maybe, ceil: rec.ceil}
+	*rec = leaseRecord{claiming: true, maybe: rec.maybe}
 }
 
 // recordLocked returns the room's lease record, creating an empty one. Caller must hold r.mu.

@@ -49,6 +49,19 @@ func (r *Runtime) lockRoom(ctx context.Context, roomID string) (unlock func(), e
 	}
 }
 
+// tryLockRoom takes the room's lock if nobody holds it or waits for it, without waiting.
+func (r *Runtime) tryLockRoom(roomID string) (unlock func(), ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.locks[roomID] != nil {
+		return nil, false
+	}
+	l := &roomLock{slot: make(chan struct{}, 1), refs: 1}
+	l.slot <- struct{}{}
+	r.locks[roomID] = l
+	return func() { <-l.slot; r.unrefLock(roomID, l) }, true
+}
+
 // lockRequest is lockRoom for a request that wants the room served. A node that has shut down refuses
 // it at once, instead of after the wait for the release that is using the lock.
 func (r *Runtime) lockRequest(ctx context.Context, roomID string) (unlock func(), err error) {
