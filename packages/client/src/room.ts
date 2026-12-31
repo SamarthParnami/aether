@@ -60,6 +60,7 @@ import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufb
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
+import { isNoSocket, type Platform, platformWith } from './platform.js';
 import { type Dialer, isSignInRefused, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
@@ -71,9 +72,10 @@ export interface RoomOptions {
   /** The room to join. */
   roomId: string;
   /**
-   * Invoked on a server Error frame, when a room_seq gap is detected (code `seq_gap`), and when a
+   * Invoked on a server Error frame, when a room_seq gap is detected (code `seq_gap`), when a
    * Join is answered with a snapshot behind the applied cursor (code `snapshot_rewind`: the room's
-   * log was lost or restored, and the Room starts over from the snapshot).
+   * log was lost or restored, and the Room starts over from the snapshot), and once if a WebSocket
+   * cannot be made here at all (code `no_socket`: a mistake in the app, though the Room keeps trying).
    */
   onError?: (code: string, message: string) => void;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
@@ -109,6 +111,11 @@ export interface RoomOptions {
    * still gets it through eventually.
    */
   responseTimeoutMs?: number;
+  /**
+   * Replaces what the SDK takes from the browser, Node or React Native: any of the functions of
+   * {@link Platform}; the rest stay as they are.
+   */
+  platform?: Partial<Platform>;
 }
 
 /** Notified after each applied state change; read the latest via {@link Room.getState}. */
@@ -220,13 +227,15 @@ type TimerName =
   | 'probeTimer';
 
 export class Room {
+  /** What this Room and the hooks on it use of the browser, Node or React Native. */
+  readonly platform: Platform;
   private readonly dial: Dialer;
   private readonly roomId: string;
   /**
    * The gateway derives our client_id from this, so it lasts as long as the Room and is never shared:
    * the owner counts writes per client_id, and would take one Room's write for the other's.
    */
-  private readonly nonce = crypto.randomUUID();
+  private readonly nonce: string;
   private readonly onError: ((code: string, message: string) => void) | undefined;
   private readonly onEphemeral: ((originClientId: string, body: EphemeralBody) => void) | undefined;
   private readonly onStatus: ((live: boolean) => void) | undefined;
@@ -276,11 +285,14 @@ export class Room {
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
   private readonly refusalListeners = new Listeners<[reason: NackReason]>();
   private notifiedStatus: ConnectionStatus = 'idle';
+  private noSocketReported = false;
   private closeErrorValue: Error | undefined;
 
   constructor(opts: RoomOptions) {
+    this.platform = platformWith(opts.platform);
     this.dial = opts.dial;
     this.roomId = opts.roomId;
+    this.nonce = this.platform.randomId();
     this.onError = opts.onError;
     this.onEphemeral = opts.onEphemeral;
     this.onStatus = opts.onStatus;
@@ -460,7 +472,7 @@ export class Room {
    */
   checkConnection(): void {
     if (this.reconnectTimer) {
-      const now = performance.now();
+      const now = this.platform.now();
       const wait = Math.min(this.redialAt, this.droppedAt + MIN_REDIAL_MS) - now;
       if (wait > 0) return this.armReconnect(wait);
       this.clearTimer('reconnectTimer');
@@ -528,12 +540,14 @@ export class Room {
         onClose: (r) => {
           if (isCurrent()) this.onTransportClose(r);
         },
+        openSocket: this.platform.openSocket,
       });
       if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
     } catch (err) {
       if (t && !isCurrent()) return;
       if (isSignInRefused(err)) return this.refuse(err);
       this.dropTransport(); // a failed dial must not leave a dead transport behind
+      if (isNoSocket(err)) this.reportNoSocket(err.message);
       this.scheduleReconnect();
     }
   }
@@ -593,13 +607,13 @@ export class Room {
 
   private scheduleReconnect(): void {
     if (this.closedByUser || this.reconnectTimer) return;
-    this.droppedAt = performance.now();
+    this.droppedAt = this.platform.now();
     this.armReconnect(this.reconnectDelayMs(this.reconnectAttempt++));
   }
 
   private armReconnect(delay: number): void {
     this.clearTimer('reconnectTimer');
-    this.redialAt = performance.now() + delay;
+    this.redialAt = this.platform.now() + delay;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = undefined;
       void this.openConnection();
@@ -631,7 +645,7 @@ export class Room {
   }
 
   private armProbeTimer(deadlineMs: number): void {
-    const now = performance.now();
+    const now = this.platform.now();
     const dueAt = now + deadlineMs;
     // A probe already waiting keeps its deadline unless this one is sooner. Extending it would let
     // probes that repeat faster than they time out postpone the verdict forever.
@@ -1005,6 +1019,12 @@ export class Room {
   private bump(): void {
     this.version++;
     this.listeners.emit();
+  }
+
+  private reportNoSocket(message: string): void {
+    if (this.noSocketReported) return;
+    this.noSocketReported = true;
+    this.reportError('no_socket', message);
   }
 
   private reportError(code: string, message: string): void {
