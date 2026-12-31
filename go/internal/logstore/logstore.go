@@ -50,6 +50,18 @@ var ErrInvalidEvent = errors.New("logstore: invalid event")
 // to reads below the log floor.)
 var ErrTooOld = errors.New("logstore: events are no longer stored")
 
+// ErrCursorAhead is returned by Read when fromSeq is past the room's head. A cursor that came from this
+// log cannot be, so it is of a log that is gone, and the room started over at room_seq 1 (it expired, or
+// a store was replaced), unless somebody made it up. Answering "nothing new" would be the worst of
+// answers: the reader would wait while the new log grew up to its cursor, and then take the rest for its
+// own. Whoever holds the cursor has to start from a snapshot. Definite, like ErrTooOld.
+//
+// It cannot catch a log that has already grown past an old cursor. For that the owner remembers rooms
+// it saw start over (roomruntime.Reaches). What neither catches: a reader who comes to an owner that
+// did not see it, and a Subscribe from an old cursor that the new log has just passed, at any owner. That
+// needs an id for the log's lifetime, in Join and in Subscribe.
+var ErrCursorAhead = errors.New("logstore: the cursor is past the head: the room's log started over")
+
 // MaxEventBytes is the largest event, by the size of its protobuf encoding (proto.Size), that a
 // LogStore accepts. Every store enforces it, the in-memory one included, so a test against memory
 // refuses exactly what production would. It is DynamoDB's 400 KB item limit less room for the
@@ -113,7 +125,8 @@ type LogStore interface {
 	// within one call is the store's to resolve (DynamoDB's idempotency token does it).
 	Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error
 
-	// Read returns events with room_seq > fromSeq, in ascending order.
+	// Read returns events with room_seq > fromSeq, in ascending order: none if fromSeq is the head,
+	// ErrCursorAhead if it is past it.
 	Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error)
 
 	// Head returns the highest room_seq stored for a room (0 if the room is empty).

@@ -225,18 +225,14 @@ func assertLog(t *testing.T, s logstore.LogStore, room string, want []*aetherv1.
 	}
 }
 
-// assertReadsFrom checks Read(from) for every from in 0..len(want)+1: exactly the events past from.
+// assertReadsFrom checks Read(from) for every from in 0..len(want): exactly the events past from.
 func assertReadsFrom(t *testing.T, s logstore.LogStore, room string, want []*aetherv1.Event) {
 	t.Helper()
 	n := uint64(len(want))
-	for from := uint64(0); from <= n+1; from++ {
+	for from := uint64(0); from <= n; from++ {
 		got := mustRead(t, s, room, from)
-		wantLen := uint64(0)
-		if from < n {
-			wantLen = n - from
-		}
-		if uint64(len(got)) != wantLen {
-			t.Fatalf("Read(%q, %d) = %d events, want %d", room, from, len(got), wantLen)
+		if uint64(len(got)) != n-from {
+			t.Fatalf("Read(%q, %d) = %d events, want %d", room, from, len(got), n-from)
 		}
 		for i, ev := range got {
 			if seq := ev.GetRoomSeq(); seq != from+uint64(i)+1 {
@@ -260,10 +256,8 @@ func testEmptyRoom(t *testing.T, s logstore.LogStore) {
 	if h := mustHead(t, s, "empty"); h != 0 {
 		t.Fatalf("Head of an empty room = %d, want 0", h)
 	}
-	for _, from := range []uint64{0, 1, 100, math.MaxUint64} {
-		if evs := mustRead(t, s, "empty", from); len(evs) != 0 {
-			t.Fatalf("Read(empty, %d) = %d events, want none", from, len(evs))
-		}
+	if evs := mustRead(t, s, "empty", 0); len(evs) != 0 {
+		t.Fatalf("Read(empty, 0) = %d events, want none", len(evs))
 	}
 	data, seq, ok, err := s.ReadSnapshot(ctxT(t), "empty")
 	if err != nil || ok || seq != 0 || data != nil {
@@ -332,12 +326,19 @@ func testReadIsExclusiveAndAscending(t *testing.T, s logstore.LogStore) {
 	assertReadsFrom(t, s, "r", fill(t, s, "r", 6))
 }
 
-// from+1 must not wrap: reading past the largest possible seq is empty, not the whole log.
+// A cursor at the head has nothing after it; one past the head belongs to a log that is gone, and is
+// told so (ErrCursorAhead). from+1 must not wrap either: that would be the whole log.
 func testReadFromMaxSeq(t *testing.T, s logstore.LogStore) {
 	fill(t, s, "r", 3)
-	for _, from := range []uint64{math.MaxUint64, math.MaxUint64 - 1, 1 << 63} {
-		if evs := mustRead(t, s, "r", from); len(evs) != 0 {
-			t.Fatalf("Read(r, %d) = %d events, want none", from, len(evs))
+	if evs := mustRead(t, s, "r", 3); len(evs) != 0 {
+		t.Fatalf("Read(r, 3) at the head = %d events, want none", len(evs))
+	}
+	for _, room := range []string{"r", "never-written"} {
+		for _, from := range []uint64{4, 1 << 63, math.MaxUint64 - 1, math.MaxUint64} {
+			evs, err := s.Read(context.Background(), room, from)
+			if !errors.Is(err, logstore.ErrCursorAhead) || len(evs) != 0 {
+				t.Fatalf("Read(%s, %d) past the head = %d events, %v; want ErrCursorAhead", room, from, len(evs), err)
+			}
 		}
 	}
 }

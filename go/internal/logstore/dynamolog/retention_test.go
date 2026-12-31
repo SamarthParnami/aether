@@ -1,14 +1,15 @@
 package dynamolog_test
 
 import (
-	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +75,7 @@ func (r *retRig) store(skew time.Duration, opts ...dynamolog.Option) *dynamolog.
 	base := []dynamolog.Option{
 		dynamolog.WithCallTimeout(suiteTimeout),
 		dynamolog.WithClock(func() time.Time { return r.clock.Now().Add(skew) }),
+		dynamolog.WithFinishAfter(0), // no background work, unless a test asks for it: these clocks jump
 	}
 	return dynamolog.New(r.db, r.tables, append(base, opts...)...)
 }
@@ -206,6 +208,12 @@ func notShort(t *testing.T, s logstore.LogStore, room string, from, head uint64)
 	got, err := s.Read(bg(t), room, from)
 	if errors.Is(err, logstore.ErrTooOld) {
 		return
+	}
+	if errors.Is(err, logstore.ErrCursorAhead) {
+		if h, err := s.Head(bg(t), room); err != nil || h >= from {
+			t.Fatalf("Read(%q, %d) says the cursor is past the head, which is %d (%v)", room, from, h, err)
+		}
+		return // the room is gone (META expired), or has started over
 	}
 	if err != nil {
 		t.Fatalf("Read(%q, %d): %v", room, from, err)
@@ -409,7 +417,7 @@ func TestRetentionEndedClassExpires(t *testing.T) {
 }
 
 // A room that went quiet without KeepAlive until its oldest events expired, while its META (raised
-// by a later Fence) has not: reads and writes are ErrTooOld, never short; once META expires the
+// by a later write) has not: reads and writes are ErrTooOld, never short; once META expires the
 // id can be used again.
 func TestRetentionBrokenRoomIsTooOldUntilItExpires(t *testing.T) {
 	t.Parallel()
@@ -418,14 +426,12 @@ func TestRetentionBrokenRoomIsTooOldUntilItExpires(t *testing.T) {
 	const room = "broken"
 	appendN(t, s, room, 1, 5, 1)
 	r.clock.Advance(day)
-	if err := s.Fence(bg(t), room, 2); err != nil { // raises META's expiry a day past the events'
-		t.Fatal(err)
-	}
+	appendN(t, s, room, 6, 6, 2)                                       // raises META's expiry a day past the first events'
 	r.clock.Advance(dynamolog.DefaultRetention - day - 30*time.Minute) // within the skew of the events' expiry
 	for _, try := range []func() error{
-		func() error { return s.Append(bg(t), room, 6, 2, ev(room, 6)) },
+		func() error { return s.Append(bg(t), room, 7, 2, ev(room, 7)) },
 		func() error { return s.Fence(bg(t), room, 3) },
-		func() error { return s.WriteSnapshot(bg(t), room, 5, 2, []byte("x")) },
+		func() error { return s.WriteSnapshot(bg(t), room, 6, 2, []byte("x")) },
 		func() error { return s.KeepAlive(bg(t), room) },
 		func() error { _, err := s.Read(bg(t), room, 0); return err },
 	} {
@@ -433,11 +439,11 @@ func TestRetentionBrokenRoomIsTooOldUntilItExpires(t *testing.T) {
 			t.Fatalf("on a broken room: %v, want ErrTooOld", err)
 		}
 	}
-	notShort(t, s, room, 2, 5)
+	notShort(t, s, room, 2, 6)
 	r.clock.Advance(time.Hour)
 	r.reap(t)
-	notShort(t, s, room, 0, 5)
-	notShort(t, s, room, 3, 5)
+	notShort(t, s, room, 0, 6)
+	notShort(t, s, room, 3, 6)
 	r.clock.Advance(day)
 	if err := s.Fence(bg(t), room, 1); err != nil {
 		t.Fatalf("Fence after META expired: %v", err)
@@ -556,8 +562,9 @@ func TestRetentionRoomIDReuse(t *testing.T) {
 	// Read from 0 stops at META's head, so even a reader whose clock lags by more than the skew
 	// allowance (to it, the old lifetime's 6..50 still look live) reads only the new log.
 	wantLog(t, r.store(-2*time.Hour), room, 0, 5)
-	if got, err := s.Read(bg(t), room, 30); err != nil || len(got) != 0 {
-		t.Fatalf("Read(30) past the new head = %d events, %v; want none", len(got), err)
+	// A reader that still holds a cursor of the old lifetime is told, not left waiting.
+	if got, err := s.Read(bg(t), room, 30); !errors.Is(err, logstore.ErrCursorAhead) {
+		t.Fatalf("Read(30) past the new head = %d events, %v; want ErrCursorAhead", len(got), err)
 	}
 	if err := s.WriteSnapshot(bg(t), room, 5, 2, []byte("new@5")); err != nil {
 		t.Fatal(err)
@@ -862,15 +869,100 @@ func TestRetentionReleaseSnapshotFinishesAnInterruptedPass(t *testing.T) {
 	}
 }
 
-// Somebody opens a big class 12 days after it ended, to read it, and writes nothing. Taking the room
-// fences it, and that one Fence is the only write there is. It has to finish the refresh pass it
-// starts, however long: half done, the room would be broken from day 15 until day 27 (#118 review
-// M1). Here a pass is 34 chunks of 3 (the last carries the snapshot), against an Append's 4.
-func TestRetentionOneFenceKeepsAnOldRoomWhole(t *testing.T) {
+// ---- writing keeps a room, opening it does not ---------------------------------------------
+
+// expiries is every expiry the room has: META's, each event's and each snapshot's.
+func (r *retRig) expiries(t *testing.T, room string) map[string]uint64 {
+	t.Helper()
+	got := map[string]uint64{}
+	for _, tb := range []struct{ name, sk string }{{r.tables.Log, "room_seq"}, {r.tables.Snapshots, "snap_seq"}} {
+		for _, it := range r.items(t, tb.name, room) {
+			seq, _ := numAttr(t, it, tb.sk)
+			x, ok := numAttr(t, it, "expires_at")
+			if !ok {
+				t.Fatalf("%s %d has no expiry", tb.sk, seq)
+			}
+			got[fmt.Sprintf("%s %d", tb.sk, seq)] = x
+		}
+	}
+	return got
+}
+
+// finished waits until the store has no background work left.
+func finished(t *testing.T, s *dynamolog.Store) {
+	t.Helper()
+	for deadline := time.Now().Add(time.Minute); s.Finishing() > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the background work never ended")
+		}
+	}
+}
+
+// People open an old class to look at it, on several days, and write nothing. Each opening takes the
+// room (a Fence at a new epoch). It moves no expiry, whether the room is due for a refresh or not, and
+// it is one request: nobody waits for the log to be re-stamped. The class goes 15 days after its last
+// write, all of it together, and its id is usable again at once.
+func TestRetentionOpeningARoomDoesNotKeepIt(t *testing.T) {
 	t.Parallel()
 	r := newRetRig(t)
-	s := r.store(0, dynamolog.WithRefreshChunk(3))
+	count := &countHTTP{}
+	s := dynamolog.New(newClient(t, count), r.tables, dynamolog.WithCallTimeout(suiteTimeout),
+		dynamolog.WithClock(r.clock.Now), dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(time.Millisecond))
 	const room = "looked-at"
+	appendN(t, s, room, 1, 100, 1)
+	if err := s.WriteSnapshot(bg(t), room, 100, 1, []byte("s100")); err != nil {
+		t.Fatal(err)
+	}
+	want := r.expiries(t, room)
+	epoch := uint64(1)
+	for _, wait := range []time.Duration{day, 4 * day, 7 * day, 2 * day} { // days 1, 5, 12 and 14
+		r.clock.Advance(wait)
+		r.reap(t)
+		epoch++
+		before := count.n.Load()
+		if err := s.Fence(bg(t), room, epoch); err != nil {
+			t.Fatal(err)
+		}
+		if n := count.n.Load() - before; n != 1 {
+			t.Fatalf("opening the room took %d requests, want 1", n)
+		}
+		finished(t, s)
+		if got := r.expiries(t, room); !maps.Equal(got, want) {
+			t.Fatalf("opening the room at epoch %d moved an expiry:\n got %v\nwant %v", epoch, got, want)
+		}
+		wantLog(t, s, room, 0, 100)
+		if err := s.Append(bg(t), room, 101, epoch-1, ev(room, 101)); !errors.Is(err, logstore.ErrFenced) {
+			t.Fatalf("the previous owner's write = %v, want ErrFenced", err)
+		}
+	}
+
+	r.clock.Advance(day + time.Second) // 15 days after the last write
+	if h, err := s.Head(bg(t), room); err != nil || h != 0 {
+		t.Fatalf("Head = %d, %v after the retention period, want an empty room", h, err)
+	}
+	if err := s.Fence(bg(t), room, epoch+1); err != nil {
+		t.Fatalf("taking the expired room: %v", err)
+	}
+	appendN(t, s, room, 1, 2, epoch+1)
+	wantLog(t, s, room, 0, 2)
+}
+
+// countHTTP counts the requests it passes on.
+type countHTTP struct{ n atomic.Int64 }
+
+func (c *countHTTP) Do(req *http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return http.DefaultClient.Do(req)
+}
+
+// One message in an old class keeps all of it for 15 more days. The write itself re-stamps only part
+// of the log (4 chunks), and the store does the rest in the background. Without that the oldest events
+// would go on day 15, and the class would be unreadable until day 27.
+func TestRetentionOneWriteKeepsTheWholeRoom(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	s := r.store(0, dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(50*time.Millisecond))
+	const room = "one-message"
 	appendN(t, s, room, 1, 100, 1)
 	if err := s.WriteSnapshot(bg(t), room, 100, 1, []byte("s100")); err != nil {
 		t.Fatal(err)
@@ -880,79 +972,168 @@ func TestRetentionOneFenceKeepsAnOldRoomWhole(t *testing.T) {
 	if err := s.Fence(bg(t), room, 2); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := r.metaItem(t, room)["ref_next"]; ok {
-		t.Fatal("the Fence left its refresh pass half done")
-	}
-	for _, back := range []time.Duration{4 * day, 8 * day} { // day 16, past the events' first expiry; day 24
-		r.clock.Advance(back)
-		r.reap(t)
-		wantLog(t, s, room, 0, 100)
-		if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != 100 {
-			t.Fatalf("ReadSnapshot = @%d %v %v, want @100", seq, ok, err)
+	appendN(t, s, room, 101, 101, 2)
+	finished(t, s)
+	want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+	for item, x := range r.expiries(t, room) {
+		if x != want {
+			t.Fatalf("%s expires at %d, want 15 days after the write, %d", item, x, want)
 		}
 	}
-	if err := s.Fence(bg(t), room, 3); err != nil {
-		t.Fatalf("taking the room again on day 24: %v", err)
+	if m := r.metaItem(t, room); m["ref_next"] != nil || m["ref_to"] != nil {
+		t.Fatalf("META still names a pass: %v", m)
 	}
-	appendN(t, s, room, 101, 101, 3)
-	wantLog(t, s, room, 0, 101)
-
-	// And with nobody opening it again, all of it expires together.
-	r.clock.Advance(dynamolog.DefaultRetention + time.Hour)
+	r.clock.Advance(14 * day)
 	r.reap(t)
+	wantLog(t, s, room, 0, 101)
+	if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != 100 {
+		t.Fatalf("ReadSnapshot = @%d %v %v, want @100", seq, ok, err)
+	}
+	r.clock.Advance(day + time.Second)
 	if h, err := s.Head(bg(t), room); err != nil || h != 0 {
-		t.Fatalf("Head = %d, %v after the retention period, want an empty room", h, err)
+		t.Fatalf("Head = %d, %v 15 days after the last write, want an empty room", h, err)
 	}
-	appendN(t, s, room, 1, 1, 4)
 }
 
-// cutHTTP passes left requests on, then ends the caller's context instead of sending the next one: a
-// call whose time ran out part way, without waiting for the time.
-type cutHTTP struct {
-	mu     sync.Mutex
-	left   int
-	cancel func()
-}
-
-func (c *cutHTTP) Do(req *http.Request) (*http.Response, error) {
-	c.mu.Lock()
-	c.left--
-	cut := c.left < 0
-	c.mu.Unlock()
-	if cut {
-		c.cancel()
-		return nil, context.Canceled
-	}
-	return http.DefaultClient.Do(req)
-}
-
-// A pass longer than one call may take is not lost: the Fence fails as unavailable, keeps the chunks
-// it did, and the retry finishes the rest.
-func TestRetentionAFenceThatTimesOutResumes(t *testing.T) {
+// The process that took the write stops before its background work is done. Whoever opens the room next
+// does not wait for it either: the Fence is one request, and the store finishes the pass behind it.
+// The class is kept from the write, not from the opening.
+func TestRetentionTheNextOpeningFinishesAPassLeftBehind(t *testing.T) {
 	t.Parallel()
 	r := newRetRig(t)
-	s := r.store(0, dynamolog.WithRefreshChunk(3))
-	const room = "very-long"
-	appendN(t, s, room, 1, 100, 1)
+	stopped := r.store(0, dynamolog.WithRefreshChunk(3)) // no background work: it never gets that far
+	const room = "left-behind"
+	appendN(t, stopped, room, 1, 100, 1)
 	r.clock.Advance(12 * day)
-	ctx, cancel := context.WithCancel(bg(t))
-	defer cancel()
-	stop := dynamolog.New(newClient(t, &cutHTTP{left: 5, cancel: cancel}), r.tables, dynamolog.WithCallTimeout(suiteTimeout),
-		dynamolog.WithClock(r.clock.Now), dynamolog.WithRefreshChunk(3))
-	if err := stop.Fence(ctx, room, 2); err == nil {
-		t.Fatal("the interrupted Fence succeeded")
+	appendN(t, stopped, room, 101, 101, 1)
+	want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+	if _, ok := r.metaItem(t, room)["ref_next"]; !ok {
+		t.Fatal("expected a refresh pass in progress after one Append")
 	}
-	left, ok := numAttr(t, r.metaItem(t, room), "ref_next")
-	if !ok || left == 0 || left >= 97 {
-		t.Fatalf("ref_next = %d (%v) after an interrupted Fence, want a pass part way down", left, ok)
-	}
+
+	// Longer than the refresh lag: the room is due for a pass of its own again, which nobody asked for.
+	r.clock.Advance(dynamolog.DefaultRefreshLag + 12*time.Hour)
+	count := &countHTTP{}
+	s := dynamolog.New(newClient(t, count), r.tables, dynamolog.WithCallTimeout(suiteTimeout),
+		dynamolog.WithClock(r.clock.Now), dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(2*time.Second))
 	if err := s.Fence(bg(t), room, 2); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := r.metaItem(t, room)["ref_next"]; ok {
-		t.Fatal("the retry left the pass half done")
+	if n := count.n.Load(); n != 1 {
+		t.Fatalf("opening the room took %d requests, want 1", n)
 	}
-	r.clock.Advance(4 * day)
+	finished(t, s)
+	for item, x := range r.expiries(t, room) {
+		if x != want {
+			t.Fatalf("%s expires at %d, want 15 days after the write, %d", item, x, want)
+		}
+	}
+	r.clock.Advance(12 * day)
 	r.reap(t)
-	wantLog(t, s, room, 0, 100)
+	wantLog(t, s, room, 0, 101)
+}
+
+// The write that starts the pass is not confirmed: the chunk that raised META's expiry landed and its
+// answer was lost. Nobody sends the write again. The pass is under way all the same, so it is finished.
+func TestRetentionAPassBegunByAFailedWriteIsFinished(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	old := r.store(0, dynamolog.WithRefreshChunk(3))
+	const room = "lost-answer"
+	appendN(t, old, room, 1, 40, 1)
+	r.clock.Advance(12 * day)
+	lose := &loseAnswer{nth: 2} // 1: the Append's first try, which finds the room due; 2: the chunk
+	s := dynamolog.New(newClient(t, lose, func(o *dynamodb.Options) { o.RetryMaxAttempts = 1 }), r.tables,
+		dynamolog.WithCallTimeout(suiteTimeout), dynamolog.WithClock(r.clock.Now),
+		dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(50*time.Millisecond))
+	if err := s.Append(bg(t), room, 41, 1, ev(room, 41)); !errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("the Append whose chunk went unanswered = %v, want ErrUnavailable", err)
+	}
+	finished(t, s)
+	want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+	for item, x := range r.expiries(t, room) {
+		if x != want {
+			t.Fatalf("%s expires at %d, want %d like the rest", item, x, want)
+		}
+	}
+}
+
+// The write does its share of the pass, every chunk answered, and then its own transaction fails, or a
+// newer owner has fenced in between. The pass is under way all the same, and META already says 15 days
+// from now, so it is finished: else the oldest events would go first, and the room with them.
+func TestRetentionAPassIsFinishedWhateverBecomesOfTheWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		flt  func(r *retRig, room string) fault
+		want error
+	}{
+		{"the store fails it", func(*retRig, string) fault { return fault{respond: unavailable} }, logstore.ErrUnavailable},
+		{"a newer owner has fenced", func(r *retRig, room string) fault {
+			if err := r.store(0).Fence(bg(t), room, 9); err != nil {
+				t.Error(err)
+			}
+			return fault{}
+		}, logstore.ErrFenced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRetRig(t)
+			const room = "failed-write"
+			appendN(t, r.store(0), room, 1, 40, 1)
+			r.clock.Advance(12 * day)
+			f := newFaultHTTP(func(op string, n int, _ []byte) fault {
+				if op == "TransactWriteItems" && n == 6 { // 1: the first try; 2 to 5: four chunks; 6: the write
+					return tc.flt(r, room)
+				}
+				return fault{}
+			})
+			s := dynamolog.New(newClient(t, f, func(o *dynamodb.Options) { o.RetryMaxAttempts = 1 }), r.tables,
+				dynamolog.WithCallTimeout(suiteTimeout), dynamolog.WithClock(r.clock.Now),
+				dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(50*time.Millisecond))
+			if err := s.Append(bg(t), room, 41, 1, ev(room, 41)); !errors.Is(err, tc.want) {
+				t.Fatalf("Append = %v, want %v", err, tc.want)
+			}
+			finished(t, s)
+			want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+			for item, x := range r.expiries(t, room) {
+				if x != want {
+					t.Fatalf("%s expires at %d, want %d like the rest", item, x, want)
+				}
+			}
+		})
+	}
+}
+
+// loseAnswer passes every request on, and loses the answer to the nth.
+type loseAnswer struct {
+	n   atomic.Int64
+	nth int64
+}
+
+func (l *loseAnswer) Do(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultClient.Do(req)
+	if l.n.Add(1) == l.nth && err == nil {
+		_ = resp.Body.Close()
+		return nil, errors.New("connection reset")
+	}
+	return resp, err
+}
+
+// Opening a room leaves the retention it was stamped with alone too, whatever the store's own is.
+func TestRetentionOpeningKeepsTheRoomsOwnRetention(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	const room = "own-retention"
+	appendN(t, r.store(0, dynamolog.WithRetention(30*day)), room, 1, 3, 1)
+	want := r.metaItem(t, room)
+	if err := r.store(0).Fence(bg(t), room, 2); err != nil {
+		t.Fatal(err)
+	}
+	got := r.metaItem(t, room)
+	for _, a := range []string{"ret_s", "expires_at", "live_exp"} {
+		x, _ := numAttr(t, want, a)
+		if y, ok := numAttr(t, got, a); !ok || x != y {
+			t.Errorf("opening the room moved %s from %d to %d (present %v)", a, x, y, ok)
+		}
+	}
 }
