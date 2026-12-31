@@ -777,12 +777,13 @@ func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
 // (logstore.ErrUnavailable, so UNAVAILABLE on the wire: retry), whatever the adapter returned, unless
 // the caller's own context is done, which reads as that. A plain store error would otherwise fall
 // through to INTERNAL, which says "bug" about what is a store that did not answer, and which
-// clients do not retry.
+// clients do not retry. ErrTooOld is the exception: the store did answer, definitely, that the room's
+// events have expired, and a retry gets the same answer.
 func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error {
 	switch {
 	case ctx.Err() != nil:
 		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, ctx.Err(), err)
-	case errors.Is(err, logstore.ErrUnavailable):
+	case errors.Is(err, logstore.ErrUnavailable), errors.Is(err, logstore.ErrTooOld):
 		return fmt.Errorf("fence %q at epoch %d: %w", roomID, epoch, err)
 	default:
 		return fmt.Errorf("fence %q at epoch %d: %w: %w", roomID, epoch, logstore.ErrUnavailable, err)

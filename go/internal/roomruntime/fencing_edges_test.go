@@ -3,6 +3,7 @@ package roomruntime_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -190,5 +191,92 @@ func TestAFenceTheCallerGaveUpOnReadsAsTheCallersDeadline(t *testing.T) {
 	_, _, err := a.Commit(ctx, "room", "x", 1, kvBody("k", "v"))
 	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, logstore.ErrUnavailable) {
 		t.Fatalf("commit whose fence outlived the caller = %v, want DeadlineExceeded and not ErrUnavailable", err)
+	}
+}
+
+// TestANewTokenRebuildsWhileStillBelieving is TestANewTermRebuildsFromTheLogNotAStaleCopy for an
+// owner that never noticed its first term end. A's clock is slow, so while A still believes in its
+// lease B takes the room, writes and hands it back. A's next Claim is granted a new token, and A must
+// rebuild from the log rather than answer from the copy it has.
+func TestANewTokenRebuildsWhileStillBelieving(t *testing.T) {
+	ctx := context.Background()
+	c := newCluster(coord.NewMemory())
+	a := c.node("A", roomruntime.WithClock(func() time.Time { return c.clk.now().Add(-6 * time.Second) }))
+	b := c.node("B")
+	mustCommit(t, a, "room", "x", 1)
+	c.clk.advance(5 * time.Second) // lapsed for B, more than half left for A
+	mustCommit(t, b, "room", "y", 1)
+	if err := b.Release(ctx, "room"); err != nil {
+		t.Fatal(err)
+	}
+	c.clk.advance(time.Second)
+	if !a.HoldsLease("room") {
+		t.Fatal("A noticed that its first term ended: this is no longer the case under test")
+	}
+	j, err := a.Join(ctx, "room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if j.GetCurrentSeq() != 2 {
+		t.Fatalf("A joined at seq %d, want 2: it served the copy from its earlier term", j.GetCurrentSeq())
+	}
+}
+
+// TestARenewOfAGrantWeNeverHeardOfIsNotServed: B had the room for a moment, A claimed it back and the
+// answer was lost, so the store holds a grant of A's (token 3) that A knows nothing about, while A
+// still has the record and the copy of its first term. A renewal pass then renews the store's grant.
+// That must not breathe life into the old term, which A would go on serving, unfenced and stale, for
+// as long as somebody watches the room.
+func TestARenewOfAGrantWeNeverHeardOfIsNotServed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	co := &lostAnswerClaim{Coordinator: coord.NewMemory()}
+	c := newCluster(co)
+	a := c.node("A", // 500 ms slow: within the clock-skew SLO
+		roomruntime.WithClock(func() time.Time { return c.clk.now().Add(-500 * time.Millisecond) }))
+	b := c.node("B")
+	mustCommit(t, a, "room", "x", 1)
+	startReader(ctx, t, a, "room")
+	c.clk.advance(testTTL - 500*time.Millisecond) // lapsed for B, 500 ms left for A
+	mustCommit(t, b, "room", "y", 1)
+	if err := b.Release(ctx, "room"); err != nil {
+		t.Fatal(err)
+	}
+	c.clk.advance(200 * time.Millisecond)
+	co.lose.Store(true)
+	if _, err := a.Join(ctx, "room"); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
+		t.Fatalf("a join whose claim's answer is lost = %v, want ErrCoordUnavailable", err)
+	}
+	co.lose.Store(false)
+
+	for i := range 4 {
+		a.RenewOwned(ctx)
+		if a.HoldsLease("room") && a.FencedEpoch("room") != 3 {
+			t.Fatalf("pass %d: A serves at fenced epoch %d a room the store granted it at token 3", i, a.FencedEpoch("room"))
+		}
+		j, err := a.Join(ctx, "room")
+		if err != nil {
+			t.Fatalf("join after pass %d: %v", i, err)
+		}
+		if j.GetCurrentSeq() != 2 {
+			t.Fatalf("join after pass %d at seq %d, want 2: A served the copy from its earlier term", i, j.GetCurrentSeq())
+		}
+		c.clk.advance(testTTL / 3)
+	}
+}
+
+// expiredLog's Fence answers that the room's events have expired (dynamolog's retention).
+type expiredLog struct{ logstore.LogStore }
+
+func (expiredLog) Fence(context.Context, string, uint64) error {
+	return fmt.Errorf("the room's oldest events expired: %w", logstore.ErrTooOld)
+}
+
+// ErrTooOld is the store's answer, not the lack of one: it must not read as "unavailable, retry".
+func TestAFenceOnAnExpiredRoomIsNotUnavailable(t *testing.T) {
+	a := roomruntime.New(expiredLog{logstore.NewMemory()}, fanout.NewMemory())
+	_, err := a.Join(context.Background(), "room")
+	if !errors.Is(err, logstore.ErrTooOld) || errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("join on a room whose events expired = %v, want ErrTooOld and not ErrUnavailable", err)
 	}
 }
