@@ -1,0 +1,47 @@
+name: phone setup
+description: What both phone lanes need before the native build - the SDK, packed and installed in the sample app, and Maestro
+inputs:
+  github-token:
+    description: For Buf's downloads
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version-file: .nvmrc
+    - uses: actions/setup-go@v5
+      with:
+        go-version-file: go/go.mod
+        cache-dependency-path: go/go.sum
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: '21'
+    - uses: bufbuild/buf-setup-action@v1
+      with:
+        github_token: ${{ inputs.github-token }}
+    - name: Generate protobuf code
+      shell: bash
+      run: buf generate
+    - name: Build and pack the SDK, and install it in the app
+      shell: bash
+      run: |
+        corepack enable
+        yarn install --immutable
+        yarn phone install
+    - name: Type-check the app, and the package against the real React Native
+      shell: bash
+      working-directory: examples/phone
+      run: npm run typecheck
+    - name: Install Maestro (pinned, checksum-verified)
+      shell: bash
+      env:
+        VERSION: 2.14.0
+        SHA256: 8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -sSfL -o maestro.zip "https://github.com/mobile-dev-inc/maestro/releases/download/cli-$VERSION/maestro.zip"
+        echo "$SHA256  maestro.zip" | shasum -a 256 -c -
+        unzip -q maestro.zip && rm maestro.zip
+        echo "$RUNNER_TEMP/maestro/bin" >> "$GITHUB_PATH"

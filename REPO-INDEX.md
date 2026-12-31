@@ -282,6 +282,8 @@ The first layer that faces the client. Holds **no durable state**.
   [README](packages/react/README.md).
 - [packages/react-native/](packages/react-native/): the same hooks for phones, with a client that knows
   about the background. See its [README](packages/react-native/README.md).
+- [examples/phone/](examples/phone/): a sample app on React Native, outside the workspaces, and the flows
+  that drive it in an Android emulator and an iOS simulator. See its [README](examples/phone/README.md).
 - [packages/protocol/src/reducer.ts](packages/protocol/src/reducer.ts): the **client-side mirror** of Go's
   `roomcore` fold — `MaterializedState = Map<string, Uint8Array>`, `fold`, `replay`. It is an independent
   implementation kept in lockstep with Go by the shared golden vectors (`.slice()` mirrors Go's defensive copy).

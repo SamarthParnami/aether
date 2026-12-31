@@ -1,0 +1,184 @@
+import { effectiveSlide, type Event } from '@aether-rt/protocol';
+
+import { sleep } from '../faultProxy.js';
+import { event, expect, note, OS, type Phone, slideSet, test } from './fixtures.js';
+
+// The sample app on React Native, in the Android emulator or the iOS simulator, against the real server.
+// The flows are in examples/phone/flows.
+
+// A simulator on GitHub's Macs is slow, above all in its first minutes.
+test.beforeEach(() => test.setTimeout(OS === 'ios' ? 1_200_000 : 300_000));
+
+/** Everyone's first step: the phone is in, and this is how it got there. */
+const joined = (phone: Phone) => async (): Promise<void> => {
+  const { headers } = phone.connection(); // `run` checks those of every connection at the end
+  note(`Origin: ${headers.origin ?? 'none'}, Host: ${headers.host}`);
+  await expect.poll(() => phone.here).toBe(true);
+};
+const lookAtTheLog = (phone: Phone, count: number) => async (): Promise<{ position: number }> => {
+  const log = await phone.verify(count);
+  return { position: log.length + 1 };
+};
+const slides = (log: Event[]): number[] =>
+  log.flatMap(({ body }) => (body?.kind.case === 'slideSet' ? [body.kind.value.slideIndex] : []));
+const hands = (log: Event[]): boolean[] =>
+  log.flatMap(({ body }) => (body?.kind.case === 'handRaise' ? [body.kind.value.raised] : []));
+
+test('a class: join, slides, a raised hand, who is here, and leaving', async ({ phone }) => {
+  const { room } = phone.ola;
+  const slide = (): number | undefined => effectiveSlide(room.getClassroom())?.slideIndex;
+  await phone.run('class', {
+    joined: joined(phone),
+    'ola-turns-to-slide-6': async () => {
+      await expect.poll(slide).toBe(1);
+      await room.commit(slideSet(5));
+    },
+    'ola-lowers-the-hand': async () => {
+      await expect.poll(() => room.getClassroom().raisedHands).toEqual(['sam']);
+      await room.commit(
+        event({ case: 'handRaise', value: { participantId: 'sam', raised: false } }),
+      );
+    },
+    'look-at-the-log': async () => {
+      const log = await phone.verify(50);
+      expect(slides(log), 'one turned by each').toEqual([1, 5]);
+      expect(hands(log), 'raised by Sam, lowered by Ola').toEqual([true, false]);
+      return { position: log.length + 1 };
+    },
+    left: async () => {
+      await expect.poll(() => phone.here, 'Ola hears that Sam left').toBe(false);
+      await expect.poll(() => phone.connection().closedAt).toBeDefined();
+    },
+  });
+  expect(phone.net.handshakes).toHaveLength(1);
+});
+
+/**
+ * Back on screen, the phone is still on its `nth` connection. iOS stops an app that plays no audio as soon
+ * as it leaves the screen, and may take its connection away: there, one new one will do.
+ */
+const backOnConnection = async (phone: Phone, nth: number): Promise<void> => {
+  await sleep(4000); // it asks the server, and would replace a dead connection after 3 seconds
+  expect(phone.goodbyes, 'the app itself did not hang up').toBe(0);
+  const { handshakes } = phone.net;
+  const taken = OS === 'ios' && handshakes.length === nth + 1;
+  if (taken) note('iOS had taken the connection away; the app was back on a new one by itself');
+  else expect(handshakes).toHaveLength(nth);
+  expect(phone.connection().closedAt).toBeUndefined();
+};
+
+test('the background: a moment, and longer than 30 seconds', async ({ phone }) => {
+  let since = 0;
+  let before = 0;
+  await phone.run('background', {
+    joined: joined(phone),
+    'a-moment': () => sleep(5000),
+    'same-connection': () => backOnConnection(phone, 1),
+    away: async () => {
+      since = Date.now();
+      before = phone.net.handshakes.length;
+      const writing = phone.ola.write(1, 38, 1000);
+      await sleep(25_000);
+      expect(phone.connection().closedAt, 'still there after 25 seconds').toBeUndefined();
+      await phone.ola.room.commit(slideSet(8));
+      await writing;
+      const { closedAt } = phone.connection();
+      if (closedAt === undefined) {
+        note(
+          'it was still connected after 38 seconds: the system stopped the app before it could hang up',
+        );
+        expect(OS, 'only iOS stops the whole app').toBe('ios');
+        return;
+      }
+      note(`it hung up after ${((closedAt - since) / 1000).toFixed(1)} s in the background`);
+      // Counted from when the flow says so, a second or two after the app went.
+      expect(closedAt - since).toBeGreaterThan(26_000);
+      expect(closedAt - since).toBeLessThan(34_000);
+      expect(phone.here, 'and said goodbye').toBe(false);
+      expect(phone.net.handshakes, 'and did not come back by itself').toHaveLength(before);
+    },
+    returning: () => Promise.resolve(void (since = Date.now())),
+    back: async () => {
+      expect(phone.net.handshakes, 'one new connection').toHaveLength(before + 1);
+      note(`it dialled ${phone.connection().openedAt - since} ms after it was asked back`);
+      await expect.poll(() => phone.here).toBe(true);
+    },
+    'look-at-the-log': lookAtTheLog(phone, 100),
+  });
+});
+
+test('the background, told to stay, as an app does while class audio plays', async ({ phone }) => {
+  await phone.run('audio', {
+    joined: joined(phone),
+    away: async () => {
+      await phone.ola.write(1, 38, 1000);
+      await phone.ola.room.commit(slideSet(8));
+      expect(phone.connection().closedAt, 'it did not hang up').toBeUndefined();
+      expect(phone.here).toBe(true);
+    },
+    'same-connection': () => backOnConnection(phone, 1),
+    'look-at-the-log': lookAtTheLog(phone, 50),
+  });
+});
+
+test('the network: cut, refused, silent', async ({ phone }) => {
+  let cutting: Promise<void> | undefined;
+  await phone.run('network', {
+    joined: joined(phone),
+    // It has to be waiting before the button is pressed: Maestro returns from a tap only when the screen
+    // is at rest again, and by then all is written.
+    'cut-while-writing': () => {
+      cutting = phone.cutWhileWriting(2, 50);
+      cutting.catch(() => undefined); // the next step tells
+      return Promise.resolve();
+    },
+    'was-cut': async () => cutting,
+    refuse: () => Promise.resolve(phone.net.set('refuse')),
+    silence: () => Promise.resolve(phone.net.set('blackhole')),
+    'network-is-back': async () => {
+      const seen = phone.net.handshakes.length;
+      phone.net.cut();
+      phone.net.set('pass');
+      const start = Date.now();
+      await expect
+        .poll(() => phone.net.handshakes.length, { intervals: [20] })
+        .toBeGreaterThan(seen);
+      const waited = Date.now() - start;
+      note(`it dialled ${waited} ms after the network was back`);
+      // At most 2 seconds between tries, and the token comes first on a slow machine. The unit tests hold
+      // the limit exactly; this only sees that nothing else is in the way on a phone.
+      expect(waited).toBeLessThan(3500);
+    },
+    'look-at-the-log': async () => {
+      const log = await phone.verify(150);
+      expect(slides(log), 'five slides offline, and only the last one reaches the class').toEqual([
+        5,
+      ]);
+      expect(hands(log)).toEqual([true]);
+      return { position: log.length + 1 };
+    },
+  });
+  // Joined, cut twice, refused, silent.
+  expect(phone.net.handshakes.length).toBeGreaterThanOrEqual(5);
+});
+
+test('tokens that end in mid-class', async ({ phone }) => {
+  let dials: () => number[] = () => [];
+  await phone.run(
+    'token',
+    {
+      joined: joined(phone),
+      'watch-the-connections': () => Promise.resolve(void (dials = phone.watchDials())),
+      'token-ended-often': async () => {
+        await phone.verify(150);
+        const at = dials();
+        note(`new connections, with tokens of 4 seconds, after ${at.join(', ')} of 150 writes`);
+        expect(at.length).toBeGreaterThan(1);
+        const between = at.filter((n) => n % 50 !== 0);
+        expect(between.length, 'some of them while it was writing').toBeGreaterThan(0);
+      },
+      'look-at-the-log': lookAtTheLog(phone, 200),
+    },
+    4,
+  );
+});

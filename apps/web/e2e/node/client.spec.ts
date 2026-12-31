@@ -37,7 +37,10 @@ for (const inHeader of [true, false])
     await Promise.all([nora.write(1, 80, 100), ola.write(1, 80, 100)]);
     await lesson.verify();
     expect(nora.drops.length).toBeGreaterThan(1);
-    expect(nora.net.accepted, 'one dial for each token, and none was refused').toBe(seen.asked);
+    // Polled, because a token can be on its way that its dial still waits for.
+    await expect
+      .poll(() => nora.net.accepted - seen.asked, 'one dial for each token, and none was refused')
+      .toBe(0);
     expect(ola.drops).toEqual([]);
   });
 

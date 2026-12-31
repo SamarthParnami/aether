@@ -11,3 +11,9 @@ gen/
 dist/
 coverage/
 .yarn/
+
+# The sample app's generated parts
+examples/phone/android/
+examples/phone/ios/
+examples/phone/packed/
+examples/phone/results/

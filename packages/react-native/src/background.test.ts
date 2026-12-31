@@ -1,8 +1,8 @@
-import { EventBodySchema } from '@aether-rt/protocol';
+import { EphemeralBodySchema, EventBodySchema } from '@aether-rt/protocol';
 import { create } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createClient, type NativeClientOptions, Room } from './index.js';
+import { createClient, type NativeClientOptions, Role, Room } from './index.js';
 import { PhoneServer } from './testing/phone.js';
 import { AppState, listening, move, Platform } from './testing/react-native.js';
 
@@ -134,6 +134,38 @@ describe('in the background', () => {
     await settle();
     expect([...room.getState().keys()]).toEqual(['a', 'b']);
     room.close();
+  });
+
+  it('someone else being there is message enough: in a quiet class nothing else comes', async () => {
+    const { room } = await joined();
+    move('background');
+    frozen(31_000);
+    const value = { participantId: 'ola', displayName: 'Ola', role: Role.TEACHER };
+    server.ephemeral(
+      'maths',
+      'ola',
+      create(EphemeralBodySchema, { kind: { case: 'presence', value } }),
+    );
+    expect(server.open()).toHaveLength(0);
+    move('active');
+    await settle();
+    room.close();
+  });
+
+  it('a client that has let go of a Room does not listen to it any more', async () => {
+    const { client, room } = await joined();
+    const { listeners, ephemeralListeners } = room as unknown as Record<
+      'listeners' | 'ephemeralListeners',
+      { entries: Set<unknown> }
+    >;
+    const listening = (): number => listeners.entries.size + ephemeralListeners.entries.size;
+    const before = listening();
+    const detach = client.attach(room);
+    expect(listening()).toBeGreaterThan(before);
+    detach();
+    expect(listening()).toBe(before);
+    room.close();
+    expect(listening()).toBe(0);
   });
 
   it.each(['inactive', 'extension', 'unknown'])('%s is not the background', async (state) => {

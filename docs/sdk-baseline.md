@@ -17,6 +17,21 @@ Run it again with `yarn baseline`. It takes under a minute.
 Measured on December 31, 2026 with Node 22.24 on a busy 8-core AMD EPYC virtual machine. The sizes are the same on
 every machine; the times are not, so compare a new time only with an old one measured next to it.
 
+## After batch 2: createClient, the write limit, pause and resume
+
+Measured on December 31, 2026, the old code (2bb94c4) and the new in turns on the same machine, twice each.
+
+| What | Before | After |
+|---|---|---|
+| Core | 26.2 kB | 27.4 kB |
+| Core and hooks, without React | 29.7 kB | 31.1 kB |
+| One durable event | 14.6 and 16.6 µs | 12.8 and 14.5 µs |
+| One pointer signal | 11.6 and 9.8 µs | 9.3 and 9.3 µs |
+| Memory kept per reconnect | 52 to 99 bytes | 77 to 83 bytes |
+
+So it is 1.4 kB bigger, and no slower: the differences in time are no larger than those between two runs
+of the same code.
+
 ## What the numbers mean
 
 - **Size** is everything the packages export, minified and compressed with gzip. The core includes the

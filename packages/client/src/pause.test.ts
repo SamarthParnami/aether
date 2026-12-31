@@ -306,7 +306,7 @@ describe('a client and its Rooms', () => {
       servers[0]?.close();
       await settle();
       const start = Date.now();
-      await vi.waitUntil(() => servers.length === 2, { interval: 10 });
+      while (servers.length < 2) await settle(10);
       room.close();
       return Math.round((Date.now() - start) / 100) * 100;
     };
@@ -463,6 +463,42 @@ describe('a dial that hangs', () => {
       room.close();
     },
   );
+
+  it('is given 3, 6 and then 12 seconds, and 3 again after a return or a Join', async () => {
+    const { room, state, at, servers } = flaky({ responseTimeoutMs: 60_000 });
+    /** Lose the connection, check every 100 ms, and see for how long each dial is left alone. */
+    const patience = async (dials: number): Promise<number[]> => {
+      const seen = at.length;
+      while (at.length <= seen + dials) {
+        room.checkConnection();
+        await settle(100);
+      }
+      const from = at.slice(seen);
+      return from.slice(1).map((t, i) => Math.round((t - (from[i] ?? 0)) / 1000));
+    };
+    await room.connect();
+    state.how = 'hang';
+    servers[0]?.close();
+    await settle();
+    expect(await patience(4)).toEqual([3, 6, 12, 12]);
+    room.pause();
+    room.resume();
+    await settle(3000);
+    const before = at.length;
+    room.checkConnection();
+    expect(at, 'after a return').toHaveLength(before + 1);
+
+    state.how = 'connect';
+    await settle(6000);
+    room.checkConnection();
+    await settle();
+    expect(room.status()).toBe('live');
+    state.how = 'hang';
+    servers.at(-1)?.close();
+    await settle();
+    expect(await patience(2), 'after a Join').toEqual([3, 6]);
+    room.close();
+  });
 });
 
 it('backoff doubles up to its limit, at random between half and all of it', () => {
