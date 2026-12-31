@@ -141,6 +141,7 @@ type Store struct {
 type finish struct {
 	timer   *time.Timer
 	started bool
+	again   bool // asked for while it was running
 }
 
 // Option configures a Store.

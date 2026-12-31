@@ -84,7 +84,17 @@ func TestFinishLater(t *testing.T) {
 			t.Fatalf("it ran at %v, want %v", at, want)
 		}
 	})
-	t.Run("gives up after a while, and can be asked again", func(t *testing.T) {
+	t.Run("asked again just before it gives up", func(t *testing.T) {
+		at := run(t, 1000, func(store *dynamolog.Store) {
+			store.FinishLater("room")
+			time.Sleep(5*time.Minute + 4*s) // it began at 5 s and has a second left
+			store.FinishLater("room")
+		})
+		if last := at[len(at)-1]; last < 9*time.Minute || last > 11*time.Minute {
+			t.Fatalf("the last try was after %v, want a second round of 5 minutes", last)
+		}
+	})
+	t.Run("gives up after a while", func(t *testing.T) {
 		at := run(t, 1000, func(store *dynamolog.Store) {
 			store.FinishLater("room")
 			time.Sleep(10 * time.Minute)

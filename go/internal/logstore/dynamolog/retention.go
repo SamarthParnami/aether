@@ -504,7 +504,8 @@ func (s *Store) replan(
 		}
 		*quota--
 		if m, err = s.refreshChunkOnce(ctx, w.room, m, now); err != nil {
-			return plan{}, m.inPass, err
+			// The chunk may have landed all the same, and it may be the one that starts the pass.
+			return plan{}, true, err
 		}
 	}
 }
@@ -708,18 +709,24 @@ func (s *Store) finishLater(roomID string) {
 	}
 	s.finishMu.Lock()
 	defer s.finishMu.Unlock()
-	f := s.finishing[roomID]
-	if f == nil {
-		f = &finish{}
-		f.timer = time.AfterFunc(s.finishAfter, func() { s.finish(roomID, f) })
-		s.finishing[roomID] = f
-	} else {
-		// The room is still being written to, and those writes do the work. (No effect once it runs.)
-		f.timer.Reset(s.finishAfter)
+	switch f := s.finishing[roomID]; {
+	case f == nil:
+		s.startFinishLocked(roomID)
+	case f.started:
+		f.again = true // it may be about to give up: this asks for another go
+	default:
+		f.timer.Reset(s.finishAfter) // the room is still being written to, and those writes do the work
 	}
 }
 
-// finish is the background work: KeepAlive runs what is left of the pass, or finds it done.
+func (s *Store) startFinishLocked(roomID string) {
+	f := &finish{}
+	f.timer = time.AfterFunc(s.finishAfter, func() { s.finish(roomID, f) })
+	s.finishing[roomID] = f
+}
+
+// finish is the background work: it runs what is left of the pass, if there is one. It never starts a
+// pass: that would keep a room nobody has written to.
 func (s *Store) finish(roomID string, f *finish) {
 	s.finishMu.Lock()
 	if f.started { // a Reset that came after the timer had fired
@@ -728,17 +735,25 @@ func (s *Store) finish(roomID string, f *finish) {
 	}
 	f.started = true
 	s.finishMu.Unlock()
+	gaveUp := false
 	defer func() {
 		s.finishMu.Lock()
 		defer s.finishMu.Unlock()
 		delete(s.finishing, roomID)
+		if gaveUp && f.again {
+			s.startFinishLocked(roomID)
+		}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), finishFor)
 	defer cancel()
 	for {
-		err := s.KeepAlive(ctx, roomID)
-		if !errors.Is(err, logstore.ErrUnavailable) || sleep(ctx, s.finishAfter) != nil {
-			return // done, or an answer that trying again does not change
+		err := s.refresh(ctx, roomID, true)
+		if err == nil || errors.Is(err, logstore.ErrTooOld) {
+			return // done, or too late
+		}
+		if sleep(ctx, s.finishAfter) != nil {
+			gaveUp = true
+			return
 		}
 	}
 }
@@ -746,16 +761,20 @@ func (s *Store) finish(roomID string, f *finish) {
 // KeepAlive keeps a room with no writes from expiring. When its events are due for re-stamping
 // it runs the whole refresh pass, each chunk bounded by the call timeout; otherwise it costs one
 // strongly consistent read of META (1 RRU). Nothing calls it for a room that is only being watched:
-// the retention period runs from the last write. The background work uses it to finish a pass
-// (finishLater). A room with no events, no expiry, or an expired META needs
+// the retention period runs from the last write. A room with no events, no expiry, or an expired META needs
 // nothing; a broken room (its oldest events may have expired) is logstore.ErrTooOld.
 func (s *Store) KeepAlive(ctx context.Context, roomID string) error {
+	return s.refresh(ctx, roomID, false)
+}
+
+// refresh runs the refresh pass a room needs; with passOnly, only what is left of one under way.
+func (s *Store) refresh(ctx context.Context, roomID string, passOnly bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	name := "keepalive " + roomID
 	for attempt := 1; ; attempt++ {
-		again, err := s.keepAliveOnce(ctx, roomID)
+		again, err := s.refreshOnce(ctx, roomID, passOnly)
 		if err != nil || !again {
 			return err
 		}
@@ -765,9 +784,9 @@ func (s *Store) KeepAlive(ctx context.Context, roomID string) error {
 	}
 }
 
-// keepAliveOnce reads META and runs the pass it needs. again is true when META changed under the
+// refreshOnce reads META and runs the pass it needs. again is true when META changed under the
 // pass in a way that needs a fresh read.
-func (s *Store) keepAliveOnce(ctx context.Context, roomID string) (again bool, err error) {
+func (s *Store) refreshOnce(ctx context.Context, roomID string, passOnly bool) (again bool, err error) {
 	name := "keepalive " + roomID
 	rctx, cancel := s.bounded(ctx)
 	item, err := s.getItem(rctx, metaKey(roomID))
@@ -785,7 +804,7 @@ func (s *Store) keepAliveOnce(ctx context.Context, roomID string) (again bool, e
 	for {
 		now := s.nowSec()
 		switch {
-		case !m.exists || m.gone(now) || !s.due(m, now):
+		case !m.exists || m.gone(now) || !s.due(m, now) || (passOnly && !m.inPass):
 			return false, nil
 		case s.broken(m, now):
 			return false, fmt.Errorf("dynamolog: %s: the room's oldest events expired: %w", name, logstore.ErrTooOld)

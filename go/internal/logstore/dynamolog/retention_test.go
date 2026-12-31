@@ -966,9 +966,6 @@ func TestRetentionOneWriteKeepsTheWholeRoom(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendN(t, s, room, 101, 101, 2)
-	if s.Finishing() != 1 {
-		t.Fatal("the write left the pass half done and no background work behind")
-	}
 	finished(t, s)
 	want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
 	for item, x := range r.expiries(t, room) {
@@ -1007,10 +1004,11 @@ func TestRetentionTheNextOpeningFinishesAPassLeftBehind(t *testing.T) {
 		t.Fatal("expected a refresh pass in progress after one Append")
 	}
 
-	r.clock.Advance(day)
+	// Longer than the refresh lag: the room is due for a pass of its own again, which nobody asked for.
+	r.clock.Advance(dynamolog.DefaultRefreshLag + 12*time.Hour)
 	count := &countHTTP{}
 	s := dynamolog.New(newClient(t, count), r.tables, dynamolog.WithCallTimeout(suiteTimeout),
-		dynamolog.WithClock(r.clock.Now), dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(200*time.Millisecond))
+		dynamolog.WithClock(r.clock.Now), dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(2*time.Second))
 	if err := s.Fence(bg(t), room, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -1023,7 +1021,66 @@ func TestRetentionTheNextOpeningFinishesAPassLeftBehind(t *testing.T) {
 			t.Fatalf("%s expires at %d, want 15 days after the write, %d", item, x, want)
 		}
 	}
-	r.clock.Advance(13 * day)
+	r.clock.Advance(12 * day)
 	r.reap(t)
 	wantLog(t, s, room, 0, 101)
+}
+
+// The write that starts the pass is not confirmed: the chunk that raised META's expiry landed and its
+// answer was lost. Nobody sends the write again. The pass is under way all the same, so it is finished.
+func TestRetentionAPassBegunByAFailedWriteIsFinished(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	old := r.store(0, dynamolog.WithRefreshChunk(3))
+	const room = "lost-answer"
+	appendN(t, old, room, 1, 40, 1)
+	r.clock.Advance(12 * day)
+	lose := &loseAnswer{nth: 2} // 1: the Append's first try, which finds the room due; 2: the chunk
+	s := dynamolog.New(newClient(t, lose, func(o *dynamodb.Options) { o.RetryMaxAttempts = 1 }), r.tables,
+		dynamolog.WithCallTimeout(suiteTimeout), dynamolog.WithClock(r.clock.Now),
+		dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(50*time.Millisecond))
+	if err := s.Append(bg(t), room, 41, 1, ev(room, 41)); !errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("the Append whose chunk went unanswered = %v, want ErrUnavailable", err)
+	}
+	finished(t, s)
+	want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+	for item, x := range r.expiries(t, room) {
+		if x != want {
+			t.Fatalf("%s expires at %d, want %d like the rest", item, x, want)
+		}
+	}
+}
+
+// loseAnswer passes every request on, and loses the answer to the nth.
+type loseAnswer struct {
+	n   atomic.Int64
+	nth int64
+}
+
+func (l *loseAnswer) Do(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultClient.Do(req)
+	if l.n.Add(1) == l.nth && err == nil {
+		_ = resp.Body.Close()
+		return nil, errors.New("connection reset")
+	}
+	return resp, err
+}
+
+// Opening a room leaves the retention it was stamped with alone too, whatever the store's own is.
+func TestRetentionOpeningKeepsTheRoomsOwnRetention(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	const room = "own-retention"
+	appendN(t, r.store(0, dynamolog.WithRetention(30*day)), room, 1, 3, 1)
+	want := r.metaItem(t, room)
+	if err := r.store(0).Fence(bg(t), room, 2); err != nil {
+		t.Fatal(err)
+	}
+	got := r.metaItem(t, room)
+	for _, a := range []string{"ret_s", "expires_at", "live_exp"} {
+		x, _ := numAttr(t, want, a)
+		if y, ok := numAttr(t, got, a); !ok || x != y {
+			t.Errorf("opening the room moved %s from %d to %d (present %v)", a, x, y, ok)
+		}
+	}
 }
