@@ -201,20 +201,17 @@ func runOutageScenario(t *testing.T, addrA, addrB string, f fault) {
 		}
 	}
 
-	// B owns the room first and opens its streams, then hands the room to A — the re-home case,
-	// where B's readers stay attached to a node that no longer owns the room.
+	// B owns the room first and opens its streams, then the room moves to A without B noticing. That
+	// is the re-home in which B's readers stay attached to a node that no longer owns the room: a node
+	// that knows its ownership has ended ends them (roomruntime's endStreamsLocked), and a frozen or
+	// cut-off one learns it only from its next renewal pass, which nothing runs here.
 	commit(bWake, "b", 1)
 	wakeB, pollB := startTail(ctx, t, bWake, room), startTail(ctx, t, bPoll, room)
 	wakeB.upTo(t, "B wake-only reader (catch-up)", 1, waitFor)
 	pollB.upTo(t, "B polling reader (catch-up)", 1, waitFor)
 	ephAtB := startEphTail(ctx, t, bWake, room, "b")
-	// Node B runs two Runtimes here (one per reader), and each renews the lease of a room IT holds
-	// on every poll tick, so both must release: a release by bWake alone let bPoll's 20 ms tick
-	// re-claim the room for B before A's first commit (seen once in 20 runs under load).
-	for _, rt := range []*roomruntime.Runtime{bPoll, bWake} {
-		if err := rt.Release(ctx, room); err != nil {
-			t.Fatal(err)
-		}
+	if err := co.Release(ctx, room, "B"); err != nil { // at the store: B itself hears nothing of it
+		t.Fatal(err)
 	}
 
 	// A takes over. Its own readers are the owner's local streams.

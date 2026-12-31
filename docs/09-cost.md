@@ -183,10 +183,14 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   pass has completed. META then expires at T + 15 d. Its oldest events may expire up to 2 days
   earlier, from T + 13 d at the earliest: the refresh lag bounds how far they trail META once a
   pass is complete.
-  - A pass is completed by WriteSnapshot, which the runtime writes every 100 events and on
-    release, and by KeepAlive. An Append or Fence does at most 4 chunks of it.
+  - A pass is completed by a Fence, which the runtime sends whenever it takes a room (also for
+    someone who only opens an old class to read it), by WriteSnapshot and by KeepAlive. An Append
+    does at most 4 chunks of it. (The runtime writes no snapshots and calls no KeepAlive yet.)
+  - So the first opening of a room more than 2 days after its last pass re-stamps the whole log
+    once: 1,200 events are 13 transactions and ≈2,400 WCU, ≈$0.0015, and the room is kept 15 days
+    from then.
   - The exception is an owner that crashes or is evicted in the middle of a pass, after which
-    nobody writes and nobody calls KeepAlive. The pass has already raised META, while the oldest
+    nobody takes the room, writes or calls KeepAlive. The pass has already raised META, while the oldest
     events keep their old expiry, so they can expire up to 15 days before META (#149 review B1,
     `TestRetentionReleaseSnapshotFinishesAnInterruptedPass`). The room is then broken as below
     until META expires, and then it starts over.

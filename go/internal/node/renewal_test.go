@@ -26,7 +26,7 @@ func TestReadyzFollowsTheLeaseRenewalLoop(t *testing.T) {
 		t.Fatalf("loop running: aether_lease_renewal_loop_running=%v aether_ready=%v, want 1 and 1",
 			m["aether_lease_renewal_loop_running"], m["aether_ready"])
 	}
-	for _, outcome := range []string{"renewed", "lost", "unknown", "expired"} {
+	for _, outcome := range []string{"renewed", "lost", "unknown", "expired", "ended"} {
 		if _, ok := m[`aether_lease_renewals_total{outcome="`+outcome+`"}`]; !ok {
 			t.Errorf("aether_lease_renewals_total{outcome=%q} is not exported", outcome)
 		}

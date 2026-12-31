@@ -10,11 +10,10 @@
 //     for the same room_seq only one wins; the loser gets ErrConflict.
 //   - Epoch fencing: every write carries the writer's epoch (its coord lease token). Each room
 //     stores a fencing epoch that only ever rises. A write below it fails with ErrFenced. A new
-//     owner will call Fence with its token before serving, so from that moment the old owner can
+//     owner calls Fence with its token before serving, so from that moment the old owner can
 //     write nothing — not even the next room_seq, which the sequence guard alone would allow
 //     if the new owner has not written yet. (This package provides the contract; roomruntime
-//     wires the token and the Fence-on-claim in separately. Until then it writes at epoch 0 and
-//     only the sequence guard is in force.)
+//     fences the log with its lease token before serving a new term, and writes at that token.)
 package logstore
 
 import (
@@ -97,8 +96,8 @@ var ErrUnavailable = errors.New("logstore: store unavailable")
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
-	// epoch is already higher, and is idempotent for an equal epoch. A new owner is meant to call
-	// it with its lease token before it serves the room (wired in roomruntime separately).
+	// epoch is already higher, and is idempotent for an equal epoch. roomruntime calls it with its
+	// lease token once per ownership term, before it serves the room, and then writes at that token.
 	Fence(ctx context.Context, roomID string, epoch uint64) error
 
 	// Append writes event as room_seq == expectedSeq on behalf of a writer at epoch. It fails
