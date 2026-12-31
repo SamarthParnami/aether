@@ -4,8 +4,14 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
-import { type Event, type EventBody, EventBodySchema, Role } from '@aether-rt/protocol';
-import { create } from '@bufbuild/protobuf';
+import {
+  EphemeralBodySchema,
+  type Event,
+  type EventBody,
+  EventBodySchema,
+  Role,
+} from '@aether-rt/protocol';
+import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { FaultProxy, type Handshake } from '../faultProxy.js';
 import { expect, type Lesson, type Person, test as base, upTo } from '../node/fixtures.js';
@@ -16,11 +22,10 @@ const MACHINE = OS === 'android' ? '10.0.2.2' : '127.0.0.1';
 const APP_ID = OS === 'android' ? 'com.helloworld' : 'org.reactjs.native.example.HelloWorld';
 const FLOWS = fileURLToPath(new URL('../../../../examples/phone/flows/', import.meta.url));
 
-export const say = (
-  kind: NonNullable<Parameters<typeof create<typeof EventBodySchema>>[1]>['kind'],
-) => create(EventBodySchema, kind ? { kind } : {}) satisfies EventBody;
+type Kind = NonNullable<MessageInitShape<typeof EventBodySchema>['kind']>;
+export const event = (kind: Kind): EventBody => create(EventBodySchema, { kind });
 export const slideSet = (slideIndex: number): EventBody =>
-  say({ case: 'slideSet', value: { deckId: 'demo', slideIndex } });
+  event({ case: 'slideSet', value: { deckId: 'demo', slideIndex } });
 
 /** Maestro puts a driver of its own on the phone. On iOS that takes a minute or two: do it once there. */
 let driverIsThere = false;
@@ -58,13 +63,7 @@ export class Phone {
       role: Role.ADMIN,
       intervalSeconds: this.ola.room.presenceIntervalSeconds(),
     };
-    this.ola.room.broadcast({
-      $typeName: 'aether.v1.EphemeralBody',
-      kind: {
-        case: 'presence',
-        value: { $typeName: 'aether.v1.Presence', leaving: false, ...value },
-      },
-    });
+    this.ola.room.broadcast(create(EphemeralBodySchema, { kind: { case: 'presence', value } }));
   }
 
   /** The connection it has now, or had last. */

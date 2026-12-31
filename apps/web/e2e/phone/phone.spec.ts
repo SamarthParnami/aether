@@ -1,7 +1,7 @@
 import { effectiveSlide, type Event } from '@aether-rt/protocol';
 
 import { sleep } from '../faultProxy.js';
-import { expect, note, OS, type Phone, say, slideSet, type Steps, test } from './fixtures.js';
+import { event, expect, note, OS, type Phone, slideSet, type Steps, test } from './fixtures.js';
 
 // The sample app on React Native, in the Android emulator or the iOS simulator, against the real server.
 // The flows are in examples/phone/flows.
@@ -37,7 +37,9 @@ test('a class: join, slides, a raised hand, who is here, and leaving', async ({ 
     },
     'ola-lowers-the-hand': async () => {
       await expect.poll(() => room.getClassroom().raisedHands).toEqual(['sam']);
-      await room.commit(say({ case: 'handRaise', value: { participantId: 'sam', raised: false } }));
+      await room.commit(
+        event({ case: 'handRaise', value: { participantId: 'sam', raised: false } }),
+      );
     },
     'look-at-the-log': lookAtTheLog(phone, 50),
     left: async () => {
