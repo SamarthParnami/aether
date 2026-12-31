@@ -363,9 +363,21 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 //     out (a newer owner took over; the error then also matches logstore.ErrFenced and nothing
 //     was written). Otherwise persistence failed: on a sequence conflict or an unknown outcome
 //     the in-memory room is dropped so it rebuilds from the log.
+//   - ErrEventBodyTooLarge: the body is over protocol.MaxEventBodyBytes. Definite, and refused
+//     before anything is touched, the room's lock included (see limits.go).
+//
+// Error precedence, in logstore.Append's order: a dead ctx first (its error, whatever else is wrong
+// with the commit), then the definite refusal of the commit itself (ErrEventBodyTooLarge), then the
+// ownership guards — ErrNotOwner from the lease, then the log's ErrFenced before ErrConflict.
 func (r *Runtime) Commit(
 	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody,
 ) (*aetherv1.Event, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := checkEventBody(body); err != nil {
+		return nil, false, err
+	}
 	ev, applied, err := r.persist(ctx, roomID, clientID, clientSeq, body)
 	if applied {
 		// Fan-out is the ack — published OUTSIDE the room's lock on purpose. Subscriber handlers run
