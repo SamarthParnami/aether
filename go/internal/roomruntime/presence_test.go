@@ -145,9 +145,15 @@ func newPresenceRoom(t *testing.T) *presenceRoom {
 // owner adds a node. Each node publishes through a tagging view of the shared bus.
 func (p *presenceRoom) owner(name string, ttl time.Duration) *roomruntime.Runtime {
 	p.t.Helper()
+	return p.ownerAt(name, ttl, p.clock.Now)
+}
+
+// ownerAt is owner with the node's own wall clock, for a node whose clock is off.
+func (p *presenceRoom) ownerAt(name string, ttl time.Duration, now func() time.Time) *roomruntime.Runtime {
+	p.t.Helper()
 	return roomruntime.New(p.log, fanout.NewMemory(),
 		roomruntime.WithNodeID(name), roomruntime.WithAddr(name), roomruntime.WithCoordinator(p.co),
-		roomruntime.WithClock(p.clock.Now), roomruntime.WithPresenceTimer(p.clock.AfterFunc),
+		roomruntime.WithClock(now), roomruntime.WithPresenceTimer(p.clock.AfterFunc),
 		roomruntime.WithLeaseTTL(ttl), roomruntime.WithEphemeralFanout(&taggingBus{name: name, room: p}))
 }
 
@@ -479,6 +485,42 @@ func TestPresenceNewTermStartsEmpty(t *testing.T) {
 	p.wantLeaves()
 	p.until(220)
 	p.wantLeaves(left("alice", 220, "a"))
+}
+
+// TestPresenceNewTokenStartsEmptyWhileStillBelieving: the same, for an owner that never noticed its
+// first term end. A's clock runs 80 s slow, so while A still believes in its lease B takes the room,
+// hears alice twice and hands it back. A's next Claim is granted under a new token. That is a new
+// term, although A believed it held the room throughout, so A's table must start empty here too.
+func TestPresenceNewTokenStartsEmptyWhileStillBelieving(t *testing.T) {
+	p := newPresenceRoom(t)
+	ttl := 120 * time.Second
+	a := p.ownerAt("a", ttl, func() time.Time { return p.clock.Now().Add(-80 * time.Second) })
+	b := p.owner("b", ttl)
+	p.beat(a, "alice", 30) // A's lease ends at 40 s; by A's clock that is at 120 s. alice due at 100 s
+	for _, s := range []int{41, 71} {
+		p.until(s)
+		p.beat(b, "alice", 30)
+	}
+	p.until(90)
+	if err := b.Release(context.Background(), "room"); err != nil {
+		t.Fatal(err)
+	}
+	p.until(95)
+	if !a.HoldsLease("room") {
+		t.Fatal("A noticed that its first term ended: this is no longer the case under test")
+	}
+	p.beat(a, "bob", 30) // past TTL/2 of A's belief, so A claims: a new token
+	p.until(101)
+	p.wantLeaves() // alice beat at 71 s, to B
+	p.beat(a, "alice", 30)
+	for _, s := range []int{125, 155, 185} {
+		p.until(s)
+		p.beat(a, "bob", 30)
+	}
+	p.until(200)
+	p.wantLeaves()
+	p.until(201)
+	p.wantLeaves(left("alice", 201, "a"))
 }
 
 // TestPresenceStopsWhenOwnershipEnds: after Release the old owner never declares anyone and its
