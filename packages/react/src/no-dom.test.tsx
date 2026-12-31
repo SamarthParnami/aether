@@ -1,5 +1,5 @@
 // @vitest-environment node
-import type { Platform, Room } from '@aether/client';
+import { type Dialer, type Platform, type Room, webSocketTransport } from '@aether/client';
 import { type EphemeralBody, Role } from '@aether/protocol';
 import { act, type ReactNode, StrictMode } from 'react';
 import { create, type ReactTestRenderer } from 'react-test-renderer';
@@ -64,6 +64,7 @@ interface Screen {
 async function open(
   id: string,
   options?: RoomProviderProps['options'],
+  dial: Dialer = server.dial,
 ): Promise<{ screen: Screen; tree: ReactTestRenderer }> {
   const screen = {} as Screen;
   function Probe(): ReactNode {
@@ -82,7 +83,7 @@ async function open(
   act(() => {
     tree = create(
       <StrictMode>
-        <RoomProvider roomId="r" dial={server.dial} {...(options && { options })}>
+        <RoomProvider roomId="r" dial={dial} {...(options && { options })}>
           <PresenceProvider me={person(id)}>
             <Probe />
           </PresenceProvider>
@@ -124,6 +125,15 @@ it.each([
   await settle();
   expect(b.screen).toMatchObject({ people: ['b'], cursors: [] });
   act(() => b.tree.unmount());
+  await settle();
+});
+
+it('an app on the hooks hears that no WebSocket can be made here', async () => {
+  vi.stubGlobal('WebSocket', undefined);
+  const onError = vi.fn<(code: string, message: string) => void>();
+  const a = await open('a', { onError }, () => webSocketTransport('ws://x'));
+  expect(onError.mock.calls).toEqual([['no_socket', expect.stringContaining('openSocket')]]);
+  act(() => a.tree.unmount());
   await settle();
 });
 
