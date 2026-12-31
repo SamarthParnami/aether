@@ -53,10 +53,12 @@ function Lesson() {
   token again for each reconnect, for the first half of the time you named. When the token ends in
   mid-class, the server closes with code 4401 and the room reconnects with a new one. A dial that
   failed costs the token too, because a refused token looks the same as no network. So while the
-  server can't be reached, `getToken` is called for every try, about once every 5 seconds.
+  server can't be reached, `getToken` is called for every try, about 16 times a minute.
   - `null` means signed out. The room closes, `useConnection().error` is a `SignInRefusedError`, and
-    nothing is tried again.
-  - Anything it throws counts as "not now": the room keeps trying. Give the request a timeout.
+    nothing is tried again. Once the user has signed in again, change the `RoomProvider`'s `key`.
+  - Throwing a `SignInRefusedError` does the same. Anything else it throws counts as "not now": the
+    room keeps trying. Give the request a timeout below 10 seconds; after that the room asks again.
+  - Something that is neither a token nor `null` is reported to `options.onError` once, as `no_token`.
   - The token travels in a header where the platform can send one, and in the address in a browser.
 - **Each room asks for a token of its own**, even if it is the same room again. So nobody joins with
   the token of whoever was signed in before.
