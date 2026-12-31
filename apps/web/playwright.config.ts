@@ -1,7 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// The last one needs no browser at all.
-const CHROMIUM_ONLY = ['**/hidden.spec.ts', '**/leak.spec.ts', '**/two-rooms.spec.ts'];
+const NODE = '**/node/*.spec.ts'; // the SDK alone, in Node: no browser needed
+const CHROMIUM_ONLY = ['**/hidden.spec.ts', '**/leak.spec.ts'];
 
 export default defineConfig({
   testDir: 'e2e',
@@ -15,8 +15,9 @@ export default defineConfig({
   reporter: process.env.CI ? [['github'], ['list']] : 'list',
   use: { trace: 'off' },
   projects: [
-    { name: 'chromium', use: devices['Desktop Chrome'] },
-    { name: 'firefox', use: devices['Desktop Firefox'], testIgnore: CHROMIUM_ONLY },
-    { name: 'webkit', use: devices['Desktop Safari'], testIgnore: CHROMIUM_ONLY },
+    { name: 'node', testMatch: NODE },
+    { name: 'chromium', use: devices['Desktop Chrome'], testIgnore: NODE },
+    { name: 'firefox', use: devices['Desktop Firefox'], testIgnore: [NODE, ...CHROMIUM_ONLY] },
+    { name: 'webkit', use: devices['Desktop Safari'], testIgnore: [NODE, ...CHROMIUM_ONLY] },
   ],
 });

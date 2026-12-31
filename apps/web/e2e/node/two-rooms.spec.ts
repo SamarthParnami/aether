@@ -2,8 +2,8 @@ import { Room, webSocketTransport } from '@aether/client';
 import { EventBodySchema } from '@aether/protocol';
 import { create } from '@bufbuild/protobuf';
 
+import { readLog, signIn } from '../roomLog.js';
 import { expect, test, upTo } from './fixtures.js';
-import { readLog, signIn } from './roomLog.js';
 
 test('one app with two Rooms of one class, and one that reopens in mid-write: no write is lost', async ({
   lesson,

@@ -17,6 +17,7 @@
     "demo": "node scripts/demo.mjs",
     "e2e": "node scripts/demo.mjs e2e",
     "check:size": "node scripts/check-bundle-size.mjs",
+    "baseline": "yarn build && node --expose-gc scripts/sdk-baseline.mjs",
     "verify:dual-build": "yarn build && node scripts/check-dual-build.mjs",
     "test": "vitest run",
     "test:cov": "vitest run --coverage",
@@ -33,6 +34,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-simple-import-sort": "^12.1.1",
     "prettier": "^3.4.2",
+    "rolldown": "^1.6.0",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.18.1",
     "vitest": "^3.2.4"

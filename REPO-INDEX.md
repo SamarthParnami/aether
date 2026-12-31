@@ -59,6 +59,7 @@ aether/
 ├── 04-phase1-implementation-plan.md  # the PR-by-PR build plan + tooling/testing choices
 ├── 05-design-gateway.md          # gateway architecture (the G1–G11 PR plan)
 ├── docs/09-cost.md               # running-cost model, per-component $/month, cost decisions + knobs
+├── docs/sdk-baseline.md          # the TypeScript SDK's size, time per message and memory per reconnect
 │
 ├── proto/aether/v1/              # THE contract. buf lint + buf breaking gate every change.
 │   ├── aether.proto              #   client↔gateway WebSocket envelope (ClientMessage/ServerMessage)
@@ -275,7 +276,8 @@ The first layer that faces the client. Holds **no durable state**.
 ## 5. TypeScript workspace (`packages/`)
 
 - [packages/client/](packages/client/): the SDK. `Room` joins, resumes from its cursor, and re-sends un-acked
-  commits; `transport.ts` is the WebSocket seam; `browser.ts` checks the connection on wake-up signals.
+  commits; `transport.ts` is the WebSocket seam; `browser.ts` checks the connection on wake-up signals;
+  `platform.ts` is the only file that knows what browsers, Node and React Native do differently.
 - [packages/react/](packages/react/): `RoomProvider` and hooks over `useSyncExternalStore`. See its
   [README](packages/react/README.md).
 - [packages/protocol/src/reducer.ts](packages/protocol/src/reducer.ts): the **client-side mirror** of Go's

@@ -16,7 +16,8 @@ machine. In Chrome, set the tab to Offline in the developer tools instead.)
 
 ```bash
 yarn workspace @aether/web playwright install   # once
-yarn e2e                                        # all, in three browsers
+yarn e2e                                        # all, in Node and in three browsers
+yarn e2e --project=node                         # the SDK alone: no browser needed
 yarn e2e --project=chromium -g "two tabs"       # one of them
 yarn e2e --repeat-each=5                        # look for flaky ones
 ```
@@ -39,7 +40,11 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `keyboard.spec.ts` | paging with the keyboard |
 | `roles.spec.ts` | an admin's holds through a crash and a reload, lowering a hand, the pointer |
 | `leak.spec.ts` | memory and listeners over many reconnects (Chromium only) |
-| `two-rooms.spec.ts` | two Rooms of one class in one app, and one reopened in mid-write (the SDK alone, no browser) |
+| `node/faults.spec.ts` | the SDK alone in Node: cut off, silence, refused connections, a slow link, the server killed, a token that ends |
+| `node/two-rooms.spec.ts` | the same way: two Rooms of one class in one app, and one reopened in mid-write |
+
+The tests in `node/` take the SDK from its source, as the web app does. That the built packages load is
+checked by `yarn verify:dual-build`.
 
 A test that passes on a second try is a finding, so there are no retries.
 
