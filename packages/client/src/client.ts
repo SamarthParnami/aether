@@ -2,7 +2,7 @@
  * Client — where the server is and how this app signs in, once per app. Every Room takes it in place
  * of a hand-made `dial`: `new Room({ client, roomId })`, or `<AetherProvider client={client}>` in React.
  */
-import { type Platform, platformWith, timeSince } from './platform.js';
+import { NoTokenError, type Platform, platformWith, timeSince } from './platform.js';
 import {
   CLOSE_TOKEN_ENDED,
   type Dialer,
@@ -27,8 +27,9 @@ export interface ClientOptions {
   /**
    * Ask your backend for a token that lets this user into `roomId`. Called before the first connect
    * and again when the one in hand no longer serves. `null` closes the room with a
-   * {@link SignInRefusedError}, and nothing is tried again; if it throws anything else, the room keeps
-   * trying. Give the request a timeout of its own.
+   * {@link SignInRefusedError}, and nothing is tried again; so does throwing one. If it throws anything
+   * else, the room keeps trying. Give the request a timeout of its own, below 10 seconds: by then the
+   * room has given up on that dial and asks again.
    */
   getToken: (request: { roomId: string }) => TokenAnswer | Promise<TokenAnswer>;
   /** See {@link RoomOptions.platform}: here it counts for every Room of this client. */
@@ -63,12 +64,13 @@ export function createClient({ url, getToken, platform: own }: ClientOptions): C
     if (answer == null) throw new SignInRefusedError('signed out');
     const { token, expiresInSeconds = Infinity } =
       typeof answer === 'string' ? { token: answer } : answer;
-    if (typeof token !== 'string' || token === '') throw new TypeError('getToken gave no token');
+    if (typeof token !== 'string' || token === '')
+      throw new NoTokenError('getToken gave no token: return a string, { token }, or null');
     return { value: token, isFresh: () => age() < (expiresInSeconds * 1000) / 2 };
   };
 
-  const connect = (token: string): Transport =>
-    platform.sendsHeaders()
+  const connect = (token: string, inHeader: boolean): Transport =>
+    inHeader
       ? webSocketTransport(url, { headers: { Authorization: `Bearer ${token}` } })
       : webSocketTransport(
           `${url}${url.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(token)}`,
@@ -93,7 +95,8 @@ export function createClient({ url, getToken, platform: own }: ClientOptions): C
             if (!token?.isFresh()) token = await ask(roomId);
             if (closed) throw new Error('transport: closed before open');
             const mine = (offered = token);
-            socket = connect(mine.value);
+            // The Room's own platform decides, if it has one: it opens the socket too.
+            socket = connect(mine.value, (handlers.sendsHeaders ?? platform.sendsHeaders)());
             try {
               await socket.open(handlers);
             } catch (err) {

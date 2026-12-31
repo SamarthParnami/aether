@@ -56,9 +56,19 @@ export class NoSocketError extends Error {
   override readonly name = 'NoSocketError';
 }
 
-/** By name: an app that mixes `import` and `require` has two copies of the class. */
-export const isNoSocket = (err: unknown): err is NoSocketError =>
-  err instanceof Error && err.name === 'NoSocketError';
+/** `getToken` answered something that is neither a token nor null. */
+export class NoTokenError extends Error {
+  override readonly name = 'NoTokenError';
+}
+
+/**
+ * The code for `onError` if a dial failed because of a mistake in the app. By name: an app that mixes
+ * `import` and `require` has two copies of the classes.
+ */
+export function mistakeCode(err: unknown): string | undefined {
+  const { name } = err instanceof Error ? err : { name: '' };
+  return { NoSocketError: 'no_socket', NoTokenError: 'no_token' }[name];
+}
 
 /** `new Ctor(url)`, with headers where the platform can send them. */
 export function newSocket(

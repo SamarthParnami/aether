@@ -5,13 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type ClientOptions, createClient, type TokenAnswer } from './client.js';
 import { defaultPlatform, type Platform, type SocketHeaders } from './platform.js';
 import { Room } from './room.js';
-import {
-  CLOSE_TOKEN_ENDED,
-  type DialContext,
-  type Dialer,
-  isSignInRefused,
-  type Transport,
-} from './transport.js';
+import { CLOSE_TOKEN_ENDED, type DialContext, type Dialer, type Transport } from './transport.js';
 
 beforeEach(() => void vi.useFakeTimers());
 afterEach(() => {
@@ -30,12 +24,14 @@ class Door {
   mode: 'open' | 'refuse' | 'silent' = 'open';
   readonly visits: { url: string; headers: SocketHeaders | undefined }[] = [];
   readonly sockets: WebSocket[] = [];
+  /** Which of them we closed. */
+  readonly closed: number[] = [];
 
   openSocket = (url: string, headers?: SocketHeaders): WebSocket => {
     this.visits.push({ url, headers });
     const socket = {
       send: () => this.answer({ case: 'joined', value: { clientId: 'me', snapshot: {} } }),
-      close: () => undefined,
+      close: () => void this.closed.push(this.sockets.indexOf(socket)),
     } as unknown as WebSocket;
     this.sockets.push(socket);
     const { mode } = this;
@@ -127,6 +123,8 @@ describe('where the token travels', () => {
   it('a web worker does not, nor does anything unknown', () => {
     vi.stubGlobal('process', undefined);
     vi.stubGlobal('navigator', { product: 'Gecko' });
+    expect(defaultPlatform.sendsHeaders()).toBe(false);
+    vi.stubGlobal('process', { env: {}, versions: {} }); // what a bundler makes up
     expect(defaultPlatform.sendsHeaders()).toBe(false);
     vi.stubGlobal('navigator', undefined);
     expect(defaultPlatform.sendsHeaders()).toBe(false);
@@ -256,12 +254,19 @@ describe('a slow or broken sign-in', () => {
     room.close();
   });
 
-  it.each([{}, { token: '' }, '', { token: 7 }])('%j is not a token', async (answer) => {
-    const { door, open } = setup({ getToken: () => answer as TokenAnswer });
-    const failed = await open().catch((e: unknown) => e);
-    expect(String(failed)).toContain('getToken gave no token');
-    expect(isSignInRefused(failed)).toBe(false);
+  it.each([{}, { token: '' }, '', { token: 7 }])('%j is no token: says so once', async (answer) => {
+    const getToken = vi.fn(() => answer as TokenAnswer);
+    const { client, door } = setup({ getToken });
+    const onError = vi.fn();
+    const room = new Room({ client, roomId: 'maths', onError });
+    room.connect().catch(() => undefined);
+    await settle(20_000);
+    expect(getToken.mock.calls.length).toBeGreaterThan(3); // it may be a slip of the backend
+    expect(onError.mock.calls).toEqual([
+      ['no_token', expect.stringContaining('getToken gave no token') as string],
+    ]);
     expect(door.visits).toEqual([]);
+    room.close();
   });
 });
 
@@ -313,6 +318,32 @@ describe('a Room with a client', () => {
     const room = new Room({ client, roomId: 'maths', platform: { now: () => 2 } });
     expect([room.platform.randomId(), room.platform.now()]).toEqual(['client', 2]);
     expect(room.platform.inBackground()).toBe(false);
+  });
+
+  it.each([true, false])('its own platform decides how the token travels: %s', async (inHeader) => {
+    const { client, door } = setup({ platform: { sendsHeaders: () => !inHeader } });
+    const own = new Door();
+    const platform = { openSocket: own.openSocket, sendsHeaders: () => inHeader };
+    const room = new Room({ client, roomId: 'maths', platform });
+    await room.connect();
+    expect(door.visits).toEqual([]);
+    expect(own.tokens()).toEqual(['t1']);
+    expect(own.visits[0]?.headers !== undefined).toBe(inHeader);
+    room.close();
+  });
+
+  it('closes its socket when it is closed, and when a dial takes too long', async () => {
+    const { client, door } = setup();
+    door.mode = 'silent';
+    const room = new Room({ client, roomId: 'maths', responseTimeoutMs: 1000 });
+    const connected = room.connect();
+    await settle(900);
+    door.mode = 'open';
+    await settle(300);
+    await connected;
+    expect(door.closed).toEqual([0]);
+    room.close();
+    expect(door.closed).toEqual([0, 1]);
   });
 
   it('refuses to send before it is open', () => {
