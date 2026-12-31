@@ -1,4 +1,4 @@
-import { EphemeralBodySchema } from '@aether-rt/protocol';
+import { EphemeralBodySchema, EventBodySchema } from '@aether-rt/protocol';
 import { create as createMessage } from '@bufbuild/protobuf';
 import { act, type ReactNode, StrictMode } from 'react';
 import { create, type ReactTestRenderer } from 'react-test-renderer';
@@ -54,7 +54,7 @@ interface Screen {
 }
 
 /** One phone, or a tutor on a laptop: only `client` tells them apart. */
-async function open(id: string, client: NativeClient): Promise<Screen> {
+async function open(id: string, client: NativeClient): Promise<Screen & { swap: Swap }> {
   const screen = {} as Screen;
   function Probe(): ReactNode {
     const [slide, setSlide] = useSlide();
@@ -70,25 +70,33 @@ async function open(id: string, client: NativeClient): Promise<Screen> {
     });
     return null;
   }
+  const app = (its: NativeClient) => (
+    <StrictMode>
+      <AetherProvider client={its}>
+        <RoomProvider roomId="maths">
+          <PresenceProvider me={{ participantId: id, displayName: id, role: Role.STUDENT }}>
+            <Probe />
+          </PresenceProvider>
+        </RoomProvider>
+      </AetherProvider>
+    </StrictMode>
+  );
+  let tree: ReactTestRenderer | undefined;
   await act(async () => {
-    trees.push(
-      create(
-        <StrictMode>
-          <AetherProvider client={client}>
-            <RoomProvider roomId="maths">
-              <PresenceProvider me={{ participantId: id, displayName: id, role: Role.STUDENT }}>
-                <Probe />
-              </PresenceProvider>
-            </RoomProvider>
-          </AetherProvider>
-        </StrictMode>,
-      ),
-    );
+    tree = create(app(client));
+    trees.push(tree);
     await Promise.resolve();
   });
   await settle();
-  return screen;
+  return Object.assign(screen, {
+    swap: (next: NativeClient) => act(() => tree?.update(app(next))),
+  });
 }
+type Swap = (next: NativeClient) => void;
+const slideOf = (slideIndex: number) =>
+  createMessage(EventBodySchema, {
+    kind: { case: 'slideSet', value: { deckId: 'd', slideIndex } },
+  });
 const options = { url: 'wss://rt.example/v1/ws', getToken: () => 'token' };
 
 it('someone who is away for longer shows as gone, and catches up on return', async () => {
@@ -143,6 +151,33 @@ it('Android stops the timers while class audio plays: this person is still liste
     );
   }
   expect(said() - before, 'once for each of the five').toBe(5);
+});
+
+it('a new client, as after each edit in development, takes over a room closed for now', async () => {
+  const platform = { openSocket: server.openSocket };
+  const sam = await open('sam', createClient({ ...options, platform }));
+  move('background');
+  await settle(31_000);
+  expect(sam.status).toBe('reconnecting');
+  sam.swap(createClient({ ...options, platform }));
+  await settle(1000);
+  move('active');
+  await settle(1000);
+  expect(sam.status).toBe('live');
+
+  const next = createClient({ ...options, platform });
+  sam.swap(next);
+  move('background');
+  vi.setSystemTime(Date.now() + 40_000); // no timer runs; a message arrives on the open connection
+  act(() => server.append('maths', slideOf(1)));
+  await settle();
+  expect(sam.status).toBe('reconnecting');
+  move('active');
+  await settle();
+  next.setBackground('stay');
+  move('background');
+  await settle(60_000);
+  expect(sam.status).toBe('live');
 });
 
 it('a paused app that comes back late says no goodbye: it is here', async () => {

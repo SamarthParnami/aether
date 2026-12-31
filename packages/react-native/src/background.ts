@@ -28,6 +28,9 @@ export type BackgroundMode = 'close' | 'stay';
  */
 export class Background {
   private readonly rooms = new Set<Room>();
+  private readonly look = (): void => {
+    if (this.away && this.away() >= this.closeAfterMs) this.sleep();
+  };
   private readonly goodbyes = new Set<() => void>();
   private stops: (() => void)[] = [];
   private mode: BackgroundMode = 'close';
@@ -54,9 +57,12 @@ export class Background {
         this.platform.onForeground(() => this.wake()),
       ];
     this.rooms.add(room);
+    // Android stops timers in the background, but messages still arrive.
+    const deaf = [room.subscribe(this.look), room.subscribeEphemeral(this.look)];
     if (this.asleep) room.pause();
     else if (this.platform.inBackground()) this.count(); // started there, by a notification
     return () => {
+      for (const stop of deaf) stop();
       this.rooms.delete(room);
       if (this.asleep) room.resume(); // it may go on with another client
       if (this.rooms.size > 0) return;
@@ -75,11 +81,6 @@ export class Background {
       this.stopCounting();
       if (this.asleep) this.resume(); // the audio started in the background
     }
-  }
-
-  /** Something runs: is it time? */
-  look(): void {
-    if (this.away && this.away() >= this.closeAfterMs) this.sleep();
   }
 
   private count(): void {
@@ -116,14 +117,14 @@ export class Background {
     else for (const room of this.rooms) room.checkConnection();
   }
 
-  // Each Room tells the app, which may call setMode there and then: so look again before each.
   private pause(): void {
     this.asleep = true;
+    // Each Room tells the app, which may say `stay` there and then: so look again before each.
     for (const room of this.rooms) if (this.asleep) room.pause();
   }
 
   private resume(): void {
     this.asleep = false;
-    for (const room of this.rooms) if (!this.asleep) room.resume();
+    for (const room of this.rooms) room.resume();
   }
 }

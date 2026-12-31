@@ -313,7 +313,9 @@ export class Room {
   private inFlight: bigint | undefined; // the one commit currently on the wire (see sendHead)
   private reconnectAttempt = 0;
   private slowDials = 0; // in a row, that ran out of time; each doubles the time for the next one
+  private hurried = 0; // dials in a row that checkConnection() gave up; each gets the next more time
   private dialAge: () => number = () => 0; // ms since the current transport was dialled
+  private dialSeq = 0;
   private gapStreak = 0; // consecutive reconnects forced by a room_seq gap, with nothing applied since
   private heard = false; // a frame arrived since the last keepalive tick
   private commitPing: string | undefined; // the Ping sent right behind the head commit
@@ -549,7 +551,9 @@ export class Room {
    * laptop slept. Waiting out a backoff → dials now, or 1s after the drop if that was more recent (so
    * calling this whenever the room goes down cannot turn into a dial loop); connected → probes, and
    * replaces the connection if no answer comes; dialing for 3s or more → starts afresh, because a dial
-   * from before the network changed can hang for a minute. A no-op otherwise (just dialed, paused, closed).
+   * from before the network changed can hang for a minute. The next one is then left alone for 6s, and
+   * those after it for 12s, until one gets through: on a slow link a dial takes that long, however often
+   * this is called. A no-op otherwise (just dialed, paused, closed).
    */
   checkConnection(): void {
     if (this.reconnectTimer) {
@@ -562,9 +566,11 @@ export class Room {
       // A write still uploading delays the Pong, so it gets the full deadline.
       const limit = this.responseTimeoutMs || WAKE_PROBE_MS;
       this.probe(this.inFlight === undefined ? Math.min(WAKE_PROBE_MS, limit) : limit);
-    } else if (this.transport && this.dialAge() >= WAKE_PROBE_MS) {
+    } else if (this.transport && this.dialAge() >= WAKE_PROBE_MS * 2 ** Math.min(this.hurried, 2)) {
+      const hurried = this.hurried + 1;
       this.pause();
       this.resume();
+      this.hurried = hurried;
     }
   }
 
@@ -585,7 +591,7 @@ export class Room {
   resume(): void {
     if (this.closedByUser || !this.paused) return;
     this.paused = false;
-    this.reconnectAttempt = this.slowDials = 0;
+    this.reconnectAttempt = this.slowDials = this.hurried = 0;
     if (this.connecting) void this.openConnection();
   }
 
@@ -636,8 +642,10 @@ export class Room {
     // would clear or corrupt the healthy connection that took its place.
     const isCurrent = (): boolean => t !== undefined && this.transport === t;
     try {
+      const seq = ++this.dialSeq;
       t = this.dial({ lastClose: this.lastCloseValue });
-      if (this.paused || this.closedByUser) return t.close(); // the app did that from its `dial`
+      // The app's own `dial` may have closed or paused the Room, or even resumed it with a new dial.
+      if (this.paused || this.closedByUser || seq !== this.dialSeq) return t.close();
       this.transport = t;
       this.dialAge = timeSince(this.platform.now);
       this.armHandshakeTimer();
@@ -870,7 +878,7 @@ export class Room {
     this.armKeepAlive();
     // A successful join resets backoff, unless each join only leads to another gap.
     this.reconnectAttempt = this.gapStreak;
-    this.slowDials = 0;
+    this.slowDials = this.hurried = 0;
     if (j.snapshot && j.snapshot.roomSeq < this.cursor) {
       // The answer to our own Join, but behind what we already applied: the room's log was lost or
       // restored. Start over from it (the log is the truth), and say so: never silently.

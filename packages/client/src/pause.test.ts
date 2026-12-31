@@ -178,6 +178,29 @@ describe('pause and resume', () => {
     room.close();
   });
 
+  it('pause() and resume() inside a hand-made dial leave one connection', async () => {
+    const pairs = [memoryTransportPair(), memoryTransportPair()];
+    const closed = pairs.map(({ transport }) => vi.spyOn(transport, 'close'));
+    let dials = 0;
+    const room: Room = new Room({
+      roomId: 'r',
+      dial: () => {
+        const mine = pairs[dials++];
+        if (dials === 1) {
+          room.pause();
+          room.resume();
+        }
+        if (!mine) throw new Error('a third dial');
+        return mine.transport;
+      },
+    });
+    room.connect().catch(() => undefined);
+    await settle(1000);
+    expect(closed.map((c) => c.mock.calls.length)).toEqual([1, 0]);
+    room.close();
+    expect(closed[1]).toHaveBeenCalled();
+  });
+
   it.each(['pause', 'close'] as const)(
     '%s() inside a hand-made dial stops that dial',
     async (what) => {
@@ -317,7 +340,7 @@ describe('a client and its Rooms', () => {
 describe('a dial that hangs', () => {
   /** Each dial fails at once, hangs, or connects, as `how` says at that time. */
   function flaky(options: Partial<RoomOptions> = {}) {
-    const state = { how: 'connect' as 'connect' | 'fail' | 'hang' };
+    const state = { how: 'connect' as 'connect' | 'fail' | 'hang', takesMs: 0 };
     const at: number[] = [];
     const inner = setup();
     const room = new Room({
@@ -326,8 +349,11 @@ describe('a dial that hangs', () => {
       ...options,
       dial: (context) => {
         at.push(Date.now());
-        if (state.how === 'connect')
-          return (inner.room as unknown as { dial: Dialer }).dial(context);
+        if (state.how === 'connect') {
+          const t = (inner.room as unknown as { dial: Dialer }).dial(context);
+          const slowly = (): Promise<void> => new Promise((r) => setTimeout(r, state.takesMs));
+          return state.takesMs ? { ...t, open: (h) => slowly().then(() => t.open(h)) } : t;
+        }
         const open = (): Promise<void> =>
           state.how === 'fail' ? Promise.reject(new Error('no')) : new Promise(() => undefined);
         return { open, send: () => undefined, close: () => undefined };
@@ -389,6 +415,54 @@ describe('a dial that hangs', () => {
     expect(at).toHaveLength(hung + 2);
     room.close();
   });
+
+  it.each(['a connection that was up', 'a return to the screen'])(
+    'and no more either after %s',
+    async (what) => {
+      const { room, state, at, servers } = flaky();
+      await room.connect();
+      state.how = 'hang';
+      servers[0]?.close();
+      await settle(35_000); // two of them ran out of time, so the next would get 40 s
+      if (what === 'a return to the screen') {
+        room.pause();
+        room.resume();
+      } else {
+        state.how = 'connect';
+        await settle(45_000);
+        expect(room.status()).toBe('live');
+        state.how = 'hang';
+        servers.at(-1)?.close();
+        await settle(1000);
+      }
+      const hung = at.length;
+      await settle(11_500);
+      expect(at).toHaveLength(hung + 1);
+      room.close();
+    },
+  );
+
+  it.each([
+    [5000, 1000],
+    [5000, 4000],
+    [11_000, 8000],
+  ])(
+    'a link that takes %i ms gets there, though it is checked every %i ms',
+    async (takes, every) => {
+      const { room, state, servers } = flaky({ responseTimeoutMs: 20_000 });
+      await room.connect();
+      for (let round = 0; round < 2; round++) {
+        state.takesMs = takes;
+        servers.at(-1)?.close();
+        await settle();
+        const start = Date.now();
+        for (; room.status() !== 'live' && Date.now() - start < 120_000; await settle(every))
+          room.checkConnection();
+        expect(Date.now() - start).toBeLessThan(45_000);
+      }
+      room.close();
+    },
+  );
 });
 
 it('backoff doubles up to its limit, at random between half and all of it', () => {

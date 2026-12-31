@@ -3,7 +3,6 @@ import {
   type Client,
   type ClientOptions,
   createClient as createCoreClient,
-  type Dialer,
   platformWith,
 } from '@aether-rt/client';
 import { Platform as ReactNative } from 'react-native';
@@ -58,23 +57,6 @@ export function createClient({ background = {}, ...options }: NativeClientOption
     reconnectDelayMs: (attempt) =>
       platform.inBackground() ? inBackground(attempt) : onScreen(attempt),
     attach: (room) => rooms.attach(room),
-    dialer: (roomId): Dialer => {
-      const dial = client.dialer(roomId);
-      return (context) => {
-        const transport = dial(context);
-        return {
-          ...transport,
-          open: (handlers) =>
-            transport.open({
-              ...handlers,
-              onMessage: (data) => {
-                rooms.look(); // Android stops timers in the background, but messages still arrive
-                handlers.onMessage(data);
-              },
-            }),
-        };
-      };
-    },
     setBackground: (mode) => rooms.setMode(mode),
   };
 }
