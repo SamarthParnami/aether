@@ -7,6 +7,7 @@
  * `useSyncExternalStore` adapter.
  */
 export * from './browser.js';
+export * from './client.js';
 export * from './codec.js';
 export { defaultPlatform, type Platform, type SocketHeaders } from './platform.js';
 export * from './room.js';

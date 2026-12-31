@@ -38,6 +38,8 @@ export interface TransportHandlers {
    * transport, pass these handlers on as they are, or spread them: without this it uses the default.
    */
   openSocket?: Platform['openSocket'];
+  /** Whether that can send headers. */
+  sendsHeaders?: Platform['sendsHeaders'];
 }
 
 /** A single-use duplex byte-frame channel to the gateway. */

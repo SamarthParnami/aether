@@ -4,15 +4,21 @@ React hooks over the Aether SDK. A room recovers by itself after any failure, so
 these never needs to ask for a page reload.
 
 ```tsx
-import { webSocketTransport } from '@aether-rt/client';
-import { RoomProvider, useConnection, useRoomState } from '@aether-rt/react';
+import { createClient } from '@aether-rt/client';
+import { AetherProvider, RoomProvider, useConnection, useRoomState } from '@aether-rt/react';
 
-// Called on every (re)connect, so an expired token is replaced on the next one.
-const dial = () => webSocketTransport(async () => `wss://…/v1/ws?access_token=${await freshToken()}`);
+// Once per app, outside the components.
+const client = createClient({
+  url: 'wss://rt.example.com/v1/ws',
+  // Your backend decides who may enter `roomId`. Return null when the user is signed out.
+  getToken: async ({ roomId }) => (await fetchToken(roomId)) ?? null,
+});
 
-<RoomProvider roomId="maths-7b" dial={dial}>
-  <Lesson />
-</RoomProvider>;
+<AetherProvider client={client}>
+  <RoomProvider roomId="maths-7b">
+    <Lesson />
+  </RoomProvider>
+</AetherProvider>;
 
 function Lesson() {
   const [topic, setTopic, { pending, error }] = useRoomState<string>('topic');
@@ -43,14 +49,24 @@ function Lesson() {
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
 - **The server decides who may do what.** A refused write rejects with a `NackError`. `role` in
   `useParticipants()` is only what that person's client claims.
-- **When the token ends in mid-class**, the server closes with code 4401 and the room reconnects with
-  whatever `dial` gives it. If you cache tokens, drop yours when `dial` is called with
-  `lastClose.code === CLOSE_TOKEN_ENDED`, and also after a dial that failed: a token that ended while
-  you were offline is refused, and that looks like no network. `createDialer` in
-  [the demo](../../apps/web/src/session.ts) does both. `useRoom().lastClose()` has the code of the last
-  connection that ended.
-- **A new `dial` function does not reconnect; a new `roomId` does.** To join as another user, change
-  the provider's `key`.
+- **Signing in.** `getToken` may answer a string, or `{ token, expiresInSeconds }`. A room uses its
+  token again for each reconnect, for the first half of the time you named. When the token ends in
+  mid-class, the server closes with code 4401 and the room reconnects with a new one. A dial that
+  failed costs the token too, because a refused token looks the same as no network. So while the
+  server can't be reached, `getToken` is called for every try, about 16 times a minute.
+  - `null` means signed out. The room closes, `useConnection().error` is a `SignInRefusedError`, and
+    nothing is tried again. Once the user has signed in again, change the `RoomProvider`'s `key`.
+  - Throwing a `SignInRefusedError` does the same. Anything else it throws counts as "not now": the
+    room keeps trying. Give the request a timeout below 10 seconds; after that the room asks again.
+  - Something that is neither a token nor `null` is reported to `options.onError` once, as `no_token`.
+  - The token travels in a header where the platform can send one, and in the address in a browser.
+- **Each room asks for a token of its own**, even if it is the same room again. So nobody joins with
+  the token of whoever was signed in before.
+- **A new client does not reconnect; a new `roomId` does.** To join as another user, change the
+  `RoomProvider`'s `key`.
+- **To connect in some other way**, give `RoomProvider` a `dial` of your own instead of a client. If it
+  caches tokens, drop yours when `dial` is called with `lastClose.code === CLOSE_TOKEN_ENDED`, and
+  after a dial that failed. `useRoom().lastClose()` has the code of the last connection that ended.
 - **Closing a room loses the writes it has not sent yet.** That is a page reload, unmounting the
   provider (or hiding it in an `<Activity>`), and changing its `roomId`. Wait for `pendingCommits` to reach 0 before you navigate away,
   and warn on `beforeunload` until it does. Everything already confirmed comes back from the server.
@@ -91,17 +107,17 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
 ## Where it runs
 
 In browsers, in Node 22 and in React Native 0.88 or later, from the same code. What differs between them is in one
-place, `platform.ts` in the client: an id, a clock, opening a WebSocket, and hearing that the app went
+place, `platform.ts` in the client: an id, a clock, opening a WebSocket (and whether it takes headers), and hearing that the app went
 to the background, came back or is closing. Each has a default that uses what is there; replace any of
-them with `options={{ platform: { … } }}`.
+them with `createClient({ platform: { … } })`, or for one room with `options={{ platform: { … } }}`.
 
 - **Without a page, nothing says that the app came back.** On a phone, pass `onForeground`,
   `onBackground` and `inBackground` (from React Native's `AppState`), or a dead connection is noticed
   only by the next keepalive.
 - **React Native 0.88 is the lowest version supported.** It is the first with a global `TextDecoder`,
   and the SDK cannot start without one.
-- **Only Node and React Native can send headers** with a WebSocket (`webSocketTransport(url, { headers })`).
-  In a browser the token has to be in the URL.
+- **Only Node and React Native can send headers** with a WebSocket. In a browser the token has to be in
+  the URL. `createClient` goes by `platform.sendsHeaders`.
 
 ## Debugging
 

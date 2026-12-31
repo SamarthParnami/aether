@@ -59,8 +59,9 @@ import {
 import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
+import type { Client } from './client.js';
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
-import { isNoSocket, type Platform, platformWith } from './platform.js';
+import { mistakeCode, type Platform, platformWith } from './platform.js';
 import { type CloseInfo, type Dialer, isSignInRefused, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
@@ -74,8 +75,9 @@ export interface RoomOptions {
   /**
    * Invoked on a server Error frame, when a room_seq gap is detected (code `seq_gap`), when a
    * Join is answered with a snapshot behind the applied cursor (code `snapshot_rewind`: the room's
-   * log was lost or restored, and the Room starts over from the snapshot), and once if a WebSocket
-   * cannot be made here at all (code `no_socket`: a mistake in the app, though the Room keeps trying).
+   * log was lost or restored, and the Room starts over from the snapshot), and once for a mistake in
+   * the app, though the Room keeps trying: a WebSocket cannot be made here at all (code `no_socket`), or
+   * `getToken` gave something that is no token (code `no_token`).
    */
   onError?: (code: string, message: string) => void;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
@@ -116,6 +118,11 @@ export interface RoomOptions {
    * {@link Platform}; the rest stay as they are.
    */
   platform?: Partial<Platform>;
+}
+
+/** The same with a {@link Client} in place of `dial`. */
+export interface ClientRoomOptions extends Omit<RoomOptions, 'dial'> {
+  client: Client;
 }
 
 /** Notified after each applied state change; read the latest via {@link Room.getState}. */
@@ -285,13 +292,14 @@ export class Room {
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
   private readonly refusalListeners = new Listeners<[reason: NackReason]>();
   private notifiedStatus: ConnectionStatus = 'idle';
-  private noSocketReported = false;
+  private readonly mistakes = new Set<string>(); // those reported
   private closeErrorValue: Error | undefined;
   private lastCloseValue: CloseInfo | undefined;
 
-  constructor(opts: RoomOptions) {
-    this.platform = platformWith(opts.platform);
-    this.dial = opts.dial;
+  constructor(opts: RoomOptions | ClientRoomOptions) {
+    const client = 'client' in opts ? opts.client : undefined;
+    this.platform = platformWith(opts.platform, client?.platform);
+    this.dial = client ? client.dialer(opts.roomId) : (opts as RoomOptions).dial;
     this.roomId = opts.roomId;
     this.nonce = this.platform.randomId();
     this.onError = opts.onError;
@@ -555,13 +563,14 @@ export class Room {
           if (isCurrent()) this.onTransportClose(r, close);
         },
         openSocket: this.platform.openSocket,
+        sendsHeaders: this.platform.sendsHeaders,
       });
       if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
     } catch (err) {
       if (t && !isCurrent()) return;
       if (isSignInRefused(err)) return this.refuse(err);
       this.dropTransport(); // a failed dial must not leave a dead transport behind
-      if (isNoSocket(err)) this.reportNoSocket(err.message);
+      this.reportMistake(err);
       this.scheduleReconnect();
     }
   }
@@ -1039,10 +1048,11 @@ export class Room {
     this.listeners.emit();
   }
 
-  private reportNoSocket(message: string): void {
-    if (this.noSocketReported) return;
-    this.noSocketReported = true;
-    this.reportError('no_socket', message);
+  private reportMistake(err: unknown): void {
+    const code = mistakeCode(err);
+    if (!code || this.mistakes.has(code)) return;
+    this.mistakes.add(code);
+    this.reportError(code, (err as Error).message);
   }
 
   private reportError(code: string, message: string): void {

@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
-import { CLOSE_TOKEN_ENDED, SignInRefusedError, type Transport } from '@aether-rt/client';
+import {
+  CLOSE_TOKEN_ENDED,
+  type Dialer,
+  SignInRefusedError,
+  type Transport,
+} from '@aether-rt/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { createDialer, loadSession, saveSession, type Session } from './session.js';
+import { createSessionClient, loadSession, saveSession, type Session } from './session.js';
 
 const session: Session = {
   room: 'demo',
@@ -41,6 +46,7 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+const createDialer = (s: Session): Dialer => createSessionClient(s).dialer(s.room);
 const open = (dial: () => Transport): Promise<void> =>
   dial().open({ onMessage: () => undefined, onClose: () => undefined });
 const tokens = (): (string | null)[] =>

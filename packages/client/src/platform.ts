@@ -15,6 +15,8 @@ export interface Platform {
   readonly now: () => number;
   /** Open a WebSocket. Throws if there are `headers` and the platform cannot send them. */
   readonly openSocket: (url: string, headers?: SocketHeaders) => WebSocket;
+  /** Whether `openSocket` can send headers. If not, a token has to travel in the address. */
+  readonly sendsHeaders: () => boolean;
   /** Out of sight right now. */
   readonly inBackground: () => boolean;
   /** Call `fn` when the app goes out of sight. Like the next two, returns a function that stops it. */
@@ -28,6 +30,15 @@ export interface Platform {
 export type SocketHeaders = Readonly<Record<string, string>>;
 
 type Lifecycle = Pick<Platform, 'inBackground' | 'onBackground' | 'onForeground' | 'onClosing'>;
+
+/**
+ * How many ms have passed since this call, by whichever clock moved more. `now` stops while a phone
+ * sleeps, and the time of day can be set back.
+ */
+export function timeSince(now: () => number): () => number {
+  const [ticks, day] = [now(), Date.now()];
+  return () => Math.max(now() - ticks, Date.now() - day);
+}
 
 let idsMade = 0;
 
@@ -45,9 +56,19 @@ export class NoSocketError extends Error {
   override readonly name = 'NoSocketError';
 }
 
-/** By name: an app that mixes `import` and `require` has two copies of the class. */
-export const isNoSocket = (err: unknown): err is NoSocketError =>
-  err instanceof Error && err.name === 'NoSocketError';
+/** `getToken` answered something that is neither a token nor null. */
+export class NoTokenError extends Error {
+  override readonly name = 'NoTokenError';
+}
+
+/**
+ * The code for `onError` if a dial failed because of a mistake in the app. By name: an app that mixes
+ * `import` and `require` has two copies of the classes.
+ */
+export function mistakeCode(err: unknown): string | undefined {
+  const { name } = err instanceof Error ? err : { name: '' };
+  return { NoSocketError: 'no_socket', NoTokenError: 'no_token' }[name];
+}
 
 /** `new Ctor(url)`, with headers where the platform can send them. */
 export function newSocket(
@@ -110,13 +131,29 @@ const noLifecycle: Lifecycle = {
   onClosing: never,
 };
 
-function lifecycle(): Lifecycle {
+/** The window, if there is a page around us. */
+function pageWindow(): Window | undefined {
   // Not `typeof window`: React Native has a `window` as well, but no document and no events.
   const { window: win } = globalThis as { window?: Partial<Window> };
   const isPage =
     typeof win?.addEventListener === 'function' &&
     typeof win.document?.addEventListener === 'function';
-  return isPage ? pageLifecycle(win as Window) : noLifecycle;
+  return isPage ? (win as Window) : undefined;
+}
+
+function lifecycle(): Lifecycle {
+  const win = pageWindow();
+  return win ? pageLifecycle(win) : noLifecycle;
+}
+
+/** Only Node and React Native are known to. Anything else is taken for a browser, or a worker of one. */
+function sendsHeaders(): boolean {
+  if (pageWindow()) return false; // a desktop app's page can have `process` as well
+  const { navigator, process } = globalThis as {
+    navigator?: { product?: string };
+    process?: { versions?: { node?: string } };
+  };
+  return navigator?.product === 'ReactNative' || typeof process?.versions?.node === 'string';
 }
 
 /** What a Room uses unless `RoomOptions.platform` says otherwise: whatever is there. */
@@ -125,15 +162,16 @@ export const defaultPlatform: Platform = {
   now: () => (globalThis as { performance?: Performance }).performance?.now() ?? Date.now(),
   openSocket: (url, headers) =>
     newSocket((globalThis as { WebSocket?: typeof WebSocket }).WebSocket, url, headers),
+  sendsHeaders,
   inBackground: () => lifecycle().inBackground(),
   onBackground: (fn) => lifecycle().onBackground(fn),
   onForeground: (fn) => lifecycle().onForeground(fn),
   onClosing: (fn) => lifecycle().onClosing(fn),
 };
 
-/** What `own` brings, and the default for the rest. `own` may be an object with methods. */
-export function platformWith(own: Partial<Platform> = {}): Platform {
-  const all = Object.entries(defaultPlatform) as [keyof Platform, unknown][];
+/** What `own` brings, and `base` for the rest. `own` may be an object with methods. */
+export function platformWith(own: Partial<Platform> = {}, base = defaultPlatform): Platform {
+  const all = Object.entries(base) as [keyof Platform, unknown][];
   return Object.fromEntries(
     all.map(([name, standard]) => [name, own[name]?.bind(own) ?? standard]),
   ) as unknown as Platform;
