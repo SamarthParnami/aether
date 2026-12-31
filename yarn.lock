@@ -28,6 +28,19 @@ __metadata:
   languageName: unknown
   linkType: soft
 
+"@aether-rt/react-native@workspace:packages/react-native":
+  version: 0.0.0-use.local
+  resolution: "@aether-rt/react-native@workspace:packages/react-native"
+  dependencies:
+    "@aether-rt/client": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
+    "@aether-rt/react": "workspace:*"
+  peerDependencies:
+    react: ">=19.3.0"
+    react-native: ">=0.88.0"
+  languageName: unknown
+  linkType: soft
+
 "@aether-rt/react@workspace:*, @aether-rt/react@workspace:packages/react":
   version: 0.0.0-use.local
   resolution: "@aether-rt/react@workspace:packages/react"

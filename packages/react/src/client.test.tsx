@@ -1,5 +1,12 @@
 // @vitest-environment jsdom
-import { type Client, CLOSE_TOKEN_ENDED, defaultPlatform, type Dialer } from '@aether-rt/client';
+import {
+  type Client,
+  CLOSE_TOKEN_ENDED,
+  defaultPlatform,
+  type Dialer,
+  type Room,
+  watchConnectivity,
+} from '@aether-rt/client';
 import { act, cleanup, render } from '@testing-library/react';
 import { type ReactNode, StrictMode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -29,6 +36,7 @@ const settle = (ms = 0): Promise<void> =>
 function fakeClient(name: string, dials: string[]): Client {
   return {
     platform: { ...defaultPlatform, randomId: () => `${name}-id` },
+    attach: (room) => watchConnectivity(room),
     dialer: (roomId) => () => {
       dials.push(`${name}/${roomId}`);
       return server.dial();
@@ -72,6 +80,27 @@ it('each room has a dialer, and so a token, of its own; a reconnect uses the sam
   expect(shown()).toBe('live a-id');
   expect(dials).toEqual(['a/maths', 'a/maths', 'a/physics']);
   expect(dialer).toHaveBeenCalledTimes(2);
+});
+
+it('the client looks after the room, from the first connect until it is closed', async () => {
+  const client = fakeClient('a', []);
+  const detach = vi.fn();
+  const attach = vi.spyOn(client, 'attach').mockReturnValue(detach);
+  const listen = vi.spyOn(window, 'addEventListener');
+  const { unmount } = render(<StrictMode>{app(client)}</StrictMode>);
+  await settle();
+  expect(attach).toHaveBeenCalledTimes(1);
+  const [room] = attach.mock.calls[0] as [Room];
+  expect(room.status()).toBe('live');
+  server.dropAll();
+  await settle(1000);
+  expect(attach).toHaveBeenCalledTimes(1);
+  expect(detach).not.toHaveBeenCalled();
+  expect(listen.mock.calls.filter(([type]) => type === 'online')).toEqual([]);
+  unmount();
+  await settle();
+  expect(room.status()).toBe('closed');
+  expect(detach).toHaveBeenCalledTimes(1);
 });
 
 it('a new client does not reconnect, and the next connection uses it', async () => {

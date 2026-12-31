@@ -5,13 +5,24 @@
 // at the consumer's first require(). So load every package BOTH ways, for real, and diff the
 // export surfaces.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
+
+// react-native itself only loads on a phone, so what our package takes from it is made up here.
+const STAND_IN = 'stand-in:react-native';
+const source = "exports.Platform = { OS: 'ios' }; exports.AppState = { currentState: 'active' };";
+registerHooks({
+  resolve: (name, context, next) =>
+    name === 'react-native' ? { url: STAND_IN, shortCircuit: true } : next(name, context),
+  load: (url, context, next) =>
+    url === STAND_IN ? { format: 'commonjs', source, shortCircuit: true } : next(url, context),
+});
 
 const require = createRequire(import.meta.url);
 const PACKAGES = [
   '@aether-rt/protocol',
   '@aether-rt/client',
   '@aether-rt/react',
+  '@aether-rt/react-native',
   '@aether-rt/media',
 ];
 

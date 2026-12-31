@@ -135,6 +135,11 @@ export function webSocketTransport(
       sock.binaryType = 'arraybuffer';
       ws = sock;
       sock.onopen = () => {
+        // React Native on Android ignores a close() before this, and would keep the connection.
+        if (closedByUs) {
+          sock.close();
+          return reject(new Error('transport: closed before open'));
+        }
         opened = true;
         resolve();
       };

@@ -116,9 +116,10 @@ place, `platform.ts` in the client: an id, a clock, opening a WebSocket (and whe
 to the background, came back or is closing. Each has a default that uses what is there; replace any of
 them with `createClient({ platform: { … } })`, or for one room with `options={{ platform: { … } }}`.
 
-- **Without a page, nothing says that the app came back.** On a phone, pass `onForeground`,
-  `onBackground` and `inBackground` (from React Native's `AppState`), or a dead connection is noticed
-  only by the next keepalive.
+- **On a phone, use [@aether-rt/react-native](../react-native/README.md).** It has these same hooks, and
+  a client that closes the connection in the background and checks it on return. Without a page and
+  without that package, nothing says that the app came back, and a dead connection is noticed only by
+  the next keepalive.
 - **React Native 0.88 is the lowest version supported.** It is the first with a global `TextDecoder`,
   and the SDK cannot start without one.
 - **Only Node and React Native can send headers** with a WebSocket. In a browser the token has to be in

@@ -249,8 +249,14 @@ export class CommitUnconfirmedError extends Error {
   }
 }
 
-const defaultBackoff = (attempt: number): number =>
-  Math.min(5000, 100 * 2 ** attempt) * (0.5 + Math.random() / 2);
+/**
+ * For {@link RoomOptions.reconnectDelayMs}: 100 ms, doubled for each attempt up to `maxMs`. Each wait is
+ * between half of that and all of it, at random, so that a whole class does not come back at once.
+ */
+export const backoff =
+  (maxMs: number) =>
+  (attempt: number): number =>
+    Math.min(maxMs, 100 * 2 ** attempt) * (0.5 + Math.random() / 2);
 
 /** Ceiling on the growing response deadlines. */
 const MAX_RESPONSE_MS = 60_000;
@@ -272,6 +278,7 @@ type TimerName =
 export class Room {
   /** What this Room and the hooks on it use of the browser, Node or React Native. */
   readonly platform: Platform;
+  private readonly client: Client | undefined;
   private readonly dial: Dialer;
   private readonly roomId: string;
   /**
@@ -300,6 +307,7 @@ export class Room {
   private presenceIntervalValue = 0;
 
   private closedByUser = false;
+  private paused = false;
   private joinPending = false; // a Join is on the wire and no Joined has come back yet
   private joined = false; // the CURRENT connection has answered our Join
   private inFlight: bigint | undefined; // the one commit currently on the wire (see sendHead)
@@ -319,6 +327,7 @@ export class Room {
   private keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
   private probeTimer: ReturnType<typeof setTimeout> | undefined;
 
+  private detach: (() => void) | undefined; // tells the client that this Room is done
   private connecting: Promise<void> | undefined; // the one connect() promise; makes connect() idempotent
   private joinWaiter: Waiter | undefined;
   private readonly pings = new Map<string, Waiter>();
@@ -334,6 +343,7 @@ export class Room {
 
   constructor(opts: RoomOptions | ClientRoomOptions) {
     const client = 'client' in opts ? opts.client : undefined;
+    this.client = client;
     this.platform = platformWith(opts.platform, client?.platform);
     this.dial = client ? client.dialer(opts.roomId) : (opts as RoomOptions).dial;
     this.roomId = opts.roomId;
@@ -341,7 +351,7 @@ export class Room {
     this.onError = opts.onError;
     this.onEphemeral = opts.onEphemeral;
     this.onStatus = opts.onStatus;
-    this.reconnectDelayMs = opts.reconnectDelayMs ?? defaultBackoff;
+    this.reconnectDelayMs = opts.reconnectDelayMs ?? client?.reconnectDelayMs ?? backoff(5000);
     this.commitRetryMs = delayOrOff(opts.commitRetryMs ?? 5000);
     this.commitMaxAttempts = opts.commitMaxAttempts ?? 10;
     this.keepAliveMs = delayOrOff(opts.keepAliveMs ?? 30_000);
@@ -364,7 +374,8 @@ export class Room {
       this.joinWaiter = { resolve, reject };
     });
     this.notifyStatus();
-    void this.openConnection();
+    this.detach = this.client?.attach(this); // it may pause this Room at once
+    if (!this.paused) void this.openConnection();
     return this.connecting;
   }
 
@@ -550,6 +561,26 @@ export class Room {
     }
   }
 
+  /**
+   * Let go of the connection and make no new one until {@link resume}: for an app that stays in the
+   * background. The Room keeps its state, its identity and its writes, and reads as `reconnecting`
+   * (`connecting` if it never joined). Writes made meanwhile wait.
+   */
+  pause(): void {
+    if (this.closedByUser || this.paused) return;
+    this.paused = true;
+    this.clearTimer('reconnectTimer');
+    if (this.transport) this.replaceConnection(new Error('paused'));
+  }
+
+  /** Undo {@link pause}: dial now, as if for the first time. */
+  resume(): void {
+    if (this.closedByUser || !this.paused) return;
+    this.paused = false;
+    this.reconnectAttempt = 0;
+    if (this.connecting) void this.openConnection();
+  }
+
   /** Stop reconnecting, close the connection, and reject anything in flight. Terminal. */
   close(): void {
     this.shutDown(new Error('room closed'));
@@ -570,6 +601,7 @@ export class Room {
     const t = this.transport;
     this.dropTransport(); // first, so that whatever t reports while closing is ignored
     t?.close();
+    this.detach?.();
     this.joinWaiter?.reject(err);
     this.joinWaiter = undefined;
     rejectAll(this.pings.values(), err);
@@ -676,7 +708,7 @@ export class Room {
   }
 
   private scheduleReconnect(): void {
-    if (this.closedByUser || this.reconnectTimer) return;
+    if (this.closedByUser || this.paused || this.reconnectTimer) return;
     this.droppedAt = this.platform.now();
     this.armReconnect(this.reconnectDelayMs(this.reconnectAttempt++));
   }

@@ -2,7 +2,9 @@
  * Client — where the server is and how this app signs in, once per app. Every Room takes it in place
  * of a hand-made `dial`: `new Room({ client, roomId })`, or `<AetherProvider client={client}>` in React.
  */
+import { watchConnectivity } from './browser.js';
 import { NoTokenError, type Platform, platformWith, timeSince } from './platform.js';
+import type { Room, RoomOptions } from './room.js';
 import {
   CLOSE_TOKEN_ENDED,
   type Dialer,
@@ -38,6 +40,13 @@ export interface ClientOptions {
 
 export interface Client {
   readonly platform: Platform;
+  /** What its Rooms use unless they have a {@link RoomOptions.reconnectDelayMs} of their own. */
+  readonly reconnectDelayMs?: RoomOptions['reconnectDelayMs'];
+  /**
+   * A Room calls this when it first connects, and what it returns once it is closed. In between, the
+   * client has it check its connection whenever that may have changed.
+   */
+  attach(room: Room): () => void;
   /** A dialer for one Room. Each has a token of its own, so nobody joins on someone else's. */
   dialer(roomId: string): Dialer;
 }
@@ -78,6 +87,7 @@ export function createClient({ url, getToken, platform: own }: ClientOptions): C
 
   return {
     platform,
+    attach: (room) => watchConnectivity(room),
     dialer: (roomId) => {
       let token: Token | undefined;
       let offered: Token | undefined; // the last one that the server was shown

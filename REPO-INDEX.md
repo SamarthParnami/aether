@@ -29,7 +29,7 @@ service binaries are not written yet.
 | `sim` — deterministic simulator + fault network | ✅ | [go/internal/sim/](go/internal/sim/) |
 | DST failover chaos test | ✅ (owner-layer) | [go/internal/roomruntime/dst_failover_test.go](go/internal/roomruntime/dst_failover_test.go) |
 | TS `protocol` — generated types + reducer parity | ✅ | [packages/protocol/](packages/protocol/) |
-| TS `client`, `react` | ✅ SDK (join, resume, commit, recovery) and React hooks | `packages/client`, `packages/react` |
+| TS `client`, `react`, `react-native` | ✅ SDK (join, resume, commit, recovery), React hooks, and both for phones | `packages/client`, `packages/react`, `packages/react-native` |
 | TS `media` — provider-neutral media, LiveKit + Dyte adapters, failover controller | 🟡 tested on fakes only | [packages/media/](packages/media/) |
 | TS `apps/web` | ✅ demo classroom (teacher, student, admin) | [apps/web/](apps/web/) |
 | Service binaries (`cmd/aether-node`) | ❌ not started | |
@@ -280,6 +280,8 @@ The first layer that faces the client. Holds **no durable state**.
   `platform.ts` is the only file that knows what browsers, Node and React Native do differently.
 - [packages/react/](packages/react/): `RoomProvider` and hooks over `useSyncExternalStore`. See its
   [README](packages/react/README.md).
+- [packages/react-native/](packages/react-native/): the same hooks for phones, with a client that knows
+  about the background. See its [README](packages/react-native/README.md).
 - [packages/protocol/src/reducer.ts](packages/protocol/src/reducer.ts): the **client-side mirror** of Go's
   `roomcore` fold — `MaterializedState = Map<string, Uint8Array>`, `fold`, `replay`. It is an independent
   implementation kept in lockstep with Go by the shared golden vectors (`.slice()` mirrors Go's defensive copy).

@@ -9,6 +9,8 @@
     { "path": "./packages/client/tsconfig.cjs.json" },
     { "path": "./packages/react/tsconfig.esm.json" },
     { "path": "./packages/react/tsconfig.cjs.json" },
+    { "path": "./packages/react-native/tsconfig.esm.json" },
+    { "path": "./packages/react-native/tsconfig.cjs.json" },
     { "path": "./packages/media/tsconfig.esm.json" },
     { "path": "./packages/media/tsconfig.cjs.json" }
   ]

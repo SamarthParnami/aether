@@ -58,6 +58,8 @@ export interface RoomProviderProps {
 class RoomEntry {
   readonly room: Room;
   private dial: Dialer;
+  /** A client looks after its Rooms itself, from connect() to close(). */
+  private readonly hasClient: boolean;
   private holds = 0; // mounted effects: 0, 1, or briefly 0 between StrictMode's two mounts
   private closed = false;
 
@@ -67,6 +69,7 @@ class RoomEntry {
     options: RoomProviderProps['options'],
   ) {
     this.dial = this.dialer();
+    this.hasClient = typeof source !== 'function';
     const dial: Dialer = (context) => this.dial(context);
     this.room = new Room(
       typeof source === 'function'
@@ -94,9 +97,9 @@ class RoomEntry {
       // A refused Join is reported through useConnection(), not as an unhandled rejection.
       if (this.holds > 0) this.room.connect().catch(() => undefined);
     });
-    const unwatch = watchConnectivity(this.room);
+    const unwatch = this.hasClient ? undefined : watchConnectivity(this.room);
     return () => {
-      unwatch();
+      unwatch?.();
       this.holds--;
       queueMicrotask(() => {
         if (this.holds > 0) return;

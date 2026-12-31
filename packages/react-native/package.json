@@ -1,0 +1,40 @@
+{
+  "name": "@aether-rt/react-native",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -b tsconfig.esm.json tsconfig.cjs.json && node ../../scripts/write-dist-type-markers.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aether-rt/client": "workspace:*",
+    "@aether-rt/protocol": "workspace:*",
+    "@aether-rt/react": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": ">=19.3.0",
+    "react-native": ">=0.88.0"
+  }
+}
