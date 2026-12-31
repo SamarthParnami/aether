@@ -251,6 +251,21 @@ describe('of the writes made while the room is not live', () => {
     room.close();
   });
 
+  it('nor one that the server answered with "not now": the owner may have stored it', async () => {
+    const { server, room, write } = await setup();
+    server.refuse = () => NackReason.UNAVAILABLE;
+    write(slide(1));
+    await settle();
+    server.drop();
+    write(slide(2));
+    server.refuse = undefined;
+    server.restore();
+    await settle(100);
+    expect(server.arrived.map((a) => a.seq)).toEqual([1n, 1n, 2n]);
+    expect(server.written()).toEqual(['slide 1', 'slide 2']);
+    room.close();
+  });
+
   it('admin overrides are all sent, because each has its reason', async () => {
     const { server, room, write } = await setup();
     server.drop();
@@ -423,6 +438,16 @@ describe('the limit', () => {
     server.drop();
     write(...fill(MAX_WAITING_COMMITS - 1));
     await expect(room.commit(slide(2))).rejects.toBeInstanceOf(QueueFullError);
+    room.close();
+  });
+
+  it('counts in a room that has lost its owner, though it is connected', async () => {
+    const { server, room, write } = await setup();
+    server.silent = true;
+    server.status(RoomStatus_Status.FROZEN);
+    write(...fill(MAX_WAITING_COMMITS));
+    expect(room.status()).toBe('frozen');
+    await expect(room.commit(slide(1))).rejects.toBeInstanceOf(QueueFullError);
     room.close();
   });
 

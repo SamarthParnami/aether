@@ -208,7 +208,7 @@ export const MAX_WAITING_COMMITS = 500;
  */
 export class QueueFullError extends Error {
   constructor() {
-    super(`${MAX_WAITING_COMMITS} writes are waiting for the connection already`);
+    super(`${MAX_WAITING_COMMITS} writes are waiting already, and the room is not live`);
     this.name = 'QueueFullError';
   }
 }
