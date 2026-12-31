@@ -22,6 +22,7 @@ type expiringLog struct {
 	mu sync.Mutex
 	logstore.LogStore
 	reads, heads int
+	beforeHead   func()            // if set, runs first in every Head
 	beforeRead   func(from uint64) // if set, runs first in every Read
 	afterRead    func(from uint64) // if set, runs last in every Read, before the caller has the answer
 }
@@ -91,7 +92,11 @@ func (l *expiringLog) once(hook *func(uint64), cursor uint64, f func()) {
 func (l *expiringLog) Head(ctx context.Context, room string) (uint64, error) {
 	l.mu.Lock()
 	l.heads++
+	before := l.beforeHead
 	l.mu.Unlock()
+	if before != nil {
+		before()
+	}
 	return l.now().Head(ctx, room)
 }
 
@@ -281,9 +286,9 @@ func TestJoinChecksItsCopyWhenAsked(t *testing.T) {
 			return rt.Tail(bg, "room", 3, func(*aetherv1.Event) error { return nil })
 		})
 		parked(t, "the reader", reader)
-		join := func(want uint64) {
+		join := func(head, want uint64) {
 			t.Helper()
-			j, err := rt.Join(bg, "room", roomruntime.CheckCopy())
+			j, err := rt.Join(bg, "room", roomruntime.CheckCopy(head))
 			if err != nil || j.GetCurrentSeq() != want || (want == 0) != (len(j.GetSnapshot().GetState().GetEntries()) == 0) {
 				t.Fatalf("a checked join = %v, %v; want the log's %d events", j, err, want)
 			}
@@ -295,19 +300,23 @@ func TestJoinChecksItsCopyWhenAsked(t *testing.T) {
 		if reads, heads := log.calls(); reads != 0 || heads != 0 {
 			t.Fatalf("a plain join of a room in memory did %d reads and %d heads, want none", reads, heads)
 		}
-		join(3) // the log agrees: nothing changes for the reader, and the copy stays
-		parked(t, "the reader", reader)
-		if reads, heads := log.calls(); reads != 0 || heads != 1 {
-			t.Fatalf("a checked join did %d reads and %d heads, want one head", reads, heads)
+		// The log agrees: nothing changes for the reader, and the copy stays. It takes another look at the
+		// log only if the caller saw it shorter than the copy (somebody has written since).
+		for head, looks := range map[uint64]int{2: 1, 3: 0, 4: 0} {
+			join(head, 3)
+			parked(t, "the reader", reader)
+			if reads, heads := log.calls(); reads != 0 || heads != looks {
+				t.Fatalf("a join checked against %d did %d reads and %d heads, want 0 and %d", head, reads, heads, looks)
+			}
 		}
 
 		log.expire()
-		join(0)
+		join(0, 0)
 		if err := settled(t, "the reader", reader); !errors.Is(err, logstore.ErrCursorAhead) {
 			t.Fatalf("the reader ended with %v, want ErrCursorAhead", err)
 		}
 		mustCommit(t, rt, "room", "student", 1)
-		join(1)
+		join(0, 1)
 	})
 }
 
@@ -383,7 +392,7 @@ func TestAnOwnerRemembersThatARoomStartedOver(t *testing.T) {
 			mustCommit(t, rt, "room", "teacher", 1)
 			log.expire()
 			wantReaches(t, rt, 1, 0, false)
-			if j, err := rt.Join(bg, "room", roomruntime.CheckCopy()); err != nil || j.GetCurrentSeq() != 0 {
+			if j, err := rt.Join(bg, "room", roomruntime.CheckCopy(0)); err != nil || j.GetCurrentSeq() != 0 {
 				t.Fatalf("a checked join = %v, %v; want the empty room", j, err)
 			}
 			for seq := range uint64(3) {
@@ -425,6 +434,16 @@ func TestAnOwnerRemembersThatARoomStartedOver(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestARoomThatStartsOverWhileACursorIsChecked: the owner is asked about a cursor, and before its look at
+// the log is through, the room has started over and passed the cursor.
+func TestARoomThatStartsOverWhileACursorIsChecked(t *testing.T) {
+	log := &expiringLog{LogStore: logstore.NewMemory()}
+	rt := roomruntime.New(log, fanout.NewMemory())
+	mustCommit(t, rt, "room", "teacher", 1)
+	log.beforeHead = sync.OnceFunc(func() { startOver(t, log, rt, 3) })
+	wantReaches(t, rt, 1, 3, false)
 }
 
 // TestAnOrdinaryRebuildIsNoStartOver: an Append with an unknown outcome makes the owner read the log

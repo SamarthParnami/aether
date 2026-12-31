@@ -140,8 +140,8 @@ events because the durable log + recovery fills any gap.
      rule: settle as durable only commits this Room has actually **sent** with
      `client_seq <= last_client_seq`. The mark does not say which Room a commit came from, so every
      Room makes a `session_nonce` of its own and never reuses one.
-   - *shallow resume* (`from_seq>0`, and `GetSnapshot(from_seq)` says the client can go on from it, or
-     does not answer within a second): send `Joined{client_id, current_seq}` (snapshot omitted),
+   - *shallow resume* (`from_seq>0`, and `GetSnapshot(from_seq)` says the client can go on from it; if it
+     does not answer within a second, the relay asks again before it subscribes): send `Joined{client_id, current_seq}` (snapshot omitted),
      `Subscribe(room, from_seq)` → owner replays `from_seq+1…head` then goes live. No snapshot, no
      reload — pure cursor catch-up.
    - *deep resume* (`GetSnapshot(from_seq)` answers with a snapshot: the room started over):

@@ -58,7 +58,8 @@ var ErrTooOld = errors.New("logstore: events are no longer stored")
 //
 // It cannot catch a log that has already grown past an old cursor. For that the owner remembers rooms
 // it saw start over (roomruntime.Reaches). What neither catches: a reader who comes to an owner that
-// did not see it. That needs an id for the log's lifetime, in Join and in Subscribe.
+// did not see it, and a Subscribe from an old cursor that the new log has just passed, at any owner. That
+// needs an id for the log's lifetime, in Join and in Subscribe.
 var ErrCursorAhead = errors.New("logstore: the cursor is past the head: the room's log started over")
 
 // MaxEventBytes is the largest event, by the size of its protobuf encoding (proto.Size), that a

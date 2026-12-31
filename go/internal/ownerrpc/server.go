@@ -126,7 +126,7 @@ func (s *Server) GetSnapshot(
 		if ok {
 			return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: head}), nil // resume from it
 		}
-		opts = append(opts, roomruntime.CheckCopy())
+		opts = append(opts, roomruntime.CheckCopy(head))
 	}
 	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId(), opts...)
 	if ce := routingError(err); ce != nil {

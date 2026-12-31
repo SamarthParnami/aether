@@ -14,11 +14,13 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/coder/websocket"
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
+	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
@@ -106,15 +108,24 @@ func expiryRig(t *testing.T, events uint64) (*swapLog, *roomruntime.Runtime, *ht
 	return log, rt, gatewayVia(t, co)
 }
 
-// wantSentBack reads whatever is still on its way, up to the close that has the client reconnect.
+// wantSentBack reads whatever is still on its way, up to the close that has the client reconnect. From the
+// moment the gateway knows, the room is FROZEN: it may not go LIVE again on the old state.
 func wantSentBack(ctx context.Context, t *testing.T, ws *websocket.Conn) {
 	t.Helper()
 	for {
-		if _, _, err := ws.Read(ctx); err != nil {
+		_, data, err := ws.Read(ctx)
+		if err != nil {
 			if code := websocket.CloseStatus(err); code != websocket.StatusServiceRestart {
 				t.Fatalf("the connection ended with %v (%v), want ServiceRestart", code, err)
 			}
 			return
+		}
+		m := &aetherv1.ServerMessage{}
+		if err := proto.Unmarshal(data, m); err != nil {
+			t.Fatal(err)
+		}
+		if m.GetRoomStatus().GetStatus() == aetherv1.RoomStatus_STATUS_LIVE {
+			t.Fatal("LIVE on the state of a log that is gone")
 		}
 	}
 }
@@ -273,34 +284,43 @@ func (o *snapshotOwner) Subscribe(
 	return ctx.Err()
 }
 
-// failingOwner refuses a cursor and cannot make a snapshot, for as long as broken says.
+// failingOwner refuses a cursor once. By the next time the new log has passed it, so it would take it. And
+// it cannot make a snapshot, for as long as broken says.
 type failingOwner struct {
 	aetherv1connect.UnimplementedRoomServiceHandler
-	broken atomic.Bool
+	broken            atomic.Bool
+	asked, subscribed atomic.Int64
 }
 
 func (o *failingOwner) GetSnapshot(
 	context.Context, *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
+	o.asked.Add(1)
 	if o.broken.Load() {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the log is down"))
 	}
-	return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: 1, StartedOver: true}), nil
+	return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: 9, StartedOver: o.subscribed.Load() > 0}), nil
 }
 
 func (o *failingOwner) Subscribe(
-	context.Context, *connect.Request[aetherv1.SubscribeRequest], *connect.ServerStream[aetherv1.SubscribeResponse],
+	ctx context.Context, _ *connect.Request[aetherv1.SubscribeRequest], s *connect.ServerStream[aetherv1.SubscribeResponse],
 ) error {
-	return connect.NewError(connect.CodeOutOfRange, errors.New("the room started over"))
+	if o.subscribed.Add(1) == 1 {
+		o.broken.Store(true)
+		return connect.NewError(connect.CodeOutOfRange, errors.New("the room started over"))
+	}
+	_ = s.Send(&aetherv1.SubscribeResponse{Ready: true})
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 // The room started over, and the owner cannot make a snapshot now. Sending the client back would bring it
 // here again at once: it hears FROZEN instead, and is sent back when there is something to come back for.
+// Meanwhile the relay does not try the old cursor again, which the owner would now take.
 func TestAClientIsSentBackOnlyWhenTheSnapshotIsThere(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	owner := &failingOwner{}
-	owner.broken.Store(true)
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
 	srv := httptest.NewServer(mux)
@@ -313,12 +333,85 @@ func TestAClientIsSentBackOnlyWhenTheSnapshotIsThere(t *testing.T) {
 	if st := readFrame(ctx, t, ws).GetRoomStatus(); st.GetStatus() != aetherv1.RoomStatus_STATUS_FROZEN {
 		t.Fatalf("after the refusal: %v, want FROZEN", st)
 	}
+	for owner.asked.Load() < 4 { // the Join's check, and three tries for the snapshot
+		time.Sleep(10 * time.Millisecond)
+	}
 	owner.broken.Store(false)
 	wantSentBack(ctx, t, ws)
+	if n := owner.subscribed.Load(); n != 1 {
+		t.Errorf("the relay subscribed %d times, want once: it knew that the room started over", n)
+	}
 }
 
-// What a resume makes of the owner's answer. A resume was served without asking anybody before, so an
-// owner that is slow, fails, or is too old to know the question must not make it worse than that.
+// The owner does not say in time whether a client can go on from its cursor. The client is not kept
+// waiting for its Joined, but nothing is streamed to it before the owner has said so: if it then turns out
+// that the room started over, the client is sent back for the snapshot.
+func TestAnUnansweredCheckIsAskedAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		first       func(context.Context) error
+		startedOver bool
+	}{
+		{"slow, and the client can go on", hang, false},
+		{"slow, and the room started over", hang, true},
+		{"failed, and the client can go on", unavailable, false},
+		{"failed, and the room started over", unavailable, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			var asked atomic.Int64
+			owner := &snapshotOwner{from: make(chan uint64, 4), snapshot: func(
+				ctx context.Context, req *aetherv1.GetSnapshotRequest,
+			) (*aetherv1.GetSnapshotResponse, error) {
+				if asked.Add(1) <= 2 { // the Join's, and the relay's first
+					return nil, tc.first(ctx)
+				}
+				if req.GetFromSeq() != 7 {
+					t.Errorf("asked about cursor %d, want 7", req.GetFromSeq())
+				}
+				return &aetherv1.GetSnapshotResponse{RoomSeq: 9, StartedOver: tc.startedOver}, nil
+			}}
+			mux := http.NewServeMux()
+			mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+			co := coord.NewMemory()
+			mustClaim(t, co, "room", "A", srv.Listener.Addr().String(), time.Now(), time.Minute)
+			gw := httptest.NewServer(gateway.NewServer(gateway.DevAuthenticator{Header: authHeader},
+				gateway.NewOwnerLocator(co, gateway.WithOwnerCallTimeout(1500*time.Millisecond))))
+			t.Cleanup(gw.Close)
+			ws := dial(ctx, t, gw, "watcher")
+			defer func() { _ = ws.CloseNow() }()
+
+			start := time.Now()
+			if j := joinFrom(ctx, t, ws, 7); j.GetSnapshot() != nil || j.GetCurrentSeq() != 7 {
+				t.Fatalf("Joined = %v, want a resume from 7", j)
+			}
+			if took := time.Since(start); took > 1400*time.Millisecond {
+				t.Errorf("the Joined took %v, want about %v at most", took, time.Second)
+			}
+			if tc.startedOver {
+				wantSentBack(ctx, t, ws)
+				if len(owner.from) != 0 {
+					t.Error("the relay subscribed from the old cursor")
+				}
+				return
+			}
+			if from := <-owner.from; from != 7 || asked.Load() != 3 {
+				t.Errorf("subscribed from %d after %d questions, want 7 after 3", from, asked.Load())
+			}
+		})
+	}
+}
+
+func hang(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+
+func unavailable(context.Context) error {
+	return connect.NewError(connect.CodeUnavailable, errors.New("the log is down"))
+}
+
+// What a resume makes of the owner's answer, that of an owner too old to know the question included.
 func TestAResumeGoesByTheOwnersAnswer(t *testing.T) {
 	state := &aetherv1.RoomState{Entries: map[string][]byte{"k": []byte("v")}}
 	for _, tc := range []struct {
@@ -339,13 +432,6 @@ func TestAResumeGoesByTheOwnersAnswer(t *testing.T) {
 		{"an older owner, and the log is shorter", func(context.Context, *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {
 			return &aetherv1.GetSnapshotResponse{RoomSeq: 6, State: state, LastClientSeq: 4}, nil
 		}, true, 6},
-		{"the owner fails", func(context.Context, *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {
-			return nil, connect.NewError(connect.CodeUnavailable, errors.New("the log is down"))
-		}, false, 7},
-		{"the owner does not answer", func(ctx context.Context, _ *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}, false, 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

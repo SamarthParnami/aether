@@ -477,7 +477,7 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 		opt(&jo)
 	}
 	if jo.checkCopy {
-		if err := r.dropStaleCopy(ctx, roomID); err != nil {
+		if err := r.dropStaleCopy(ctx, roomID, jo.head); err != nil {
 			return nil, err
 		}
 	}
@@ -508,6 +508,7 @@ type JoinOption func(*joinOptions)
 type joinOptions struct {
 	clientID  string
 	checkCopy bool
+	head      uint64 // with checkCopy
 }
 
 // ForClient makes Join report clientID's dedup high-water mark as of the snapshot. The caller must
@@ -515,20 +516,24 @@ type joinOptions struct {
 // the client which of its commits are already durable. An empty id reports 0.
 func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.clientID = clientID } }
 
-// CheckCopy makes Join compare this node's copy of the room with the log first, one small read more. A
+// CheckCopy makes Join compare this node's copy of the room with the log first, one small read more at most. A
 // copy is normally as good as the log, because only the owner writes; but a room that expired while it
 // was open is gone from the log and still in the copy, until the next write finds out.
 //
-// It is for the Join of a client whose cursor Reaches says no to.
-func CheckCopy() JoinOption { return func(o *joinOptions) { o.checkCopy = true } }
+// It is for the Join of a client whose cursor Reaches says no to, and head is what Reaches said. The log is
+// asked again only if the copy is ahead of that, which it may well be: others have written since. So a
+// class that comes back after a start-over does not queue for one read each in the room's lock.
+func CheckCopy(head uint64) JoinOption {
+	return func(o *joinOptions) { o.checkCopy, o.head = true, head }
+}
 
-// dropStaleCopy drops this node's copy of the room if the log is shorter than it. Caller must hold the
-// room's lock, and not r.mu.
-func (r *Runtime) dropStaleCopy(ctx context.Context, roomID string) error {
+// dropStaleCopy drops this node's copy of the room if the log, last seen at head, is shorter than it.
+// Caller must hold the room's lock, and not r.mu.
+func (r *Runtime) dropStaleCopy(ctx context.Context, roomID string, head uint64) error {
 	r.mu.Lock()
 	room := r.rooms[roomID]
 	r.mu.Unlock()
-	if room == nil {
+	if room == nil || head >= room.Seq() {
 		return nil
 	}
 	head, err := r.log.Head(ctx, roomID)

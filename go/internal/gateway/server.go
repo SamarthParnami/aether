@@ -504,6 +504,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	// client_id is the HMAC-derived id above, never one from the frame: the mark GetSnapshot returns
 	// tells the client which of its commits are durable, so it may only ever be the caller's own.
 	fromSeq := join.GetFromSeq()
+	checked := true // that the client can go on from fromSeq
 	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: clientID, FromSeq: fromSeq}
 	var snap *aetherv1.GetSnapshotResponse // nil: resume
 	if fromSeq == 0 {
@@ -514,12 +515,13 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		}
 		snap = resp.Msg
 	} else {
-		// An owner that does not answer in time must not hold up a reconnect: the client resumes, as it
-		// would have, and if its cursor turns out to be of an old log the relay sends it back here.
+		// An owner that does not answer in time must not hold up the Joined, nor the connection's other
+		// rooms: the client keeps what it has for now, and the relay asks again before it streams anything.
 		cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
 		resp, err := owner.GetSnapshot(cctx, connect.NewRequest(ask))
 		cancel()
-		if err == nil && (resp.Msg.GetStartedOver() || resp.Msg.GetRoomSeq() < fromSeq) {
+		checked = err == nil
+		if checked && hasStartedOver(resp.Msg, fromSeq) {
 			snap = resp.Msg
 		}
 	}
@@ -550,7 +552,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	// PAIRED ephemeral stream, and on an owner-side failure re-resolves the owner and re-subscribes
 	// both from the cursor — signalling FROZEN→LIVE. A single Leave/re-Join cancels it.
 	c.wg.Add(1)
-	go func() { defer c.wg.Done(); c.relay(relayCtx, room, fromSeq) }()
+	go func() { defer c.wg.Done(); c.relay(relayCtx, room, fromSeq, checked) }()
 }
 
 // relay supervises a room's live feed with auto-recovery, until ctx is cancelled (client Leave or
@@ -565,8 +567,14 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 // itself (FAILED_PRECONDITION) as soon as it learns of it, within one renewal pass; until then its Tail
 // keeps up through its log poll, and there is nothing to recover from. The ephemeral feed is re-subscribed as a unit with the event feed each attempt (it
 // has no independent re-home signal — see roomruntime.TailEphemeral).
-func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
+//
+// If the room started over, the client has to join again, for a snapshot (sendBackToJoin). checked says
+// that the Join could rule that out for fromSeq; if not, the owner is asked here before anything is
+// streamed. Once the relay knows, it does not subscribe again: the new log may have reached the cursor by
+// then, and the owner would take it.
+func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked bool) {
 	cursor := fromSeq
+	startedOver := false
 	frozen := false
 	// Exponential backoff with jitter on the re-resolve loop. A presenter re-home freezes ALL their
 	// watchers at once; a fixed interval would make them hammer coord in lockstep (a DynamoDB read
@@ -589,14 +597,24 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 			continue
 		}
 
-		var confirmed, startedOver bool
-		cursor, confirmed, startedOver = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+		confirmed := false
+		if !checked {
+			resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: roomID, FromSeq: cursor}))
+			checked = err == nil
+			startedOver = checked && hasStartedOver(resp.Msg, cursor)
+		}
+		if checked && !startedOver {
+			cursor, confirmed, startedOver = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+		}
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
 		}
-		if startedOver && c.snapshotReady(ctx, roomID, owner, cursor) {
-			c.sendBackToJoin()
-			return
+		if startedOver {
+			c.freeze(ctx, roomID, &frozen) // what the client shows is no longer live
+			if c.snapshotReady(ctx, roomID, owner, cursor) {
+				c.sendBackToJoin()
+				return
+			}
 		}
 		// The stream ended for an owner-side reason: drop the stale owner so the next resolve re-dials.
 		c.srv.locator.Invalidate(addr)
@@ -668,6 +686,12 @@ func (c *conn) streamRoom(
 		cursor = ev.GetRoomSeq()
 	}
 	return cursor, confirmed, outOfRange(stream.Err())
+}
+
+// hasStartedOver reads the owner's answer to a client that wants to go on from cursor: the room started
+// over, and the client needs the snapshot that came with it. An older owner only has its room_seq to say so.
+func hasStartedOver(resp *aetherv1.GetSnapshotResponse, cursor uint64) bool {
+	return resp.GetStartedOver() || resp.GetRoomSeq() < cursor
 }
 
 // outOfRange reports whether the owner itself said that a cursor means nothing in the room's log.
