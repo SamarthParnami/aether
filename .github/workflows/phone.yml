@@ -82,14 +82,6 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
-      - name: Start a simulator, which needs some minutes to settle, while the app is built
-        run: |
-          id=$(xcrun simctl list devices available --json | node -e '
-            const { devices } = JSON.parse(require("fs").readFileSync(0));
-            const runtimes = Object.keys(devices).filter((r) => r.includes("iOS")).sort().reverse();
-            console.log(runtimes.flatMap((r) => devices[r]).find((d) => /^iPhone/.test(d.name)).udid);')
-          xcrun simctl boot "$id"
-          echo "SIMULATOR=$id" >> "$GITHUB_ENV"
       - uses: ./.github/actions/phone-setup
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -102,10 +94,16 @@ jobs:
           xcodebuild -workspace HelloWorld.xcworkspace -scheme HelloWorld -configuration Release \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -quiet
-      - name: Install the app
+      # Not before the build: the two at once take these small machines far longer than one after the other.
+      - name: Start a simulator, and install the app
         run: |
-          xcrun simctl bootstatus "$SIMULATOR" -b
-          xcrun simctl install "$SIMULATOR" examples/phone/ios/build/Build/Products/Release-iphonesimulator/HelloWorld.app
+          id=$(xcrun simctl list devices available --json | node -e '
+            const { devices } = JSON.parse(require("fs").readFileSync(0));
+            const runtimes = Object.keys(devices).filter((r) => r.includes("iOS")).sort().reverse();
+            console.log(runtimes.flatMap((r) => devices[r]).find((d) => /^iPhone/.test(d.name)).udid);')
+          xcrun simctl boot "$id"
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl install "$id" examples/phone/ios/build/Build/Products/Release-iphonesimulator/HelloWorld.app
       - name: Test
         run: yarn phone test ios
       - uses: actions/upload-artifact@v4
