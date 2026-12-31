@@ -769,6 +769,9 @@ func (s *Store) settle(ctx context.Context, roomID string, rd *reader) error {
 		head = 0
 	}
 	if rd.from >= head && !rd.liveAfter {
+		if rd.from > head {
+			return fmt.Errorf("cursor %d, head %d: %w", rd.from, head, logstore.ErrCursorAhead)
+		}
 		return nil // nothing after the cursor
 	}
 	return fmt.Errorf("event %d is gone (head %d): %w", rd.from, head, logstore.ErrTooOld)

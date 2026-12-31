@@ -153,8 +153,11 @@ type leaseRecord struct {
 	// fenced == token: a new grant (another term) must raise the log's epoch before anything is
 	// read or written under it. Zero after ErrFenced, so a term the log refused is never served.
 	fenced uint64
-	held   time.Time // confirmed expiry; zero if never confirmed
-	maybe  time.Time // latest instant a lease of ours could still be live
+	// was is how far the copy of the room had got that this node dropped last, until the next one is
+	// built: a log shorter than that has started over.
+	was   uint64
+	held  time.Time // confirmed expiry; zero if never confirmed
+	maybe time.Time // latest instant a lease of ours could still be live
 	// releasing: a Release is in flight or did not answer. The node has stopped serving the room, so it
 	// is never treated as held or renewed again until a new Claim wins, and Shutdown retries the release.
 	releasing bool
@@ -218,6 +221,11 @@ type Runtime struct {
 	// readers nor writers is a class that has ended. Kept apart from owned because a stream can
 	// outlive ownership (a placement loser keeps reading the shared log correctly).
 	active map[string]*streamSet
+
+	// startedOver holds when this node saw a room's log start over (noteStartedOverLocked), for
+	// startOverMemory. The readers it sends away come back with cursors of the old log, and by then the
+	// new one may have passed them, so the numbers alone would not tell.
+	startedOver map[string]time.Time
 
 	newTicker        func(time.Duration) Ticker
 	leaseParallelism int
@@ -341,6 +349,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		owned:    map[string]*leaseRecord{},
 		active:   map[string]*streamSet{},
 
+		startedOver:      map[string]time.Time{},
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
 		logger:           slog.Default(),
@@ -363,9 +372,21 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 //     out (a newer owner took over; the error then also matches logstore.ErrFenced and nothing
 //     was written). Otherwise persistence failed: on a sequence conflict or an unknown outcome
 //     the in-memory room is dropped so it rebuilds from the log.
+//   - ErrEventBodyTooLarge: the body is over protocol.MaxEventBodyBytes. Definite, and refused
+//     before anything is touched, the room's lock included (see limits.go).
+//
+// Error precedence, in logstore.Append's order: a dead ctx first (its error, whatever else is wrong
+// with the commit), then the definite refusal of the commit itself (ErrEventBodyTooLarge), then the
+// ownership guards — ErrNotOwner from the lease, then the log's ErrFenced before ErrConflict.
 func (r *Runtime) Commit(
 	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody,
 ) (*aetherv1.Event, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := checkEventBody(body); err != nil {
+		return nil, false, err
+	}
 	ev, applied, err := r.persist(ctx, roomID, clientID, clientSeq, body)
 	if applied {
 		// Fan-out is the ack — published OUTSIDE the room's lock on purpose. Subscriber handlers run
@@ -418,6 +439,9 @@ func (r *Runtime) persist(
 		// discard the copy and let the next access rebuild from it.
 		r.mu.Lock()
 		delete(r.rooms, roomID)
+		if rec := r.owned[roomID]; rec != nil {
+			rec.was = ev.GetRoomSeq() - 1 // Apply has counted this event already
+		}
 		r.mu.Unlock()
 		return nil, false, err
 	}
@@ -448,6 +472,15 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 	if err != nil {
 		return nil, err
 	}
+	var jo joinOptions
+	for _, opt := range opts {
+		opt(&jo)
+	}
+	if jo.checkCopy {
+		if err := r.dropStaleCopy(ctx, roomID, jo.head); err != nil {
+			return nil, err
+		}
+	}
 	room, err := r.ensureRoom(ctx, roomID, token)
 	if err != nil {
 		return nil, err
@@ -461,10 +494,6 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 		CurrentSeq: snap.RoomSeq,
 		Snapshot:   &aetherv1.Snapshot{RoomSeq: snap.RoomSeq, State: snap.State},
 	}
-	var jo joinOptions
-	for _, opt := range opts {
-		opt(&jo)
-	}
 	if jo.clientID != "" {
 		// Read from the SAME snapshot as the state, under the room's lock (held across Apply+Append), so the
 		// mark counts exactly the commits folded into snap.RoomSeq.
@@ -476,12 +505,82 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 // JoinOption configures a single Join.
 type JoinOption func(*joinOptions)
 
-type joinOptions struct{ clientID string }
+type joinOptions struct {
+	clientID  string
+	checkCopy bool
+	head      uint64 // with checkCopy
+}
 
 // ForClient makes Join report clientID's dedup high-water mark as of the snapshot. The caller must
 // pass an id it derived itself (the gateway's HMAC id), never one a client supplied: the mark tells
 // the client which of its commits are already durable. An empty id reports 0.
 func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.clientID = clientID } }
+
+// CheckCopy makes Join compare this node's copy of the room with the log first, one small read more at most. A
+// copy is normally as good as the log, because only the owner writes; but a room that expired while it
+// was open is gone from the log and still in the copy, until the next write finds out.
+//
+// It is for the Join of a client whose cursor Reaches says no to, and head is what Reaches said. The log is
+// asked again only if the copy is ahead of that, which it may well be: others have written since. So a
+// class that comes back after a start-over does not queue for one read each in the room's lock.
+func CheckCopy(head uint64) JoinOption {
+	return func(o *joinOptions) { o.checkCopy, o.head = true, head }
+}
+
+// dropStaleCopy drops this node's copy of the room if the log, last seen at head, is shorter than it.
+// Caller must hold the room's lock, and not r.mu.
+func (r *Runtime) dropStaleCopy(ctx context.Context, roomID string, head uint64) error {
+	r.mu.Lock()
+	room := r.rooms[roomID]
+	r.mu.Unlock()
+	if room == nil || head >= room.Seq() {
+		return nil
+	}
+	head, err := r.log.Head(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	if head < room.Seq() {
+		r.mu.Lock()
+		delete(r.rooms, roomID)
+		r.noteStartedOverLocked(roomID, room.Seq(), head)
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+// Reaches says whether a client can go on from its cursor in the room's log, and how far the log is. It
+// cannot if the log is shorter, nor if this node has seen the room start over lately: the cursor may
+// then be of the old log, however far the new one has got, and only a snapshot is safe. It asks the
+// log, not this node's copy, so it needs no ownership and does not wait for the room.
+func (r *Runtime) Reaches(ctx context.Context, roomID string, cursor uint64) (head uint64, ok bool, err error) {
+	head, err = r.log.Head(ctx, roomID)
+	if err != nil {
+		return 0, false, err
+	}
+	// After the read: this node notes a start-over before it writes to the new log, so a head that has
+	// anything of its writing in it comes with the note.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if at, noted := r.startedOver[roomID]; noted && r.now().Before(at.Add(startOverMemory)) {
+		return head, false, nil
+	}
+	return head, head >= cursor, nil
+}
+
+// startOverMemory is how long a node remembers that a room started over. Readers who were connected are
+// back within seconds. It is longer for those whose device was asleep, at the price of a snapshot for
+// every resume of that one room in the meantime.
+const startOverMemory = time.Hour
+
+// noteStartedOverLocked records that the room's log, which had reached had, is at has now, and ends the
+// room's streams: their cursors are of the log that is gone. It comes before this node writes anything
+// to the new log. Caller must hold r.mu.
+func (r *Runtime) noteStartedOverLocked(roomID string, had, has uint64) {
+	r.startedOver[roomID] = r.now()
+	r.endStreamsForLocked(roomID, fmt.Errorf("room %q was at %d, its log is at %d: %w",
+		roomID, had, has, logstore.ErrCursorAhead))
+}
 
 // SetDraining marks this node as accepting no NEW rooms (or clears that). Rooms already owned are
 // unaffected and keep being served until Released, so a drain is a handover rather than a cut.
@@ -719,6 +818,11 @@ func (r *Runtime) pruneLocked(now time.Time) int {
 			n++
 		}
 	}
+	for roomID, at := range r.startedOver {
+		if !now.Before(at.Add(startOverMemory)) {
+			delete(r.startedOver, roomID)
+		}
+	}
 	return n
 }
 
@@ -862,6 +966,9 @@ func (r *Runtime) claimed(
 		// owners in between wrote, so it is dropped and rebuilt from the log after the fence. The
 		// presence table goes with it, as in admit: this node may have believed it held the room all
 		// along (a slow clock) and still have missed the beats sent to the owner in between.
+		if room := r.rooms[roomID]; room != nil {
+			rec.was = room.Seq()
+		}
 		delete(r.rooms, roomID)
 		r.dropPresenceLocked(roomID)
 	}
@@ -1040,6 +1147,10 @@ func (l *leaseRecord) extendMaybe(t time.Time) {
 func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (*roomcore.Room, error) {
 	r.mu.Lock()
 	room := r.rooms[roomID]
+	var given uint64 // how far this node's readers are. Taken before the read: the log only grows.
+	if set := r.active[roomID]; set != nil {
+		given = set.given.Load()
+	}
 	r.mu.Unlock()
 	if room != nil {
 		return room, nil
@@ -1054,6 +1165,13 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (
 	if !r.servesLocked(roomID, token) {
 		return nil, termEnded(roomID)
 	}
+	rec := r.owned[roomID]
+	if had := max(given, rec.was); room.Seq() < had {
+		// The log is shorter than what this node has had from it, in its last copy or for its readers:
+		// the room expired while it was open, and starts over.
+		r.noteStartedOverLocked(roomID, had, room.Seq())
+	}
+	rec.was = 0
 	r.rooms[roomID] = room
 	return room, nil
 }
