@@ -27,14 +27,17 @@ test('a class where everything goes wrong at random', async ({ lesson }) => {
     heal.set(c, Date.now() + 500 + random() * 6000);
   };
   const steps: string[] = [];
-  let pressed = 0;
-  // A button that waits for its last write, or a page that is still joining, is no failure.
+  let ready = 0;
+  const missed: string[] = [];
+  // A button that waits for its last write, or a page that is still joining, is no failure. How often
+  // that happens is up to the seed, so ask only that a button which could be pressed took the press.
   const press = async (c: Client, name: RegExp): Promise<void> => {
     const button = c.page.getByRole('button', { name });
-    await button.click({ timeout: 1000 }).then(
-      () => pressed++,
-      () => undefined,
-    );
+    const works = await button.isEnabled({ timeout: 100 }).catch(() => false);
+    if (works) ready++;
+    await button.click({ timeout: works ? 5000 : 1000 }).catch(() => {
+      if (works) missed.push(`${c.name}, ${name}`);
+    });
   };
   const faults: Record<string, () => Promise<void> | void> = {
     cut: () => pick(everyone).net.cut(),
@@ -85,7 +88,8 @@ test('a class where everything goes wrong at random', async ({ lesson }) => {
     }
     for (const c of everyone) c.net.set('pass');
     await lesson.verify({ reloads, timeout: 100_000 });
-    expect(pressed, 'enough buttons worked').toBeGreaterThan(SECONDS / 6);
+    expect(ready, 'some buttons could be pressed').toBeGreaterThan(0);
+    expect(missed, 'and each of those worked').toEqual([]);
 
     // And everyone can still write, and hear of it.
     for (const s of students) await s.page.getByRole('button', { name: HAND }).click();
