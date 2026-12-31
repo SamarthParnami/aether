@@ -68,8 +68,9 @@ client. One with a `dial` of its own is neither closed nor checked.
 
 What the phone itself does sets some limits:
 
-- **iOS stops the whole app** a few seconds after it leaves the screen, unless it plays audio or has
-  another reason to run. Nothing can close the connection then, so the others see this person until
+- **iOS stops the whole app** at once or a few seconds after it leaves the screen, unless it plays audio
+  (with the background mode `audio`) or has another reason to run. So on iOS `'stay'` only works while
+  audio really plays. Nothing can close the connection of a stopped app either, so the others see this person until
   the server misses three announcements (up to 105 seconds). On return the SDK looks at how much time
   has passed, and replaces the connection without asking the old one.
 - **React Native on Android stops timers in the background**, except while a headless task runs, such
@@ -103,7 +104,8 @@ nothing. The hooks are the same.
 - **[The sample app](../../examples/phone/README.md)** on React Native 0.88.2, in an Android emulator
   (Android 14) and an iOS simulator (iOS 26), against the real server behind a proxy that cuts, refuses
   and swallows: joining, writing, the background and back, `setBackground('stay')`, a lost network, and
-  tokens that end in mid-class. It runs on every change that can reach a phone. No audio plays in it.
+  tokens that end in mid-class. It runs on every change that can reach a phone. **No audio plays in it**,
+  so whether iOS keeps the connection open during a real class with audio is not tested yet.
 - On both, the token arrives in the header, and the `Origin` they send is the server's own address,
   which the server accepts.
 - **No real phone was used.** So nothing is known yet about battery, a change from wifi to mobile data,
