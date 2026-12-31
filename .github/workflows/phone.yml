@@ -16,7 +16,11 @@ on:
       - 'packages/react-native/**'
       - 'proto/**'
       - 'buf.gen.yaml'
+      - 'package.json'
+      - 'yarn.lock'
+      - 'tsconfig.base.json'
       - 'scripts/phone.mjs'
+      - 'scripts/write-dist-type-markers.mjs'
       - 'apps/web/playwright.config.ts'
       - 'apps/web/e2e/*.ts'
       - 'apps/web/e2e/node/fixtures.ts'
@@ -69,10 +73,11 @@ jobs:
             adb install examples/phone/android/app/build/outputs/apk/release/app-release.apk
             yarn phone test android
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: ${{ !success() }}
         with:
           name: android-results
           path: examples/phone/results
+          retention-days: 5
 
   ios:
     name: phone (ios)
@@ -107,7 +112,8 @@ jobs:
       - name: Test
         run: yarn phone test ios
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: ${{ !success() }}
         with:
           name: ios-results
           path: examples/phone/results
+          retention-days: 5

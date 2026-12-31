@@ -16,7 +16,7 @@ import {
   useSlide,
 } from '@aether-rt/react-native';
 import { type ReactNode, useMemo, useRef, useState } from 'react';
-import { Button, Platform, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import { Alert, Button, Platform, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 
 import { type Invitation, readLink } from './link';
 
@@ -92,6 +92,7 @@ function clientFor({ host, name, role, ttl }: Invitation): NativeClient {
 const idOf = (name: string): string => name.toLowerCase();
 
 function InClass({ me, onLeave }: { me: Invitation; onLeave: () => void }): ReactNode {
+  // Here the link names the server. An app that knows its server makes one client, outside the components.
   const client = useMemo(() => clientFor(me), [me]);
   const person = useMemo(
     () => ({
@@ -110,11 +111,24 @@ function InClass({ me, onLeave }: { me: Invitation; onLeave: () => void }): Reac
           <People id={person.participantId} />
           <Writes prefix={person.participantId} />
           <Audio client={client} />
-          <Button title="Leave" onPress={onLeave} />
+          <Leave onLeave={onLeave} />
         </PresenceProvider>
       </RoomProvider>
     </AetherProvider>
   );
+}
+
+/** Leaving loses the writes that have not been sent yet, so ask first if there are any. */
+function Leave({ onLeave }: { onLeave: () => void }): ReactNode {
+  const { pendingCommits } = useConnection();
+  const leave = (): void => {
+    if (pendingCommits === 0) return onLeave();
+    Alert.alert('Leave the class?', 'Your last changes are not saved yet.', [
+      { text: 'Stay', style: 'cancel' },
+      { text: 'Leave', style: 'destructive', onPress: onLeave },
+    ]);
+  };
+  return <Button title="Leave" onPress={leave} />;
 }
 
 function Connection(): ReactNode {
@@ -155,7 +169,7 @@ function Slides(): ReactNode {
 function People({ id }: { id: string }): ReactNode {
   const people = useParticipants();
   const hands = useRaisedHands();
-  const [raised, setRaised] = useHand(id);
+  const [raised, setRaised, { error }] = useHand(id);
   return (
     <>
       <Text>People: {people.map((p) => p.displayName).join(', ')}</Text>
@@ -164,6 +178,7 @@ function People({ id }: { id: string }): ReactNode {
         title={raised ? 'Lower hand' : 'Raise hand'}
         onPress={() => void setRaised(!raised)}
       />
+      {error ? <Text>Not saved: {error.message}</Text> : null}
     </>
   );
 }

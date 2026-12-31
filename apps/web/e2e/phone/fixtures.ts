@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -13,8 +13,9 @@ import {
 } from '@aether-rt/protocol';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
-import { FaultProxy, type Handshake } from '../faultProxy.js';
+import { FaultProxy, type Handshake, sleep } from '../faultProxy.js';
 import { expect, type Lesson, type Person, test as base, upTo } from '../node/fixtures.js';
+import { readLog } from '../roomLog.js';
 
 export const OS = process.env.AETHER_PHONE === 'ios' ? 'ios' : 'android';
 /** What the phone calls this machine. An emulator has a network of its own; the simulator shares ours. */
@@ -37,6 +38,7 @@ export type Steps = Record<string, () => Promise<Record<string, unknown> | void>
 export class Phone {
   /** What Ola has heard of Sam: whether they are here. */
   here = false;
+  private maestro: ChildProcess | undefined;
 
   private constructor(
     readonly net: FaultProxy,
@@ -73,12 +75,63 @@ export class Phone {
     return last;
   }
 
-  /** Run a flow on the phone; it calls `steps` as it gets to them. */
+  /** How many of the phone's own writes the log holds by now, whether the phone has heard of them or not. */
+  async logged(): Promise<number> {
+    return (await readLog(this.lesson.server.port, this.lesson.room)).filter(isMine).length;
+  }
+
+  /**
+   * Once the phone writes: lose the server's answers for a moment, then cut the connection. The phone
+   * sends a write every 100 ms, one at a time, so each time the log holds one that it has not heard of.
+   */
+  async cutWhileWriting(times: number, burst: number): Promise<void> {
+    await expect
+      .poll(() => this.logged(), { intervals: [50], timeout: 120_000 })
+      .toBeGreaterThan(0);
+    for (let i = 0; i < times; i++) {
+      const dials = this.net.handshakes.length;
+      this.net.set('deaf');
+      await sleep(400);
+      const logged = await this.logged();
+      note(`cut with ${logged} of ${burst} writes in the log, the last one unheard`);
+      expect(logged, 'it was still writing').toBeLessThan(burst);
+      this.net.cut();
+      this.net.set('pass');
+      await expect
+        .poll(() => this.net.handshakes.length, { intervals: [20] })
+        .toBeGreaterThan(dials);
+      await sleep(300);
+    }
+  }
+
+  /** From now on, for each new connection: how many of the phone's writes the log held then. */
+  watchDials(): () => number[] {
+    const seen: number[] = [];
+    let known = this.net.handshakes.length;
+    let over = false;
+    void (async () => {
+      for (; !over; await sleep(50))
+        if (this.net.handshakes.length > known) {
+          known = this.net.handshakes.length;
+          seen.push(await this.logged());
+        }
+    })();
+    return () => {
+      over = true;
+      return seen;
+    };
+  }
+
+  /** Run a flow on the phone. It calls `steps` as it gets to them, and has to call each one. */
   async run(flow: string, steps: Steps, ttl = 3600): Promise<void> {
     let broken: unknown;
+    const todo = new Map(Object.entries(steps));
+    const called = new Set<string>();
     const control = createServer((req, res) => {
-      const step = steps[req.url?.slice(1) ?? ''];
-      void (step ? step() : Promise.reject(new Error(`no step ${req.url}`))).then(
+      const name = (req.url ?? '').slice(1);
+      const step = todo.get(name);
+      called.add(name);
+      void (step ? step() : Promise.reject(new Error(`no step ${name}`))).then(
         (values) => res.end(JSON.stringify(values ?? {})),
         (e: Error) => {
           broken ??= e;
@@ -101,32 +154,41 @@ export class Phone {
     );
     const args = ['test', '--debug-output', results, '--flatten-debug-output', ...env];
     if (driverIsThere && OS === 'ios') args.push('--no-reinstall-driver');
-    const maestro = spawn(process.env.MAESTRO ?? 'maestro', [...args, `${FLOWS}${flow}.yaml`], {
-      stdio: ['ignore', 'inherit', 'inherit'],
-      env: {
-        ...process.env,
-        MAESTRO_CLI_NO_ANALYTICS: '1',
-        MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
-        MAESTRO_DRIVER_STARTUP_TIMEOUT: '600000',
+    const maestro = (this.maestro = spawn(
+      process.env.MAESTRO ?? 'maestro',
+      [...args, `${FLOWS}${flow}.yaml`],
+      {
+        stdio: ['ignore', 'inherit', 'inherit'],
+        env: {
+          ...process.env,
+          MAESTRO_CLI_NO_ANALYTICS: '1',
+          MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
+          MAESTRO_DRIVER_STARTUP_TIMEOUT: '600000',
+        },
       },
-    });
+    ));
     const [code] = (await once(maestro, 'exit')) as [number];
     control.closeAllConnections();
     control.close();
     driverIsThere = code === 0;
     if (broken) throw broken as Error;
     expect(code, `the flow ${flow} got to its end`).toBe(0);
+    expect([...called].sort(), 'and called every step').toEqual([...todo.keys()].sort());
+    for (const { headers, path } of this.net.handshakes) {
+      expect(headers.authorization, 'each token came in the header').toBe('Bearer <token>');
+      expect(path, 'and not in the address').toBe('/v1/ws');
+      if (headers.origin !== undefined)
+        expect(headers.origin, 'the origin is the server’s own').toBe(`http://${headers.host}`);
+    }
   }
 
   /**
-   * The first `count` of the phone's own writes are in the log, each once and in order, all from one
+   * The phone's own numbered writes in the log are 1 to `count`, each once and in order, all from one
    * client. Ola's are looked at too, and everything that `Lesson.verify` promises.
    */
   async verify(count: number): Promise<Event[]> {
     const log = await this.lesson.verify();
-    const mine = log.filter(
-      ({ body }) => body?.kind.case === 'kvSet' && body.kind.value.key.startsWith('sam/'),
-    );
+    const mine = log.filter(isMine);
     const keys = mine.map(({ body }) => (body?.kind.case === 'kvSet' ? body.kind.value.key : ''));
     expect(keys, 'each of the phone’s writes is in the log exactly once').toEqual(
       upTo(count).map((n) => `sam/${n}`),
@@ -139,9 +201,13 @@ export class Phone {
   }
 
   async stop(): Promise<void> {
+    this.maestro?.kill(); // still there if the test ran out of time
     await this.net.stop();
   }
 }
+
+const isMine = ({ body }: Event): boolean =>
+  body?.kind.case === 'kvSet' && body.kind.value.key.startsWith('sam/');
 
 /** For the log of the run: what a phone did that the README tells of. */
 export function note(what: string): void {

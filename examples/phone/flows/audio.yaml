@@ -1,4 +1,5 @@
-# While class audio plays, the connection stays open in the background.
+# The connection stays open in the background when the app says so, as it does while class audio plays.
+# No audio plays here.
 appId: ${APP_ID}
 ---
 - runFlow: join.yaml
@@ -12,3 +13,5 @@ appId: ${APP_ID}
 - extendedWaitUntil: { visible: 'Status: live', timeout: 10000 }
 - extendedWaitUntil: { visible: 'Slide 9', timeout: 10000 }
 - runScript: { file: tell.js, env: { STEP: same-connection } }
+- runScript: { file: tell.js, env: { STEP: look-at-the-log } }
+- extendedWaitUntil: { visible: 'Position: ${output.position}', timeout: 10000 }

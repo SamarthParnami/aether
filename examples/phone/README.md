@@ -30,12 +30,15 @@ Paste a link from `yarn demo` into the app. In the Android emulator, write `10.0
 
 ## The phone tests
 
+You need [Maestro](https://maestro.dev), and the release build of the app on an emulator or a simulator
+that is up:
+
 ```bash
-yarn phone test android      # an emulator is up, and has the release build of the app
-yarn phone test ios          # the same for a simulator, on a Mac
+(cd examples/phone && npx react-native run-android --mode release)    # or run-ios --mode Release
+yarn phone test android                                               # or ios, on a Mac
 ```
 
-[Maestro](https://maestro.dev) presses the buttons (`flows/*.yaml`). At each step that is not a button,
+Maestro presses the buttons (`flows/*.yaml`). At each step that is not a button,
 the flow calls the test (`apps/web/e2e/phone/phone.spec.ts`), which cuts the network, lets someone else
 write, or looks at the log. The app reaches the real test server through the same fault proxy as in the
 browser tests.
@@ -44,8 +47,8 @@ browser tests.
 |---|---|
 | `class` | join, both sides turn slides, a hand goes up and down, 50 writes, leaving |
 | `background` | a moment in the background, then longer than 30 seconds, while someone else writes |
-| `audio` | the same while class audio plays: the connection stays |
-| `network` | cut four times during writes, refused, and silent |
+| `audio` | the same with `setBackground('stay')`, which an app says while class audio plays: the connection stays. No audio plays in this test |
+| `network` | cut three times in the middle of writes, each time with one in the log that the phone has not heard of; refused; silent |
 | `token` | tokens of four seconds, during 200 writes |
 
 At the end of each, every confirmed write is in the log exactly once, all from one client, and the

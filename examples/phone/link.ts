@@ -16,7 +16,7 @@ export function readLink(link: string): Invitation | undefined {
   const values = new Map(
     query.split('&').map((pair) => {
       const [key = '', value = ''] = pair.split('=');
-      return [key, decodeURIComponent(value)] as const;
+      return [key, decode(value)] as const;
     }),
   );
   const room = values.get('room');
@@ -29,4 +29,12 @@ export function readLink(link: string): Invitation | undefined {
     role: values.get('role') ?? 'student',
     ttl: Number(values.get('ttl')) || 3600,
   };
+}
+
+function decode(value: string): string {
+  try {
+    return decodeURIComponent(value.replaceAll('+', ' '));
+  } catch {
+    return value; // a stray %
+  }
 }
