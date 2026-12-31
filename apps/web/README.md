@@ -42,6 +42,7 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `leak.spec.ts` | memory and listeners over many reconnects (Chromium only) |
 | `node/faults.spec.ts` | the SDK alone in Node: cut off, silence, refused connections, a slow link, the server killed, a token that ends |
 | `node/client.spec.ts` | `createClient` in Node: a token that ends in mid-class or while offline, in a header and in the address, and signing out |
+| `node/queue.spec.ts` | paging through slides offline: only the newest reaches the class |
 | `node/two-rooms.spec.ts` | the same way: two Rooms of one class in one app, and one reopened in mid-write |
 
 The tests in `node/` take the SDK from its source, as the web app does. That the built packages load is
