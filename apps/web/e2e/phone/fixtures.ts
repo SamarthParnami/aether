@@ -85,14 +85,16 @@ export class Phone {
    * sends a write every 100 ms, one at a time, so each time the log holds one that it has not heard of.
    */
   async cutWhileWriting(times: number, burst: number): Promise<void> {
-    await expect
-      .poll(() => this.logged(), { intervals: [50], timeout: 120_000 })
-      .toBeGreaterThan(0);
+    let logged = 0;
     for (let i = 0; i < times; i++) {
+      // Until it writes, and after a cut until it writes again. The first time, the button is still to come.
+      await expect
+        .poll(() => this.logged(), { intervals: [50], timeout: 120_000 })
+        .toBeGreaterThan(logged);
       const dials = this.net.handshakes.length;
       this.net.set('deaf');
       await sleep(400);
-      const logged = await this.logged();
+      logged = await this.logged();
       note(`cut with ${logged} of ${burst} writes in the log, the last one unheard`);
       expect(logged, 'it was still writing').toBeLessThan(burst);
       this.net.cut();
@@ -100,7 +102,6 @@ export class Phone {
       await expect
         .poll(() => this.net.handshakes.length, { intervals: [20] })
         .toBeGreaterThan(dials);
-      await sleep(300);
     }
   }
 
