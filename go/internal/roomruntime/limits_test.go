@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -80,6 +81,38 @@ func TestCommitRefusesAnOversizedBodyBeforeTouchingAnything(t *testing.T) {
 	if head, _ := log.Head(ctx, "room"); head != 1 || fanned != 1 {
 		t.Fatalf("after the at-cap commit: log head %d, fanned %d; want 1, 1", head, fanned)
 	}
+}
+
+// The refusal comes before the room's lock too. Behind it, an oversized commit would sit out a slow
+// store call in its room, up to the gateway's bound on an owner call, and come back as a retryable
+// "unavailable" instead of the definite refusal.
+func TestAnOversizedCommitDoesNotWaitForABusyRoom(t *testing.T) {
+	big := kvOfSize(t, protocol.MaxEventBodyBytes+1)
+	synctest.Test(t, func(t *testing.T) {
+		n := newLockRig()
+		mustCommit(t, n.Runtime, "room", "x", 1)
+		open := n.g.arm("append", "room")
+		slow := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
+		parked(t, "the slow commit", slow)
+		over := async(func() error { _, _, err := n.Commit(bg, "room", "y", 1, big); return err })
+		synctest.Wait()
+		var got error
+		select {
+		case got = <-over:
+		default:
+			t.Error("the oversized commit waits for the room's lock")
+		}
+		open()
+		if err := settled(t, "the slow commit", slow); err != nil {
+			t.Fatal(err)
+		}
+		if got == nil {
+			got = <-over
+		}
+		if !errors.Is(got, roomruntime.ErrEventBodyTooLarge) {
+			t.Fatalf("the oversized commit = %v, want ErrEventBodyTooLarge", got)
+		}
+	})
 }
 
 // A commit at the body cap, stored with every other Event field at its worst case, fits under the
