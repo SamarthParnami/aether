@@ -72,8 +72,8 @@ What the phone itself does sets some limits:
   another reason to run. Nothing can close the connection then, so the others see this person until
   the server misses three announcements (up to 105 seconds). On return the SDK looks at how much time
   has passed, and replaces the connection without asking the old one.
-- **React Native on Android stops timers in the background**, except while a headless task runs, as
-  a foreground service for audio usually has. So the 30 seconds are also checked with every
+- **React Native on Android stops timers in the background**, except while a headless task runs, such
+  as one that belongs to a foreground service. So the 30 seconds are also checked with every
   message that arrives. In a silent room the connection can stay longer, at no cost in messages.
   Without such a task, a connection that is lost in the background under `'stay'` comes back only on
   return.
@@ -98,5 +98,12 @@ nothing. The hooks are the same.
 
 ## What was tested
 
-The unit tests (`yarn vitest run packages/react-native`) run against a stand-in for React Native.
-**No real phone was used so far.**
+- **Unit tests** (`yarn vitest run packages/react-native`) against a stand-in for React Native.
+- **[The sample app](../../examples/phone/README.md)** on React Native 0.88.2, in an Android emulator
+  (Android 14) and an iOS simulator (iOS 26), against the real server behind a proxy that cuts, refuses
+  and swallows: joining, writing, the background and back, a lost network, class audio, and tokens that
+  end in mid-class. It runs on every change that can reach a phone.
+- On both, the token arrives in the header, and the `Origin` they send is the server's own address,
+  which the server accepts.
+- **No real phone was used.** So nothing is known yet about battery, a change from wifi to mobile data,
+  or how long iOS lets the app run on a real device.
