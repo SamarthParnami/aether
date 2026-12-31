@@ -5,8 +5,8 @@ import {
   type Platform,
   type Room,
   webSocketTransport,
-} from '@aether/client';
-import { type EphemeralBody, Role } from '@aether/protocol';
+} from '@aether-rt/client';
+import { type EphemeralBody, Role } from '@aether-rt/protocol';
 import { act, type ReactNode, StrictMode } from 'react';
 import { create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';

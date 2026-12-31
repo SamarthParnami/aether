@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 
-import { effectiveSlide, type Event, isMuted } from '@aether/protocol';
+import { effectiveSlide, type Event, isMuted } from '@aether-rt/protocol';
 import {
   type Browser,
   type BrowserContext,

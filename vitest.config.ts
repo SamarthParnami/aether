@@ -13,10 +13,10 @@ export default defineConfig({
   // covered separately by `yarn verify:dual-build`.
   resolve: {
     alias: {
-      '@aether/protocol': src('protocol'),
-      '@aether/client': src('client'),
-      '@aether/react': src('react'),
-      '@aether/media': src('media'),
+      '@aether-rt/protocol': src('protocol'),
+      '@aether-rt/client': src('client'),
+      '@aether-rt/react': src('react'),
+      '@aether-rt/media': src('media'),
     },
   },
   test: {

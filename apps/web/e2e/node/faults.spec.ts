@@ -1,4 +1,4 @@
-import { CLOSE_TOKEN_ENDED } from '@aether/client';
+import { CLOSE_TOKEN_ENDED } from '@aether-rt/client';
 
 import { sleep } from '../faultProxy.js';
 import { expect, test } from './fixtures.js';

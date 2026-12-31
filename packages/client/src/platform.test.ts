@@ -7,7 +7,7 @@ import {
   type EventBody,
   EventBodySchema,
   ServerMessageSchema,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { create, fromBinary, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 

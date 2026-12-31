@@ -3,8 +3,8 @@ import {
   type Dialer,
   SignInRefusedError,
   webSocketTransport,
-} from '@aether/client';
-import { Role } from '@aether/protocol';
+} from '@aether-rt/client';
+import { Role } from '@aether-rt/protocol';
 
 export type RoleName = 'student' | 'tutor' | 'admin';
 

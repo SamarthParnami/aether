@@ -5,35 +5,35 @@ __metadata:
   version: 8
   cacheKey: 10c0
 
-"@aether/client@workspace:*, @aether/client@workspace:packages/client":
+"@aether-rt/client@workspace:*, @aether-rt/client@workspace:packages/client":
   version: 0.0.0-use.local
-  resolution: "@aether/client@workspace:packages/client"
+  resolution: "@aether-rt/client@workspace:packages/client"
   dependencies:
-    "@aether/protocol": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
     "@bufbuild/protobuf": "npm:^2.12.1"
   languageName: unknown
   linkType: soft
 
-"@aether/media@workspace:packages/media":
+"@aether-rt/media@workspace:packages/media":
   version: 0.0.0-use.local
-  resolution: "@aether/media@workspace:packages/media"
+  resolution: "@aether-rt/media@workspace:packages/media"
   languageName: unknown
   linkType: soft
 
-"@aether/protocol@workspace:*, @aether/protocol@workspace:packages/protocol":
+"@aether-rt/protocol@workspace:*, @aether-rt/protocol@workspace:packages/protocol":
   version: 0.0.0-use.local
-  resolution: "@aether/protocol@workspace:packages/protocol"
+  resolution: "@aether-rt/protocol@workspace:packages/protocol"
   dependencies:
     "@bufbuild/protobuf": "npm:^2.12.1"
   languageName: unknown
   linkType: soft
 
-"@aether/react@workspace:*, @aether/react@workspace:packages/react":
+"@aether-rt/react@workspace:*, @aether-rt/react@workspace:packages/react":
   version: 0.0.0-use.local
-  resolution: "@aether/react@workspace:packages/react"
+  resolution: "@aether-rt/react@workspace:packages/react"
   dependencies:
-    "@aether/client": "workspace:*"
-    "@aether/protocol": "workspace:*"
+    "@aether-rt/client": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
     "@bufbuild/protobuf": "npm:^2.12.1"
     "@testing-library/dom": "npm:^10.4.2"
     "@testing-library/react": "npm:^16.3.3"
@@ -53,9 +53,9 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@aether/web@workspace:apps/web"
   dependencies:
-    "@aether/client": "workspace:*"
-    "@aether/protocol": "workspace:*"
-    "@aether/react": "workspace:*"
+    "@aether-rt/client": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
+    "@aether-rt/react": "workspace:*"
     "@playwright/test": "npm:^1.66.1"
     "@testing-library/dom": "npm:^10.4.2"
     "@testing-library/react": "npm:^16.3.3"

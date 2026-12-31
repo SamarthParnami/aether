@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { NackReason } from '@aether/protocol';
+import { NackReason } from '@aether-rt/protocol';
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';

@@ -1,6 +1,6 @@
 # The demo classroom
 
-A small live class on top of `@aether/react`: slides, raised hands, mute, presence, pointers and an
+A small live class on top of `@aether-rt/react`: slides, raised hands, mute, presence, pointers and an
 admin who can hold the slide or a mute. It shows how to use the hooks, and the browser tests run it.
 
 ```bash

@@ -1,11 +1,11 @@
-# @aether/react
+# @aether-rt/react
 
 React hooks over the Aether SDK. A room recovers by itself after any failure, so an app built on
 these never needs to ask for a page reload.
 
 ```tsx
-import { webSocketTransport } from '@aether/client';
-import { RoomProvider, useConnection, useRoomState } from '@aether/react';
+import { webSocketTransport } from '@aether-rt/client';
+import { RoomProvider, useConnection, useRoomState } from '@aether-rt/react';
 
 // Called on every (re)connect, so an expired token is replaced on the next one.
 const dial = () => webSocketTransport(async () => `wss://…/v1/ws?access_token=${await freshToken()}`);

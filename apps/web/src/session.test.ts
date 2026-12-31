@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { CLOSE_TOKEN_ENDED, SignInRefusedError, type Transport } from '@aether/client';
+import { CLOSE_TOKEN_ENDED, SignInRefusedError, type Transport } from '@aether-rt/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { createDialer, loadSession, saveSession, type Session } from './session.js';

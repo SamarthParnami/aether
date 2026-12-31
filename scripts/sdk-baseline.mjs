@@ -3,8 +3,8 @@
 // in Node, with a WebSocket that is only an object, so no network and no server is in the numbers.
 import { gzipSync } from 'node:zlib';
 
-import { CLOSE_TOKEN_ENDED, Room, webSocketTransport } from '@aether/client';
-import { ClientMessageSchema, ServerMessageSchema } from '@aether/protocol';
+import { CLOSE_TOKEN_ENDED, Room, webSocketTransport } from '@aether-rt/client';
+import { ClientMessageSchema, ServerMessageSchema } from '@aether-rt/protocol';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { rolldown } from 'rolldown';
 
@@ -146,8 +146,8 @@ async function bytesPerReconnect() {
   return [heap[1] - heap[0], heap[2] - heap[1]].map((grown) => grown / RECONNECTS);
 }
 
-const core = await gzipKB('@aether/client');
-const both = await gzipKB('@aether/client', '@aether/react');
+const core = await gzipKB('@aether-rt/client');
+const both = await gzipKB('@aether-rt/client', '@aether-rt/react');
 const kept = await bytesPerReconnect();
 const rows = [
   ['Core (`client`, with `protocol` and the Protobuf runtime)', `${core.toFixed(1)} kB`],

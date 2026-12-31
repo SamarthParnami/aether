@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { EphemeralBodySchema, NackReason, Role, RoomStatus_Status } from '@aether/protocol';
+import { EphemeralBodySchema, NackReason, Role, RoomStatus_Status } from '@aether-rt/protocol';
 import { create } from '@bufbuild/protobuf';
 import { act, cleanup, render, renderHook } from '@testing-library/react';
 import { type ReactNode, useEffect } from 'react';

@@ -8,7 +8,12 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
-const PACKAGES = ['@aether/protocol', '@aether/client', '@aether/react', '@aether/media'];
+const PACKAGES = [
+  '@aether-rt/protocol',
+  '@aether-rt/client',
+  '@aether-rt/react',
+  '@aether-rt/media',
+];
 
 for (const pkg of PACKAGES) {
   const cjs = require(pkg);
@@ -43,8 +48,8 @@ for (const pkg of PACKAGES) {
 // The seam has to survive the round trip in CJS too: encode a frame through the required build
 // and decode it back, so a broken protobuf resolution can't pass as "it loaded".
 const { create } = require('@bufbuild/protobuf');
-const { ClientMessageSchema } = require('@aether/protocol');
-const { encodeClientMessage } = require('@aether/client');
+const { ClientMessageSchema } = require('@aether-rt/protocol');
+const { encodeClientMessage } = require('@aether-rt/client');
 
 const frame = encodeClientMessage(
   create(ClientMessageSchema, { body: { case: 'ping', value: { id: 'dual-build' } } }),

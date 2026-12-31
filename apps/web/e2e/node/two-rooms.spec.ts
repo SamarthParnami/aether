@@ -1,5 +1,5 @@
-import { Room, webSocketTransport } from '@aether/client';
-import { EventBodySchema } from '@aether/protocol';
+import { Room, webSocketTransport } from '@aether-rt/client';
+import { EventBodySchema } from '@aether-rt/protocol';
 import { create } from '@bufbuild/protobuf';
 
 import { readLog, signIn } from '../roomLog.js';

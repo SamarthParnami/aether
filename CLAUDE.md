@@ -62,7 +62,7 @@ yarn verify:dual-build                             # build both formats + load e
 ### TS packages ship ESM **and** CommonJS
 
 Each package builds twice — `dist/esm` (the `import` condition) and `dist/cjs` (the `require`
-condition) — so Node tooling can `require('@aether/client')`. Three pieces make it work, and all
+condition) — so Node tooling can `require('@aether-rt/client')`. Three pieces make it work, and all
 three are load-bearing:
 
 - **`tsconfig.esm.json` / `tsconfig.cjs.json`** per package do the emitting; the package's plain

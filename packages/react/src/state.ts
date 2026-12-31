@@ -1,6 +1,6 @@
 'use client';
 
-import type { Room } from '@aether/client';
+import type { Room } from '@aether-rt/client';
 import { useCallback, useMemo, useRef } from 'react';
 
 import { type Codec, jsonCodec } from './codecs.js';

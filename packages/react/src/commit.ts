@@ -1,6 +1,6 @@
 'use client';
 
-import { EventBodySchema } from '@aether/protocol';
+import { EventBodySchema } from '@aether-rt/protocol';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { useCallback, useState } from 'react';
 

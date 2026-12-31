@@ -8,7 +8,7 @@ option go_package = "github.com/SamarthParnami/aether/go/gen/aether/v1;aetherv1"
 // outlives a connection: the same person on a new tab, device or session keeps it. It is NOT
 // client_id, which the gateway derives per session and which exists only for commit dedup.
 //
-// The reducers that fold these events (Go roomcore, TypeScript @aether/protocol) do NOT check
+// The reducers that fold these events (Go roomcore, TypeScript @aether-rt/protocol) do NOT check
 // permission. Whatever is in the log is applied. A server must reject an unauthorised commit BEFORE
 // it is appended.
 
