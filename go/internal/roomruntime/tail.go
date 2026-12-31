@@ -109,8 +109,7 @@ func (r *Runtime) Tail(
 			// were wrong with that: acquire CLAIMS, so a reader undid a graceful Release within one
 			// interval and a node whose lease had lapsed re-took the room just for having a reader;
 			// the renewal ran once per SUBSCRIBER, so a 30-student class meant 30 conditional writes
-			// per interval to one lease row; and each took the node-wide lock across a coord round-
-			// trip. Renewal is now one coord.Renew per held room per pass, off this path entirely
+			// per interval to one lease row; and each held a lock across a coord round-trip. Renewal is now one coord.Renew per held room per pass, off this path entirely
 			// (RenewOwned), driven by the stream registration above.
 			//
 			// So nothing on this path calls the coordinator, and a drain or a full node cannot cut an

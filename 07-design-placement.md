@@ -256,7 +256,7 @@ the moment either candidate claims, both gateways leave the hash branch entirely
 **Layer 2 — hard, the log. This is the layer that must carry the argument.** Suppose the lease is
 briefly wrong and two nodes both believe they own R, both restored to head H. Both accept a commit;
 both call `logstore.Append(ctx, R, H+1, ev)`. The conditional append (`logstore.go:24-26`) admits
-exactly one. The loser gets `ErrConflict`, `commitLocked` does `delete(r.rooms, roomID)`
+exactly one. The loser gets `ErrConflict`, `persist` does `delete(r.rooms, roomID)`
 (`runtime.go:184`) and rebuilds from the log on next access. Zero durable events lost, zero
 duplicated, `room_seq` contiguous. **Correctness rests here — not on the lease, and certainly not on
 the hash.** This is CLAUDE.md invariant 4's two guards, byte-identical after this change: placement
@@ -328,17 +328,17 @@ shipping placement and unfenced snapshots together is the one combination that b
 Named plainly, because each one is a real cost of choosing this design.
 
 - **A sick-but-heartbeating node poisons a deterministic 1/N slice of all rooms.** Heartbeat liveness
-  is not serving liveness — a node in a long GC pause, or wedged on the Runtime-wide mutex held across
-  the append (`runtime.go:68-73`), keeps heartbeating while serving nothing. Every gateway hashes the
+  is not serving liveness — a node in a long GC pause, or one whose store calls hang, keeps
+  heartbeating while serving nothing. Every gateway hashes the
   same rooms there, deterministically, forever. The penalty map is per-process, expiring and unshared,
   so each gateway must learn and re-learn independently. The real fix (a node self-deregistering when
   it fails its own readiness check) requires a node to detect its own sickness — the classic hard part.
   The operator escape hatch on EKS is `kubectl delete pod`: a new pod is a new ID, so the ring
   re-ranks. That is an action, not a mechanism.
 - **Rebuild is the dominant recovery cost, and it is serialized.** `ensureRoom` reads the **full** log
-  (`runtime.go:257`, "snapshots are an optimization added later") and it runs **under the Runtime-wide
-  `r.mu`** (taken at `runtime.go:166` and `202-203`). A node absorbing N re-homed rooms replays N full
-  logs behind *one* lock. This is why HRW's even scatter matters more than placement latency does, and
+  ("snapshots are an optimization added later") and it ran **under the Runtime-wide `r.mu`**: a node
+  absorbing N re-homed rooms replayed N full logs behind *one* lock. *[Now each room has its own lock,
+  so the N replays run side by side; each is still a full one.]* This is why HRW's even scatter matters more than placement latency does, and
   it makes snapshots part of this work rather than after it.
 - **HRW balances room COUNT, not load.** A 300-watcher class weighs the same as an idle room, and the
   hot spot is *deterministic* — you cannot restart your way out of it. There is no per-room override
@@ -608,7 +608,7 @@ before the adapter, not after** — see §4.1.
   snapshots land or when token churn shows up in metrics — not before. *[Overtaken by #53, which
   renews on `Tail`'s poll tick. The per-room shape that replaces both is in §11.3.]*
 - **Snapshots are now a placement prerequisite in practice.** Every placement is a full log replay on
-  the Join path, serialized under `r.mu`. This should be treated as part of this work, not after it —
+  the Join path (serialized per room now, no longer across the node). This should be treated as part of this work, not after it —
   and it comes bundled with the `WriteSnapshot` token fence (§4.2).
 - **Room-level authorization + a placement rate limit: shipping gate, unscheduled.** §5 states the
   attack. It needs a `RoomAuthorizer` seam in `handleJoin` before placement, with `AllowAllRooms{}` as
@@ -875,7 +875,8 @@ these are the behavioural rules every durable adapter must meet on top of them. 
 in `coord.go` says "Two requirements" and then lists three. The list is the one to follow.) How long a
 lease row lives, which is forever, is decided in §11.11.
 
-1. **Bound every call, well under the lease TTL.** `acquire` calls `Claim` first thing inside the
+1. **Bound every call, well under the lease TTL.** *[The lock is per room now, so a slow call stalls its
+   own room and not the node. The rule stands: a brownout slows every room at once.]* `acquire` calls `Claim` first thing inside the
    Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and Broadcast paths. A coord brownout
    is slow, node-wide and correlated across every room. An unbounded retry budget inside that lock
    turns it into a full node stall, and a stalled node cannot even answer "frozen". The timeout
@@ -1046,7 +1047,7 @@ Points for whoever decides:
 | 8 | **Duplicates resolve to the lowest `Addr`** | `NewView` [code] | Deterministic but arbitrary; the newest registration is the row actually wanted. | A registration epoch, or id-keyed rows, which §9's schema already is (§11.5). *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71) (rows keyed by node id, each `Register` a new epoch).* | P10 |
 | 9 | **A renewal failure cannot be observed** | `TODO(observability)` in `tail.go` [#53] | The package has no logger or metrics. A renewal that never succeeds silently returns the node to under-counting. The same holds for `View`'s "no rows" against "all expired". | A counter once observability lands; the renewal loop gives it one home (§11.3). | Nothing |
 | 10 | **`Tail`'s poll cannot be driven by the simulator** | `tail.go` [#53] | `time.NewTicker` ignores `WithClock`, so the renewal tests sleep through real intervals. | Build the seam with the renewal loop, as a channel plus a stop func (§11.6). | The renewal loop; P7 |
-| 11 | **Coord calls run inside the Runtime-wide mutex** | the `Coordinator` doc [code]; `Runtime` | A brownout stalls the whole node, and `pruneOwnedLocked` is O(n) in the same critical section. | Rule 1 (bounded calls) now; the loop's `Renew` outside the lock (§11.3, point 4); per-room locking later. | P10 |
+| 11 | **Coord calls run inside the Runtime-wide mutex** | the `Coordinator` doc [code]; `Runtime` | A brownout stalls the whole node, and `pruneOwnedLocked` is O(n) in the same critical section. | Rule 1 (bounded calls); the loop's `Renew` outside the lock (§11.3, point 4); *done: one lock per room, and no store call under the runtime's mutex.* | P10 |
 | 12 | **The lease numbers differ from 01 §6.4** | `defaultLeaseTTL` [#53] | 3s and 10s against ~2s and ~6s. | Documented at the constant; revisit with P9's configuration. *[#74](https://github.com/SamarthParnami/aether/pull/74) defaults to a 6s TTL, and [#70](https://github.com/SamarthParnami/aether/pull/70) settles on 6s/2s (§11.3, point 2).* | Nothing |
 
 Items 2, 3–4 (one retention decision), 6, 7 and §11.7 are design calls that the review threads handed

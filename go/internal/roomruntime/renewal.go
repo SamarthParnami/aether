@@ -199,9 +199,10 @@ func (r *Runtime) Stop() {
 // would grab it back just for having a reader on it.
 //
 // Per room, never per subscriber: one Renew per held room per pass, however many students are
-// watching it. And never under the node-wide lock: the work list is copied under it, the Renews go
-// out without it (WithLeaseParallelism at a time), and the answers are written back under it —
-// otherwise a coord brownout would convoy every commit on the node behind one renewal pass.
+// watching it. And under no lock: the work list is copied under r.mu, the Renews go out without it
+// (WithLeaseParallelism at a time), and the answers are written back under it. Nor does a pass take
+// the rooms' own locks: a room whose commit is stuck in the log would then lose its lease for want of
+// a renewal. So a pass runs side by side with the requests on its rooms, Claims included.
 //
 // What each answer means:
 //   - renewed: the confirmed expiry moves to now+ttl.
@@ -260,13 +261,19 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 	stats.Expired = r.pruneLocked(now)
 	type job struct {
 		roomID string
-		token  uint64 // the grant being renewed
+		token  uint64    // the grant being renewed
+		limit  time.Time // the answer may raise held no further; zero is no limit (leaseRecord.asked)
 	}
 	var jobs []job
 	var checks []check
 	for _, roomID := range sortedKeys(r.active) {
 		if r.holdsLocked(roomID, now) {
-			jobs = append(jobs, job{roomID, r.owned[roomID].token})
+			rec := r.owned[roomID]
+			j := job{roomID: roomID, token: rec.token}
+			if rec.claiming {
+				j.limit = rec.asked
+			}
+			jobs = append(jobs, j)
 		} else {
 			checks = append(checks, check{roomID, r.active[roomID]})
 		}
@@ -310,9 +317,15 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 		// safe against a store that does not, at the price of one extra Claim when the cap was not
 		// needed. It cannot cover a write that lands only AFTER its error answer has been handled
 		// here — that case rests on the store's rule, and behind it on the log's epoch fence.
+		//
+		// A Claim still in flight has not told us its expiry yet, and the store may have taken it
+		// first and this Renew second. So the cap is left on the record for its answer too (claimed).
 		if landed {
 			if until.Before(rec.held) {
 				rec.held = until
+			}
+			if rec.claiming && (rec.ceil.IsZero() || until.Before(rec.ceil)) {
+				rec.ceil = until
 			}
 			rec.extendMaybe(until)
 		}
@@ -335,13 +348,15 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 			stats.Unknown++ // maybe already widened to until above; held stays as confirmed
 		case !a.ok:
 			stats.Lost++
-			delete(r.owned, j.roomID)
-			delete(r.rooms, j.roomID)
-			r.endStreamsLocked(j.roomID)
+			r.dropTermLocked(j.roomID)
 		default:
 			stats.Renewed++
-			if a.lease.Expiry.After(rec.held) {
-				rec.held = a.lease.Expiry // the caller's own now+ttl (requirement 3 on coord.Coordinator)
+			held := a.lease.Expiry // the caller's own now+ttl (requirement 3 on coord.Coordinator)
+			if !j.limit.IsZero() && j.limit.Before(held) {
+				held = j.limit
+			}
+			if held.After(rec.held) {
+				rec.held = held
 			}
 			rec.extendMaybe(a.lease.Expiry)
 		}
@@ -400,9 +415,12 @@ func (r *Runtime) checkOwners(ctx context.Context, checks []check, now time.Time
 	defer r.mu.Unlock()
 	ended := 0
 	for i, c := range checks {
-		// Skip a stale question too: the room re-taken meanwhile (a request claimed it), or the
-		// streams it was about already gone.
-		if over[i] && !r.holdsLocked(c.roomID, now) && r.active[c.roomID] == c.set {
+		// Skip a stale question too: the room re-taken meanwhile (a request claimed it, or has a
+		// Claim in flight whose answer settles whose room it is), or the streams it was about
+		// already gone.
+		rec := r.owned[c.roomID]
+		claiming := rec != nil && rec.claiming
+		if over[i] && !claiming && !r.holdsLocked(c.roomID, now) && r.active[c.roomID] == c.set {
 			r.endStreamsLocked(c.roomID)
 			ended++
 		}
@@ -423,19 +441,17 @@ type streamSet struct {
 // return termEnded when the set's ended channel closes, and every successful openStream must be
 // paired with closeStream.
 func (r *Runtime) openStream(ctx context.Context, roomID string) (*streamSet, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if err := r.acquire(ctx, roomID); err != nil {
-		return nil, err
-	}
-	set := r.active[roomID]
-	if set == nil {
-		set = &streamSet{ended: make(chan struct{})}
-		r.active[roomID] = set
-	}
-	set.n++
-	r.reportMissingRenewalLocked(roomID)
-	return set, nil
+	var set *streamSet
+	err := r.confirm(ctx, roomID, func() {
+		set = r.active[roomID]
+		if set == nil {
+			set = &streamSet{ended: make(chan struct{})}
+			r.active[roomID] = set
+		}
+		set.n++
+		r.reportMissingRenewalLocked(roomID)
+	})
+	return set, err
 }
 
 // reportMissingRenewalLocked reports, once per runtime, a stream opened while nothing renews the

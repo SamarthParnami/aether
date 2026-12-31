@@ -55,3 +55,10 @@ func (r *Runtime) FencedEpoch(roomID string) uint64 {
 // (see Start); renewal itself is whatever the caller makes it. Test-only on purpose: a production
 // caller that could set it could also silence the one signal that it forgot Start.
 func WithManualRenewal() Option { return func(r *Runtime) { r.manualRenewal = true } }
+
+// RoomLocks is the number of rooms somebody holds or waits for the lock of.
+func (r *Runtime) RoomLocks() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.locks)
+}

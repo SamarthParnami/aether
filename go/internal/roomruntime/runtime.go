@@ -155,9 +155,24 @@ type leaseRecord struct {
 	fenced uint64
 	held   time.Time // confirmed expiry; zero if never confirmed
 	maybe  time.Time // latest instant a lease of ours could still be live
-	// releasing: a Release did not answer. The node has stopped serving the room, so it is never
-	// treated as held or renewed again, and Shutdown retries the release.
+	// releasing: a Release is in flight or did not answer. The node has stopped serving the room, so it
+	// is never treated as held or renewed again until a new Claim wins, and Shutdown retries the release.
 	releasing bool
+	// claiming: a Claim is in flight (acquire), sent under the room's lock but not under r.mu. The
+	// record stays put until it answers: it is what counts the claim against WithMaxRooms and what
+	// makes Shutdown wait for it, so a lease it may be about to win is never stranded.
+	claiming bool
+	// The next three are about that Claim only; admit sets them afresh for each one.
+	//
+	// The Claim and a pass's Renews race at the store, and where the last write wins either may be the
+	// one that stuck. So while both are out, neither answer may raise held past the EARLIER of the two
+	// expiries they asked for, whichever answer comes first. asked is what the Claim asked for: it caps
+	// a Renew of a pass that began after it (renewOwned). ceil is the earliest expiry asked for by a
+	// Renew that landed, or may have, while the Claim was out: it caps the Claim's answer (claimed).
+	asked, ceil time.Time
+	// lost is the token of a term a pass has learned is over while the Claim was out. If the Claim's
+	// answer names that term (or an older one), it was granted before the loss, and is worth nothing.
+	lost uint64
 }
 
 // Runtime owns a set of rooms on this node. Ownership is enforced per room via the coord
@@ -173,11 +188,18 @@ type Runtime struct {
 	ttl      time.Duration
 	tailPoll time.Duration // Tail log re-read interval (bounded staleness when wakeups are missing)
 
-	// A single Runtime-wide mutex serializes all rooms, and is held across the durable append
-	// — a deliberate single-node Phase-1 simplification. Per-room serialization (a per-room
-	// lock or owner-actor goroutine) replaces it when this is sharded/scaled. Fan-out already
-	// happens outside the lock (see Commit) so subscribers can't stall or deadlock it.
+	// mu guards every map and flag below. It is held for map work only, NEVER across a store call:
+	// one slow call would otherwise stall every room on the node, and cap the whole node's commits at
+	// one per round trip to the log.
+	//
+	// What serializes a room is its own lock (lockRoom), held across that room's store calls. The
+	// order is room lock, then mu. Two things follow for anyone changing this file:
+	//   - state read under mu may be stale by the time the store has answered. Under the room lock only
+	//     a renewal pass, a prune and Shutdown's flags can have changed it, so the paths below check
+	//     again where that matters (servesLocked);
+	//   - a *roomcore.Room is touched only under its room's lock; mu guards the map, not the room.
 	mu    sync.Mutex
+	locks map[string]*roomLock // rooms somebody is working on or waiting for; see roomlock.go
 	rooms map[string]*roomcore.Room
 
 	// owned maps a room to what this node knows about its lease on it. It is NOT the same as rooms:
@@ -314,6 +336,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		now:      time.Now,
 		ttl:      defaultLeaseTTL,
 		tailPoll: defaultTailPollInterval,
+		locks:    map[string]*roomLock{},
 		rooms:    map[string]*roomcore.Room{},
 		owned:    map[string]*leaseRecord{},
 		active:   map[string]*streamSet{},
@@ -343,28 +366,32 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 func (r *Runtime) Commit(
 	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody,
 ) (*aetherv1.Event, bool, error) {
-	ev, applied, err := r.commitLocked(ctx, roomID, clientID, clientSeq, body)
+	ev, applied, err := r.persist(ctx, roomID, clientID, clientSeq, body)
 	if applied {
-		// Fan-out is the ack — published OUTSIDE the lock on purpose. Subscriber handlers run
-		// synchronously, so publishing under r.mu would let a slow subscriber stall every room
-		// and would deadlock a subscriber that calls back into Commit/Join (mutex is non-reentrant).
+		// Fan-out is the ack — published OUTSIDE the room's lock on purpose. Subscriber handlers run
+		// synchronously, so publishing under it would let a slow subscriber stall the room, and would
+		// deadlock a subscriber that calls back into Commit/Join (the lock is non-reentrant).
 		r.fanout.Publish(roomID, ev)
 	}
 	return ev, applied, err
 }
 
-// commitLocked runs the durable critical section under the lock and returns the committed
-// event without publishing it (the caller publishes after unlocking).
-func (r *Runtime) commitLocked(
+// persist runs the durable critical section under the room's lock and returns the committed event
+// without publishing it (the caller publishes after unlocking).
+func (r *Runtime) persist(
 	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody,
 ) (*aetherv1.Event, bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if err := r.acquire(ctx, roomID); err != nil {
+	unlock, err := r.lockRequest(ctx, roomID)
+	if err != nil {
 		return nil, false, err
 	}
-	room, err := r.ensureRoom(ctx, roomID)
+	defer unlock()
+
+	token, err := r.acquire(ctx, roomID)
+	if err != nil {
+		return nil, false, err
+	}
+	room, err := r.ensureRoom(ctx, roomID, token)
 	if err != nil {
 		return nil, false, err
 	}
@@ -380,14 +407,18 @@ func (r *Runtime) commitLocked(
 	ev.RoomId = roomID
 
 	// Ack-after-persist: the event is real only once the durable, conditional append wins. It is
-	// written at this term's token, so a successor that has fenced the log refuses it.
-	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), r.owned[roomID].token, ev); err != nil {
+	// written at this term's token, so a successor that has fenced the log refuses it. That is the
+	// token acquire returned, not whatever the record says now: a renewal pass may have learned
+	// meanwhile that the term is over, and the log is what decides whether this write still counts.
+	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), token, ev); err != nil {
 		if errors.Is(err, logstore.ErrFenced) {
-			return nil, false, r.deposedLocked(ctx, roomID, err)
+			return nil, false, r.deposed(ctx, roomID, err)
 		}
 		// A conflict, or an unknown outcome (the write may have landed): the log is the answer, so
 		// discard the copy and let the next access rebuild from it.
+		r.mu.Lock()
 		delete(r.rooms, roomID)
+		r.mu.Unlock()
 		return nil, false, err
 	}
 	return ev, true, nil
@@ -407,13 +438,17 @@ func (r *Runtime) commitLocked(
 //
 // With ForClient, the result also carries that client's dedup mark (Joined.LastClientSeq).
 func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (*aetherv1.Joined, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if err := r.acquire(ctx, roomID); err != nil {
+	unlock, err := r.lockRequest(ctx, roomID)
+	if err != nil {
 		return nil, err
 	}
-	room, err := r.ensureRoom(ctx, roomID)
+	defer unlock()
+
+	token, err := r.acquire(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+	room, err := r.ensureRoom(ctx, roomID, token)
 	if err != nil {
 		return nil, err
 	}
@@ -431,7 +466,7 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 		opt(&jo)
 	}
 	if jo.clientID != "" {
-		// Read from the SAME snapshot as the state, under r.mu (held across Apply+Append), so the
+		// Read from the SAME snapshot as the state, under the room's lock (held across Apply+Append), so the
 		// mark counts exactly the commits folded into snap.RoomSeq.
 		joined.LastClientSeq = snap.Dedup[jo.clientID]
 	}
@@ -476,6 +511,9 @@ func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.cli
 // binary, a gateway holding a slightly stale fleet view can still rank this pod first — and if the
 // rooms were released before the view caught up, that gateway would place them straight back onto
 // the pod that is exiting. The wait covers the staleness; draining covers whatever slips through it.
+//
+// A room whose Claim was already on its way to the store when this is called may still be admitted.
+// It is owned like any other from then on, and Shutdown hands it back.
 func (r *Runtime) SetDraining(draining bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -491,23 +529,40 @@ func (r *Runtime) SetDraining(draining bool) {
 // is how a rolling deploy quietly turns into a TTL of dead rooms. The node stops serving the room
 // either way, keeps it out of renewal, and a later Shutdown retries the release.
 //
-// Unlike Shutdown this holds the node-wide lock across the one coord call: with the node still open,
-// releasing outside it would let a concurrent request re-claim the room between our decision and the
-// store's, leaving us believing we own a lease the store has just handed back. Shutdown avoids the
-// race by closing the node first, which is why it alone releases outside the lock.
+// It holds the room's lock across the store call, so it waits for the request in flight on the room
+// (ctx bounds the wait) and no request can re-claim the room between our decision and the store's,
+// which would leave us believing we own a lease the store has just handed back. Other rooms carry on.
 func (r *Runtime) Release(ctx context.Context, roomID string) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.rooms, roomID) // stop serving it whatever the store says
-	r.endStreamsLocked(roomID)
-	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
-		if rec := r.owned[roomID]; rec != nil {
-			rec.releasing = true
-		}
+	unlock, err := r.lockRoom(ctx, roomID)
+	if err != nil {
+		r.mu.Lock()
+		r.stopServingLocked(roomID)
+		r.mu.Unlock()
 		return coordErr(ctx, "release", roomID, err)
 	}
+	defer unlock()
+
+	r.mu.Lock()
+	r.stopServingLocked(roomID) // whatever the store says
+	r.mu.Unlock()
+	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
+		return coordErr(ctx, "release", roomID, err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	delete(r.owned, roomID)
 	return nil
+}
+
+// stopServingLocked ends this node's service of a room it is handing back or has been refused:
+// the materialized copy goes, its streams end, and the lease record, if there is one, stays only
+// so that a release that does not answer can be retried. Caller must hold r.mu.
+func (r *Runtime) stopServingLocked(roomID string) {
+	delete(r.rooms, roomID)
+	r.endStreamsLocked(roomID)
+	if rec := r.owned[roomID]; rec != nil {
+		rec.releasing = true
+	}
 }
 
 // Shutdown relinquishes EVERY room this node owns and permanently stops it taking on more. It is
@@ -535,10 +590,13 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 // failed stays recorded, so calling Shutdown again RETRIES it — a nil from a retry means the leases
 // really were handed back, not that the first attempt forgot them.
 //
-// The releases run OUTSIDE the node-wide lock, up to WithLeaseParallelism at a time: holding the
-// lock across one store round-trip per room serially would stall every other call on the node for
-// the whole drain, and spend the drain budget on latency rather than on rooms. It is safe because
-// closed is set first under the lock, so nothing can re-claim a room while its release is in flight.
+// The releases go out up to WithLeaseParallelism at a time: one store round-trip per room serially
+// would spend the drain budget on latency rather than on rooms. Each takes its room's lock first, so
+// it waits for the request in flight on that room (ctx bounds the wait). That is what covers a Claim
+// already on its way to the store: its room is recorded before it is sent (admit), so it is on the
+// list here, and released after it is granted rather than before. Nothing can claim a room after
+// that, because closed is set first. Waiting takes up none of the parallelism, and the idle rooms go
+// first: rooms stuck in the store cost the others nothing.
 // The background renewal loop is stopped (and waited for) before any release goes out.
 //
 // PASS A FRESH, BOUNDED CONTEXT — never the signal context. The canonical wiring is a trap:
@@ -577,9 +635,35 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	// coord.Release is a no-op unless this node is the current holder, so releasing a room whose
 	// lease we already lost (or never got — an unanswered Claim) cannot revoke anyone else's claim.
 	errs := make([]error, len(rooms))
+	busy := make([]bool, len(rooms))
 	r.forEachBounded(len(rooms), func(i int) {
+		unlock, ok := r.tryLockRoom(rooms[i])
+		if !ok {
+			busy[i] = true
+			return
+		}
+		defer unlock()
 		errs[i] = r.coord.Release(ctx, rooms[i], r.nodeID)
 	})
+	var waiting sync.WaitGroup
+	calls := make(chan struct{}, r.leaseParallelism)
+	for i := range rooms {
+		if !busy[i] {
+			continue
+		}
+		waiting.Go(func() {
+			unlock, err := r.lockRoom(ctx, rooms[i])
+			if err != nil {
+				errs[i] = err
+				return
+			}
+			defer unlock()
+			calls <- struct{}{}
+			defer func() { <-calls }()
+			errs[i] = r.coord.Release(ctx, rooms[i], r.nodeID)
+		})
+	}
+	waiting.Wait()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -624,11 +708,12 @@ func (r *Runtime) holdsLocked(roomID string, now time.Time) bool {
 // pruneLocked drops every record no lease of ours can still be behind (now >= maybe), together with
 // its materialized room, and returns how many it dropped. A lapsed lease needs no Release, so
 // dropping the record loses nothing Shutdown would have done; and a materialized copy of a room we
-// no longer own is one a later takeover would have to distrust anyway. Caller must hold r.mu.
+// no longer own is one a later takeover would have to distrust anyway. A record with a Claim in
+// flight stays: that claim may be winning the room. Caller must hold r.mu.
 func (r *Runtime) pruneLocked(now time.Time) int {
 	n := 0
 	for roomID, rec := range r.owned {
-		if !now.Before(rec.maybe) {
+		if !rec.claiming && !now.Before(rec.maybe) {
 			delete(r.owned, roomID)
 			delete(r.rooms, roomID)
 			n++
@@ -637,12 +722,14 @@ func (r *Runtime) pruneLocked(now time.Time) int {
 	return n
 }
 
-// heldCountLocked is the number of rooms this node ACTUALLY owns right now — what a capacity cap has
-// to be measured against. Caller must hold r.mu.
+// heldCountLocked is the number of rooms this node ACTUALLY owns right now, plus those it has asked
+// the store for and not heard back about — what a capacity cap has to be measured against. Claims on
+// different rooms run side by side, so without the second part any number of them could pass the cap
+// together. Caller must hold r.mu.
 func (r *Runtime) heldCountLocked(now time.Time) int {
 	n := 0
-	for roomID := range r.owned {
-		if r.holdsLocked(roomID, now) {
+	for roomID, rec := range r.owned {
+		if rec.claiming || r.holdsLocked(roomID, now) {
 			n++
 		}
 	}
@@ -652,54 +739,101 @@ func (r *Runtime) heldCountLocked(now time.Time) int {
 // acquire confirms this node holds the room's ownership lease, claiming it if the room is free
 // or expired and renewing it if already held with TTL/2 or less left (more than that, and the
 // confirmed lease is used as it is — no store call). On failure another node is the live owner: the
-// stale in-memory room is dropped and ErrNotOwner returned. Caller must hold r.mu.
+// stale in-memory room is dropped and ErrNotOwner returned. It returns the term's fencing token,
+// which every write under this call must carry.
+//
+// Caller must hold the room's lock, and not r.mu: the Claim and the Fence are store calls.
 //
 // The granted lease is recorded in owned: its expiry (a capacity cap has to count live leases, not
 // rooms ever touched) and its fencing token. A renewal pass uses the token to tell "the record I
 // renewed" from "a newer grant that replaced it while the Renew was in flight"; and a token this
 // node has not served under yet starts a new term, which must fence the log before anything is read
 // or written (see the package doc).
-func (r *Runtime) acquire(ctx context.Context, roomID string) error {
+func (r *Runtime) acquire(ctx context.Context, roomID string) (token uint64, err error) {
+	token, now, claim, err := r.admit(roomID)
+	if err != nil {
+		return 0, err
+	}
+	if claim {
+		lease, ok, err := r.coord.Claim(ctx, roomID, r.nodeID, r.addr, now, r.ttl)
+		if token, err = r.claimed(ctx, roomID, lease, ok, err); err != nil {
+			return 0, err
+		}
+	}
+	return token, r.fence(ctx, roomID, token)
+}
+
+// admit is acquire's decision before any store call: serve the room under the token of the lease
+// already held (claim false), refuse it, or go and claim it. Before a claim it records the room as
+// possibly ours, because from the moment the call is sent it may be.
+func (r *Runtime) admit(roomID string) (token uint64, now time.Time, claim bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now = r.now()
 	// A shut-down node must never re-claim. Shutdown released these rooms so a survivor could take
 	// them immediately; claiming again here would snatch one straight back.
 	if r.closed {
-		return ErrNotOwner
+		return 0, now, false, ErrNotOwner
+	}
+	if r.freshLocked(roomID, now) {
+		return r.owned[roomID].token, now, false, nil
 	}
 	// Admission gates apply only to rooms this node does not already hold. Serving an owned room is
 	// never refused: draining hands rooms over one at a time (a blanket refusal would cut every live
 	// session the moment preStop fired), and a capacity cap declines new work rather than evicting
 	// existing work.
-	now := r.now()
-	held := r.holdsLocked(roomID, now)
-	if held && r.owned[roomID].held.Sub(now) > r.ttl/2 {
-		// Fresh enough to serve from what the store already told us, without asking it again. This
-		// is what keeps the hot paths free of lease writes — Broadcast carries every cursor move and
-		// presence ping, and a Claim is one conditional write each. The background loop renews a room
-		// that has readers every TTL/3, so it never gets here with TTL/2 or less left; a room with
-		// only writers is extended by the first request past the halfway mark, at most one Claim per
-		// TTL/2. Serving on a confirmed, unexpired lease is the same belief the renewal loop acts on;
-		// the log's fence is the backstop if that belief is wrong. This is what puts the clock-skew
-		// SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead than that could take
-		// the room while this one is still inside this branch, and the log's fence is then what
-		// refuses this node's writes. The fence step itself still runs: it is a no-op once this term
-		// has fenced, and the only thing that serves a term whose fence did not land is nothing.
-		return r.fenceLocked(ctx, roomID)
-	}
-	if !held {
+	if !r.holdsLocked(roomID, now) {
 		// A new ownership term starts with an empty presence table: one kept from an earlier term
 		// missed every beat sent to the owner in between and would declare those people gone.
 		r.dropPresenceLocked(roomID)
 		if r.draining {
-			return ErrDraining
+			return 0, now, false, ErrDraining
 		}
 		if r.maxRooms > 0 {
 			r.pruneLocked(now)
 			if r.heldCountLocked(now) >= r.maxRooms {
-				return ErrAtCapacity
+				return 0, now, false, ErrAtCapacity
 			}
 		}
 	}
-	lease, ok, err := r.coord.Claim(ctx, roomID, r.nodeID, r.addr, now, r.ttl)
+	rec := r.recordLocked(roomID)
+	rec.claiming, rec.asked, rec.ceil, rec.lost = true, now.Add(r.ttl), time.Time{}, 0
+	rec.extendMaybe(rec.asked)
+	return 0, now, true, nil
+}
+
+// freshLocked reports whether the room can be served from what the store already told us, without
+// asking it again: a held lease with more than TTL/2 left. This is what keeps the hot paths free of
+// lease writes — Broadcast carries every cursor move and presence ping, and a Claim is one conditional
+// write each. The background loop renews a room that has readers every TTL/3, so it never gets here
+// with TTL/2 or less left; a room with only writers is extended by the first request past the halfway
+// mark, at most one Claim per TTL/2. Serving on a confirmed, unexpired lease is the same belief the
+// renewal loop acts on; the log's fence is the backstop if that belief is wrong. This is what puts the
+// clock-skew SLO at TTL/2 (defaultLeaseTTL): a node whose clock runs further ahead than that could
+// take the room while this one still calls it fresh, and the log's fence is then what refuses this
+// node's writes. It says nothing about the fence itself: see servesLocked. Caller must hold r.mu.
+func (r *Runtime) freshLocked(roomID string, now time.Time) bool {
+	return r.holdsLocked(roomID, now) && r.owned[roomID].held.Sub(now) > r.ttl/2
+}
+
+// servesLocked reports whether this node still serves the room under the term token names: the log
+// is fenced at it, and nobody has learned since that the term is over (a renewal pass the store
+// refused, a prune, a release, Shutdown). It is what a request checks again after a store call before
+// it leaves anything behind in the maps. Caller must hold r.mu.
+func (r *Runtime) servesLocked(roomID string, token uint64) bool {
+	rec := r.owned[roomID]
+	return !r.closed && rec != nil && !rec.releasing && token != 0 && rec.token == token && rec.fenced == token
+}
+
+// claimed applies the answer to acquire's Claim and returns the granted token.
+func (r *Runtime) claimed(
+	ctx context.Context, roomID string, lease coord.Lease, ok bool, err error,
+) (uint64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Under the room's lock with claiming set, nothing drops the record (pruneLocked, dropTermLocked).
+	rec := r.owned[roomID]
+	rec.claiming = false
 	if err != nil {
 		// The store did not answer, so we do NOT know we lost the room. Keep the materialized copy
 		// and surface the failure as itself: returning ErrNotOwner here would tell the gateway to
@@ -707,61 +841,116 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		// store that is already failing. Ambiguity freezes.
 		//
 		// We do not know we WON it either — the write may have landed and only the answer been
-		// lost. So the room is recorded as possibly ours until now+ttl (not held: nothing is served
-		// on it), which is what makes Shutdown release it rather than strand it for a full TTL.
-		r.recordLocked(roomID).extendMaybe(now.Add(r.ttl))
-		return coordErr(ctx, "claim", roomID, err)
+		// lost. So the room stays recorded as possibly ours until now+ttl (not held: nothing is
+		// served on it), which is what makes Shutdown release it rather than strand it for a full TTL.
+		return 0, coordErr(ctx, "claim", roomID, err)
 	}
 	if !ok {
 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
 		delete(r.owned, roomID)
 		r.endStreamsLocked(roomID)
-		return ErrNotOwner
+		return 0, ErrNotOwner
 	}
-	rec := r.recordLocked(roomID)
+	if rec.lost != 0 && lease.Token <= rec.lost {
+		// Granted before a pass learned that this very term is over (dropTermLocked): old news.
+		// Nothing is held; the record stays until maybe, in case there is a lease of ours after all.
+		return 0, ErrNotOwner
+	}
 	if rec.token != lease.Token {
 		// A new term — the first grant, or the lease lapsed and was taken again (by anyone, us
 		// included) since. A copy materialized under the old term may be missing whatever the
 		// owners in between wrote, so it is dropped and rebuilt from the log after the fence. The
-		// presence table goes with it, as above: this node may have believed it held the room all
+		// presence table goes with it, as in admit: this node may have believed it held the room all
 		// along (a slow clock) and still have missed the beats sent to the owner in between.
 		delete(r.rooms, roomID)
 		r.dropPresenceLocked(roomID)
 	}
 	rec.token, rec.held, rec.releasing = lease.Token, lease.Expiry, false
+	if !rec.ceil.IsZero() && rec.ceil.Before(rec.held) {
+		rec.held = rec.ceil
+	}
 	rec.extendMaybe(lease.Expiry)
-	return r.fenceLocked(ctx, roomID)
+	if r.closed {
+		// Shutdown began while the Claim was out. It is waiting for this room's lock, and hands the
+		// lease back as soon as this request lets go.
+		return 0, ErrNotOwner
+	}
+	return lease.Token, nil
 }
 
-// fenceLocked makes sure the log has been fenced at this node's current token before anything is
-// served under it. From the moment the fence lands every older term's write is refused, so the Read
-// that rebuilds the room (ensureRoom, after this) sees everything a predecessor will ever write.
-// Once per term — one store write per takeover, not per request. The room must have a confirmed
-// record. Caller must hold r.mu.
-func (r *Runtime) fenceLocked(ctx context.Context, roomID string) error {
-	rec := r.owned[roomID]
-	if rec.token == 0 {
+// confirm runs then, under r.mu, once this node is confirmed to own the room: what a Broadcast and a
+// stream open need, neither of which touches the room's state. A room held on a fresh lease and
+// already fenced needs no store call, so it does not wait for the room's lock either: a cursor must
+// not queue behind a slow commit in its own room.
+func (r *Runtime) confirm(ctx context.Context, roomID string, then func()) error {
+	fast := func() bool {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if !r.freshLocked(roomID, r.now()) || !r.servesLocked(roomID, r.owned[roomID].token) {
+			return false
+		}
+		then()
+		return true
+	}
+	if fast() {
+		return nil
+	}
+
+	unlock, err := r.lockRequest(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	token, err := r.acquire(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.servesLocked(roomID, token) {
+		return termEnded(roomID)
+	}
+	then()
+	return nil
+}
+
+// fence makes sure the log has been fenced at this term's token before anything is served under it.
+// From the moment the fence lands every older term's write is refused, so the Read that rebuilds the
+// room (ensureRoom, after this) sees everything a predecessor will ever write. Once per term — one
+// store write per takeover, not per request. While the log does not answer, every request on the room
+// tries again, a cursor included, one after the other under the room's lock; other rooms do not
+// notice. Caller must hold the room's lock, and not r.mu.
+func (r *Runtime) fence(ctx context.Context, roomID string, token uint64) error {
+	if token == 0 {
 		// 0 is the log's epoch before any fence, and "never fenced" here: a term at token 0 would
 		// count as fenced without a Fence, and write at an epoch every older writer still passes.
 		// The coordinator contract starts tokens at 1 (coord/dynamo refuses to hand out a 0), so
 		// this is a broken adapter. Serve nothing, and say so.
 		return fmt.Errorf("%w: room %q granted at token 0, which cannot fence the log", ErrZeroToken, roomID)
 	}
-	if rec.fenced == rec.token {
+	r.mu.Lock()
+	rec := r.owned[roomID]
+	done := rec != nil && rec.token == token && rec.fenced == token
+	r.mu.Unlock()
+	if done {
 		return nil
 	}
-	if err := r.log.Fence(ctx, roomID, rec.token); err != nil {
+	if err := r.log.Fence(ctx, roomID, token); err != nil {
 		if errors.Is(err, logstore.ErrFenced) {
 			// The log already carries a higher epoch than the lease we hold. Either a successor
 			// fenced it — our belief is stale — or the coordinator's tokens went backwards; serving
 			// would be unsafe either way.
-			return r.deposedLocked(ctx, roomID, err)
+			return r.deposed(ctx, roomID, err)
 		}
 		// Unknown outcome. The lease is ours, but nothing is served until a fence lands; the next
 		// request retries it (Fence is idempotent at an equal epoch).
-		return fenceErr(ctx, roomID, rec.token, err)
+		return fenceErr(ctx, roomID, token, err)
 	}
-	rec.fenced = rec.token
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if rec := r.owned[roomID]; rec != nil && rec.token == token {
+		rec.fenced = token
+	}
 	return nil
 }
 
@@ -782,7 +971,7 @@ func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error
 	}
 }
 
-// deposedLocked ends this node's term on a room the log has fenced it out of: a newer owner has
+// deposed ends this node's term on a room the log has fenced it out of: a newer owner has
 // raised the room's epoch, so nothing this term writes can land. The node stops serving the room,
 // stops renewing it, and hands the lease back — dropping only the in-memory copy would leave it
 // renewing a lease it can no longer use, with the directory still naming it, so the gateway would
@@ -790,22 +979,41 @@ func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error
 // no-op at the store; if it does not answer, the record stays as releasing so Shutdown retries it.
 //
 // The returned error matches both ErrNotOwner (what the caller acts on: re-resolve and retry; the
-// write did not land) and the store's cause. Caller must hold r.mu.
-func (r *Runtime) deposedLocked(ctx context.Context, roomID string, cause error) error {
-	delete(r.rooms, roomID)
-	r.endStreamsLocked(roomID)
+// write did not land) and the store's cause. Caller must hold the room's lock, and not r.mu.
+func (r *Runtime) deposed(ctx context.Context, roomID string, cause error) error {
+	r.mu.Lock()
+	r.stopServingLocked(roomID)
 	rec := r.owned[roomID]
+	if rec != nil {
+		rec.fenced = 0 // never serve this term again, even if a re-claim gets the same token
+	}
+	r.mu.Unlock()
 	if rec == nil {
 		return fmt.Errorf("%w: %w", ErrNotOwner, cause)
 	}
-	rec.fenced, rec.releasing = 0, true // never serve or renew this term again
 	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
 		// Reported, not wrapped: the caller's action is ErrNotOwner's, whatever the store said, so
 		// the release error must not also match ErrCoordUnavailable.
 		return fmt.Errorf("%w: %w (release: %s)", ErrNotOwner, cause, err.Error())
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	delete(r.owned, roomID)
 	return fmt.Errorf("%w: %w", ErrNotOwner, cause)
+}
+
+// dropTermLocked forgets a lease the store says this node does not hold, and ends the room's service.
+// If a Claim is in flight the record itself stays, emptied of the lost term: the claim may be winning
+// the room back, and Shutdown must still find it. Caller must hold r.mu.
+func (r *Runtime) dropTermLocked(roomID string) {
+	delete(r.rooms, roomID)
+	r.endStreamsLocked(roomID)
+	rec := r.owned[roomID]
+	if rec == nil || !rec.claiming {
+		delete(r.owned, roomID)
+		return
+	}
+	*rec = leaseRecord{claiming: true, asked: rec.asked, maybe: rec.maybe, lost: rec.token}
 }
 
 // recordLocked returns the room's lease record, creating an empty one. Caller must hold r.mu.
@@ -825,17 +1033,27 @@ func (l *leaseRecord) extendMaybe(t time.Time) {
 	}
 }
 
-// ensureRoom returns the in-memory room, rebuilding it from the durable log on first access.
-// Caller must hold r.mu.
-func (r *Runtime) ensureRoom(ctx context.Context, roomID string) (*roomcore.Room, error) {
-	if room := r.rooms[roomID]; room != nil {
+// ensureRoom returns the in-memory room, rebuilding it from the durable log on first access. The
+// copy is kept only for the term it was read in: if the term ended while the log was being read,
+// the answer is ErrNotOwner, so rooms never holds a room owned does not. Caller must hold the room's
+// lock, and not r.mu, with token from acquire.
+func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (*roomcore.Room, error) {
+	r.mu.Lock()
+	room := r.rooms[roomID]
+	r.mu.Unlock()
+	if room != nil {
 		return room, nil
 	}
 	events, err := r.log.Read(ctx, roomID, 0) // full log; snapshots are an optimization added later
 	if err != nil {
 		return nil, err
 	}
-	room := roomcore.RestoreAndReplay(roomcore.Snapshot{}, events)
+	room = roomcore.RestoreAndReplay(roomcore.Snapshot{}, events)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.servesLocked(roomID, token) {
+		return nil, termEnded(roomID)
+	}
 	r.rooms[roomID] = room
 	return room, nil
 }
