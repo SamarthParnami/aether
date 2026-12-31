@@ -123,7 +123,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	var b Backends
 	if o.backends != nil {
 		b = *o.backends
-	} else if b, err = openBackends(ctx, cfg, cmp.Or(o.reapEvery, memoryReapInterval)); err != nil {
+	} else if b, err = openBackends(ctx, cfg, cmp.Or(o.reapEvery, memoryReapInterval), log); err != nil {
 		if errors.Is(err, errNotWired) {
 			err = fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
@@ -133,6 +133,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	n := &Node{cfg: cfg, configuredID: configuredID, log: log, now: now, b: b, serveErr: make(chan error, 3)}
 	n.m = newMetrics(cfg.NodeID, now)
 	n.m.redisEnabled = cfg.RedisAddr != ""
+	n.m.redis = b.Redis
 
 	// Bind every listener before wiring anything that publishes an address: the advertised RPC
 	// address goes into every lease this node claims, so it has to be known — and, with port 0,
@@ -196,6 +197,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		roomruntime.WithLeaseTTL(cfg.LeaseTTL),
 		roomruntime.WithMaxRooms(cfg.MaxRooms),
 		roomruntime.WithLogger(log),
+		roomruntime.WithPresenceIntervals(cfg.PresenceIntervals()),
 		// Tail's log poll keeps roomruntime's default (3s) and is deliberately not tightened. It runs
 		// per SUBSCRIBER stream, so against DynamoDB it is the largest read cost in the system: a
 		// quiet room's subscriber issues one Query (≥0.5 RCU) per poll, so 1,000 rooms × 30 watchers
@@ -228,6 +230,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 			SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
 		}),
 		gateway.WithExpiryClock(expiryClock{now: now}),
+		gateway.WithPresenceIntervals(cfg.PresenceIntervals()),
 	}
 	if len(cfg.AllowedOrigins) > 0 {
 		gwOpts = append(gwOpts, gateway.WithOriginPatterns(cfg.AllowedOrigins...))

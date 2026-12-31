@@ -33,6 +33,12 @@ export default tseslint.config(
     ...reactHooks.configs.flat.recommended,
   },
 
+  // Playwright fixtures: `use` is not a hook, and an empty pattern is how a fixture says "no deps".
+  {
+    files: ['apps/*/e2e/**/*.ts'],
+    rules: { 'react-hooks/rules-of-hooks': 'off', 'no-empty-pattern': 'off' },
+  },
+
   // Root config files (eslint.config.js, vitest.config.ts, …): no type info needed.
   {
     files: ['*.ts', '*.js', '*.mjs', '*.cjs'],
