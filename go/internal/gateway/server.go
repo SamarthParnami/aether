@@ -25,10 +25,11 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/presence"
+	"github.com/SamarthParnami/aether/go/internal/protocol"
 )
 
 const (
-	maxFrameBytes = 1 << 20 // per-frame read cap (1 MiB)
+	maxFrameBytes = protocol.MaxClientFrameBytes // per-frame read cap; a bigger frame is closed 1009
 	writeTimeout  = 10 * time.Second
 	outQueue      = 64 // buffered outbound frames per connection
 	opsQueue      = 64 // buffered inbound room frames awaiting the ops worker
@@ -82,6 +83,8 @@ type Server struct {
 	// drainBoundReached, if set, runs in finishOps when the drain bound fires, before the ops
 	// worker's calls are cancelled. Tests only, to make the cancel land last at that instant.
 	drainBoundReached func()
+
+	wildcardLog sampledLog // the "*"-without-admin refusal line, at most once per refusalLogEvery
 }
 
 // Observer receives gateway events for metrics. Every field is optional. Hooks run on the
@@ -192,8 +195,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ErrWildcardNotAdmin) {
 			// A correctly signed token that its issuer should never have minted: worth an operator's
 			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
-			// sentinel's text is fixed: no token, sub or room reaches the log.
-			log.Printf("gateway: handshake refused: %v", ErrWildcardNotAdmin)
+			// sentinel's text is fixed: no token, sub or room reaches the log. A replayed token must
+			// not flood the log either, so this is at most one line per refusalLogEvery.
+			s.wildcardLog.event(s.clock.Now(), "gateway: handshake refused: "+ErrWildcardNotAdmin.Error())
 		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return

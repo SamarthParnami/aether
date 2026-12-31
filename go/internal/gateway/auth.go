@@ -27,8 +27,8 @@ const (
 
 // AllRooms is the Rooms entry that grants access to every room (an admin's scope). Only an admin
 // token may carry it: JWTAuthenticator refuses it for any other role (ErrWildcardNotAdmin), and the
-// classroom policy denies it to non-admins on its own. Principal.MayAccess honours it for any
-// principal, so in-process and DevAuthenticator principals keep working.
+// classroom policy denies it to non-admins on its own. The gateway's room-scope check honours it
+// for any principal, so in-process and DevAuthenticator principals keep working.
 const AllRooms = "*"
 
 // Principal is the authenticated identity behind a connection. ID is the stable basis from which a
@@ -58,7 +58,7 @@ func ParseRole(s string) (string, error) {
 	case RoleStudent, RoleTutor, RoleAdmin:
 		return s, nil
 	default:
-		return "", fmt.Errorf("%w: unknown role %q", ErrUnauthenticated, s)
+		return "", fmt.Errorf("%w: unknown role (want student, tutor or admin, exact spelling)", ErrUnauthenticated)
 	}
 }
 
