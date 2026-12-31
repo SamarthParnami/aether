@@ -90,7 +90,7 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
 
 ## Where it runs
 
-In browsers, in Node 22 and in React Native, from the same code. What differs between them is in one
+In browsers, in Node 22 and in React Native 0.88 or later, from the same code. What differs between them is in one
 place, `platform.ts` in the client: an id, a clock, opening a WebSocket, and hearing that the app went
 to the background, came back or is closing. Each has a default that uses what is there; replace any of
 them with `options={{ platform: { … } }}`.
@@ -98,8 +98,8 @@ them with `options={{ platform: { … } }}`.
 - **Without a page, nothing says that the app came back.** On a phone, pass `onForeground`,
   `onBackground` and `inBackground` (from React Native's `AppState`), or a dead connection is noticed
   only by the next keepalive.
-- **React Native needs a global `TextDecoder`.** 0.88 is the first version that has one; before that,
-  load a polyfill ahead of the SDK.
+- **React Native 0.88 is the lowest version supported.** It is the first with a global `TextDecoder`,
+  and the SDK cannot start without one.
 - **Only Node and React Native can send headers** with a WebSocket (`webSocketTransport(url, { headers })`).
   In a browser the token has to be in the URL.
 
