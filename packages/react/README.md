@@ -43,6 +43,12 @@ function Lesson() {
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
 - **The server decides who may do what.** A refused write rejects with a `NackError`. `role` in
   `useParticipants()` is only what that person's client claims.
+- **When the token ends in mid-class**, the server closes with code 4401 and the room reconnects with
+  whatever `dial` gives it. If you cache tokens, drop yours when `dial` is called with
+  `lastClose.code === CLOSE_TOKEN_ENDED`, and also after a dial that failed: a token that ended while
+  you were offline is refused, and that looks like no network. `createDialer` in
+  [the demo](../../apps/web/src/session.ts) does both. `useRoom().lastClose()` has the code of the last
+  connection that ended.
 - **A new `dial` function does not reconnect; a new `roomId` does.** To join as another user, change
   the provider's `key`.
 - **Closing a room loses the writes it has not sent yet.** That is a page reload, unmounting the
@@ -81,6 +87,21 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
   gateway refuses the interval you chose, its own is used.
 - Less than 20 s is refused: a browser runs a hidden tab's timers once a minute, so its user would
   seem to leave and come back.
+
+## Where it runs
+
+In browsers, in Node 22 and in React Native 0.88 or later, from the same code. What differs between them is in one
+place, `platform.ts` in the client: an id, a clock, opening a WebSocket, and hearing that the app went
+to the background, came back or is closing. Each has a default that uses what is there; replace any of
+them with `options={{ platform: { … } }}`.
+
+- **Without a page, nothing says that the app came back.** On a phone, pass `onForeground`,
+  `onBackground` and `inBackground` (from React Native's `AppState`), or a dead connection is noticed
+  only by the next keepalive.
+- **React Native 0.88 is the lowest version supported.** It is the first with a global `TextDecoder`,
+  and the SDK cannot start without one.
+- **Only Node and React Native can send headers** with a WebSocket (`webSocketTransport(url, { headers })`).
+  In a browser the token has to be in the URL.
 
 ## Debugging
 

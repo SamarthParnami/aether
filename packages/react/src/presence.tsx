@@ -65,19 +65,20 @@ export class PresenceTracker {
 
   start(): void {
     const { room } = this;
+    let left = false;
     this.stops = [
       room.subscribeEphemeral((from, body) => this.receive(from, body)),
       room.subscribeConnection(() => this.onConnection()),
       room.subscribeBroadcastRefused((reason) => this.onRefused(reason)),
+      room.platform.onClosing(() => {
+        left = true;
+        this.announce(true);
+      }),
+      room.platform.onForeground(() => {
+        if (left) this.announce(); // the page came back after all
+        left = false;
+      }),
     ];
-    const leave = (): void => this.announce(true);
-    const back = (): void => this.announce();
-    window.addEventListener('pagehide', leave);
-    window.addEventListener('pageshow', back);
-    this.stops.push(() => {
-      window.removeEventListener('pagehide', leave);
-      window.removeEventListener('pageshow', back);
-    });
     this.onConnection();
   }
 
