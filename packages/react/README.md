@@ -47,11 +47,14 @@ function Lesson() {
   unconfirmed write, but not one made by another component.
 - **Setters return a promise you may ignore.** A failure shows up in `error` and is never an
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
-- **Offline, only the newest unsent write for the same thing is kept**: the slide, one person's mute,
-  one person's hand, or one key. So a teacher who clicks through five slides without a connection does
-  not walk the class through all five. The promise of a write that was replaced ends together with the
-  newest one's. Admin overrides are all sent, because each has its reason. When 500 writes wait, the
-  next one is refused with a `QueueFullError`: ask the user to wait for the connection.
+- **While the room is not `live`, only the newest unsent write for the same thing is kept**: the slide,
+  one person's mute, one person's hand, or one key. That is offline, before the first join, and while
+  the room is `frozen`. So a teacher who clicks through five slides without a connection does not walk
+  the class through all five. The promise of a write that was replaced ends together with the newest
+  one's. Admin overrides are all sent, because each has its reason. When 500 writes wait, the next one
+  is refused with a `QueueFullError`: ask the user to wait.
+- **A key holds a value, not a list of messages.** Give each chat message or answer a key of its own,
+  or an unsent one gives way to the next.
 - **The server decides who may do what.** A refused write rejects with a `NackError`. `role` in
   `useParticipants()` is only what that person's client claims.
 - **Signing in.** `getToken` may answer a string, or `{ token, expiresInSeconds }`. A room uses its

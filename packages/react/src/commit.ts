@@ -19,8 +19,8 @@ export interface CommitState {
 type Commit = (event: EventInit) => Promise<void>;
 
 /**
- * Durably commit events. The promise resolves once the event is in the log and rejects if the server
- * refused it. It may be ignored: failures also show up in `error`, never as an unhandled rejection.
+ * Durably commit events. The promise resolves once the event, or a newer one for the same thing that
+ * replaced it before it was sent, is in the log, and rejects if the server refused it. It may be ignored: failures also show up in `error`, never as an unhandled rejection.
  * A write made while offline stays pending and is sent after the reconnect.
  */
 export function useCommit(): [Commit, CommitState] {
