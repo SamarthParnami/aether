@@ -25,10 +25,11 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/presence"
+	"github.com/SamarthParnami/aether/go/internal/protocol"
 )
 
 const (
-	maxFrameBytes = 1 << 20 // per-frame read cap (1 MiB)
+	maxFrameBytes = protocol.MaxClientFrameBytes // per-frame read cap; a bigger frame is closed 1009
 	writeTimeout  = 10 * time.Second
 	outQueue      = 64 // buffered outbound frames per connection
 	opsQueue      = 64 // buffered inbound room frames awaiting the ops worker
