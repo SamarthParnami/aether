@@ -40,8 +40,8 @@ func TestRetentionARoomThatRunsOutWhileItIsOpen(t *testing.T) {
 				}()
 				<-ready
 
-				// Past every expiry, whatever opening the room has moved.
-				r.clock.Advance(2 * dynamolog.DefaultRetention)
+				// Just past the 15 days from the last write: opening the room an hour ago has not moved them.
+				r.clock.Advance(time.Hour + time.Minute)
 				if reaped {
 					r.reap(t)
 				}

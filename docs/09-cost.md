@@ -190,7 +190,8 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   - **Only writing keeps a room** (decided Dec 31 2026). Opening one takes a single conditional write
     (the Fence), which raises the epoch and moves no expiry. Before, it re-stamped the whole log while
     everybody waited: simulated at 1.5 s for 1,200 events and 11 s for 6,000.
-  - So a class that is open and not written to when its 15 days run out goes all the same.
+  - So a class that is open and not written to when its 15 days run out goes all the same. Whoever has it
+    open is sent the empty class, and what is written to it from then on (#172).
   - The first write more than 2 days after the last pass starts a new one: 4 chunks itself, the rest
     by later Appends, or in the background 5 s after the last of them. 1,200 events are 13
     transactions and ≈2,400 WRU, ≈$0.0015. (The runtime writes no snapshots yet; WriteSnapshot would
