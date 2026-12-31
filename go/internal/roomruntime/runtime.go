@@ -213,6 +213,8 @@ type Runtime struct {
 	// their Renews in one order and apply the answers in the other, which defeats the cap on belief.
 	// Taken before mu, never while holding it.
 	passMu sync.Mutex
+	// checkFrom is the room the next pass's directory checks start at (checkOwners); guarded by passMu.
+	checkFrom string
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
@@ -522,16 +524,11 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 //
 // Idempotent. Safe to call with rooms still materialized; they are dropped.
 //
-// SCOPE: this releases leases. It does NOT tear down in-flight Tail/Subscribe streams — those end
-// when the RPC server's context is cancelled (http.Server.Shutdown), which is the binary's job and
-// lands with cmd/.
-//
-// STREAMS: every stream on the node ends here with ErrNotOwner, and Release ends a room's streams
-// as it hands the room over. So a drain that releases rooms one at a time (preStop) moves each room's
-// readers to its new owner as it goes — staggered reconnects, onto a live owner — rather than every
-// reader on the node disconnecting at once when the process exits. Shutdown ends whatever is left.
-// (The RPC server's own shutdown still has to cancel the stream contexts; ending them here only
-// makes each Tail return.)
+// STREAMS: every stream still open on the node ends here with ErrNotOwner. In the node binary there
+// are none left by then: its drain closes the clients gradually and stops the RPC server first, which
+// cancels every stream (node/drain.go). Release ends the streams of the one room it hands over, so a
+// drain that released rooms one at a time would move each room's readers to its new owner as it goes;
+// nothing does that today.
 //
 // Every room is attempted even if one release fails; the failures are joined and returned, so a
 // single unreachable-store room cannot strand the rest of the node's leases. A room whose release

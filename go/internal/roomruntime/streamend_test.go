@@ -3,13 +3,19 @@ package roomruntime_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
+	"github.com/SamarthParnami/aether/go/internal/fanout"
+	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
@@ -276,4 +282,141 @@ func TestAStaleDirectoryAnswerDoesNotEndStreamsOnARoomTakenBack(t *testing.T) {
 		t.Fatal("A lost the room it took back")
 	}
 	stillStreaming(t, events, "a stale directory answer")
+}
+
+// TestAStreamThatLeavesLateDoesNotTouchTheNextOnes: a stream can take a while to notice that it was
+// ended (it may be parked in a slow send). By then the node may have taken the room again and have new
+// readers on it. Those are a set of their own: not ended with the old one, and not closed by it.
+func TestAStreamThatLeavesLateDoesNotTouchTheNextOnes(t *testing.T) {
+	ctx := context.Background()
+	c := newCluster(coord.NewMemory())
+	a := c.node("A")
+	endedOld, closeOld, err := a.OpenStream(ctx, "room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Release(ctx, "room"); err != nil {
+		t.Fatal(err)
+	}
+	<-endedOld
+	endedNew, closeNew, err := a.OpenStream(ctx, "room")
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-endedNew:
+		t.Fatal("a stream opened after the end joined the ended set")
+	default:
+	}
+	closeOld()
+	c.clk.advance(testTTL / 3)
+	if st := a.RenewOwned(ctx); st.Renewed != 1 {
+		t.Fatalf("a pass after the old stream left: %+v, want the room renewed for the new one", st)
+	}
+	closeNew()
+	c.clk.advance(testTTL / 3)
+	if st := a.RenewOwned(ctx); st != (roomruntime.RenewStats{}) {
+		t.Fatalf("a pass with no stream open: %+v, want nothing to do", st)
+	}
+}
+
+// sickCoord is a lease table part of which does not answer: once sick, a Renew of a "sick" room fails
+// and a Current on one hangs until its adapter's own bound (a second) runs out.
+type sickCoord struct {
+	coord.Coordinator
+	sick  atomic.Bool
+	mu    sync.Mutex
+	asked map[string]bool
+}
+
+func (c *sickCoord) down(roomID string) bool {
+	return c.sick.Load() && strings.HasPrefix(roomID, "sick")
+}
+
+func (c *sickCoord) Renew(
+	ctx context.Context, roomID, owner string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	if c.down(roomID) {
+		return coord.Lease{}, false, errors.New("throttled")
+	}
+	return c.Coordinator.Renew(ctx, roomID, owner, now, ttl)
+}
+
+func (c *sickCoord) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
+	if c.down(roomID) {
+		c.mu.Lock()
+		c.asked[roomID] = true
+		c.mu.Unlock()
+		select {
+		case <-time.After(time.Second):
+			return coord.Lease{}, false, errors.New("timed out")
+		case <-ctx.Done():
+			return coord.Lease{}, false, ctx.Err()
+		}
+	}
+	return c.Coordinator.Current(ctx, roomID, now)
+}
+
+// TestRoomsTheDirectoryIsSilentAboutCostTheOthersNothing: 100 watched rooms have lapsed and the
+// directory does not answer about them. Asking takes 16 at a time, a second each: seven seconds a
+// pass, longer than a lease. The healthy rooms on the node must be renewed on time all the same, and
+// every silent room must still get its turn to be asked about.
+func TestRoomsTheDirectoryIsSilentAboutCostTheOthersNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		const ttl, healthy, sick = 6 * time.Second, 20, 100
+		co := &sickCoord{Coordinator: coord.NewMemory(), asked: map[string]bool{}}
+		a := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithNodeID("A"),
+			roomruntime.WithAddr("a.example:7001"), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(ttl))
+		a.Start()
+		defer a.Stop()
+		open := func(room string) <-chan struct{} {
+			ended, closeFn, err := a.OpenStream(ctx, room)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(closeFn)
+			return ended
+		}
+		var streams []<-chan struct{}
+		for i := range healthy {
+			streams = append(streams, open(fmt.Sprintf("healthy-%d", i)))
+		}
+		for i := range sick {
+			streams = append(streams, open(fmt.Sprintf("sick-%d", i)))
+		}
+		co.sick.Store(true)
+		for range 600 { // a minute, ten leases long
+			time.Sleep(100 * time.Millisecond)
+			for i := range healthy {
+				if room := fmt.Sprintf("healthy-%d", i); !a.HoldsLease(room) {
+					t.Fatalf("%s lost its lease while the directory was silent about other rooms", room)
+				}
+			}
+		}
+		for i, ended := range streams {
+			select {
+			case <-ended:
+				t.Fatalf("stream %d was ended, and nobody said its room had moved", i)
+			default:
+			}
+		}
+		co.mu.Lock()
+		asked := len(co.asked)
+		co.mu.Unlock()
+		if asked != sick {
+			t.Fatalf("%d of the %d silent rooms were ever asked about", asked, sick)
+		}
+
+		// The table is back: the lapsed rooms are nobody's, and their readers are sent on at once.
+		co.sick.Store(false)
+		time.Sleep(ttl/3 + 100*time.Millisecond)
+		for i, ended := range streams[healthy:] {
+			select {
+			case <-ended:
+			default:
+				t.Fatalf("the reader of sick-%d is still waiting a pass after the directory answered", i)
+			}
+		}
+	})
 }
