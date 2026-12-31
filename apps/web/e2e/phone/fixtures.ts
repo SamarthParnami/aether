@@ -22,7 +22,7 @@ export const say = (
 export const slideSet = (slideIndex: number): EventBody =>
   say({ case: 'slideSet', value: { deckId: 'demo', slideIndex } });
 
-/** Maestro puts a driver of its own on the phone. On iOS that takes a minute or two, so do it once. */
+/** Maestro puts a driver of its own on the phone. On iOS that takes a minute or two: do it once there. */
 let driverIsThere = false;
 
 /** The test's side of each step of a flow. What it returns is in the flow's `output`. */
@@ -101,7 +101,7 @@ export class Phone {
       new URL(`../../../../examples/phone/results/${flow}`, import.meta.url),
     );
     const args = ['test', '--debug-output', results, '--flatten-debug-output', ...env];
-    if (driverIsThere) args.push('--no-reinstall-driver');
+    if (driverIsThere && OS === 'ios') args.push('--no-reinstall-driver');
     const maestro = spawn(process.env.MAESTRO ?? 'maestro', [...args, `${FLOWS}${flow}.yaml`], {
       stdio: ['ignore', 'inherit', 'inherit'],
       env: {

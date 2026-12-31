@@ -1,7 +1,8 @@
 appId: ${APP_ID}
 ---
-- launchApp:
-    clearState: true
+# No clearState: the app stores nothing, on iOS it takes minutes, and Android's clean-up after it can kill
+# the app that was just started again.
+- launchApp
 - extendedWaitUntil:
     visible: Join a class
     timeout: 60000
