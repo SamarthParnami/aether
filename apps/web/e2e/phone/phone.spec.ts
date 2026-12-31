@@ -59,6 +59,7 @@ test('a class: join, slides, a raised hand, who is here, and leaving', async ({ 
  */
 const backOnConnection = async (phone: Phone, nth: number): Promise<void> => {
   await sleep(4000); // it asks the server, and would replace a dead connection after 3 seconds
+  expect(phone.goodbyes, 'the app itself did not hang up').toBe(0);
   const { handshakes } = phone.net;
   const taken = OS === 'ios' && handshakes.length === nth + 1;
   if (taken) note('iOS had taken the connection away; the app was back on a new one by itself');

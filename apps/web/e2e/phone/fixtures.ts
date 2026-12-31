@@ -38,6 +38,8 @@ export type Steps = Record<string, () => Promise<Record<string, unknown> | void>
 export class Phone {
   /** What Ola has heard of Sam: whether they are here. */
   here = false;
+  /** How often Sam said goodbye: only the SDK does that, when it hangs up itself. */
+  goodbyes = 0;
   private maestro: ChildProcess | undefined;
 
   private constructor(
@@ -48,6 +50,7 @@ export class Phone {
     ola.room.subscribeEphemeral((_, { kind }) => {
       if (kind.case !== 'presence' || kind.value.participantId !== 'sam') return;
       this.here = !kind.value.leaving;
+      if (kind.value.leaving) this.goodbyes++;
       if (this.here) this.announceOla();
     });
   }
@@ -166,7 +169,7 @@ export class Phone {
           ...process.env,
           MAESTRO_CLI_NO_ANALYTICS: '1',
           MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
-          MAESTRO_DRIVER_STARTUP_TIMEOUT: '600000',
+          MAESTRO_DRIVER_STARTUP_TIMEOUT: '900000',
         },
       },
     ));

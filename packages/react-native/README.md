@@ -103,8 +103,8 @@ nothing. The hooks are the same.
 - **Unit tests** (`yarn vitest run packages/react-native`) against a stand-in for React Native.
 - **[The sample app](../../examples/phone/README.md)** on React Native 0.88.2, in an Android emulator
   (Android 14) and an iOS simulator (iOS 26), against the real server behind a proxy that cuts, refuses
-  and swallows: joining, writing, the background and back, `setBackground('stay')`, a lost network, and
-  tokens that end in mid-class. It runs on every change that can reach a phone. **No audio plays in it**,
+  and swallows: joining, writing, the background and back, `setBackground('stay')` (on Android only), a
+  lost network, and tokens that end in mid-class. It runs on every change that can reach a phone. **No audio plays in it**,
   so whether iOS keeps the connection open during a real class with audio is not tested yet.
 - On both, the token arrives in the header, and the `Origin` they send is the server's own address,
   which the server accepts.
