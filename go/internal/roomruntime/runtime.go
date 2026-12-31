@@ -227,6 +227,8 @@ type Runtime struct {
 	draining bool
 	// maxRooms caps how many rooms this node will take on; 0 means unlimited.
 	maxRooms int
+	// presence is the owner's presence table and its timers (presence.go).
+	presence presenceState
 }
 
 // Option configures a Runtime. Unset options fall back to single-node defaults: a private
@@ -324,6 +326,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 	if r.tailPoll >= r.ttl {
 		r.tailPoll = max(r.ttl/3, 1)
 	}
+	r.initPresence()
 	return r
 }
 
@@ -556,6 +559,7 @@ func (r *Runtime) Shutdown(ctx context.Context) error {
 	for _, roomID := range sortedKeys(r.active) {
 		r.endStreamsLocked(roomID)
 	}
+	r.stopPresenceLocked()
 	r.mu.Unlock()
 
 	// After closed (so the loop cannot be restarted) and before any release (so it cannot renew a
@@ -685,6 +689,9 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 		return r.fenceLocked(ctx, roomID)
 	}
 	if !held {
+		// A new ownership term starts with an empty presence table: one kept from an earlier term
+		// missed every beat sent to the owner in between and would declare those people gone.
+		r.dropPresenceLocked(roomID)
 		if r.draining {
 			return ErrDraining
 		}
@@ -718,8 +725,11 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	if rec.token != lease.Token {
 		// A new term — the first grant, or the lease lapsed and was taken again (by anyone, us
 		// included) since. A copy materialized under the old term may be missing whatever the
-		// owners in between wrote, so it is dropped and rebuilt from the log after the fence.
+		// owners in between wrote, so it is dropped and rebuilt from the log after the fence. The
+		// presence table goes with it, as above: this node may have believed it held the room all
+		// along (a slow clock) and still have missed the beats sent to the owner in between.
 		delete(r.rooms, roomID)
+		r.dropPresenceLocked(roomID)
 	}
 	rec.token, rec.held, rec.releasing = lease.Token, lease.Expiry, false
 	rec.extendMaybe(lease.Expiry)
