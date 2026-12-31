@@ -564,7 +564,16 @@ func serveOwner(t *testing.T, rt *roomruntime.Runtime, ln net.Listener) {
 // the room. The ephemeral relay must take A's refusal as the end of the attempt, so the relay
 // re-resolves to the new owner B, rather than re-dialing A (a refused, billed lease claim each
 // time) for the rest of the class while the cursors stay dark. (Found in review of #115.)
+//
+// A refuses in one of two ways. It asks the store and hears that B holds the room; that also ends
+// A's event stream, so the attempt would end by itself. Or it is draining, and refuses without asking
+// anybody: its event stream stays up, and only the relay's own reading of the refusal ends the attempt.
 func TestEphemeralRelayReResolvesWhenTheOldOwnerRefuses(t *testing.T) {
+	t.Run("not the owner", func(t *testing.T) { ephemeralRelayAfterARefusal(t, false) })
+	t.Run("draining", func(t *testing.T) { ephemeralRelayAfterARefusal(t, true) })
+}
+
+func ephemeralRelayAfterARefusal(t *testing.T, draining bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	co := &claimCountingCoord{Coordinator: coord.NewMemory(), node: "A"}
@@ -642,6 +651,8 @@ func TestEphemeralRelayReResolvesWhenTheOldOwnerRefuses(t *testing.T) {
 	if got := f.until(t, "ev 2", 20*time.Second); slices.Contains(got, "FROZEN") {
 		t.Fatalf("the event stream reacted to the re-home before any drop: %q", got)
 	}
+
+	rtA.SetDraining(draining)
 
 	// The now-silent ephemeral stream to A is cut (a middlebox idle timeout, say).
 	refusedBefore := co.refusals.Load()
