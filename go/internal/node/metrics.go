@@ -21,7 +21,9 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/buildinfo"
 	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/fanout/redisfanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
 // metrics is the node's Prometheus surface, hand-rolled in the text exposition format (0.0.4). It
@@ -65,7 +67,12 @@ type metrics struct {
 	heartbeatErrors atomic.Uint64
 	registrations   atomic.Uint64
 
-	redisEnabled bool // set once at Start
+	redisEnabled bool                // set once at Start
+	redis        *redisfanout.Client // nil without Redis; set once at Start
+
+	// renewal reads the runtime's renewal loop: running, and its counters. Set once at Start; nil in
+	// tests that build metrics without a runtime.
+	renewal func() (running bool, c roomruntime.RenewCounters)
 
 	rpcActiveStreams atomic.Int64
 
@@ -112,6 +119,16 @@ func (m *metrics) roomsOwned() int {
 		}
 	}
 	return len(m.owned)
+}
+
+// renewalRunning reports whether the runtime's lease renewal loop runs (true when no runtime is
+// attached, so a bare metrics in a test is not "unready" for it).
+func (m *metrics) renewalRunning() bool {
+	if m.renewal == nil {
+		return true
+	}
+	running, _ := m.renewal()
+	return running
 }
 
 func (m *metrics) countRPC(procedure string, err error) {
@@ -173,7 +190,8 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 	gauge("process_start_time_seconds", "Start time of the process since the unix epoch in seconds.",
 		float64(m.start.UnixNano())/1e9)
 
-	gauge("aether_ready", "1 while /readyz reports ready (cleared at drain start).", boolGauge(m.ready.Load()))
+	gauge("aether_ready", "1 while /readyz reports ready (cleared at drain start, and while the lease renewal loop is not running).",
+		boolGauge(m.ready.Load() && m.renewalRunning()))
 	gauge("aether_draining", "1 once the SIGTERM drain has begun.", boolGauge(m.draining.Load()))
 
 	gauge("aether_ws_connections", "Open client WebSocket connections.", float64(m.wsOpen.Load()))
@@ -206,6 +224,21 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 	counter("aether_lease_claim_errors_total", "Lease claims whose outcome is unknown (coordinator did not answer).",
 		m.claimErrors.Load())
 	counter("aether_lease_releases_total", "Leases released by this node.", m.releases.Load())
+	if m.renewal != nil {
+		// A loop that stopped, or passes whose answers are all unknown, show up here before the rooms
+		// move: alert on passes not rising, or on unknown rising while renewed stays flat.
+		running, rc := m.renewal()
+		gauge("aether_lease_renewal_loop_running",
+			"1 while the per-room lease renewal loop runs (/readyz is false while it does not).", boolGauge(running))
+		counter("aether_lease_renew_passes_total", "Lease renewal passes run.", rc.Passes)
+		fmt.Fprintf(&b, "# HELP aether_lease_renewals_total Per-room outcomes of lease renewal passes.\n"+
+			"# TYPE aether_lease_renewals_total counter\n"+
+			"aether_lease_renewals_total{outcome=\"renewed\"} %d\n"+
+			"aether_lease_renewals_total{outcome=\"lost\"} %d\n"+
+			"aether_lease_renewals_total{outcome=\"unknown\"} %d\n"+
+			"aether_lease_renewals_total{outcome=\"expired\"} %d\n",
+			rc.Renewed, rc.Lost, rc.Unknown, rc.Expired)
+	}
 	counter("aether_lease_release_errors_total", "Lease releases that failed (the lease lapses on its TTL instead).",
 		m.releaseErrors.Load())
 	counter("aether_membership_heartbeats_total", "Membership heartbeats written.", m.heartbeats.Load())
@@ -215,6 +248,16 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		m.registrations.Load())
 	gauge("aether_redis_enabled", "1 when the Redis fan-out is configured (AETHER_REDIS_ADDR); 0 = direct push only.",
 		boolGauge(m.redisEnabled))
+	if m.redis != nil {
+		st := m.redis.Stats()
+		gauge("aether_redis_up", "1 while the Redis subscription connection is up (cross-node wake-ups flowing). Alert on it, never gate on it.",
+			boolGauge(m.redis.Healthy()))
+		counter("aether_redis_published_total", "Fan-out messages Redis accepted.", st.Published)
+		counter("aether_redis_publish_dropped_total", "Fan-out messages never sent to Redis (queue full, too big, Redis error).", st.PublishDropped)
+		counter("aether_redis_event_publish_dropped_total", "Durable wake-ups among aether_redis_publish_dropped_total.", st.EventPublishDropped)
+		counter("aether_redis_received_total", "Fan-out messages from other nodes delivered here.", st.Received)
+		counter("aether_redis_sessions_total", "Redis subscription connections that came up (1 + reconnects).", st.Sessions)
+	}
 
 	gauge("aether_rpc_streams_active", "Owner RPC server streams (Subscribe, SubscribeEphemeral) in flight.",
 		float64(m.rpcActiveStreams.Load()))
