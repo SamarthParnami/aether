@@ -379,6 +379,17 @@ func TestAnOwnerRemembersThatARoomStartedOver(t *testing.T) {
 			}
 			startOver(t, log, rt, 3)
 		},
+		"a client that comes back finds out, nobody is reading": func(t *testing.T, log *expiringLog, rt *roomruntime.Runtime) {
+			mustCommit(t, rt, "room", "teacher", 1)
+			log.expire()
+			wantReaches(t, rt, 1, 0, false)
+			if j, err := rt.Join(bg, "room", roomruntime.CheckCopy()); err != nil || j.GetCurrentSeq() != 0 {
+				t.Fatalf("a checked join = %v, %v; want the empty room", j, err)
+			}
+			for seq := range uint64(3) {
+				mustCommit(t, rt, "room", "student", seq+1)
+			}
+		},
 		"a write finds out in a new term": func(t *testing.T, log *expiringLog, rt *roomruntime.Runtime) {
 			mustCommit(t, rt, "room", "teacher", 1)
 			time.Sleep(testTTL / 2) // the lease is due for a Renew: the owner asks, and hears of a new term
@@ -395,6 +406,8 @@ func TestAnOwnerRemembersThatARoomStartedOver(t *testing.T) {
 				rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(),
 					roomruntime.WithTailPollInterval(poll), roomruntime.WithLeaseTTL(testTTL))
 				run(t, log, rt)
+				time.Sleep(time.Minute)
+				rt.RenewOwned(bg) // a pass keeps it
 				wantReaches(t, rt, 1, 3, false)
 				wantReaches(t, rt, 3, 3, false) // it cannot know whose cursor this is
 				if _, ok, err := rt.Reaches(bg, "another room", 0); err != nil || !ok {
@@ -402,8 +415,13 @@ func TestAnOwnerRemembersThatARoomStartedOver(t *testing.T) {
 				}
 				time.Sleep(time.Hour)
 				wantReaches(t, rt, 3, 3, true)
+				if n := rt.StartedOverRooms(); n != 1 {
+					t.Fatalf("%d rooms remembered, want 1", n)
+				}
 				rt.RenewOwned(bg) // a pass forgets it for good
-				wantReaches(t, rt, 1, 3, true)
+				if n := rt.StartedOverRooms(); n != 0 {
+					t.Fatalf("%d rooms still remembered after an hour and a pass", n)
+				}
 			})
 		})
 	}

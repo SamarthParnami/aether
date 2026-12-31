@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -270,6 +271,50 @@ func (o *snapshotOwner) Subscribe(
 	o.from <- req.Msg.GetFromSeq()
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+// failingOwner refuses a cursor and cannot make a snapshot, for as long as broken says.
+type failingOwner struct {
+	aetherv1connect.UnimplementedRoomServiceHandler
+	broken atomic.Bool
+}
+
+func (o *failingOwner) GetSnapshot(
+	context.Context, *connect.Request[aetherv1.GetSnapshotRequest],
+) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
+	if o.broken.Load() {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the log is down"))
+	}
+	return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: 1, StartedOver: true}), nil
+}
+
+func (o *failingOwner) Subscribe(
+	context.Context, *connect.Request[aetherv1.SubscribeRequest], *connect.ServerStream[aetherv1.SubscribeResponse],
+) error {
+	return connect.NewError(connect.CodeOutOfRange, errors.New("the room started over"))
+}
+
+// The room started over, and the owner cannot make a snapshot now. Sending the client back would bring it
+// here again at once: it hears FROZEN instead, and is sent back when there is something to come back for.
+func TestAClientIsSentBackOnlyWhenTheSnapshotIsThere(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	owner := &failingOwner{}
+	owner.broken.Store(true)
+	mux := http.NewServeMux()
+	mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	co := coord.NewMemory()
+	mustClaim(t, co, "room", "A", srv.Listener.Addr().String(), time.Now(), time.Minute)
+	ws := dial(ctx, t, gatewayVia(t, co), "watcher")
+	defer func() { _ = ws.CloseNow() }()
+	joinFrom(ctx, t, ws, 7)
+	if st := readFrame(ctx, t, ws).GetRoomStatus(); st.GetStatus() != aetherv1.RoomStatus_STATUS_FROZEN {
+		t.Fatalf("after the refusal: %v, want FROZEN", st)
+	}
+	owner.broken.Store(false)
+	wantSentBack(ctx, t, ws)
 }
 
 // What a resume makes of the owner's answer. A resume was served without asking anybody before, so an

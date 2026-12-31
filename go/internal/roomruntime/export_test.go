@@ -62,3 +62,10 @@ func (r *Runtime) RoomLocks() int {
 	defer r.mu.Unlock()
 	return len(r.locks)
 }
+
+// StartedOverRooms is the number of rooms this node remembers to have started over.
+func (r *Runtime) StartedOverRooms() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.startedOver)
+}
