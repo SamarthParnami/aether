@@ -313,8 +313,8 @@ func TestPartialPipelineCountsPerMessage(t *testing.T) {
 		st := a.Stats()
 		return st.Published+st.PublishDropped == 5
 	})
-	if st := a.Stats(); st.Published != 4 || st.PublishDropped != 1 || st.EventPublishDropped != 1 {
-		t.Fatalf("stats %+v; want 4 published and the one refused message dropped", st)
+	if st := a.Stats(); st.Published != 4 || st.PublishDropped != 1 || st.EventPublishDropped != 1 || st.BreakerOpens != 0 {
+		t.Fatalf("stats %+v; want 4 published, the one refused message dropped, and no breaker trip (Redis took the rest)", st)
 	}
 }
 

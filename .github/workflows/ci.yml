@@ -80,12 +80,38 @@ jobs:
           done
           echo "DynamoDB Local did not come up" >&2
           exit 1
+      - name: Copy redis-server out of the Redis service image
+        # The Redis kill/restart and FLUSHALL tests start a private redis-server they can SIGKILL;
+        # the service container cannot be killed from a test. Copy the same build out of the
+        # service image (Debian-based, glibc) instead of installing a different version, and fail
+        # here, loudly, if the copied binary does not run on this runner.
+        run: |
+          docker cp "${{ job.services.redis.id }}:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+          echo "AETHER_TEST_REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
       - name: Test (race)
         working-directory: go
         # -count=1: never serve a cached result. setup-go restores GOCACHE, and Go's test cache
         # keys on the env a test reads but not on whether the service it dials is alive, so an
         # unchanged integration package would report a cached `ok` against a dead container.
         run: go test -race -count=1 ./...
+      - name: Prove the private-redis-server tests ran
+        working-directory: go
+        # `go test ./...` without -v prints `ok` for a package whether its tests passed or skipped,
+        # so run the three tests that need AETHER_TEST_REDIS_SERVER verbosely. Fail if go test fails
+        # (pipefail: without an explicit `shell: bash` GitHub runs `bash -e`, which would take tee's
+        # status), if any test skipped, or if any of the three is missing from the log.
+        shell: bash
+        run: |
+          set -o pipefail
+          go test -race -count=1 -v -run '^TestRedisServer' ./internal/fanout/redisfanout/ | tee "$RUNNER_TEMP/redis-server-tests.log"
+          if grep -q -- '--- SKIP' "$RUNNER_TEMP/redis-server-tests.log"; then
+            echo "the private-redis-server tests skipped in CI" >&2
+            exit 1
+          fi
+          for t in TestRedisServerKilledAndRestartedEmpty TestRedisServerFlushAllIsHarmless TestRedisServerFrozenDuringEphemeralFlood; do
+            grep -q -- "^--- PASS: $t " "$RUNNER_TEMP/redis-server-tests.log" || { echo "$t did not pass in CI" >&2; exit 1; }
+          done
       - name: Lint
         working-directory: go
         run: |
