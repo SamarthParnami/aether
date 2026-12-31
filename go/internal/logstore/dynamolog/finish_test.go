@@ -78,9 +78,9 @@ func TestFinishLater(t *testing.T) {
 		at := run(t, 2, func(store *dynamolog.Store) {
 			store.FinishLater("room")
 			time.Sleep(7 * s)
-			store.FinishLater("room") // while it is at it: nothing more to start
+			store.FinishLater("room") // while it is at it: one more look when it is done, and no second job
 		})
-		if want := []time.Duration{5 * s, 10 * s, 15 * s}; !slices.Equal(at, want) {
+		if want := []time.Duration{5 * s, 10 * s, 15 * s, 20 * s}; !slices.Equal(at, want) {
 			t.Fatalf("it ran at %v, want %v", at, want)
 		}
 	})

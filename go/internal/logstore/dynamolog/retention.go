@@ -713,7 +713,7 @@ func (s *Store) finishLater(roomID string) {
 	case f == nil:
 		s.startFinishLocked(roomID)
 	case f.started:
-		f.again = true // it may be about to give up: this asks for another go
+		f.again = true // it may be about to give up, or have looked just before this pass began: another go
 	default:
 		f.timer.Reset(s.finishAfter) // the room is still being written to, and those writes do the work
 	}
@@ -735,12 +735,11 @@ func (s *Store) finish(roomID string, f *finish) {
 	}
 	f.started = true
 	s.finishMu.Unlock()
-	gaveUp := false
 	defer func() {
 		s.finishMu.Lock()
 		defer s.finishMu.Unlock()
 		delete(s.finishing, roomID)
-		if gaveUp && f.again {
+		if f.again {
 			s.startFinishLocked(roomID)
 		}
 	}()
@@ -752,8 +751,7 @@ func (s *Store) finish(roomID string, f *finish) {
 			return // done, or too late
 		}
 		if sleep(ctx, s.finishAfter) != nil {
-			gaveUp = true
-			return
+			return // for now: see finishLater
 		}
 	}
 }

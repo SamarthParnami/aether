@@ -1058,6 +1058,52 @@ func TestRetentionAPassBegunByAFailedWriteIsFinished(t *testing.T) {
 	}
 }
 
+// The write does its share of the pass, every chunk answered, and then its own transaction fails, or a
+// newer owner has fenced in between. The pass is under way all the same, and META already says 15 days
+// from now, so it is finished: else the oldest events would go first, and the room with them.
+func TestRetentionAPassIsFinishedWhateverBecomesOfTheWrite(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		flt  func(r *retRig, room string) fault
+		want error
+	}{
+		{"the store fails it", func(*retRig, string) fault { return fault{respond: unavailable} }, logstore.ErrUnavailable},
+		{"a newer owner has fenced", func(r *retRig, room string) fault {
+			if err := r.store(0).Fence(bg(t), room, 9); err != nil {
+				t.Error(err)
+			}
+			return fault{}
+		}, logstore.ErrFenced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRetRig(t)
+			const room = "failed-write"
+			appendN(t, r.store(0), room, 1, 40, 1)
+			r.clock.Advance(12 * day)
+			f := newFaultHTTP(func(op string, n int, _ []byte) fault {
+				if op == "TransactWriteItems" && n == 6 { // 1: the first try; 2 to 5: four chunks; 6: the write
+					return tc.flt(r, room)
+				}
+				return fault{}
+			})
+			s := dynamolog.New(newClient(t, f, func(o *dynamodb.Options) { o.RetryMaxAttempts = 1 }), r.tables,
+				dynamolog.WithCallTimeout(suiteTimeout), dynamolog.WithClock(r.clock.Now),
+				dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(50*time.Millisecond))
+			if err := s.Append(bg(t), room, 41, 1, ev(room, 41)); !errors.Is(err, tc.want) {
+				t.Fatalf("Append = %v, want %v", err, tc.want)
+			}
+			finished(t, s)
+			want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+			for item, x := range r.expiries(t, room) {
+				if x != want {
+					t.Fatalf("%s expires at %d, want %d like the rest", item, x, want)
+				}
+			}
+		})
+	}
+}
+
 // loseAnswer passes every request on, and loses the answer to the nth.
 type loseAnswer struct {
 	n   atomic.Int64
