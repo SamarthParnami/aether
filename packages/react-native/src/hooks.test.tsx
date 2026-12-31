@@ -1,3 +1,5 @@
+import { EphemeralBodySchema } from '@aether-rt/protocol';
+import { create as createMessage } from '@bufbuild/protobuf';
 import { act, type ReactNode, StrictMode } from 'react';
 import { create, type ReactTestRenderer } from 'react-test-renderer';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -118,6 +120,29 @@ it('someone who is away for longer shows as gone, and catches up on return', asy
   expect(tara.people).toBe('sam,tara');
   await settle(4000);
   expect(sam.people).toBe('sam,tara');
+});
+
+it('Android stops the timers while class audio plays: this person is still listed', async () => {
+  const platform = { openSocket: server.openSocket };
+  const client = createClient({ ...options, platform });
+  await open('sam', client);
+  const said = (): number => {
+    const all = server.sockets[0]?.received ?? [];
+    return all.filter((m) => m.body.case === 'broadcast').length;
+  };
+  client.setBackground('stay');
+  move('background');
+  const before = said();
+  for (let minute = 1; minute <= 5; minute++) {
+    vi.setSystemTime(Date.now() + 60_000); // time passes, and no timer runs
+    const value = { participantId: 'ola', displayName: 'Ola', role: Role.TEACHER, leaving: false };
+    server.ephemeral(
+      'maths',
+      'ola',
+      createMessage(EphemeralBodySchema, { kind: { case: 'presence', value } }),
+    );
+  }
+  expect(said() - before, 'once for each of the five').toBe(5);
 });
 
 it('a paused app that comes back late says no goodbye: it is here', async () => {

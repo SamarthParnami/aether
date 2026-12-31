@@ -58,6 +58,7 @@ export class Background {
     else if (this.platform.inBackground()) this.count(); // started there, by a notification
     return () => {
       this.rooms.delete(room);
+      if (this.asleep) room.resume(); // it may go on with another client
       if (this.rooms.size > 0) return;
       for (const stop of this.stops) stop();
       this.stopCounting();
@@ -96,7 +97,14 @@ export class Background {
 
   private sleep(): void {
     this.stopCounting();
-    for (const goodbye of [...this.goodbyes]) goodbye();
+    for (const goodbye of [...this.goodbyes])
+      try {
+        goodbye();
+      } catch (err) {
+        queueMicrotask(() => {
+          throw err; // the app's own mistake: it surfaces, and the connection is closed all the same
+        });
+      }
     this.pause();
   }
 
@@ -108,13 +116,14 @@ export class Background {
     else for (const room of this.rooms) room.checkConnection();
   }
 
+  // Each Room tells the app, which may call setMode there and then: so look again before each.
   private pause(): void {
     this.asleep = true;
-    for (const room of this.rooms) room.pause();
+    for (const room of this.rooms) if (this.asleep) room.pause();
   }
 
   private resume(): void {
     this.asleep = false;
-    for (const room of this.rooms) room.resume();
+    for (const room of this.rooms) if (!this.asleep) room.resume();
   }
 }

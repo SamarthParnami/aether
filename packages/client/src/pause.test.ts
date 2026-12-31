@@ -167,6 +167,38 @@ describe('pause and resume', () => {
     room.close();
   });
 
+  it('resumed before connect(), it still waits for connect()', async () => {
+    const { room, servers } = setup();
+    room.pause();
+    room.resume();
+    await settle(1000);
+    expect(servers).toHaveLength(0);
+    await room.connect();
+    expect(servers).toHaveLength(1);
+    room.close();
+  });
+
+  it.each(['pause', 'close'] as const)(
+    '%s() inside a hand-made dial stops that dial',
+    async (what) => {
+      const { transport } = memoryTransportPair();
+      const opened = vi.spyOn(transport, 'open');
+      const closed = vi.spyOn(transport, 'close');
+      const room: Room = new Room({
+        roomId: 'r',
+        dial: () => {
+          room[what]();
+          return transport;
+        },
+      });
+      room.connect().catch(() => undefined);
+      await settle(60_000);
+      expect(opened).not.toHaveBeenCalled();
+      expect(closed).toHaveBeenCalled();
+      room.close();
+    },
+  );
+
   it('twice is once, before connect() it only waits, and after close() it does nothing', async () => {
     const { room, servers } = setup();
     room.resume();
@@ -216,6 +248,15 @@ describe('a client and its Rooms', () => {
     room.close();
     room.close();
     expect(detach).toHaveBeenCalledTimes(1);
+  });
+
+  it('hears nothing of a Room that was closed as it began to connect', async () => {
+    const attach = vi.fn(() => () => undefined);
+    const { room, servers } = setup({}, { attach });
+    room.subscribeConnection(() => room.close());
+    await expect(room.connect()).rejects.toThrow('room closed');
+    expect(attach).not.toHaveBeenCalled();
+    expect(servers).toHaveLength(0);
   });
 
   it('may pause the Room as it connects', async () => {
@@ -270,6 +311,83 @@ describe('a client and its Rooms', () => {
     expect(check).toHaveBeenCalledTimes(1);
     room.close();
     expect(wake.size).toBe(0);
+  });
+});
+
+describe('a dial that hangs', () => {
+  /** Each dial fails at once, hangs, or connects, as `how` says at that time. */
+  function flaky(options: Partial<RoomOptions> = {}) {
+    const state = { how: 'connect' as 'connect' | 'fail' | 'hang' };
+    const at: number[] = [];
+    const inner = setup();
+    const room = new Room({
+      roomId: 'r',
+      reconnectDelayMs: () => 1000,
+      ...options,
+      dial: (context) => {
+        at.push(Date.now());
+        if (state.how === 'connect')
+          return (inner.room as unknown as { dial: Dialer }).dial(context);
+        const open = (): Promise<void> =>
+          state.how === 'fail' ? Promise.reject(new Error('no')) : new Promise(() => undefined);
+        return { open, send: () => undefined, close: () => undefined };
+      },
+    });
+    return { room, state, at, servers: inner.servers };
+  }
+
+  it('is replaced by checkConnection() after 3 seconds, not sooner', async () => {
+    const { room, state, at, servers } = flaky();
+    await room.connect();
+    state.how = 'hang';
+    servers[0]?.close();
+    await settle(1000);
+    expect(at).toHaveLength(2);
+    state.how = 'connect';
+    await settle(2900);
+    room.checkConnection();
+    await settle();
+    expect(at, 'it may still get there').toHaveLength(2);
+    await settle(200);
+    room.checkConnection();
+    await settle();
+    expect(at).toHaveLength(3);
+    expect(room.status()).toBe('live');
+    room.close();
+  });
+
+  it('its age counts the time that a phone slept, when the clock of the Room stood still', async () => {
+    const { room, state, at, servers } = flaky({ platform: { now: () => 5 } });
+    await room.connect();
+    state.how = 'hang';
+    servers[0]?.close();
+    await settle(1000);
+    state.how = 'connect';
+    vi.setSystemTime(Date.now() + 60_000);
+    room.checkConnection();
+    await settle();
+    expect(at).toHaveLength(3);
+    expect(room.status()).toBe('live');
+    room.close();
+  });
+
+  it('gets no more time because others failed at once before it', async () => {
+    const { room, state, at, servers } = flaky();
+    await room.connect();
+    state.how = 'fail';
+    servers[0]?.close();
+    await settle(60_000);
+    state.how = 'hang';
+    await settle(1000);
+    const hung = at.length;
+    await settle(11_500);
+    expect(at).toHaveLength(hung + 1);
+    // One that ran out of time does count: the link may be that slow.
+    await settle(11_500);
+    expect(at).toHaveLength(hung + 1);
+    await settle(11_500);
+    expect(at).toHaveLength(hung + 2);
+    room.close();
   });
 });
 

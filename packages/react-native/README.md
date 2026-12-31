@@ -52,7 +52,7 @@ presence holds here as well.
 |---|---|
 | The app goes out of sight | The connection stays for 30 seconds, so a look at another app costs nothing |
 | 30 seconds later | It is closed. The others see this person leave at once |
-| The app is back within 30 seconds | The connection is checked at once, and replaced if nobody answers within 3 seconds |
+| The app is back within 30 seconds | The connection is checked at once, and replaced if nobody answers within 3 seconds (10 or more with a write on its way) |
 | The app is back later | It reconnects at once, as the same client, and catches up. Writes made meanwhile are sent |
 
 ```ts
@@ -63,7 +63,8 @@ client.setBackground(audioPlaying ? 'stay' : 'close');
 ```
 
 `setBackground` may be called at any time. `'close'` said in the background starts the 30 seconds then,
-and `'stay'` brings back a connection that was closed already.
+and `'stay'` brings back a connection that was closed already. All of this is for rooms that have the
+client. One with a `dial` of its own is neither closed nor checked.
 
 What the phone itself does sets some limits:
 
@@ -77,7 +78,9 @@ What the phone itself does sets some limits:
   Without such a task, a connection that is lost in the background under `'stay'` comes back only on
   return.
 
-`inactive` on iOS (the Control Center, the app switcher, an incoming call) counts as on screen.
+`inactive` on iOS (the Control Center, the app switcher, an incoming call) counts as on screen. Android
+says `background` whenever another screen is in front, so also behind a permission dialog and in
+picture-in-picture. If the class can still be seen there, use `'stay'`.
 
 ## The network
 

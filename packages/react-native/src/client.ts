@@ -44,6 +44,11 @@ export function createClient({ background = {}, ...options }: NativeClientOption
   const own = options.platform?.onClosing;
   const client = createCoreClient({
     ...options,
+    // With the default port written out, Origin and Host differ by it, and the server refuses that.
+    url: options.url.replace(
+      /^(wss:\/\/[^/?]+):443(?=[/?]|$)|^(ws:\/\/[^/?]+):80(?=[/?]|$)/,
+      '$1$2',
+    ),
     platform: { ...platform, ...(!own && { onClosing: (fn) => rooms.onClosing(fn) }) },
   });
   const [onScreen, inBackground] = [backoff(ON_SCREEN_MS), backoff(IN_BACKGROUND_MS)];
