@@ -1,7 +1,7 @@
-// `node scripts/phone.mjs install`      puts the packed SDK packages into the sample app, and makes its
-//                                       native projects
-// `node scripts/phone.mjs test <os>`    runs the phone tests against an emulator or simulator that is up
-//                                       and has the app; <os> is android or ios
+// `yarn phone install`      puts the packed SDK packages into the sample app, and makes its
+//                           native projects
+// `yarn phone test <os>`    runs the phone tests against an emulator or simulator that is up
+//                           and has the app; <os> is android or ios
 //
 // See examples/phone/README.md. Everything stays on this machine.
 import { spawnSync } from 'node:child_process';
@@ -47,5 +47,4 @@ function test(os, args) {
 const [what, ...args] = process.argv.slice(2);
 if (what === 'install') install();
 else if (what === 'test' && ['android', 'ios'].includes(args[0])) test(args[0], args.slice(1));
-else
-  throw new Error('usage: node scripts/phone.mjs install | test <android|ios> [playwright args]');
+else throw new Error('usage: yarn phone install | test <android|ios> [playwright args]');

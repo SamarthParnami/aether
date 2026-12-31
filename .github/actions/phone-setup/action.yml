@@ -29,7 +29,7 @@ runs:
       run: |
         corepack enable
         yarn install --immutable
-        node scripts/phone.mjs install
+        yarn phone install
     - name: Type-check the app, and the package against the real React Native
       shell: bash
       working-directory: examples/phone
