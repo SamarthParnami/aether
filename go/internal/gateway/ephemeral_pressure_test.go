@@ -11,6 +11,7 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
+	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
 // A cursor flood against a frozen owner (W16 with one very busy client) must neither disconnect the
@@ -25,8 +26,12 @@ func TestCursorFloodOnAFrozenOwnerNeitherDisconnectsNorLosesACommit(t *testing.T
 		bg := context.Background()
 		co := coord.NewMemory()
 		n := newDSTNet()
-		rtA := newRoutedOwner(co, logstore.NewMemory(), "owner-a")
-		rtB := newRoutedOwner(co, logstore.NewMemory(), "owner-b")
+		// The owners' leases outlive the scenario (14s of fake time): a frozen owner cannot renew, and
+		// with the default 6s lease the directory would stop naming owner-a mid-flood, so the later
+		// Broadcasts and the Commit would fail fast on "no owner" instead of queueing behind the
+		// bounded calls this test is about.
+		rtA := newRoutedOwner(co, logstore.NewMemory(), "owner-a", roomruntime.WithLeaseTTL(time.Minute))
+		rtB := newRoutedOwner(co, logstore.NewMemory(), "owner-b", roomruntime.WithLeaseTTL(time.Minute))
 		ownerA := &freezableOwner{Server: ownerrpc.NewServer(rtA)}
 		stopA := serveOwnerHandler(n, "owner-a", ownerA)
 		stopB := serveOwnerHandler(n, "owner-b", ownerrpc.NewServer(rtB))
