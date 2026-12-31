@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
@@ -19,6 +20,8 @@ import (
 type expiringLog struct {
 	mu sync.Mutex
 	logstore.LogStore
+	reads, heads int
+	beforeRead   func(from uint64) // if set, runs first in every Read
 }
 
 func (l *expiringLog) expire() {
@@ -38,7 +41,30 @@ func (l *expiringLog) Append(ctx context.Context, room string, seq, epoch uint64
 }
 
 func (l *expiringLog) Read(ctx context.Context, room string, from uint64) ([]*aetherv1.Event, error) {
+	l.mu.Lock()
+	l.reads++
+	before := l.beforeRead
+	l.mu.Unlock()
+	if before != nil {
+		before(from)
+	}
 	return l.now().Read(ctx, room, from)
+}
+
+func (l *expiringLog) Head(ctx context.Context, room string) (uint64, error) {
+	l.mu.Lock()
+	l.heads++
+	l.mu.Unlock()
+	return l.now().Head(ctx, room)
+}
+
+// calls returns how many Reads and Heads there were since the last time.
+func (l *expiringLog) calls() (reads, heads int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	reads, heads = l.reads, l.heads
+	l.reads, l.heads = 0, 0
+	return reads, heads
 }
 
 // TestReadersOfARoomThatStartsOverAreTold: a room expires while people have it open, and is then
@@ -107,6 +133,42 @@ func TestReadersOfARoomThatStartsOverAreTold(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestAReadUnderWayWhenARoomStartsOverIsNotPassedOn: a reader at room_seq 1 is about to look again, and
+// just then the room starts over and grows to 3. Its read then finds events 2 and 3, of the new log, which
+// look like the next ones.
+func TestAReadUnderWayWhenARoomStartsOverIsNotPassedOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := &expiringLog{LogStore: logstore.NewMemory()}
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(),
+			roomruntime.WithTailPollInterval(time.Second))
+		mustCommit(t, rt, "room", "teacher", 1)
+		reader := async(func() error {
+			return rt.Tail(bg, "room", 1, func(ev *aetherv1.Event) error {
+				return fmt.Errorf("the reader was given room_seq %d of the new log", ev.GetRoomSeq())
+			})
+		})
+		parked(t, "the reader", reader)
+		log.mu.Lock()
+		var once bool
+		log.beforeRead = func(from uint64) {
+			if from == 0 || once { // the owner's own reads
+				return
+			}
+			once = true
+			log.expire()
+			_ = commitErr(bg, rt, "room", "student", 1) // the conflict that makes the owner look
+			for seq := range uint64(3) {
+				mustCommit(t, rt, "room", "student", seq+1)
+			}
+		}
+		log.mu.Unlock()
+		time.Sleep(time.Second)
+		if err := settled(t, "the reader", reader); !errors.Is(err, logstore.ErrCursorAhead) {
+			t.Fatalf("the reader ended with %v, want ErrCursorAhead", err)
+		}
+	})
 }
 
 // TestAResumePastTheEndOfTheLogIsRefused: a reader comes back, perhaps to another node, with a cursor
@@ -202,8 +264,18 @@ func TestJoinChecksItsCopyWhenAsked(t *testing.T) {
 				t.Fatalf("a checked join = %v, %v; want the log's %d events", j, err, want)
 			}
 		}
-		join(3) // the log agrees: nothing changes for the reader
+		_, _ = log.calls()
+		if _, err := rt.Join(bg, "room"); err != nil {
+			t.Fatal(err)
+		}
+		if reads, heads := log.calls(); reads != 0 || heads != 0 {
+			t.Fatalf("a plain join of a room in memory did %d reads and %d heads, want none", reads, heads)
+		}
+		join(3) // the log agrees: nothing changes for the reader, and the copy stays
 		parked(t, "the reader", reader)
+		if reads, heads := log.calls(); reads != 0 || heads != 1 {
+			t.Fatalf("a checked join did %d reads and %d heads, want one head", reads, heads)
+		}
 
 		log.expire()
 		join(0)
