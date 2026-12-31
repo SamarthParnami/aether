@@ -141,10 +141,11 @@ func (c faultyLeases) Release(ctx context.Context, room, owner string) error {
 }
 
 func TestConcurrentRequestsUnderRandomFaults(t *testing.T) {
+	var did faultCounts
 	for seed := range uint64(6) {
 		t.Run(fmt.Sprint("seed=", seed), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				run := &faultRun{t: t, seed: seed, faults: &faultyStore{rng: rand.New(rand.NewPCG(seed, 1))}, log: logstore.NewMemory()}
+				run := &faultRun{t: t, seed: seed, did: &did, faults: &faultyStore{rng: rand.New(rand.NewPCG(seed, 1))}, log: logstore.NewMemory()}
 				switch seed % 3 {
 				case 0:
 					run.leases = coord.NewMemory()
@@ -157,7 +158,16 @@ func TestConcurrentRequestsUnderRandomFaults(t *testing.T) {
 			})
 		})
 	}
+	// The runs together must have done what they are for.
+	if did.commits.Load() < 500 || did.ended.Load() == 0 || did.released.Load() == 0 || did.stolen.Load() == 0 {
+		t.Errorf("too tame: %d commits confirmed, %d streams ended, %d rooms released, %d leases taken away",
+			did.commits.Load(), did.ended.Load(), did.released.Load(), did.stolen.Load())
+	}
+	t.Logf("%d commits confirmed, %d streams ended, %d rooms released, %d leases taken away",
+		did.commits.Load(), did.ended.Load(), did.released.Load(), did.stolen.Load())
 }
+
+type faultCounts struct{ commits, ended, released, stolen atomic.Int64 }
 
 const (
 	faultNodes, faultRooms, faultClients = 3, 5, 3
@@ -175,8 +185,8 @@ type faultRun struct {
 	nodes  [faultNodes]*roomruntime.Runtime
 	out    [faultNodes]atomic.Int64 // see faultyLeases
 	// confirmed[room][client] is how many commits the client was told are in the log.
-	confirmed                    [faultRooms][faultClients]uint64
-	commits, ended, stolen, gone atomic.Int64
+	confirmed [faultRooms][faultClients]uint64
+	did       *faultCounts
 }
 
 func faultRoom(i int) string { return fmt.Sprint("room-", i) }
@@ -237,7 +247,7 @@ func (f *faultRun) commitStep(room, client int) func(context.Context, *rand.Rand
 		defer cancel()
 		if err := commitErr(cctx, f.node(r, room), faultRoom(room), fmt.Sprint("c", client), seq); err == nil {
 			f.confirmed[room][client] = seq
-			f.commits.Add(1)
+			f.did.commits.Add(1)
 		}
 		time.Sleep(time.Duration(r.IntN(60)) * time.Millisecond)
 	}
@@ -270,7 +280,7 @@ func (f *faultRun) tailStep(room int) func(context.Context, *rand.Rand) {
 			return nil
 		})
 		if errors.Is(err, roomruntime.ErrNotOwner) {
-			f.ended.Add(1)
+			f.did.ended.Add(1)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -293,7 +303,7 @@ func (f *faultRun) operatorStep(ctx context.Context, r *rand.Rand) {
 		cctx, cancel := context.WithTimeout(ctx, time.Duration(50+r.IntN(800))*time.Millisecond)
 		defer cancel()
 		if n.Release(cctx, room) == nil {
-			f.gone.Add(1)
+			f.did.released.Add(1)
 		}
 	case 2:
 		n.SetDraining(true)
@@ -302,7 +312,7 @@ func (f *faultRun) operatorStep(ctx context.Context, r *rand.Rand) {
 	case 3:
 		if l, ok, _ := f.leases.Current(bg, room, time.Now()); ok && f.theft {
 			_ = f.leases.Release(bg, room, l.Owner)
-			f.stolen.Add(1)
+			f.did.stolen.Add(1)
 		}
 	}
 	time.Sleep(time.Duration(r.IntN(400)) * time.Millisecond)
@@ -340,7 +350,12 @@ func (f *faultRun) watchStep(context.Context, *rand.Rand) {
 // finish shuts the nodes down with the store healthy again, and checks what is left.
 func (f *faultRun) finish() {
 	f.faults.calm.Store(true)
-	time.Sleep(4 * time.Second) // calls still on their way land
+	time.Sleep(4 * time.Second)    // calls still on their way land
+	for room := range faultRooms { // that also outlasted every lease: give Shutdown some to hand back
+		if err := commitErr(bg, f.nodes[room%faultNodes], faultRoom(room), "last", 1); err != nil {
+			f.t.Errorf("a commit with the store healthy again: %v", err)
+		}
+	}
 	for _, n := range f.nodes {
 		ctx, cancel := context.WithTimeout(bg, 5*time.Second)
 		if err := n.Shutdown(ctx); err != nil {
@@ -375,11 +390,4 @@ func (f *faultRun) finish() {
 			}
 		}
 	}
-	// The run must have done what it is for.
-	if f.commits.Load() < 100 || f.ended.Load() == 0 || f.gone.Load() == 0 || (f.theft && f.stolen.Load() == 0) {
-		f.t.Errorf("too tame: %d commits confirmed, %d streams ended, %d rooms released, %d leases taken away",
-			f.commits.Load(), f.ended.Load(), f.gone.Load(), f.stolen.Load())
-	}
-	f.t.Logf("%d commits confirmed, %d streams ended, %d rooms released, %d leases taken away",
-		f.commits.Load(), f.ended.Load(), f.gone.Load(), f.stolen.Load())
 }

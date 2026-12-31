@@ -616,6 +616,36 @@ func TestStuckRoomsDoNotKeepShutdownFromTheOthers(t *testing.T) {
 	})
 }
 
+// TestBusyRoomsAreReleasedWithinTheBound: many rooms become free at the same moment during Shutdown.
+// Their releases still go out no more than WithLeaseParallelism at a time.
+func TestBusyRoomsAreReleasedWithinTheBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const parallelism, rooms = 3, 10
+		releases := newBlockingRelease(parallelism)
+		n := newLockRigOn(releases, roomruntime.WithLeaseParallelism(parallelism))
+		var opens []func()
+		for i := range rooms {
+			room := fmt.Sprint("room-", i)
+			mustCommit(t, n.Runtime, room, "x", 1)
+			opens = append(opens, n.g.arm("append", room))
+			parked(t, "the commit in "+room, async(func() error { return commitErr(bg, n.Runtime, room, "x", 2) }))
+		}
+		down := async(func() error { return n.Shutdown(bg) })
+		parked(t, "Shutdown", down)
+		for _, open := range opens {
+			open()
+		}
+		parked(t, "Shutdown, with its first releases out", down)
+		close(releases.gate)
+		if err := settled(t, "Shutdown", down); err != nil {
+			t.Fatal(err)
+		}
+		if releases.peak != parallelism {
+			t.Fatalf("%d releases were out at once, want %d", releases.peak, parallelism)
+		}
+	})
+}
+
 // TestAReleaseThatCannotWaitStillStopsServing: Release runs out of time behind a request that is stuck
 // in the store. It reports that, and the node has stopped serving the room all the same: its streams
 // end, no cursor is served, and the stuck request, once let go, is refused.
@@ -741,12 +771,87 @@ func TestALateRenewCapsAClaimStillInFlight(t *testing.T) {
 	})
 }
 
-// TestALostClaimAnswerCapsWhatALaterRenewRaised is the mirror case: the Claim is slow, and a pass that
-// begins after it renews the lease for longer than the Claim asked. Then the Claim lands, moves the
-// expiry back on a store that lets the last write win, and its answer is lost.
-func TestALostClaimAnswerCapsWhatALaterRenewRaised(t *testing.T) {
+// TestASlowClaimCapsALaterRenew is the mirror case: the Claim is slow, and a pass that begins after it
+// asks for a longer lease. The Renew lands first and the Claim second, which moves the expiry back on a
+// store that lets the last write win. Whichever answer the node hears first, and whether it hears the
+// Claim's at all, it must not believe the Renew's.
+func TestASlowClaimCapsALaterRenew(t *testing.T) {
+	for _, lost := range []bool{false, true} {
+		for _, claimFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("claim answer lost=%v, first=%v", lost, claimFirst), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					n := newLockRigOn(newLWW(), roomruntime.WithLeaseParallelism(2))
+					for _, room := range []string{"room", "other"} {
+						mustCommit(t, n.Runtime, room, "x", 1)
+						_, done, err := n.OpenStream(bg, room)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer done()
+					}
+					time.Sleep(testTTL/2 + time.Second)
+					asked := time.Now().Add(testTTL)
+					openClaim := n.g.arm("claim", "room")
+					openAnswer := n.g.arm("claim-answer", "room")
+					ctx, cancel := context.WithTimeout(bg, 3*time.Second)
+					defer cancel()
+					commit := async(func() error { return commitErr(ctx, n.Runtime, "room", "x", 2) })
+					parked(t, "the commit", commit)
+					time.Sleep(2 * time.Second)
+
+					// The pass renews both rooms, and has its answers only when it has them all.
+					openOther := n.g.arm("renew", "other")
+					pass := async(func() error { n.RenewOwned(bg); return nil })
+					parked(t, "the pass", pass)
+					openClaim() // lands after the Renew
+					synctest.Wait()
+					endClaim := func() {
+						if lost {
+							time.Sleep(time.Second) // the caller's deadline
+						} else {
+							openAnswer()
+						}
+						if err := settled(t, "the commit", commit); (err != nil) != lost {
+							t.Fatalf("the commit = %v", err)
+						}
+					}
+					endPass := func() {
+						openOther()
+						if err := settled(t, "the pass", pass); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if claimFirst {
+						endClaim()
+						endPass()
+					} else {
+						endPass()
+						endClaim()
+					}
+					if !n.HoldsLease("room") {
+						t.Fatal("the node does not believe in a lease the store has given it")
+					}
+					time.Sleep(time.Until(asked))
+					if owner := n.owner(t, "room"); owner != "" {
+						t.Fatalf("the store names %q: the Claim did not move the lease back, so this tests nothing", owner)
+					}
+					if n.HoldsLease("room") {
+						t.Fatal("the node believes it holds the room after the store's lease ran out")
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAGrantOlderThanTheLossIsNotServed: the Claim lands in the term the node already has, the lease
+// then goes to B, a pass is told so and ends the term, and only then does the Claim's answer arrive. It
+// grants a term that is over. The next request asks again and hears that B has the room, and once B is
+// done with it the node can have it back.
+func TestAGrantOlderThanTheLossIsNotServed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		n := newLockRigOn(newLWW(), roomruntime.WithLeaseParallelism(1))
+		co := coord.NewMemory()
+		n := newLockRigOn(co, roomruntime.WithLeaseParallelism(1))
 		mustCommit(t, n.Runtime, "room", "x", 1)
 		_, done, err := n.OpenStream(bg, "room")
 		if err != nil {
@@ -754,28 +859,66 @@ func TestALostClaimAnswerCapsWhatALaterRenewRaised(t *testing.T) {
 		}
 		defer done()
 		time.Sleep(testTTL/2 + time.Second)
-		asked := time.Now().Add(testTTL)
-		openClaim := n.g.arm("claim", "room")
-		n.g.arm("claim-answer", "room") // never let go
-		ctx, cancel := context.WithTimeout(bg, 3*time.Second)
-		defer cancel()
-		commit := async(func() error { return commitErr(ctx, n.Runtime, "room", "x", 2) })
+		openAnswer := n.g.arm("claim-answer", "room")
+		commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
 		parked(t, "the commit", commit)
-		time.Sleep(2 * time.Second)
-		if stats := n.RenewOwned(bg); stats.Renewed != 1 {
-			t.Fatalf("the pass: %+v, want the lease renewed", stats)
+		if err := co.Release(bg, "room", "A"); err != nil {
+			t.Fatal(err)
 		}
-		openClaim()
-		time.Sleep(time.Second)
-		if err := settled(t, "the commit", commit); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("the commit = %v, want its caller's deadline", err)
+		if _, ok, err := co.Claim(bg, "room", "B", "b.example:7001", time.Now(), testTTL); err != nil || !ok {
+			t.Fatalf("B's claim: %v %v", ok, err)
 		}
-		time.Sleep(time.Until(asked))
-		if owner := n.owner(t, "room"); owner != "" {
-			t.Fatalf("the store names %q: the late Claim did not move the lease back, so this tests nothing", owner)
+		if stats := n.RenewOwned(bg); stats.Lost != 1 {
+			t.Fatalf("the pass: %+v, want the lease lost", stats)
+		}
+		openAnswer()
+		if err := settled(t, "the commit", commit); !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("the commit = %v, want ErrNotOwner", err)
 		}
 		if n.HoldsLease("room") {
-			t.Fatal("the node believes it holds the room after the store's lease ran out")
+			t.Fatal("the node believes in the lost term again")
+		}
+		if err := commitErr(bg, n.Runtime, "room", "x", 2); !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("a commit while B has the room = %v, want ErrNotOwner", err)
+		}
+		if err := co.Release(bg, "room", "B"); err != nil {
+			t.Fatal(err)
+		}
+		if err := commitErr(bg, n.Runtime, "room", "x", 2); err != nil {
+			t.Fatalf("a commit once B has let go: %v", err)
+		}
+	})
+}
+
+// TestALossIsForgottenWithTheClaimItWasAbout: refusing the lost term's token must not outlive the one
+// Claim that could still bring it. A lease table that was reset starts its tokens over, and the node
+// would then refuse the room for as long as anybody asked for it.
+func TestALossIsForgottenWithTheClaimItWasAbout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := newLWW()
+		n := newLockRigOn(co, roomruntime.WithLeaseParallelism(1))
+		mustCommit(t, n.Runtime, "room", "x", 1)
+		_, done, err := n.OpenStream(bg, "room")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+		time.Sleep(testTTL/2 + time.Second)
+		openAnswer := n.g.arm("claim-answer", "room")
+		commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
+		parked(t, "the commit", commit)
+		co.mu.Lock()
+		delete(co.leases, "room") // the table is reset: the next grant is token 1 again
+		co.mu.Unlock()
+		if stats := n.RenewOwned(bg); stats.Lost != 1 {
+			t.Fatalf("the pass: %+v, want the lease lost", stats)
+		}
+		openAnswer()
+		if err := settled(t, "the commit", commit); !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("the commit = %v, want ErrNotOwner", err)
+		}
+		if err := commitErr(bg, n.Runtime, "room", "x", 2); err != nil {
+			t.Fatalf("the next commit: %v", err)
 		}
 	})
 }

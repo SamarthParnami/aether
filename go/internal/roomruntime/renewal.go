@@ -261,13 +261,19 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 	stats.Expired = r.pruneLocked(now)
 	type job struct {
 		roomID string
-		token  uint64 // the grant being renewed
+		token  uint64    // the grant being renewed
+		limit  time.Time // the answer may raise held no further; zero is no limit (leaseRecord.asked)
 	}
 	var jobs []job
 	var checks []check
 	for _, roomID := range sortedKeys(r.active) {
 		if r.holdsLocked(roomID, now) {
-			jobs = append(jobs, job{roomID, r.owned[roomID].token})
+			rec := r.owned[roomID]
+			j := job{roomID: roomID, token: rec.token}
+			if rec.claiming {
+				j.limit = rec.asked
+			}
+			jobs = append(jobs, j)
 		} else {
 			checks = append(checks, check{roomID, r.active[roomID]})
 		}
@@ -345,8 +351,12 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 			r.dropTermLocked(j.roomID)
 		default:
 			stats.Renewed++
-			if a.lease.Expiry.After(rec.held) {
-				rec.held = a.lease.Expiry // the caller's own now+ttl (requirement 3 on coord.Coordinator)
+			held := a.lease.Expiry // the caller's own now+ttl (requirement 3 on coord.Coordinator)
+			if !j.limit.IsZero() && j.limit.Before(held) {
+				held = j.limit
+			}
+			if held.After(rec.held) {
+				rec.held = held
 			}
 			rec.extendMaybe(a.lease.Expiry)
 		}

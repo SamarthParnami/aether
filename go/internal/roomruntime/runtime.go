@@ -162,11 +162,17 @@ type leaseRecord struct {
 	// record stays put until it answers: it is what counts the claim against WithMaxRooms and what
 	// makes Shutdown wait for it, so a lease it may be about to win is never stranded.
 	claiming bool
-	// ceil caps what an in-flight Claim's answer may make this node believe: the earliest expiry
-	// asked for by a Renew that landed, or may have, while the Claim was out. The two calls race at the
-	// store, and on a store that lets the last write win the Renew's may be the one that stuck. Zero
-	// when there was none. See RenewOwned.
-	ceil time.Time
+	// The next three are about that Claim only; admit sets them afresh for each one.
+	//
+	// The Claim and a pass's Renews race at the store, and where the last write wins either may be the
+	// one that stuck. So while both are out, neither answer may raise held past the EARLIER of the two
+	// expiries they asked for, whichever answer comes first. asked is what the Claim asked for: it caps
+	// a Renew of a pass that began after it (renewOwned). ceil is the earliest expiry asked for by a
+	// Renew that landed, or may have, while the Claim was out: it caps the Claim's answer (claimed).
+	asked, ceil time.Time
+	// lost is the token of a term a pass has learned is over while the Claim was out. If the Claim's
+	// answer names that term (or an older one), it was granted before the loss, and is worth nothing.
+	lost uint64
 }
 
 // Runtime owns a set of rooms on this node. Ownership is enforced per room via the coord
@@ -750,7 +756,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) (token uint64, err
 	}
 	if claim {
 		lease, ok, err := r.coord.Claim(ctx, roomID, r.nodeID, r.addr, now, r.ttl)
-		if token, err = r.claimed(ctx, roomID, now.Add(r.ttl), lease, ok, err); err != nil {
+		if token, err = r.claimed(ctx, roomID, lease, ok, err); err != nil {
 			return 0, err
 		}
 	}
@@ -791,8 +797,8 @@ func (r *Runtime) admit(roomID string) (token uint64, now time.Time, claim bool,
 		}
 	}
 	rec := r.recordLocked(roomID)
-	rec.claiming, rec.ceil = true, time.Time{}
-	rec.extendMaybe(now.Add(r.ttl))
+	rec.claiming, rec.asked, rec.ceil, rec.lost = true, now.Add(r.ttl), time.Time{}, 0
+	rec.extendMaybe(rec.asked)
 	return 0, now, true, nil
 }
 
@@ -819,10 +825,9 @@ func (r *Runtime) servesLocked(roomID string, token uint64) bool {
 	return !r.closed && rec != nil && !rec.releasing && token != 0 && rec.token == token && rec.fenced == token
 }
 
-// claimed applies the answer to acquire's Claim, which asked for a lease until asked, and returns the
-// granted token.
+// claimed applies the answer to acquire's Claim and returns the granted token.
 func (r *Runtime) claimed(
-	ctx context.Context, roomID string, asked time.Time, lease coord.Lease, ok bool, err error,
+	ctx context.Context, roomID string, lease coord.Lease, ok bool, err error,
 ) (uint64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -838,19 +843,17 @@ func (r *Runtime) claimed(
 		// We do not know we WON it either — the write may have landed and only the answer been
 		// lost. So the room stays recorded as possibly ours until now+ttl (not held: nothing is
 		// served on it), which is what makes Shutdown release it rather than strand it for a full TTL.
-		//
-		// And a renewal pass that began after the Claim went out may have raised held past what the
-		// Claim asked for. If the Claim landed after that Renew, a store that lets the last write win
-		// has moved the expiry back, so an unanswered Claim caps the belief as an unanswered Renew does.
-		if asked.Before(rec.held) {
-			rec.held = asked
-		}
 		return 0, coordErr(ctx, "claim", roomID, err)
 	}
 	if !ok {
 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
 		delete(r.owned, roomID)
 		r.endStreamsLocked(roomID)
+		return 0, ErrNotOwner
+	}
+	if rec.lost != 0 && lease.Token <= rec.lost {
+		// Granted before a pass learned that this very term is over (dropTermLocked): old news.
+		// Nothing is held; the record stays until maybe, in case there is a lease of ours after all.
 		return 0, ErrNotOwner
 	}
 	if rec.token != lease.Token {
@@ -1010,7 +1013,7 @@ func (r *Runtime) dropTermLocked(roomID string) {
 		delete(r.owned, roomID)
 		return
 	}
-	*rec = leaseRecord{claiming: true, maybe: rec.maybe}
+	*rec = leaseRecord{claiming: true, asked: rec.asked, maybe: rec.maybe, lost: rec.token}
 }
 
 // recordLocked returns the room's lease record, creating an empty one. Caller must hold r.mu.
