@@ -1,5 +1,5 @@
 // @vitest-environment node
-import type { Platform, Room } from '@aether/client';
+import { CLOSE_TOKEN_ENDED, type Dialer, type Platform, type Room } from '@aether/client';
 import { type EphemeralBody, Role } from '@aether/protocol';
 import { act, type ReactNode, StrictMode } from 'react';
 import { create, type ReactTestRenderer } from 'react-test-renderer';
@@ -64,6 +64,7 @@ interface Screen {
 async function open(
   id: string,
   options?: RoomProviderProps['options'],
+  dial: Dialer = server.dial,
 ): Promise<{ screen: Screen; tree: ReactTestRenderer }> {
   const screen = {} as Screen;
   function Probe(): ReactNode {
@@ -82,7 +83,7 @@ async function open(
   act(() => {
     tree = create(
       <StrictMode>
-        <RoomProvider roomId="r" dial={server.dial} {...(options && { options })}>
+        <RoomProvider roomId="r" dial={dial} {...(options && { options })}>
           <PresenceProvider me={person(id)}>
             <Probe />
           </PresenceProvider>
@@ -124,6 +125,22 @@ it.each([
   await settle();
   expect(b.screen).toMatchObject({ people: ['b'], cursors: [] });
   act(() => b.tree.unmount());
+  await settle();
+});
+
+it("a token that ended reaches the app's dial, and the screen", async () => {
+  vi.stubGlobal('document', undefined);
+  const dial = vi.fn<Dialer>(server.dial);
+  const a = await open('a', { reconnectDelayMs: () => 100 }, dial);
+  expect(dial.mock.lastCall).toEqual([{ lastClose: undefined }]);
+  const ended = { code: CLOSE_TOKEN_ENDED, reason: 'token expired' };
+  server.dropAll(ended);
+  await settle(100);
+  expect(dial).toHaveBeenCalledTimes(2);
+  expect(dial.mock.lastCall).toEqual([{ lastClose: ended }]);
+  expect(a.screen.room.lastClose()).toEqual(ended);
+  expect(a.screen.room.status()).toBe('live');
+  act(() => a.tree.unmount());
   await settle();
 });
 

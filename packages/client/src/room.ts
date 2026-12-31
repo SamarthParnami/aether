@@ -61,7 +61,7 @@ import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
 import { defaultPlatform, type Platform } from './platform.js';
-import { type Dialer, isSignInRefused, type Transport } from './transport.js';
+import { type CloseInfo, type Dialer, isSignInRefused, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
 type ClientBody = NonNullable<MessageInitShape<typeof ClientMessageSchema>['body']>;
@@ -285,6 +285,7 @@ export class Room {
   private readonly refusalListeners = new Listeners<[reason: NackReason]>();
   private notifiedStatus: ConnectionStatus = 'idle';
   private closeErrorValue: Error | undefined;
+  private lastCloseValue: CloseInfo | undefined;
 
   constructor(opts: RoomOptions) {
     this.platform = { ...defaultPlatform, ...opts.platform };
@@ -370,6 +371,19 @@ export class Room {
   /** Why the server or the sign-in refused this Room for good; undefined unless that is what closed it. */
   closeError(): Error | undefined {
     return this.closeErrorValue;
+  }
+
+  /**
+   * How the last connection that was up ended; undefined if none has, or if it was the SDK that gave
+   * up on it. It is for telling the user and for the next dial (which gets it as `lastClose`): the
+   * Room reconnects whatever it says.
+   *
+   * A dial that fails does not change it, so a 4401 is still there for the dial after one that never
+   * got as far as a new token. Nor does it show here: a handshake refused with 401 looks the same as
+   * no network, in Node and in a browser. So drop a cached token after a failed dial too.
+   */
+  lastClose(): CloseInfo | undefined {
+    return this.lastCloseValue;
   }
 
   /** A monotonically increasing version: changes whenever key/value or classroom state may have. */
@@ -528,15 +542,15 @@ export class Room {
     // would clear or corrupt the healthy connection that took its place.
     const isCurrent = (): boolean => t !== undefined && this.transport === t;
     try {
-      t = this.dial();
+      t = this.dial({ lastClose: this.lastCloseValue });
       this.transport = t;
       this.armHandshakeTimer();
       await t.open({
         onMessage: (d) => {
           if (isCurrent()) this.receive(d);
         },
-        onClose: (r) => {
-          if (isCurrent()) this.onTransportClose(r);
+        onClose: (r, close) => {
+          if (isCurrent()) this.onTransportClose(r, close);
         },
         openSocket: this.platform.openSocket,
       });
@@ -575,7 +589,8 @@ export class Room {
     this.onTransportClose(reason);
   }
 
-  private onTransportClose(reason?: Error): void {
+  private onTransportClose(reason?: Error, close?: CloseInfo): void {
+    if (close || this.joined) this.lastCloseValue = close; // a failed dial keeps it: see lastClose()
     // Pings are transient RTT probes — fail them. Outstanding commits SURVIVE for the resend on
     // reconnect (the whole point of recovery). A user close() is handled in close(), not here.
     this.dropTransport();

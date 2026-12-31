@@ -10,12 +10,29 @@
  */
 import { defaultPlatform, newSocket, type Platform, type SocketHeaders } from './platform.js';
 
+/** How the other side, or the network, ended a WebSocket. */
+export interface CloseInfo {
+  /**
+   * The WebSocket close code: {@link CLOSE_TOKEN_ENDED} from Aether, 1006 when the connection was
+   * lost without a goodbye. Treat one you do not know like 1006.
+   */
+  code: number;
+  /** For logs only; may be empty. */
+  reason: string;
+}
+
+/** The server's one close code of its own: the token's time is up. The next dial needs a new one. */
+export const CLOSE_TOKEN_ENDED = 4401;
+
 /** Callbacks the SDK registers when it opens a transport. */
 export interface TransportHandlers {
   /** A binary frame arrived from the peer. */
   onMessage(data: Uint8Array): void;
-  /** The connection dropped (peer close, network error, or transport failure). Fires at most once. */
-  onClose(reason?: Error): void;
+  /**
+   * The connection dropped (peer close, network error, or transport failure). Fires at most once.
+   * `close` is what the WebSocket said about it, if there was one.
+   */
+  onClose(reason?: Error, close?: CloseInfo): void;
   /** How the Room's platform opens a WebSocket, for a transport that needs one. */
   openSocket?: Platform['openSocket'];
 }
@@ -47,8 +64,17 @@ export class SignInRefusedError extends Error {
 export const isSignInRefused = (err: unknown): err is SignInRefusedError =>
   err instanceof Error && err.name === 'SignInRefusedError';
 
-/** Mints a fresh Transport per (re)connect attempt — the SDK never reuses a closed one. */
-export type Dialer = () => Transport;
+/** What a {@link Dialer} may want to know about the connection it replaces. */
+export interface DialContext {
+  /** The same as {@link Room.lastClose}. */
+  lastClose: CloseInfo | undefined;
+}
+
+/**
+ * Mints a fresh Transport per (re)connect attempt — the SDK never reuses a closed one. The Room always
+ * passes the context. One that caches a token drops it when `lastClose` is {@link CLOSE_TOKEN_ENDED}.
+ */
+export type Dialer = (context?: DialContext) => Transport;
 
 // ===== Production transport: browser / Node-22 global WebSocket =====
 
@@ -110,12 +136,13 @@ export function webSocketTransport(
       sock.onmessage = (ev: MessageEvent) => {
         if (ev.data instanceof ArrayBuffer) h.onMessage(new Uint8Array(ev.data));
       };
-      sock.onclose = () => {
+      sock.onclose = (ev?: Partial<CloseEvent>) => {
         closed = true;
         // Before open → settle open() as a failure, even if it was our own close() that got here
         // first; after a live connection → a drop, reported only when we did not initiate it.
         if (!opened) reject(new Error('websocket closed before open'));
-        else if (!closedByUs) h.onClose();
+        else if (!closedByUs)
+          h.onClose(undefined, ev?.code ? { code: ev.code, reason: ev.reason ?? '' } : undefined);
       };
       // Pre-open error rejects open() once; post-open, onclose is the drop path (this reject is a no-op).
       sock.onerror = () => {
@@ -165,8 +192,8 @@ export interface ServerEnd {
   recv(opts?: { signal?: AbortSignal }): Promise<Uint8Array | null>;
   /** Push a frame to the client (delivered on a later microtask, like a real network turn). */
   send(data: Uint8Array): void;
-  /** Drop the connection; the client's `onClose` fires with `reason`. Idempotent. */
-  close(reason?: Error): void;
+  /** Drop the connection; the client's `onClose` fires with these. Idempotent. */
+  close(reason?: Error, close?: CloseInfo): void;
 }
 
 /**
@@ -225,14 +252,14 @@ export function memoryTransportPair(): { transport: Transport; server: ServerEnd
   let handlers: TransportHandlers | undefined;
   let closed = false;
 
-  const closeBoth = (reason: Error | undefined, notifyClient: boolean) => {
+  const closeBoth = (reason: Error | undefined, notifyClient: boolean, close?: CloseInfo) => {
     if (closed) return;
     closed = true;
     clientToServer.close();
     // Defer onClose onto a microtask so any server→client frames sent just before close() (also
     // queued on microtasks) are delivered FIRST — a real socket flushes buffered frames before the
     // close event, and `server.send(frame); server.close()` must not silently lose `frame`.
-    if (notifyClient) queueMicrotask(() => handlers?.onClose(reason));
+    if (notifyClient) queueMicrotask(() => handlers?.onClose(reason, close));
   };
 
   const transport: Transport = {
@@ -255,7 +282,7 @@ export function memoryTransportPair(): { transport: Transport; server: ServerEnd
       if (closed) return;
       queueMicrotask(() => handlers?.onMessage(data));
     },
-    close: (reason) => closeBoth(reason ?? new Error('server closed'), true),
+    close: (reason, close) => closeBoth(reason ?? new Error('server closed'), true, close),
   };
 
   return { transport, server };
