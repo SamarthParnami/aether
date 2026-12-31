@@ -11,7 +11,7 @@ export interface Platform {
    * its writes dropped as repeats. Asked for once in a Room's life.
    */
   readonly randomId: () => string;
-  /** A clock in ms that never goes back. Only the difference between two readings means anything. */
+  /** A clock in ms that is not set back. Only the difference between two readings means anything. */
   readonly now: () => number;
   /** Open a WebSocket. Throws if there are `headers` and the platform cannot send them. */
   readonly openSocket: (url: string, headers?: SocketHeaders) => WebSocket;
@@ -40,13 +40,22 @@ function randomId(): string {
   return `${Date.now().toString(36)}-${(++idsMade).toString(36)}-${random()}${random()}`;
 }
 
+/** Trying again cannot help: this platform, or what the app gave us, does not make a WebSocket. */
+export class NoSocketError extends Error {
+  override readonly name = 'NoSocketError';
+}
+
+/** By name: an app that mixes `import` and `require` has two copies of the class. */
+export const isNoSocket = (err: unknown): err is NoSocketError =>
+  err instanceof Error && err.name === 'NoSocketError';
+
 /** `new Ctor(url)`, with headers where the platform can send them. */
 export function newSocket(
   Ctor: typeof WebSocket | undefined,
   url: string,
   headers?: SocketHeaders,
 ): WebSocket {
-  if (!Ctor) throw new Error('no WebSocket on this platform: set platform.openSocket');
+  if (!Ctor) throw new NoSocketError('no WebSocket on this platform: set platform.openSocket');
   if (!headers) return new Ctor(url);
   // Node takes the options second and React Native third, and each ignores the other. A browser takes
   // the second for a protocol name and throws.
@@ -54,8 +63,11 @@ export function newSocket(
   try {
     return new WithHeaders(url, { headers }, { headers });
   } catch {
-    // Without the cause, which may quote the URL and so the token in it.
-    throw new Error('this platform cannot open a WebSocket with headers');
+    // Without the cause, which may quote the URL or a header, and so the token in it.
+    throw new NoSocketError(
+      'could not open a WebSocket with headers: a browser cannot send any; ' +
+        'elsewhere, check the URL and the names and values of the headers',
+    );
   }
 }
 
@@ -101,7 +113,10 @@ const noLifecycle: Lifecycle = {
 function lifecycle(): Lifecycle {
   // Not `typeof window`: React Native has a `window` as well, but no document and no events.
   const { window: win } = globalThis as { window?: Partial<Window> };
-  return win?.document && win.addEventListener ? pageLifecycle(win as Window) : noLifecycle;
+  const isPage =
+    typeof win?.addEventListener === 'function' &&
+    typeof win.document?.addEventListener === 'function';
+  return isPage ? pageLifecycle(win as Window) : noLifecycle;
 }
 
 /** What a Room uses unless `RoomOptions.platform` says otherwise: whatever is there. */
@@ -115,3 +130,11 @@ export const defaultPlatform: Platform = {
   onForeground: (fn) => lifecycle().onForeground(fn),
   onClosing: (fn) => lifecycle().onClosing(fn),
 };
+
+/** What `own` brings, and the default for the rest. `own` may be an object with methods. */
+export function platformWith(own: Partial<Platform> = {}): Platform {
+  const all = Object.entries(defaultPlatform) as [keyof Platform, unknown][];
+  return Object.fromEntries(
+    all.map(([name, standard]) => [name, own[name]?.bind(own) ?? standard]),
+  ) as unknown as Platform;
+}

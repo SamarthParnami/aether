@@ -60,7 +60,7 @@ import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufb
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
-import { defaultPlatform, type Platform } from './platform.js';
+import { isNoSocket, type Platform, platformWith } from './platform.js';
 import { type CloseInfo, type Dialer, isSignInRefused, type Transport } from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
@@ -72,9 +72,10 @@ export interface RoomOptions {
   /** The room to join. */
   roomId: string;
   /**
-   * Invoked on a server Error frame, when a room_seq gap is detected (code `seq_gap`), and when a
+   * Invoked on a server Error frame, when a room_seq gap is detected (code `seq_gap`), when a
    * Join is answered with a snapshot behind the applied cursor (code `snapshot_rewind`: the room's
-   * log was lost or restored, and the Room starts over from the snapshot).
+   * log was lost or restored, and the Room starts over from the snapshot), and once if a WebSocket
+   * cannot be made here at all (code `no_socket`: a mistake in the app, though the Room keeps trying).
    */
   onError?: (code: string, message: string) => void;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
@@ -284,11 +285,12 @@ export class Room {
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
   private readonly refusalListeners = new Listeners<[reason: NackReason]>();
   private notifiedStatus: ConnectionStatus = 'idle';
+  private noSocketReported = false;
   private closeErrorValue: Error | undefined;
   private lastCloseValue: CloseInfo | undefined;
 
   constructor(opts: RoomOptions) {
-    this.platform = { ...defaultPlatform, ...opts.platform };
+    this.platform = platformWith(opts.platform);
     this.dial = opts.dial;
     this.roomId = opts.roomId;
     this.nonce = this.platform.randomId();
@@ -559,6 +561,7 @@ export class Room {
       if (t && !isCurrent()) return;
       if (isSignInRefused(err)) return this.refuse(err);
       this.dropTransport(); // a failed dial must not leave a dead transport behind
+      if (isNoSocket(err)) this.reportNoSocket(err.message);
       this.scheduleReconnect();
     }
   }
@@ -1031,6 +1034,12 @@ export class Room {
   private bump(): void {
     this.version++;
     this.listeners.emit();
+  }
+
+  private reportNoSocket(message: string): void {
+    if (this.noSocketReported) return;
+    this.noSocketReported = true;
+    this.reportError('no_socket', message);
   }
 
   private reportError(code: string, message: string): void {
