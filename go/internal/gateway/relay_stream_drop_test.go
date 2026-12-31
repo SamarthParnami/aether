@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	mathrand "math/rand/v2"
@@ -557,9 +558,9 @@ func serveOwner(t *testing.T, rt *roomruntime.Runtime, ln net.Listener) {
 	t.Cleanup(func() { _ = srv.Close() })
 }
 
-// After a live re-home the old owner A keeps serving the event stream from the shared log (Tail
-// survives a re-home: roomruntime's TestTailPollSurvivesReHome), so the attempt never ends on its
-// own. If the ephemeral stream to A then drops, re-dialing A can only be refused: A no longer holds
+// When a room moves on from an owner A that has not noticed (it froze past its lease, or is cut off
+// from the coordinator, so no renewal pass has told it), A keeps serving the event stream from the
+// shared log (roomruntime's TestTailPollSurvivesReHome), and the attempt does not end on its own. If the ephemeral stream to A then drops, re-dialing A can only be refused: A no longer holds
 // the room. The ephemeral relay must take A's refusal as the end of the attempt, so the relay
 // re-resolves to the new owner B, rather than re-dialing A (a refused, billed lease claim each
 // time) for the rest of the class while the cursors stay dark. (Found in review of #115.)
@@ -575,7 +576,8 @@ func TestEphemeralRelayReResolvesWhenTheOldOwnerRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 	rtA := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithNodeID("A"), roomruntime.WithAddr(p.addr()),
-		roomruntime.WithCoordinator(co), roomruntime.WithTailPollInterval(200*time.Millisecond))
+		roomruntime.WithCoordinator(co), roomruntime.WithTailPollInterval(200*time.Millisecond),
+		roomruntime.WithLeaseTTL(3*time.Second)) // and no renewal loop: this is what lets A not notice
 	serveOwner(t, rtA, lnA)
 	p.serve(lnA.Addr().String())
 	lnB, err := net.Listen("tcp", "127.0.0.1:0")
@@ -626,12 +628,16 @@ func TestEphemeralRelayReResolvesWhenTheOldOwnerRefuses(t *testing.T) {
 	}
 	awaitEphemeral(rtA, "a", 10*time.Second) // both streams are up on A
 
-	// Live re-home: A releases, B takes the room by serving a commit. The event stream stays on A.
-	if err := rtA.Release(ctx, "room"); err != nil {
-		t.Fatal(err)
-	}
-	if _, applied, err := rtB.Commit(ctx, "room", "presenter", 2, kvBody("k", "2")); err != nil || !applied {
-		t.Fatalf("commit on B: applied=%v err=%v", applied, err)
+	// The re-home: A's lease runs out, and B takes the room by serving a commit. A does not know, so
+	// the event stream stays on A. (A Release would end it: the owner then knows.)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		_, applied, err := rtB.Commit(ctx, "room", "presenter", 2, kvBody("k", "2"))
+		if err == nil && applied {
+			break
+		}
+		if !errors.Is(err, roomruntime.ErrNotOwner) || time.Now().After(deadline) {
+			t.Fatalf("commit on B: applied=%v err=%v", applied, err)
+		}
 	}
 	if got := f.until(t, "ev 2", 20*time.Second); slices.Contains(got, "FROZEN") {
 		t.Fatalf("the event stream reacted to the re-home before any drop: %q", got)
