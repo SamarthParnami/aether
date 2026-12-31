@@ -120,7 +120,7 @@ test('the network: cut, refused, silent', async ({ phone }) => {
     // It has to be waiting before the button is pressed: Maestro returns from a tap only when the screen
     // is at rest again, and by then all is written.
     'cut-while-writing': () => {
-      cutting = phone.cutWhileWriting(3, 50);
+      cutting = phone.cutWhileWriting(2, 50);
       cutting.catch(() => undefined); // the next step tells
       return Promise.resolve();
     },

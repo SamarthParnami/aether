@@ -132,7 +132,9 @@ export class Phone {
       const name = (req.url ?? '').slice(1);
       const step = todo.get(name);
       called.add(name);
-      void (step ? step() : Promise.reject(new Error(`no step ${name}`))).then(
+      void (
+        typeof step === 'function' ? step() : Promise.reject(new Error(`no step ${name}`))
+      ).then(
         (values) => res.end(JSON.stringify(values ?? {})),
         (e: Error) => {
           broken ??= e;
