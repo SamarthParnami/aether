@@ -82,6 +82,8 @@ type Server struct {
 	// drainBoundReached, if set, runs in finishOps when the drain bound fires, before the ops
 	// worker's calls are cancelled. Tests only, to make the cancel land last at that instant.
 	drainBoundReached func()
+
+	wildcardLog sampledLog // the "*"-without-admin refusal line, at most once per refusalLogEvery
 }
 
 // Observer receives gateway events for metrics. Every field is optional. Hooks run on the
@@ -192,8 +194,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, ErrWildcardNotAdmin) {
 			// A correctly signed token that its issuer should never have minted: worth an operator's
 			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
-			// sentinel's text is fixed: no token, sub or room reaches the log.
-			log.Printf("gateway: handshake refused: %v", ErrWildcardNotAdmin)
+			// sentinel's text is fixed: no token, sub or room reaches the log. A replayed token must
+			// not flood the log either, so this is at most one line per refusalLogEvery.
+			s.wildcardLog.event(s.clock.Now(), "gateway: handshake refused: "+ErrWildcardNotAdmin.Error())
 		}
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
