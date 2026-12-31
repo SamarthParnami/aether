@@ -13,9 +13,13 @@ const (
 	eventSuffix     = "}:ev"
 	ephemeralSuffix = "}:eph"
 
-	// probeChannel is outside the aether:{room}: namespace, so the capability probe (an SPUBLISH
-	// nobody listens to) can never collide with a real room.
-	probeChannel = "aether:probe"
+	// probeChannel is what the capability probe and the breaker's probe publish to (nobody listens
+	// to it). It sits inside the aether:{ namespace, so the least-privilege ACL, pub/sub on
+	// "&aether:{*" alone, covers it. A probe outside that namespace is refused with NOPERM: the
+	// shard mode then never settles, so every publish is dropped and every subscription attempt
+	// fails, and the only signs are the PublishDropped counter and one "subscription lost" WARN.
+	// It can never be a room's channel: those end in eventSuffix or ephemeralSuffix.
+	probeChannel = channelPrefix + "probe}"
 )
 
 func eventChannel(roomID string) string     { return channelPrefix + roomID + eventSuffix }
