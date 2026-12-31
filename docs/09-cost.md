@@ -155,17 +155,18 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
 - **Stamping is free.** The value is written in the Put or Update that writes the item anyway. It
   adds ≈ 20 B per item (450 → 470 B, still one write unit) and ≈ 40 B per META row.
 - **TTL deletes are free.**
-- **Refresh: what a running class costs.** An owner write (Append, Fence, WriteSnapshot) checks, for
+- **Refresh: what a running class costs.** A write (Append, WriteSnapshot; not a Fence) checks, for
   free, inside its own condition, whether the room's oldest live expiry has fallen more than 2 days
   behind a fresh stamp. When it has, the write first re-stamps the room's events, newest first, in
   transactions of 98 events plus META (and, on the last one, the newest snapshot). Each event costs
   2 WRU, because a transactional write costs twice a plain one. The transactions are what keep the
-  expired part of a log a prefix if a pass stops half way. One write does at most 4 such
-  transactions (392 events); the next write carries on.
+  expired part of a log a prefix if a pass stops half way. One Append does at most 4 such
+  transactions (392 events); the next one carries on, and once the room has had no Append for 5 s the
+  store finishes the pass in the background.
   - So each live event is re-stamped **at most once per 2 days of room activity**, and only in a room
     whose life spans more than 2 days.
   - The worst case for one write is a room whose events are all older than 2 days: 392 events,
-    ≈ 800 WRU, ≈ $0.0006, and the pass finishes on later writes.
+    ≈ 800 WRU, ≈ $0.0006, and the pass finishes on later writes or in the background.
   - The triggering write's first attempt also fails once: a cancelled 2-item transaction, ≈ 4 WRU.
 
   | Room | Refreshes | Cost |
@@ -173,7 +174,7 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   | Normal class, 1–2 h, 600–1,200 events | 0. The room never lives 2 days | **$0** |
   | Weekly recurring room, N events per session, before compaction | One pass per session, over everything still in the log: k·N events at session k. A weekly room never expires, so its log only grows | 2·k·N WRU at session k. For N = 600, session 10 = 12,000 WRU ≈ $0.009; a 26-week course ≈ 421k WRU ≈ **$0.30 per room** (≈ $0.05/room-month) |
   | Same room once compaction lands (#123) | A refresh is WriteSnapshot(head) + Compact(head) (#123 D8). Only META and one snapshot need to stay live | ≈ **13 WRU** per refresh, whatever N |
-  | A silent room with a live stream, kept by `KeepAlive` about daily | 1 strongly consistent META read per day, plus the pass above every 2 days | 1 RRU/room-day: 6,000 rooms/day ≈ 180k RRU/mo ≈ **$0.03/mo** |
+  | A room that is opened and watched, and not written to | 1 WRU per opening (the Fence). Nothing is re-stamped: only writing keeps a room | ≈ **$0** |
 
 - **Reads cost the same.** A Read's Query now starts AT its cursor. From 0 it brings back META, whose
   head bounds the read; otherwise it brings back the cursor's own event, which proves the log is
@@ -186,14 +187,18 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   pass has completed. META then expires at T + 15 d. Its oldest events may expire up to 2 days
   earlier, from T + 13 d at the earliest: the refresh lag bounds how far they trail META once a
   pass is complete.
-  - A pass is completed by a Fence, which the runtime sends whenever it takes a room (also for
-    someone who only opens an old class to read it), by WriteSnapshot and by KeepAlive. An Append
-    does at most 4 chunks of it. (The runtime writes no snapshots and calls no KeepAlive yet.)
-  - So the first opening of a room more than 2 days after its last pass re-stamps the whole log
-    once: 1,200 events are 13 transactions and ≈2,400 WCU, ≈$0.0015, and the room is kept 15 days
-    from then.
-  - The exception is an owner that crashes or is evicted in the middle of a pass, after which
-    nobody takes the room, writes or calls KeepAlive. The pass has already raised META, while the oldest
+  - **Only writing keeps a room** (decided Dec 31 2026). Opening one takes a single conditional write
+    (the Fence), which raises the epoch and moves no expiry. Before, it re-stamped the whole log while
+    everybody waited: simulated at 1.5 s for 1,200 events and 11 s for 6,000.
+  - So a class that is open and not written to when its 15 days run out goes all the same. Whoever has it
+    open is sent the empty class, and what is written to it from then on (#172).
+  - The first write more than 2 days after the last pass starts a new one: 4 chunks itself, the rest
+    by later Appends, or in the background 5 s after the last of them. 1,200 events are 13
+    transactions and ≈2,400 WRU, ≈$0.0015. (The runtime writes no snapshots yet; WriteSnapshot would
+    complete a pass too.)
+  - The exception is a process that stops before that background work is done (or a store that takes
+    no writes for 5 minutes), when nobody then opens the room or writes to it: either has the pass
+    finished. The pass has already raised META, while the oldest
     events keep their old expiry, so they can expire up to 15 days before META (#149 review B1,
     `TestRetentionReleaseSnapshotFinishesAnInterruptedPass`). The room is then broken as below
     until META expires, and then it starts over.
@@ -203,8 +208,7 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   - Once META expires, the room is gone. Head is 0, and the next owner write starts a new, empty
     lifetime with that writer's epoch.
   - A class that comes back before T + 13 d (one hour less, the clock-skew allowance) finds
-    everything, after a completed pass, because its first write refreshes the room. A connected
-    room is protected by KeepAlive.
+    everything, after a completed pass, and its first write refreshes the room.
   - D-RET's first rule only refreshed once the oldest expiry came within 2 days of now. Under it the
     window was up to 13 days. A weekly class that skipped one week was locked out for about 6 days,
     which is why the trigger is "2 days behind a fresh stamp" instead
@@ -320,7 +324,7 @@ top of the cheaper one.
 | 4 | Tail reads: polling vs push wake | One shared log reader per (node, room), woken by push, 3 s poll floor | Every Subscribe stream reads the log per wake and per tick (main) | +$1,174 | Nothing: same events, same order | **Shared reader per (node, room).** Invariant 5 is kept: events still come from the log, just once per room instead of once per subscriber |
 | 5 | Lease writes on hot paths | Per-room renewal loop only, for rooms with a live stream (idle rooms released or evicted); Claim skips the store while the held lease is fresh, i.e. has more than the claim skew left (07 P2, `WithClaimSkew`) | Claim per Broadcast and Commit, once per join path, plus #53's per-stream tick renewal | +$5,839 (today), +$2,405 (with the loop) | Nothing: the loop already keeps the lease fresh | **Loop only + coalesced Claim.** This is the largest line in today's code |
 | 6 | Snapshot cadence | Every 500 events ($3) | Every 50 ($26) | +$10 (100 vs 500) | Re-home replays ≤100 events (one Query page, ~12 RRU), so rebuild stays sub-second | **Every 100 events + on graceful release.** The cost is noise, so pick by rebuild latency |
-| 7 | Log retention / compaction | Expire the whole room 15 days after its last use (D-RET), every item stamped at write time; refresh the room's events while it runs ($6 storage + PITR, refresh ≈ $0 for normal classes) | 30 days ($19) · keep forever ($306/mo after 1 year, $931 after 3, still growing) | +$13 (30 d), +$300 (forever, month 12) | Event-level replay of classes older than 15 days | **15 days, decided (D-RET).** `AETHER_LOG_RETENTION` (default 360h; 0 keeps everything) feeds `dynamolog.WithRetention`. Stamping and TTL deletes are free. The refresh costs 2 WRU per live event, once per 2 days of a room's life: $0 for a class of hours, ≈ $0.30 per weekly room over a 26-week course until compaction makes it ≈ 13 WRU (§3.1). DPDP data minimization for minors points the same way |
+| 7 | Log retention / compaction | Expire the whole room 15 days after the last write to it (D-RET), every item stamped at write time; refresh the room's events while it runs ($6 storage + PITR, refresh ≈ $0 for normal classes) | 30 days ($19) · keep forever ($306/mo after 1 year, $931 after 3, still growing) | +$13 (30 d), +$300 (forever, month 12) | Event-level replay of classes older than 15 days | **15 days, decided (D-RET).** `AETHER_LOG_RETENTION` (default 360h; 0 keeps everything) feeds `dynamolog.WithRetention`. Stamping and TTL deletes are free. The refresh costs 2 WRU per live event, once per 2 days of a room's life: $0 for a class of hours, ≈ $0.30 per weekly room over a 26-week course until compaction makes it ≈ 13 WRU (§3.1). DPDP data minimization for minors points the same way |
 | 8 | Multi-AZ | Single AZ | 3 AZs + AZ-loss headroom | +$248 | Surviving an AZ loss (Q9, 1–2/year): ~1/3 of rooms freeze briefly instead of a total outage | **3 AZs** (D6). A little money for a lot of reliability |
 | 9 | Load balancer | NLB, TLS listener (ACM), cross-zone off | ALB | +$43 (ALB) | L7 routing, WAF | **NLB.** There is one WebSocket path, LCUs are 25% cheaper, and there are no inter-AZ LB charges with cross-zone off |
 | 10 | Compute platform | Shared EKS + EC2 Graviton ($290 incremental) | Dedicated EKS $438 · ECS-Fargate-Graviton $335 · EKS-Fargate x86 $671 · EC2 x86 $728 | — | Fargate: no nodes to run. ECS: no EKS fee | **EKS + Karpenter + Graviton, on-demand.** It keeps the k8s/Devtron platform (D6) and seconds-fast pod start on warm nodes for re-homing. On a shared cluster it is the cheapest option. If the cluster must be dedicated, ECS-Fargate is $103 cheaper and costs the platform |

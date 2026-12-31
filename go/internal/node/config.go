@@ -118,8 +118,8 @@ type Config struct {
 	// LogRetention 360h (15 days): how long the DynamoDB log keeps a room's events (AETHER_LOG_RETENTION).
 	// COST (docs/09-cost.md §3 "Storage, PITR, TTL", Mumbai): the log grows ≈ 51 GB/month at 1,000
 	// classes, so 15 days hold ≈ 26 GB: ≈ $6/mo storage + PITR, against ≈ $19/mo at 30 days; TTL
-	// deletes are free. Buys: two weeks to replay or audit a class, counted from its last use; a
-	// room unused for longer is gone and starts empty. 0 keeps every event forever (no expiry written): storage then grows without
+	// deletes are free. Buys: two weeks to replay or audit a class, counted from the last write to it; a
+	// room not written to for longer is gone and starts empty. 0 keeps every event forever (no expiry written): storage then grows without
 	// bound, +$26/mo for every month kept at 1,000 classes (docs/09-cost.md §6).
 	LogRetention time.Duration
 	// DrainCloseSpread 5s: no running cost; turns a drained node's reconnects into a 5s trickle.

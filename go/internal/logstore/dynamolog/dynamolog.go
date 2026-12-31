@@ -66,6 +66,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -131,6 +132,16 @@ type Store struct {
 	refreshLag   time.Duration
 	skew         time.Duration
 	refreshChunk int
+	finishAfter  time.Duration // see finishLater; 0 never
+	finishMu     sync.Mutex
+	finishing    map[string]*finish // rooms whose pass is to be finished in the background
+}
+
+// finish is one room's background work (finishLater).
+type finish struct {
+	timer   *time.Timer
+	started bool
+	again   bool // asked for while it was running
 }
 
 // Option configures a Store.
@@ -165,7 +176,7 @@ func New(db API, tables Tables, opts ...Option) *Store {
 	s := &Store{
 		db: db, tables: tables, callTimeout: 2 * time.Second, maxAttempts: 8,
 		retention: DefaultRetention, now: time.Now, refreshLag: DefaultRefreshLag, skew: DefaultClockSkew,
-		refreshChunk: maxRefreshChunk,
+		refreshChunk: maxRefreshChunk, finishAfter: defaultFinishAfter, finishing: map[string]*finish{},
 	}
 	for _, o := range opts {
 		o(s)
@@ -276,8 +287,8 @@ func unavailable(err error) bool {
 	return errors.As(err, &status) && status.HTTPStatusCode() >= 500
 }
 
-// Fence implements logstore.LogStore. On a room whose META has expired it starts a new lifetime
-// (retention.go).
+// Fence implements logstore.LogStore. On a room whose META has expired it starts a new lifetime; on a
+// live one it raises the epoch and moves no expiry (retention.go).
 func (s *Store) Fence(ctx context.Context, roomID string, epoch uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -289,7 +300,7 @@ func (s *Store) Fence(ctx context.Context, roomID string, epoch uint64) error {
 		try: func(ctx context.Context, p plan, now uint64) (map[string]types.AttributeValue, bool, error) {
 			x := s.metaExpr(opFence, 0, epoch, p, now)
 			err := s.retryConflicts(ctx, func() error {
-				_, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
+				out, err := s.db.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 					TableName:                           &s.tables.Log,
 					Key:                                 metaKey(roomID),
 					UpdateExpression:                    x.update(),
@@ -297,7 +308,14 @@ func (s *Store) Fence(ctx context.Context, roomID string, epoch uint64) error {
 					ExpressionAttributeNames:            x.names,
 					ExpressionAttributeValues:           x.values,
 					ReturnValuesOnConditionCheckFailure: types.ReturnValuesOnConditionCheckFailureAllOld,
+					ReturnValues:                        types.ReturnValueAllNew, // META is small, and this costs nothing
 				})
+				if err == nil {
+					// A pass its owner left half done: finished in the background, not while someone waits.
+					if m, merr := decodeMeta(out.Attributes); merr == nil && m.inPass {
+						s.finishLater(roomID)
+					}
+				}
 				return err
 			})
 			var ccf *types.ConditionalCheckFailedException

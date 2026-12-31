@@ -46,8 +46,9 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
   snapshot tables. The logstore adapter stamps every item it writes (each event, the META row, each
   snapshot) with the owner's clock + `AETHER_LOG_RETENTION` (default 360h; 0 writes no expiry and
   keeps everything). META's expiry only moves forward and outlives the room's other items. While a
-  class is running, or kept alive (KeepAlive), its events and newest snapshot are re-stamped, so a
-  room is deleted only after the whole retention period without use. An expired room id can be
+  class is being written to, its events and newest snapshot are re-stamped, so a room is deleted only
+  after the whole retention period without a write (at most 2 days less, the refresh lag). Opening a
+  class to look at it does not keep it. An expired room id can be
   reused: it starts a new, empty room. Cost (Mumbai, `docs/09-cost.md` §4 #7): ≈ $6/month of
   storage + PITR at 1,000 classes, against ≈ $19 at 30 days and +$26/month for every month kept
   forever. TTL deletes are free.
@@ -175,7 +176,7 @@ doc's reference load.
 | --- | --- | --- | --- |
 | DynamoDB billing | `PAY_PER_REQUEST` | $0.71/M WRU, $0.1425/M RRU, $0.285/GB (25 GB free) | No throttle-induced FROZEN at the :00 join storm or a reconnect storm (Q11). Provisioned with autoscaling would save ≈ $238/mo at 1,000 classes, 7% of the bill (09-cost §4 #1); revisit past ~$2k/mo of DynamoDB. |
 | PITR | log + snapshots only | $0.228/GB-month of those tables; storage + PITR ≈ $6/mo at 1,000 classes with 15-day retention (D-RET) | 35-day restore of the only data that can't be rebuilt. The window does not change the price (priced by table size). Members are soft state. On leases a restore would rewind the fencing tokens, so no PITR there. |
-| log retention (`expires_at` TTL) | 15 days (D-RET) | ≈ $6/mo storage + PITR at 1,000 classes; 0 (forever) grows ≈ +$26/mo each month | A running class never loses events (re-stamped while in use); an ended one is deleted 15 days after its last write. Stamping and TTL deletes are free. |
+| log retention (`expires_at` TTL) | 15 days (D-RET) | ≈ $6/mo storage + PITR at 1,000 classes; 0 (forever) grows ≈ +$26/mo each month | A running class never loses events (re-stamped while it is written to); an ended one is deleted 15 days after its last write. Stamping and TTL deletes are free. |
 | lease rows kept forever (no TTL) | on | ~100 B per room ever leased: 10M rooms ≈ 1 GB ≈ $0.25 | The fencing token never resets, so safety never depends on clocks. Deletion protection is free. |
 | Valkey on/off | **off** | $0 | The node is correct without it, and every Subscribe stream ends at the owner today. Turn it on when gateway-side subscriptions land (05 §12). |
 | Valkey node type when on | `cache.m7g.large`, cluster mode off | 2 × $0.1312/h ≈ **$192** | Pub/sub needs CPU and network, not RAM; no CPU credits to run out when class-hour load is sustained. Valkey is ≈ $48/mo cheaper than the Redis OSS pair ($239) for the same protocol. |
