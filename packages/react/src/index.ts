@@ -12,6 +12,7 @@ export * from './cursors.js';
 export * from './ephemeral.js';
 export { type Participant, PresenceProvider, useParticipants } from './presence.js';
 export {
+  AetherProvider,
   type Connection,
   RoomProvider,
   type RoomProviderProps,

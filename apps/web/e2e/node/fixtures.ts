@@ -1,4 +1,5 @@
 import {
+  type Client,
   CLOSE_TOKEN_ENDED,
   type CloseInfo,
   type ConnectionStatus,
@@ -19,6 +20,8 @@ import { foldEntries, mint, openLog, readLog } from '../roomLog.js';
 export interface JoinOptions extends Partial<RoomOptions> {
   /** How long each token lives, in seconds. */
   ttl?: number;
+  /** Sign in with a client, given the port of this person's own connection, not with `dial` below. */
+  client?: (port: number) => Client;
 }
 
 /** One person's app: the SDK in Node, with no page around it, on an internet connection of its own. */
@@ -39,12 +42,14 @@ export class Person {
     readonly name: string,
     readonly net: FaultProxy,
     private readonly lesson: Lesson,
-    { ttl, ...options }: JoinOptions,
+    { ttl, client, ...options }: JoinOptions,
   ) {
     this.room = new Room({
       ...options,
       roomId: lesson.room,
-      dial: (context) => this.dial(context, ttl),
+      ...(client
+        ? { client: client(net.port) }
+        : { dial: (context: DialContext | undefined) => this.dial(context, ttl) }),
     });
     let before: ConnectionStatus = 'idle';
     this.room.subscribeConnection(() => {

@@ -59,6 +59,7 @@ import {
 import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
+import type { Client } from './client.js';
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
 import { isNoSocket, type Platform, platformWith } from './platform.js';
 import { type CloseInfo, type Dialer, isSignInRefused, type Transport } from './transport.js';
@@ -116,6 +117,11 @@ export interface RoomOptions {
    * {@link Platform}; the rest stay as they are.
    */
   platform?: Partial<Platform>;
+}
+
+/** The same with a {@link Client} in place of `dial`. */
+export interface ClientRoomOptions extends Omit<RoomOptions, 'dial'> {
+  client: Client;
 }
 
 /** Notified after each applied state change; read the latest via {@link Room.getState}. */
@@ -289,9 +295,10 @@ export class Room {
   private closeErrorValue: Error | undefined;
   private lastCloseValue: CloseInfo | undefined;
 
-  constructor(opts: RoomOptions) {
-    this.platform = platformWith(opts.platform);
-    this.dial = opts.dial;
+  constructor(opts: RoomOptions | ClientRoomOptions) {
+    const client = 'client' in opts ? opts.client : undefined;
+    this.platform = platformWith(opts.platform, client?.platform);
+    this.dial = client ? client.dialer(opts.roomId) : (opts as RoomOptions).dial;
     this.roomId = opts.roomId;
     this.nonce = this.platform.randomId();
     this.onError = opts.onError;
