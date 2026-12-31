@@ -58,6 +58,10 @@ export interface RoomProviderProps {
 class RoomEntry {
   readonly room: Room;
   private dial: Dialer;
+  /** Tells whoever looks after the Room to stop: its client, or else watchConnectivity. */
+  private detach: (() => void) | undefined;
+  /** Then the Room itself says when that begins and ends: from connect() to close(). */
+  private readonly hasClient: boolean;
   private holds = 0; // mounted effects: 0, 1, or briefly 0 between StrictMode's two mounts
   private closed = false;
 
@@ -67,12 +71,27 @@ class RoomEntry {
     options: RoomProviderProps['options'],
   ) {
     this.dial = this.dialer();
+    this.hasClient = typeof source !== 'function';
     const dial: Dialer = (context) => this.dial(context);
     this.room = new Room(
       typeof source === 'function'
         ? { ...options, roomId, dial }
-        : { ...options, roomId, client: { ...source, dialer: () => dial } },
+        : {
+            ...options,
+            roomId,
+            client: { ...source, dialer: () => dial, attach: () => this.attach() },
+          },
     );
+  }
+
+  private attach(): () => void {
+    const { source, room } = this;
+    this.detach = typeof source === 'function' ? watchConnectivity(room) : source.attach(room);
+    return () => {
+      const detach = this.detach;
+      this.detach = undefined;
+      detach?.();
+    };
   }
 
   private dialer(): Dialer {
@@ -84,6 +103,9 @@ class RoomEntry {
     if (source === this.source) return; // a client's dialer holds this Room's token
     this.source = source;
     this.dial = this.dialer();
+    if (!this.detach) return;
+    this.detach();
+    this.attach();
   }
 
   /** Connect, and stay connected until the returned function is called. False if already closed. */
@@ -94,9 +116,9 @@ class RoomEntry {
       // A refused Join is reported through useConnection(), not as an unhandled rejection.
       if (this.holds > 0) this.room.connect().catch(() => undefined);
     });
-    const unwatch = watchConnectivity(this.room);
+    const unwatch = this.hasClient ? undefined : this.attach();
     return () => {
-      unwatch();
+      unwatch?.();
       this.holds--;
       queueMicrotask(() => {
         if (this.holds > 0) return;

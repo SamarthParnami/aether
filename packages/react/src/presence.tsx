@@ -46,6 +46,7 @@ export class PresenceTracker {
   private readonly listeners = new Set<() => void>();
   private snapshot: readonly Participant[];
   private beatTimer: ReturnType<typeof setTimeout> | undefined;
+  private beatDueAt = 0;
   private sweptAt = 0;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private answerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -166,10 +167,14 @@ export class PresenceTracker {
     // Uneven, or everyone who answered the same newcomer would keep announcing at the same moment.
     const wait = this.interval() * 1000 * (0.8 + Math.random() * 0.4);
     this.beatTimer = setTimeout(() => this.beat(), wait);
+    this.beatDueAt = Date.now() + wait;
     this.announce();
   }
 
   private receive(from: string, body: EphemeralBody): void {
+    // Timers can stand still while messages arrive: React Native on Android does that in the
+    // background. Then someone who listens there would seem to have left.
+    if (this.joined && Date.now() > this.beatDueAt + 1000) this.beat();
     if (body.kind.case !== 'presence' || from === this.room.clientId()) return;
     const { participantId, displayName, role, leaving, intervalSeconds } = body.kind.value;
     if (participantId === '') return;

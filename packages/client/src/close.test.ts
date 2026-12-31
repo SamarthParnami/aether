@@ -112,7 +112,7 @@ describe('a Room whose connection is closed', () => {
     expect(contexts).toHaveLength(2);
     await settle(1000);
     expect(contexts).toHaveLength(3);
-    await settle(60_000);
+    await settle(7000);
     expect(contexts.length).toBeGreaterThanOrEqual(4);
     for (const context of contexts.slice(1)) expect(context?.lastClose).toEqual(TOKEN_ENDED);
 

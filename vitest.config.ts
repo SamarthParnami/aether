@@ -16,7 +16,12 @@ export default defineConfig({
       '@aether-rt/protocol': src('protocol'),
       '@aether-rt/client': src('client'),
       '@aether-rt/react': src('react'),
+      '@aether-rt/react-native': src('react-native'),
       '@aether-rt/media': src('media'),
+      // Only on a phone: the package's tests use a stand-in, and the sample app the real one.
+      'react-native': fileURLToPath(
+        new URL('./packages/react-native/src/testing/react-native.ts', import.meta.url),
+      ),
     },
   },
   test: {

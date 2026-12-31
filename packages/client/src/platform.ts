@@ -148,12 +148,13 @@ function lifecycle(): Lifecycle {
 
 /** Only Node and React Native are known to. Anything else is taken for a browser, or a worker of one. */
 function sendsHeaders(): boolean {
-  if (pageWindow()) return false; // a desktop app's page can have `process` as well
   const { navigator, process } = globalThis as {
     navigator?: { product?: string };
     process?: { versions?: { node?: string } };
   };
-  return navigator?.product === 'ReactNative' || typeof process?.versions?.node === 'string';
+  if (navigator?.product === 'ReactNative') return true; // even if some library made up a document
+  if (pageWindow()) return false; // a desktop app's page can have `process` as well
+  return typeof process?.versions?.node === 'string';
 }
 
 /** What a Room uses unless `RoomOptions.platform` says otherwise: whatever is there. */
