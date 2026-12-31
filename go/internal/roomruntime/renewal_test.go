@@ -170,6 +170,21 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// endsWithNotOwner waits for a stream to end and checks it ended with ErrNotOwner — the node handing
+// the reader back because its ownership of the room is over.
+func endsWithNotOwner(t *testing.T, done <-chan error, what string) {
+	t.Helper()
+	select {
+	case err := <-done:
+		if !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("%s: the stream ended with %v, want ErrNotOwner", what, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: the stream was not ended — its gateway would trail the new owner through the "+
+			"log poll and lose its ephemerals", what)
+	}
+}
+
 func stillStreaming(t *testing.T, done <-chan error, what string) {
 	t.Helper()
 	select {
@@ -330,14 +345,16 @@ func TestRenewalNeverRetakesAReleasedRoom(t *testing.T) {
 
 	mustCommit(t, a, "room", "x", 1)
 	done := startReader(ctx, t, a, "room")
-	poll := ts.next(t)
+	ts.next(t) // the reader's poll ticker
 
 	if err := a.Release(ctx, "room"); err != nil { // NOT draining: nothing else stops a re-take
 		t.Fatalf("Release: %v", err)
 	}
+	// The release hands the reader back (its gateway re-subscribes at whoever owns the room next),
+	// so its poll can no longer tick; renewal passes still run.
+	endsWithNotOwner(t, done, "the release")
 	for range 3 {
 		c.clk.advance(testTTL / 3)
-		poll.settle(t)
 		a.RenewOwned(ctx)
 	}
 
@@ -347,7 +364,6 @@ func TestRenewalNeverRetakesAReleasedRoom(t *testing.T) {
 	if _, err := b.Join(ctx, "room"); err != nil {
 		t.Fatalf("B Join after A released = %v, want success", err)
 	}
-	stillStreaming(t, done, "the release") // it reads the shared log, which stays correct
 }
 
 // The other half of B1: a node whose lease LAPSED (it stalled past the TTL) must not take the room
@@ -393,8 +409,10 @@ func (r *renewSaysLost) Renew(
 }
 
 // A definite "you do not hold this" drops the room: stop acting as owner, forget the materialized
-// copy (another node may be writing), and leave the readers alone — they read the shared log.
-func TestRenewFalseDropsTheRoomButNotItsReaders(t *testing.T) {
+// copy (another node may be writing), and end its streams with ErrNotOwner so their gateways
+// re-subscribe at the real owner. Left alone, a reader would trail the new owner through the log
+// poll (a poll late on every event) and its paired ephemeral stream would go silent for good.
+func TestRenewFalseDropsTheRoomAndEndsItsStreams(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	co := &renewSaysLost{Coordinator: coord.NewMemory()}
@@ -415,7 +433,7 @@ func TestRenewFalseDropsTheRoomButNotItsReaders(t *testing.T) {
 	if rooms := a.MaterializedRooms(); len(rooms) != 0 {
 		t.Fatalf("A kept %v materialized after losing the lease — a later write would start from it", rooms)
 	}
-	stillStreaming(t, done, "losing the lease")
+	endsWithNotOwner(t, done, "losing the lease")
 }
 
 // An unanswered Renew is NOT a loss. The node keeps serving on the lease it already has — dropping
@@ -443,21 +461,26 @@ func TestRenewErrorKeepsServingUntilTheConfirmedLeaseRunsOut(t *testing.T) {
 	if rooms := a.MaterializedRooms(); !slices.Equal(rooms, []string{"room"}) {
 		t.Fatalf("materialized = %v, want [room] — an unanswered Renew dropped the room's state", rooms)
 	}
+	stillStreaming(t, done, "an unanswered Renew on a lease that is still confirmed")
 
 	// Still failing as the confirmed lease runs out: A must stop believing at its expiry, not later.
+	// The directory still answers and names nobody, so the pass also ends A's stream: its gateway
+	// re-resolves instead of trailing whichever node takes the room next.
 	c.clk.advance(testTTL - testTTL/3)
-	a.RenewOwned(ctx)
+	if stats := a.RenewOwned(ctx); stats.Ended != 1 {
+		t.Fatalf("stats = %+v, want the lapsed room's streams ended", stats)
+	}
 	if a.HoldsLease("room") {
 		t.Fatal("A believes it owns the room past the lease the store confirmed — ambiguity must " +
 			"freeze, never assume ownership")
 	}
+	endsWithNotOwner(t, done, "A's confirmed lease running out")
 	if _, err := b.Join(ctx, "room"); err != nil {
 		t.Fatalf("B Join after A's confirmed lease ran out = %v, want success", err)
 	}
 	if c.log.reads.Load() == readsBefore {
 		t.Fatal("expected B's takeover to rebuild from the log")
 	}
-	stillStreaming(t, done, "a coord brownout")
 }
 
 // blockingRenew holds every Renew until released, then passes it through — or, with answer set,

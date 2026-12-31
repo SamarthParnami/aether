@@ -19,14 +19,15 @@ import (
 //
 //   - the owner's streams (where gateways route every Tail/TailEphemeral) get every commit and every
 //     broadcast at once, exactly once, in order — direct push;
-//   - a stream left on a node that no longer owns the room still converges on every commit, through
-//     the log poll (bounded staleness = the poll interval);
+//   - a stream left on a node that no longer owns the room, and has not noticed, still converges on
+//     every commit, through the log poll (bounded staleness = the poll interval);
 //   - nothing is lost and nothing is delivered twice, on any reader.
 //
 // What Redis would add on top is only speed for such stranded streams: their commits within
 // milliseconds instead of within one poll interval, and their ephemerals at all (the ephemeral tier
-// has no poll). Ending a room's streams when its lease is lost — so gateways re-subscribe to the new
-// owner — removes that window without Redis.
+// has no poll). The window is short without Redis too: a node ends a room's streams as soon as it
+// learns that its lease is gone, within one renewal pass of a takeover, and the gateways re-subscribe
+// at the new owner. No pass runs here, so B's readers stay stranded for the whole test.
 func TestDefaultPathWithoutRedis(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -52,18 +53,13 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 		}
 	}
 
-	// B owns the room and opens its streams, then the room moves to A.
+	// B owns the room and opens its streams, then the room moves to A without B noticing.
 	commit(bWake, "b", 1)
 	wakeB, pollB := startTail(ctx, t, bWake, room), startTail(ctx, t, bPoll, room)
 	wakeB.upTo(t, "B wake-only reader (catch-up)", 1, waitFor)
 	pollB.upTo(t, "B polling reader (catch-up)", 1, waitFor)
-	// Node B runs two Runtimes here (one per reader), and each renews the lease of a room IT holds
-	// on every poll tick, so both must release: a release by bWake alone let bPoll's 20 ms tick
-	// re-claim the room for B before A's first commit (seen once in 20 runs under load).
-	for _, rt := range []*roomruntime.Runtime{bPoll, bWake} {
-		if err := rt.Release(ctx, room); err != nil {
-			t.Fatal(err)
-		}
+	if err := co.Release(ctx, room, "B"); err != nil { // at the store: B itself hears nothing of it
+		t.Fatal(err)
 	}
 	commit(a, "a", 1) // room_seq 2
 	localA := startTail(ctx, t, a, room)
@@ -96,7 +92,7 @@ func TestDefaultPathWithoutRedis(t *testing.T) {
 
 	// The stream stranded on B converges through the log poll alone.
 	pollB.upTo(t, "B polling reader (log poll, no Redis)", final, waitFor)
-	// The documented lag, which is exactly what Redis (or ending stranded streams) buys: B's
+	// The documented lag, which is exactly what Redis (or B's next renewal pass) ends: B's
 	// wake-only reader is woken only by B's own bus, which no commit fires any more, and its poll
 	// is an hour away — so it still holds only what it had when the room moved.
 	if got := wakeB.seqs.snapshot(); !slices.Equal(got, []uint64{1}) {

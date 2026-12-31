@@ -191,11 +191,11 @@ type Runtime struct {
 	// than one at a time) would refuse everything afterwards, holding zero live leases. Lapsed
 	// records are dropped by every renewal pass (RenewOwned) and on the capped admission path.
 	owned map[string]*leaseRecord
-	// active counts the live Tail/TailEphemeral streams per room. It is what a renewal pass renews
+	// active holds the live Tail/TailEphemeral streams per room (see streamSet). It is what a renewal pass renews
 	// for: a room with a reader is being served even if nobody writes, and a room with neither
 	// readers nor writers is a class that has ended. Kept apart from owned because a stream can
 	// outlive ownership (a placement loser keeps reading the shared log correctly).
-	active map[string]int
+	active map[string]*streamSet
 
 	newTicker        func(time.Duration) Ticker
 	leaseParallelism int
@@ -213,6 +213,8 @@ type Runtime struct {
 	// their Renews in one order and apply the answers in the other, which defeats the cap on belief.
 	// Taken before mu, never while holding it.
 	passMu sync.Mutex
+	// checkFrom is the room the next pass's directory checks start at (checkOwners); guarded by passMu.
+	checkFrom string
 
 	// loopMu guards the background renewal loop's lifecycle. Separate from mu because Stop waits for
 	// the loop, and the loop's pass takes mu.
@@ -314,7 +316,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		tailPoll: defaultTailPollInterval,
 		rooms:    map[string]*roomcore.Room{},
 		owned:    map[string]*leaseRecord{},
-		active:   map[string]int{},
+		active:   map[string]*streamSet{},
 
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
@@ -497,6 +499,7 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.rooms, roomID) // stop serving it whatever the store says
+	r.endStreamsLocked(roomID)
 	if err := r.coord.Release(ctx, roomID, r.nodeID); err != nil {
 		if rec := r.owned[roomID]; rec != nil {
 			rec.releasing = true
@@ -521,27 +524,12 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 //
 // Idempotent. Safe to call with rooms still materialized; they are dropped.
 //
-// SCOPE: this releases leases. It does NOT tear down in-flight Tail/Subscribe streams — those end
-// when the RPC server's context is cancelled (http.Server.Shutdown), which is the binary's job and
-// lands with cmd/.
+// STREAMS: every stream still open on the node ends here with ErrNotOwner. In the node binary there
+// are none left by then: its drain closes the clients gradually and stops the RPC server first, which
+// cancels every stream (node/drain.go). Release ends the streams of the one room it hands over, so a
+// drain that released rooms one at a time would move each room's readers to its new owner as it goes;
+// nothing does that today.
 //
-// UNRESOLVED, and P9 must settle it rather than inherit it. The note here used to say the two are
-// sequenced "stop the RPC server, then Shutdown the runtime", on the grounds that a stream
-// outliving the release keeps reading from a node that no longer owns the room. That justification
-// now contradicts the one Tail's renewal relies on: a reader may outlive the release and stay
-// correct, because reads come from the shared log rather than from ownership
-// (TestTailPollSurvivesReHome). Both orderings have a cost:
-//
-//   - server first: leases are still held when the server stops, so every disconnected gateway
-//     re-resolves onto a directory still naming this pod, dials a dead address and backs off until
-//     Release lands or the TTL lapses — a reconnect storm aimed at a node that is already gone;
-//   - release first: gateways that re-resolve land on a live new owner, and existing readers keep
-//     working off the shared log until the pod actually dies.
-//
-// Either way nothing ends reader streams DURING the drain, so they all disconnect at once when the
-// process exits — a synchronised reconnect for every reader on the node, which is the shape of
-// event a drain exists to avoid. Staggering it needs something to cancel per-room stream contexts
-// once ownership has moved, which Runtime does not track today.
 // Every room is attempted even if one release fails; the failures are joined and returned, so a
 // single unreachable-store room cannot strand the rest of the node's leases. A room whose release
 // failed stays recorded, so calling Shutdown again RETRIES it — a nil from a retry means the leases
@@ -565,6 +553,9 @@ func (r *Runtime) Release(ctx context.Context, roomID string) error {
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
 	r.closed = true
+	for _, roomID := range sortedKeys(r.active) {
+		r.endStreamsLocked(roomID)
+	}
 	r.stopPresenceLocked()
 	r.mu.Unlock()
 
@@ -724,6 +715,7 @@ func (r *Runtime) acquire(ctx context.Context, roomID string) error {
 	if !ok {
 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
 		delete(r.owned, roomID)
+		r.endStreamsLocked(roomID)
 		return ErrNotOwner
 	}
 	rec := r.recordLocked(roomID)
@@ -801,6 +793,7 @@ func fenceErr(ctx context.Context, roomID string, epoch uint64, err error) error
 // write did not land) and the store's cause. Caller must hold r.mu.
 func (r *Runtime) deposedLocked(ctx context.Context, roomID string, cause error) error {
 	delete(r.rooms, roomID)
+	r.endStreamsLocked(roomID)
 	rec := r.owned[roomID]
 	if rec == nil {
 		return fmt.Errorf("%w: %w", ErrNotOwner, cause)

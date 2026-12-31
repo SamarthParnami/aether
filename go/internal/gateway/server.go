@@ -510,9 +510,9 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 //
 // Recovery is gap-free because the cursor drives the re-subscribe and the owner replays from the
 // durable log; it works across an owner change because the room's events are the shared log, not
-// gateway- or owner-local state. (An owner re-home with the owner still alive needs no recovery here
-// — the owner's Tail self-heals via its poll-ticker; this loop covers the cases that actually break
-// the stream.) The ephemeral feed is re-subscribed as a unit with the event feed each attempt (it
+// gateway- or owner-local state. An old owner that is still alive after a re-home ends the stream
+// itself (FAILED_PRECONDITION) as soon as it learns of it, within one renewal pass; until then its Tail
+// keeps up through its log poll, and there is nothing to recover from. The ephemeral feed is re-subscribed as a unit with the event feed each attempt (it
 // has no independent re-home signal — see roomruntime.TailEphemeral).
 func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 	cursor := fromSeq
@@ -630,10 +630,10 @@ func (c *conn) streamRoom(
 // as ephemerals are by design; nothing durable rides this stream.
 //
 // A REFUSAL is different: the owner itself answering FAILED_PRECONDITION (not the owner) or
-// RESOURCE_EXHAUSTED (draining, at capacity) means re-dialing it can never succeed. After a live
-// re-home the old owner's event stream keeps serving from the shared log, so the attempt would
-// never end, and every re-dial would cost the old owner a refused (billed) lease claim for the rest
-// of the class while the cursors stayed dark. So a refusal calls endAttempt and returns; the
+// RESOURCE_EXHAUSTED (draining, at capacity) means re-dialing it can never succeed. The event stream
+// need not end with it: a draining node refuses without asking the store who owns the room, and goes
+// on serving the event stream from the shared log. The attempt would then never end, and the cursors
+// would stay dark for the rest of the class. So a refusal calls endAttempt and returns; the
 // supervisor then re-resolves the owner and re-subscribes both streams.
 //
 // The backoff resets only after a message is RECEIVED, never when SubscribeEphemeral returns: a

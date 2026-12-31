@@ -41,10 +41,11 @@ func (r *Runtime) Tail(
 		o(&cfg)
 	}
 
-	if err := r.openStream(ctx, roomID); err != nil {
+	set, err := r.openStream(ctx, roomID)
+	if err != nil {
 		return err
 	}
-	defer r.closeStream(roomID)
+	defer r.closeStream(roomID, set)
 
 	// Subscribe BEFORE the first read so no commit slips through the replay→live seam. The handler
 	// only signals "something changed" into a coalescing one-slot channel; the events are read from
@@ -92,6 +93,10 @@ func (r *Runtime) Tail(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-set.ended:
+			// This node's ownership of the room ended (lost, refused by the log, released, or
+			// shutting down): hand the reader back so its gateway re-subscribes at the new owner.
+			return termEnded(roomID)
 		case <-wake:
 			// A commit on this node fired its fan-out — read everything new, and push the poll out:
 			// the backstop should only fire after tailPoll of actual silence, so a healthy
@@ -108,10 +113,14 @@ func (r *Runtime) Tail(
 			// trip. Renewal is now one coord.Renew per held room per pass, off this path entirely
 			// (RenewOwned), driven by the stream registration above.
 			//
-			// So nothing here can fail on the coordinator: a coord brownout, a drain, a lost lease or
-			// a full node cannot cut an established reader. A placement loser's watchers keep reading
-			// CORRECTLY, because events come from the shared log and never from fan-out, so the loser
-			// converges on the winner's commits within one poll tick (TestTailPollSurvivesReHome).
+			// So nothing on this path calls the coordinator, and a drain or a full node cannot cut an
+			// established reader here. What ends a stream is the renewal pass, through set.ended
+			// above, once this node's ownership has ended: the lease lost or refused by the log, or
+			// a confirmed lease that ran out during a coord brownout
+			// (TestRenewErrorKeepsServingUntilTheConfirmedLeaseRunsOut).
+			// Until then a placement loser's watchers keep reading CORRECTLY, because events come
+			// from the shared log and never from fan-out, so the loser converges on the winner's
+			// commits within one poll tick (TestTailPollSurvivesReHome).
 		}
 	}
 }
