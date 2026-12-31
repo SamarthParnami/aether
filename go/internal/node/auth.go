@@ -96,8 +96,8 @@ func authorizerFor(cfg Config) gateway.Authorizer {
 }
 
 // classroomAuthorizer applies policy/classroom to every Join, Commit and Broadcast. A denial is a
-// gateway.ErrForbidden carrying the policy's reason (logged, sent as PERMISSION_DENIED). The policy
-// is pure and in memory: no running cost.
+// gateway.ErrForbidden carrying the policy's reason, sent to the client as PERMISSION_DENIED (it
+// is not logged). The policy is pure and in memory: no running cost.
 type classroomAuthorizer struct{}
 
 func (classroomAuthorizer) Authorize(_ context.Context, p gateway.Principal, roomID string, a gateway.Action, body proto.Message) error {
