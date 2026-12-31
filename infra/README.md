@@ -46,8 +46,9 @@ Exactly the four tables of the aether-node runtime contract, all on-demand (`PAY
   snapshot tables. The logstore adapter stamps every item it writes (each event, the META row, each
   snapshot) with the owner's clock + `AETHER_LOG_RETENTION` (default 360h; 0 writes no expiry and
   keeps everything). META's expiry only moves forward and outlives the room's other items. While a
-  class is running, or kept alive (KeepAlive), its events and newest snapshot are re-stamped, so a
-  room is deleted only after the whole retention period without use. An expired room id can be
+  class is being written to, its events and newest snapshot are re-stamped, so a room is deleted only
+  after the whole retention period without a write (at most 2 days less, the refresh lag). Opening a
+  class to look at it does not keep it. An expired room id can be
   reused: it starts a new, empty room. Cost (Mumbai, `docs/09-cost.md` §4 #7): ≈ $6/month of
   storage + PITR at 1,000 classes, against ≈ $19 at 30 days and +$26/month for every month kept
   forever. TTL deletes are free.

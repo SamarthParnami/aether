@@ -18,32 +18,33 @@ package dynamolog
 //	ref_to,     a refresh pass in progress: the expiry being stamped, and the next room_seq to
 //	ref_next    stamp (the pass walks down from the head).
 //
-// # A running room never loses events
+// # Writing keeps a room; opening it does not
+//
+// The retention period runs from the last WRITE (decided Dec 31 2026). Taking a room (Fence) raises
+// its epoch and moves no expiry, so somebody who only opens an old class neither keeps it longer nor
+// waits while its log is re-stamped. (A Fence of a room that does not exist creates its META, with an
+// expiry like any other item.)
 //
 // Each event gets expires_at = max(clock+retention, META.expires_at), so expiries never decrease
-// along a log, and the expired part of a log is always a prefix of it. An owner write (Append,
-// Fence, WriteSnapshot) checks, for free, in its own condition, that live_exp is no more than the
+// along a log, and the expired part of a log is always a prefix of it. An Append or a WriteSnapshot
+// checks, for free, in its own condition, that live_exp is no more than the
 // refresh lag (WithRefreshLag, default 2 days) behind a fresh stamp. When it is, the write first
 // re-stamps the room's events, newest first, in transactions of up to WithRefreshChunk events, each
 // together with META's progress and, on the last one, the newest live snapshot. Newest first, and
-// each chunk atomic, keeps the expired part a prefix even if a pass stops half way. An Append does at
-// most refreshChunksPerWrite of them, so a commit is never held up for long; the next write continues
-// the pass. Fence and WriteSnapshot finish the whole pass whatever its length, and KeepAlive does the
-// same for a room that has no writes. So once a pass has completed, live_exp is within
-// the refresh lag of META's expiry, and every item of the room expires within that lag of META.
-// While a pass is under way it is not: the pass raised META's expiry first, and its oldest events
-// keep theirs until the pass reaches them.
+// each chunk atomic, keeps the expired part a prefix even if a pass stops half way.
 //
-// Fence has to finish it because a Fence may be the only write a term ever makes: the runtime fences
-// whenever it takes a room, also for somebody who only opens an old class to look at it. The fence is
-// what makes the room's events due, so a pass it started and left half done would break the room for
-// up to the retention period, with nobody writing who could finish it (#118 review M1). A pass too
-// long for one call's timeout keeps the chunks it did, the Fence fails as unavailable, and the
-// retry goes on from there; the room is not served until its Fence succeeds. An owner that stops
-// before that, or in the middle of a pass an Append began, after which nobody takes the room, writes
-// or calls KeepAlive, leaves a room whose oldest events can expire up to the retention period before
-// META. Such a room is broken (ErrTooOld, never a short read) until META expires, and then it
-// starts over.
+// An Append does at most refreshChunksPerWrite of them, so a commit is never held up for long, and the
+// next Append continues the pass. But it may be the only write for weeks (one message in an old
+// class), and a pass left half done is worse than none: it has raised META's expiry, while its oldest
+// events keep theirs. So the store finishes the pass itself, in the background, once no Append has
+// touched it for a few seconds (finishLater). A Fence that finds a pass half done, left by an owner
+// that stopped, has it finished the same way. WriteSnapshot finishes the whole pass before it returns.
+//
+// So once a pass has completed, live_exp is within the refresh lag of META's expiry, and every item of
+// the room expires within that lag of META. What remains is a process that stops in the seconds before
+// its background work is done, or a store that takes no writes for finishFor, when nobody then opens
+// or writes to the room before its oldest events expire. Such a room is broken (ErrTooOld, never a
+// short read) until META expires, and then it starts over.
 //
 // This deliberately refreshes earlier than "when the oldest expiry is within a 2-day margin of
 // now" (the D-RET text; the contract allows earlier): with that margin META could outlive the
@@ -71,8 +72,8 @@ package dynamolog
 // every Tail read, which is the largest read cost there is.)
 //
 // A room whose META is live but whose oldest events may have expired is broken: it went quiet for
-// longer than the retention period minus the refresh lag with no KeepAlive (after a completed
-// pass), or its owner stopped in the middle of a pass. A write to it returns logstore.ErrTooOld
+// longer than the retention period minus the refresh lag without a write (after a completed
+// pass), or a pass was never finished. A write to it returns logstore.ErrTooOld
 // and writes nothing, and a Read returns ErrTooOld, never a short read. Its META expires, and it
 // becomes reusable, at most the refresh lag later after a completed pass, and at most the
 // retention period later after an interrupted one.
@@ -112,9 +113,15 @@ const (
 	// maxRefreshChunk is the most events one refresh transaction stamps: DynamoDB allows 100
 	// actions in a transaction, and the chunk also carries META and the newest snapshot.
 	maxRefreshChunk = 98
-	// refreshChunksPerWrite bounds the refresh work one Append does before its own write. Fence,
-	// WriteSnapshot and KeepAlive finish the pass.
+	// refreshChunksPerWrite bounds the refresh work one Append does before its own write.
+	// WriteSnapshot, KeepAlive and the background work (finishLater) finish the pass.
 	refreshChunksPerWrite = 4
+	// defaultFinishAfter is how long a half-done pass is left to the room's own Appends before the
+	// store finishes it in the background, and the pause between tries when the store does not answer.
+	// Long enough that a busy class finishes its pass itself: the two would contend for META.
+	defaultFinishAfter = 5 * time.Second
+	// finishFor is how long the background work keeps trying.
+	finishFor = 5 * time.Minute
 	// maxReplans bounds how often one write re-issues itself after learning META's state.
 	maxReplans = 8
 )
@@ -401,6 +408,16 @@ func (s *Store) metaExpr(op opKind, seq, epoch uint64, p plan, now uint64) *expr
 		x.cond = append(x.cond, "(attribute_not_exists(#r) OR attribute_not_exists(#x))")
 		return x
 	}
+	if op == opFence {
+		// Whatever expiry the room has stays; only a META this Fence creates gets one. The room must be
+		// live and not broken, but its events may be due: that is the next write's business.
+		x.n("#h", attrHead, "#l", attrLive, "#ret", attrRet).
+			v(":now", now).v(":safe", now+seconds(s.skew)).v(":x", p.exp).v(":ret", p.ret)
+		x.set = append(x.set, "#x = if_not_exists(#x, :x)", "#ret = if_not_exists(#ret, :ret)")
+		x.cond = append(x.cond,
+			"(attribute_not_exists(#r) OR (#x >= :now AND (attribute_not_exists(#h) OR #l >= :safe)))")
+		return x
+	}
 	x.n("#h", attrHead, "#l", attrLive, "#ret", attrRet).
 		v(":now", now).v(":x", p.exp).v(":ret", p.ret).v(":due", now+p.ret-s.lagFor(p.ret))
 	x.set = append(x.set, "#x = :x", "#ret = :ret")
@@ -447,12 +464,14 @@ func (s *Store) write(ctx context.Context, w writeReq) error {
 	p := s.optimistic(now)
 	quota := math.MaxInt
 	if w.op == opAppend {
-		// Only an Append may leave a pass half done: another write follows it in a running class.
-		// A Fence or a snapshot may be the room's last write for weeks, and a half-done pass keeps
-		// the oldest events at their old expiry while META's is raised, so the room would be broken
-		// long before META expires.
 		quota = refreshChunksPerWrite
 	}
+	halfDone := false // whether the last META seen has a pass under way, whatever became of w itself
+	defer func() {
+		if halfDone {
+			s.finishLater(w.room)
+		}
+	}()
 	for attempt := 1; ; attempt++ {
 		old, failed, err := w.try(ctx, p, now)
 		if err != nil || !failed {
@@ -462,7 +481,8 @@ func (s *Store) write(ctx context.Context, w writeReq) error {
 		if err != nil {
 			return fmt.Errorf("dynamolog: %s: %w", w.name, err)
 		}
-		if p, err = s.replan(ctx, w, m, now, &quota); err != nil {
+		p, halfDone, err = s.replan(ctx, w, m, now, &quota)
+		if err != nil {
 			return err
 		}
 		if attempt >= maxReplans {
@@ -472,50 +492,60 @@ func (s *Store) write(ctx context.Context, w writeReq) error {
 }
 
 // replan decides, from the stored META m, whether w is refused (and with which error) or how to
-// try it again. It first runs the refresh chunks a due room needs, within the write's quota.
-func (s *Store) replan(ctx context.Context, w writeReq, m meta, now uint64, quota *int) (plan, error) {
+// try it again. It first runs the refresh chunks a due room needs, within the write's quota, and
+// reports whether that leaves a pass under way (halfDone). A Fence runs none.
+func (s *Store) replan(
+	ctx context.Context, w writeReq, m meta, now uint64, quota *int,
+) (p plan, halfDone bool, err error) {
 	for {
-		if !m.exists {
-			if w.op == opAppend && w.seq != 1 {
-				return plan{}, fmt.Errorf("dynamolog: %s: head 0: %w", w.name, logstore.ErrConflict)
-			}
-			return s.optimistic(now), nil
-		}
-		if m.gone(now) {
-			switch {
-			case w.op == opFence, w.op == opAppend && w.seq == 1, w.op == opSnapshot && w.seq == 0:
-				return s.resetPlan(now), nil
-			case w.op == opAppend:
-				return plan{}, fmt.Errorf("dynamolog: %s: the room expired, head 0: %w", w.name, logstore.ErrConflict)
-			default:
-				// A snapshot above the head (0) of the room's new lifetime: the writer holds state
-				// of a lifetime that is over. TODO(#123): ErrInvalidArgument once it exists.
-				return plan{}, fmt.Errorf("dynamolog: %s: the room expired, head 0: %w", w.name, logstore.ErrInvalidEvent)
-			}
-		}
-		if m.epoch > w.epoch {
-			return plan{}, fmt.Errorf("dynamolog: %s: stored epoch %d: %w", w.name, m.epoch, logstore.ErrFenced)
-		}
-		if w.op == opAppend && ((w.seq == 1 && m.hasHead) || (w.seq > 1 && m.head != w.seq-1)) {
-			return plan{}, fmt.Errorf("dynamolog: %s: head %d: %w", w.name, m.head, logstore.ErrConflict)
-		}
-		if !m.stamped {
-			return plan{kind: kindPerm}, nil
-		}
-		if s.broken(m, now) {
-			return plan{}, fmt.Errorf("dynamolog: %s: the room's oldest events expired (oldest expiry %d, now %d): %w",
-				w.name, m.live, now, logstore.ErrTooOld)
-		}
-		if !s.due(m, now) || *quota <= 0 {
-			return s.stampedPlan(m, now), nil
+		p, again, err := s.replanOnce(w, m, now, *quota)
+		if err != nil || !again {
+			return p, m.inPass, err
 		}
 		*quota--
-		next, err := s.refreshChunkOnce(ctx, w.room, m, now)
-		if err != nil {
-			return plan{}, err
+		if m, err = s.refreshChunkOnce(ctx, w.room, m, now); err != nil {
+			return plan{}, m.inPass, err
 		}
-		m = next
 	}
+}
+
+// replanOnce is one round of replan: the plan, or a refusal, or that a refresh chunk is needed first.
+func (s *Store) replanOnce(w writeReq, m meta, now uint64, quota int) (p plan, chunk bool, err error) {
+	if !m.exists {
+		if w.op == opAppend && w.seq != 1 {
+			return plan{}, false, fmt.Errorf("dynamolog: %s: head 0: %w", w.name, logstore.ErrConflict)
+		}
+		return s.optimistic(now), false, nil
+	}
+	if m.gone(now) {
+		switch {
+		case w.op == opFence, w.op == opAppend && w.seq == 1, w.op == opSnapshot && w.seq == 0:
+			return s.resetPlan(now), false, nil
+		case w.op == opAppend:
+			return plan{}, false, fmt.Errorf("dynamolog: %s: the room expired, head 0: %w", w.name, logstore.ErrConflict)
+		default:
+			// A snapshot above the head (0) of the room's new lifetime: the writer holds state
+			// of a lifetime that is over. TODO(#123): ErrInvalidArgument once it exists.
+			return plan{}, false, fmt.Errorf("dynamolog: %s: the room expired, head 0: %w", w.name, logstore.ErrInvalidEvent)
+		}
+	}
+	if m.epoch > w.epoch {
+		return plan{}, false, fmt.Errorf("dynamolog: %s: stored epoch %d: %w", w.name, m.epoch, logstore.ErrFenced)
+	}
+	if w.op == opAppend && ((w.seq == 1 && m.hasHead) || (w.seq > 1 && m.head != w.seq-1)) {
+		return plan{}, false, fmt.Errorf("dynamolog: %s: head %d: %w", w.name, m.head, logstore.ErrConflict)
+	}
+	if !m.stamped {
+		return plan{kind: kindPerm}, false, nil
+	}
+	if s.broken(m, now) {
+		return plan{}, false, fmt.Errorf("dynamolog: %s: the room's oldest events expired (oldest expiry %d, now %d): %w",
+			w.name, m.live, now, logstore.ErrTooOld)
+	}
+	if w.op != opFence && s.due(m, now) && quota > 0 {
+		return plan{}, true, nil
+	}
+	return s.stampedPlan(m, now), false, nil
 }
 
 // ---- refresh -------------------------------------------------------------------------------
@@ -668,10 +698,56 @@ func (s *Store) newestSnapshot(ctx context.Context, room string, cut uint64, key
 	}
 }
 
+// finishLater has the store finish roomID's refresh pass in the background once nobody has asked for
+// it for finishAfter (see the package comment on retention). One timer, then one goroutine, per room
+// with a pass left half done, and none otherwise. It is best effort: a process that stops takes it
+// along, and the room's next write, or whoever opens it next, has it done again.
+func (s *Store) finishLater(roomID string) {
+	if s.finishAfter <= 0 {
+		return
+	}
+	s.finishMu.Lock()
+	defer s.finishMu.Unlock()
+	f := s.finishing[roomID]
+	if f == nil {
+		f = &finish{}
+		f.timer = time.AfterFunc(s.finishAfter, func() { s.finish(roomID, f) })
+		s.finishing[roomID] = f
+	} else {
+		// The room is still being written to, and those writes do the work. (No effect once it runs.)
+		f.timer.Reset(s.finishAfter)
+	}
+}
+
+// finish is the background work: KeepAlive runs what is left of the pass, or finds it done.
+func (s *Store) finish(roomID string, f *finish) {
+	s.finishMu.Lock()
+	if f.started { // a Reset that came after the timer had fired
+		s.finishMu.Unlock()
+		return
+	}
+	f.started = true
+	s.finishMu.Unlock()
+	defer func() {
+		s.finishMu.Lock()
+		defer s.finishMu.Unlock()
+		delete(s.finishing, roomID)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), finishFor)
+	defer cancel()
+	for {
+		err := s.KeepAlive(ctx, roomID)
+		if !errors.Is(err, logstore.ErrUnavailable) || sleep(ctx, s.finishAfter) != nil {
+			return // done, or an answer that trying again does not change
+		}
+	}
+}
+
 // KeepAlive keeps a room with no writes from expiring. When its events are due for re-stamping
 // it runs the whole refresh pass, each chunk bounded by the call timeout; otherwise it costs one
-// strongly consistent read of META (1 RRU). The runtime is to call it about daily for each room
-// with a live stream (a follow-up). A room with no events, no expiry, or an expired META needs
+// strongly consistent read of META (1 RRU). Nothing calls it for a room that is only being watched:
+// the retention period runs from the last write. The background work uses it to finish a pass
+// (finishLater). A room with no events, no expiry, or an expired META needs
 // nothing; a broken room (its oldest events may have expired) is logstore.ErrTooOld.
 func (s *Store) KeepAlive(ctx context.Context, roomID string) error {
 	if err := ctx.Err(); err != nil {

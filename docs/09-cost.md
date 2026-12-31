@@ -152,17 +152,18 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
 - **Stamping is free.** The value is written in the Put or Update that writes the item anyway. It
   adds ≈ 20 B per item (450 → 470 B, still one write unit) and ≈ 40 B per META row.
 - **TTL deletes are free.**
-- **Refresh: what a running class costs.** An owner write (Append, Fence, WriteSnapshot) checks, for
+- **Refresh: what a running class costs.** A write (Append, WriteSnapshot; not a Fence) checks, for
   free, inside its own condition, whether the room's oldest live expiry has fallen more than 2 days
   behind a fresh stamp. When it has, the write first re-stamps the room's events, newest first, in
   transactions of 98 events plus META (and, on the last one, the newest snapshot). Each event costs
   2 WRU, because a transactional write costs twice a plain one. The transactions are what keep the
-  expired part of a log a prefix if a pass stops half way. One write does at most 4 such
-  transactions (392 events); the next write carries on.
+  expired part of a log a prefix if a pass stops half way. One Append does at most 4 such
+  transactions (392 events); the next one carries on, and once the room has had no Append for 5 s the
+  store finishes the pass in the background.
   - So each live event is re-stamped **at most once per 2 days of room activity**, and only in a room
     whose life spans more than 2 days.
   - The worst case for one write is a room whose events are all older than 2 days: 392 events,
-    ≈ 800 WRU, ≈ $0.0006, and the pass finishes on later writes.
+    ≈ 800 WRU, ≈ $0.0006, and the pass finishes on later writes or in the background.
   - The triggering write's first attempt also fails once: a cancelled 2-item transaction, ≈ 4 WRU.
 
   | Room | Refreshes | Cost |
@@ -170,7 +171,7 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   | Normal class, 1–2 h, 600–1,200 events | 0. The room never lives 2 days | **$0** |
   | Weekly recurring room, N events per session, before compaction | One pass per session, over everything still in the log: k·N events at session k. A weekly room never expires, so its log only grows | 2·k·N WRU at session k. For N = 600, session 10 = 12,000 WRU ≈ $0.009; a 26-week course ≈ 421k WRU ≈ **$0.30 per room** (≈ $0.05/room-month) |
   | Same room once compaction lands (#123) | A refresh is WriteSnapshot(head) + Compact(head) (#123 D8). Only META and one snapshot need to stay live | ≈ **13 WRU** per refresh, whatever N |
-  | A silent room with a live stream, kept by `KeepAlive` about daily | 1 strongly consistent META read per day, plus the pass above every 2 days | 1 RRU/room-day: 6,000 rooms/day ≈ 180k RRU/mo ≈ **$0.03/mo** |
+  | A room that is opened and watched, and not written to | 1 WRU per opening (the Fence). Nothing is re-stamped: only writing keeps a room | ≈ **$0** |
 
 - **Reads cost the same.** A Read's Query now starts AT its cursor. From 0 it brings back META, whose
   head bounds the read; otherwise it brings back the cursor's own event, which proves the log is
@@ -183,14 +184,17 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   pass has completed. META then expires at T + 15 d. Its oldest events may expire up to 2 days
   earlier, from T + 13 d at the earliest: the refresh lag bounds how far they trail META once a
   pass is complete.
-  - A pass is completed by a Fence, which the runtime sends whenever it takes a room (also for
-    someone who only opens an old class to read it), by WriteSnapshot and by KeepAlive. An Append
-    does at most 4 chunks of it. (The runtime writes no snapshots and calls no KeepAlive yet.)
-  - So the first opening of a room more than 2 days after its last pass re-stamps the whole log
-    once: 1,200 events are 13 transactions and ≈2,400 WCU, ≈$0.0015, and the room is kept 15 days
-    from then.
-  - The exception is an owner that crashes or is evicted in the middle of a pass, after which
-    nobody takes the room, writes or calls KeepAlive. The pass has already raised META, while the oldest
+  - **Only writing keeps a room** (decided Dec 31 2026). Opening one takes a single conditional write
+    (the Fence), which raises the epoch and moves no expiry. Before, it re-stamped the whole log while
+    everybody waited: simulated at 1.5 s for 1,200 events and 11 s for 6,000.
+  - So a class that is open and not written to when its 15 days run out goes all the same.
+  - The first write more than 2 days after the last pass starts a new one: 4 chunks itself, the rest
+    by later Appends, or in the background 5 s after the last of them. 1,200 events are 13
+    transactions and ≈2,400 WRU, ≈$0.0015. (The runtime writes no snapshots yet; WriteSnapshot would
+    complete a pass too.)
+  - The exception is a process that stops before that background work is done (or a store that takes
+    no writes for 5 minutes), when nobody then opens the room or writes to it: either has the pass
+    finished. The pass has already raised META, while the oldest
     events keep their old expiry, so they can expire up to 15 days before META (#149 review B1,
     `TestRetentionReleaseSnapshotFinishesAnInterruptedPass`). The room is then broken as below
     until META expires, and then it starts over.
@@ -200,8 +204,7 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   - Once META expires, the room is gone. Head is 0, and the next owner write starts a new, empty
     lifetime with that writer's epoch.
   - A class that comes back before T + 13 d (one hour less, the clock-skew allowance) finds
-    everything, after a completed pass, because its first write refreshes the room. A connected
-    room is protected by KeepAlive.
+    everything, after a completed pass, and its first write refreshes the room.
   - D-RET's first rule only refreshed once the oldest expiry came within 2 days of now. Under it the
     window was up to 13 days. A weekly class that skipped one week was locked out for about 6 days,
     which is why the trigger is "2 days behind a fresh stamp" instead
