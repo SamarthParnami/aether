@@ -50,12 +50,15 @@ var ErrInvalidEvent = errors.New("logstore: invalid event")
 // to reads below the log floor.)
 var ErrTooOld = errors.New("logstore: events are no longer stored")
 
-// ErrCursorAhead is returned by Read when fromSeq is past the room's head. A reader only ever holds a
-// cursor it was given, so within one log that cannot happen: the log the cursor belongs to is gone and
-// the room started over at room_seq 1 (it expired and was written to again, or a store was replaced).
-// Answering "nothing new" would be the worst of answers: the reader would wait while the new log grew
-// up to its cursor, and then take the rest for its own. Whoever holds the cursor has to start from a
-// snapshot. Definite, like ErrTooOld. It cannot catch a log that has already grown past an old cursor.
+// ErrCursorAhead is returned by Read when fromSeq is past the room's head. A cursor that came from this
+// log cannot be, so it is of a log that is gone, and the room started over at room_seq 1 (it expired, or
+// a store was replaced), unless somebody made it up. Answering "nothing new" would be the worst of
+// answers: the reader would wait while the new log grew up to its cursor, and then take the rest for its
+// own. Whoever holds the cursor has to start from a snapshot. Definite, like ErrTooOld.
+//
+// It cannot catch a log that has already grown past an old cursor. For that the owner remembers rooms
+// it saw start over (roomruntime.Reaches). What neither catches: a reader who comes to an owner that
+// did not see it. That needs an id for the log's lifetime, in Join and in Subscribe.
 var ErrCursorAhead = errors.New("logstore: the cursor is past the head: the room's log started over")
 
 // MaxEventBytes is the largest event, by the size of its protobuf encoding (proto.Size), that a

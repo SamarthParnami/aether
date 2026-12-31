@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -22,12 +23,27 @@ type expiringLog struct {
 	logstore.LogStore
 	reads, heads int
 	beforeRead   func(from uint64) // if set, runs first in every Read
+	afterRead    func(from uint64) // if set, runs last in every Read, before the caller has the answer
 }
 
 func (l *expiringLog) expire() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.LogStore = logstore.NewMemory()
+}
+
+// startOver has the room of rt expire and somebody write to it writes times.
+func startOver(t *testing.T, log *expiringLog, rt *roomruntime.Runtime, writes uint64) {
+	t.Helper()
+	log.expire()
+	if err := commitErr(bg, rt, "room", "student", 1); err != nil && !errors.Is(err, logstore.ErrConflict) {
+		t.Errorf("the first write = %v, want ErrConflict, or none if the owner holds no copy", err)
+	}
+	for seq := range writes { // sent again, as a client does
+		if ev, _, err := rt.Commit(bg, "room", "student", seq+1, kvBody("k", "new")); err != nil || (ev != nil && ev.GetRoomSeq() != seq+1) {
+			t.Errorf("commit %d = %v, %v", seq+1, ev, err)
+		}
+	}
 }
 
 func (l *expiringLog) now() logstore.LogStore {
@@ -43,12 +59,33 @@ func (l *expiringLog) Append(ctx context.Context, room string, seq, epoch uint64
 func (l *expiringLog) Read(ctx context.Context, room string, from uint64) ([]*aetherv1.Event, error) {
 	l.mu.Lock()
 	l.reads++
-	before := l.beforeRead
+	before, after := l.beforeRead, l.afterRead
 	l.mu.Unlock()
 	if before != nil {
 		before(from)
 	}
-	return l.now().Read(ctx, room, from)
+	evs, err := l.now().Read(ctx, room, from)
+	if after != nil {
+		after(from)
+	}
+	return evs, err
+}
+
+// once has the hook run in the next Read from that cursor, and in no other.
+func (l *expiringLog) once(hook *func(uint64), cursor uint64, f func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	*hook = func(from uint64) {
+		l.mu.Lock()
+		if from != cursor || f == nil {
+			l.mu.Unlock()
+			return
+		}
+		g := f
+		f = nil
+		l.mu.Unlock()
+		g()
+	}
 }
 
 func (l *expiringLog) Head(ctx context.Context, room string) (uint64, error) {
@@ -150,20 +187,7 @@ func TestAReadUnderWayWhenARoomStartsOverIsNotPassedOn(t *testing.T) {
 			})
 		})
 		parked(t, "the reader", reader)
-		log.mu.Lock()
-		var once bool
-		log.beforeRead = func(from uint64) {
-			if from == 0 || once { // the owner's own reads
-				return
-			}
-			once = true
-			log.expire()
-			_ = commitErr(bg, rt, "room", "student", 1) // the conflict that makes the owner look
-			for seq := range uint64(3) {
-				mustCommit(t, rt, "room", "student", seq+1)
-			}
-		}
-		log.mu.Unlock()
+		log.once(&log.beforeRead, 1, func() { startOver(t, log, rt, 3) })
 		time.Sleep(time.Second)
 		if err := settled(t, "the reader", reader); !errors.Is(err, logstore.ErrCursorAhead) {
 			t.Fatalf("the reader ended with %v, want ErrCursorAhead", err)
@@ -314,5 +338,142 @@ func TestACursorNobodyWasGivenEndsNoStream(t *testing.T) {
 		if err := settled(t, "the reader", reader); !errors.Is(err, context.Canceled) {
 			t.Fatalf("the reader ended with %v, want its own cancel", err)
 		}
+	})
+}
+
+func wantReaches(t *testing.T, rt *roomruntime.Runtime, cursor, wantHead uint64, want bool) {
+	t.Helper()
+	if head, ok, err := rt.Reaches(bg, "room", cursor); err != nil || head != wantHead || ok != want {
+		t.Fatalf("Reaches(%d) = %d, %v, %v; want %d, %v", cursor, head, ok, err, wantHead, want)
+	}
+}
+
+// TestAnOwnerRemembersThatARoomStartedOver: by the time a reader is back, the new log may have passed its
+// cursor, and then the two numbers say "go on". The owner has to know better, whichever way it found
+// out: from its copy, from its readers, or from a reader's own look at the log.
+func TestAnOwnerRemembersThatARoomStartedOver(t *testing.T) {
+	const poll = time.Second
+	read := func(rt *roomruntime.Runtime, from uint64) <-chan error {
+		return async(func() error { return rt.Tail(bg, "room", from, func(*aetherv1.Event) error { return nil }) })
+	}
+	for name, run := range map[string]func(t *testing.T, log *expiringLog, rt *roomruntime.Runtime){
+		"a write finds out, nobody is reading": func(t *testing.T, log *expiringLog, rt *roomruntime.Runtime) {
+			mustCommit(t, rt, "room", "teacher", 1)
+			startOver(t, log, rt, 3)
+		},
+		"a write finds out, the owner has readers and no copy": func(t *testing.T, log *expiringLog, rt *roomruntime.Runtime) {
+			mustCommit(t, roomruntime.New(log, fanout.NewMemory()), "room", "teacher", 1)
+			r := read(rt, 0)
+			parked(t, "the reader", r)
+			startOver(t, log, rt, 3)
+			_ = settled(t, "the reader", r)
+		},
+		"a reader finds out, and leaves before anybody writes": func(t *testing.T, log *expiringLog, rt *roomruntime.Runtime) {
+			mustCommit(t, roomruntime.New(log, fanout.NewMemory()), "room", "teacher", 1)
+			r := read(rt, 1)
+			parked(t, "the reader", r)
+			log.expire()
+			time.Sleep(poll)
+			if err := settled(t, "the reader", r); !errors.Is(err, logstore.ErrCursorAhead) {
+				t.Fatalf("the reader ended with %v", err)
+			}
+			startOver(t, log, rt, 3)
+		},
+		"a write finds out in a new term": func(t *testing.T, log *expiringLog, rt *roomruntime.Runtime) {
+			mustCommit(t, rt, "room", "teacher", 1)
+			time.Sleep(testTTL / 2) // the lease is due for a Renew: the owner asks, and hears of a new term
+			log.expire()
+			time.Sleep(2 * testTTL)
+			for seq := range uint64(3) {
+				mustCommit(t, rt, "room", "student", seq+1)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				log := &expiringLog{LogStore: logstore.NewMemory()}
+				rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(),
+					roomruntime.WithTailPollInterval(poll), roomruntime.WithLeaseTTL(testTTL))
+				run(t, log, rt)
+				wantReaches(t, rt, 1, 3, false)
+				wantReaches(t, rt, 3, 3, false) // it cannot know whose cursor this is
+				if _, ok, err := rt.Reaches(bg, "another room", 0); err != nil || !ok {
+					t.Fatalf("another room is affected: %v, %v", ok, err)
+				}
+				time.Sleep(time.Hour)
+				wantReaches(t, rt, 3, 3, true)
+				rt.RenewOwned(bg) // a pass forgets it for good
+				wantReaches(t, rt, 1, 3, true)
+			})
+		})
+	}
+}
+
+// TestAnOrdinaryRebuildIsNoStartOver: an Append with an unknown outcome makes the owner read the log
+// again. Here the write lands after that read, and a reader is given it before the owner compares: the
+// reader is then further than the rebuilt copy, and still nothing has started over.
+func TestAnOrdinaryRebuildIsNoStartOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := &expiringLog{LogStore: logstore.NewMemory()}
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(),
+			roomruntime.WithTailPollInterval(time.Second), roomruntime.WithLeaseTTL(time.Hour))
+		mustCommit(t, roomruntime.New(log, fanout.NewMemory()), "room", "teacher", 1)
+		ctx, leave := context.WithCancel(bg)
+		var got atomic.Uint64
+		reader := async(func() error {
+			return rt.Tail(ctx, "room", 1, func(ev *aetherv1.Event) error { got.Store(ev.GetRoomSeq()); return nil })
+		})
+		parked(t, "the reader", reader)
+		log.once(&log.afterRead, 0, func() {
+			late := &aetherv1.Event{RoomId: "room", RoomSeq: 2, OriginClientId: "late", OriginClientSeq: 1, Body: kvBody("k", "late")}
+			if err := log.Append(bg, "room", 2, 1<<40, late); err != nil {
+				t.Errorf("the late write: %v", err)
+			}
+			time.Sleep(2 * time.Second) // the reader's poll
+			if got.Load() != 2 {
+				t.Errorf("the reader is at %d, want 2: this tests nothing", got.Load())
+			}
+		})
+		if _, err := rt.Join(bg, "room"); err != nil {
+			t.Fatal(err)
+		}
+		parked(t, "the reader", reader)
+		wantReaches(t, rt, 2, 2, true)
+		leave()
+		_ = settled(t, "the reader", reader)
+	})
+}
+
+// TestALateReaderEndsNoStreamOfTheNewLog: one reader's look at the log is still on its way back when the
+// room has started over and somebody has joined the new one. What it then hears is old news.
+func TestALateReaderEndsNoStreamOfTheNewLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := &expiringLog{LogStore: logstore.NewMemory()}
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(),
+			roomruntime.WithTailPollInterval(time.Second), roomruntime.WithLeaseTTL(time.Hour))
+		for seq := range uint64(5) {
+			mustCommit(t, rt, "room", "teacher", seq+1)
+		}
+		late := async(func() error {
+			return rt.Tail(bg, "room", 5, func(*aetherv1.Event) error { return nil })
+		})
+		parked(t, "the late reader", late)
+		ctx, leave := context.WithCancel(bg)
+		var fresh <-chan error
+		log.once(&log.afterRead, 5, func() {
+			startOver(t, log, rt, 2)
+			fresh = async(func() error {
+				return rt.Tail(ctx, "room", 2, func(*aetherv1.Event) error { return nil })
+			})
+			time.Sleep(10 * time.Millisecond) // it is reading
+		})
+		log.expire()
+		time.Sleep(time.Second + 100*time.Millisecond) // its poll, and what happens meanwhile
+		if err := settled(t, "the late reader", late); !errors.Is(err, logstore.ErrCursorAhead) {
+			t.Fatalf("the late reader ended with %v", err)
+		}
+		parked(t, "the reader of the new log", fresh)
+		leave()
+		_ = settled(t, "the reader of the new log", fresh)
 	})
 }

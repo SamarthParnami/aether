@@ -52,7 +52,7 @@ func TestGetSnapshotForAResume(t *testing.T) {
 		return resp.Msg
 	}
 	for _, from := range []uint64{1, 3} {
-		if r := ask("room", from); r.GetRoomSeq() != 3 || r.GetState() != nil || r.GetLastClientSeq() != 0 {
+		if r := ask("room", from); r.GetRoomSeq() != 3 || r.GetState() != nil || r.GetLastClientSeq() != 0 || r.GetStartedOver() {
 			t.Errorf("from %d = %v, want room_seq 3 alone", from, r)
 		}
 	}
@@ -62,10 +62,13 @@ func TestGetSnapshotForAResume(t *testing.T) {
 	if l, held, err := co.Current(ctx, "room", time.Now()); err != nil || held {
 		t.Errorf("two resumes took the room: %v, %v", l, err)
 	}
-	if r := ask("room", 4); r.GetRoomSeq() != 3 || string(r.GetState().GetEntries()["k"]) != "v" || r.GetLastClientSeq() != 3 {
-		t.Errorf("from 4 = %v, want the snapshot at 3 with A's mark 3", r)
+	if r := ask("room", 4); r.GetRoomSeq() != 3 || string(r.GetState().GetEntries()["k"]) != "v" || r.GetLastClientSeq() != 3 || !r.GetStartedOver() {
+		t.Errorf("from 4 = %v, want the snapshot at 3 with A's mark 3, as a new start", r)
 	}
-	if r := ask("gone", 7); r.GetRoomSeq() != 0 || r.GetState() == nil {
+	if r := ask("room", 0); r.GetRoomSeq() != 3 || r.GetStartedOver() {
+		t.Errorf("a fresh join = %v, want the snapshot at 3 and nothing started over", r)
+	}
+	if r := ask("gone", 7); r.GetRoomSeq() != 0 || r.GetState() == nil || !r.GetStartedOver() {
 		t.Errorf("from 7 in a room without a log = %v, want an empty snapshot at 0", r)
 	}
 }

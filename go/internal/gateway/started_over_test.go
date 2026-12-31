@@ -26,6 +26,8 @@ import (
 type swapLog struct {
 	mu sync.Mutex
 	logstore.LogStore
+	afterHead  func()        // if set, runs when a Head has its answer
+	slowReplay time.Duration // what a Read of the whole log takes; set before use
 }
 
 func (l *swapLog) expire() {
@@ -45,11 +47,25 @@ func (l *swapLog) Append(ctx context.Context, room string, seq, epoch uint64, ev
 }
 
 func (l *swapLog) Read(ctx context.Context, room string, from uint64) ([]*aetherv1.Event, error) {
+	if from == 0 && l.slowReplay > 0 {
+		select {
+		case <-time.After(l.slowReplay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return l.now().Read(ctx, room, from)
 }
 
 func (l *swapLog) Head(ctx context.Context, room string) (uint64, error) {
-	return l.now().Head(ctx, room)
+	head, err := l.now().Head(ctx, room)
+	l.mu.Lock()
+	after := l.afterHead
+	l.mu.Unlock()
+	if after != nil {
+		after()
+	}
+	return head, err
 }
 
 func joinFrom(ctx context.Context, t *testing.T, ws *websocket.Conn, from uint64) *aetherv1.Joined {
@@ -64,10 +80,9 @@ func joinFrom(ctx context.Context, t *testing.T, ws *websocket.Conn, from uint64
 	return j
 }
 
-// expiryRig is a gateway in front of one owner whose log can expire, with five events in "room".
-func expiryRig(t *testing.T) (*swapLog, *roomruntime.Runtime, *httptest.Server) {
+// ownerOn serves an owner "A" on that log.
+func ownerOn(t *testing.T, log *swapLog, co coord.Coordinator) (*roomruntime.Runtime, net.Listener) {
 	t.Helper()
-	log, co := &swapLog{LogStore: logstore.NewMemory()}, coord.NewMemory()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -76,7 +91,15 @@ func expiryRig(t *testing.T) (*swapLog, *roomruntime.Runtime, *httptest.Server) 
 		roomruntime.WithAddr(ln.Addr().String()), roomruntime.WithCoordinator(co),
 		roomruntime.WithLeaseTTL(time.Hour), roomruntime.WithTailPollInterval(50*time.Millisecond))
 	serveOwner(t, rt, ln)
-	for seq := range uint64(5) {
+	return rt, ln
+}
+
+// expiryRig is a gateway in front of one owner whose log can expire, with that many events in "room".
+func expiryRig(t *testing.T, events uint64) (*swapLog, *roomruntime.Runtime, *httptest.Server) {
+	t.Helper()
+	log, co := &swapLog{LogStore: logstore.NewMemory()}, coord.NewMemory()
+	rt, _ := ownerOn(t, log, co)
+	for seq := range events {
 		commitAt(t, rt, seq+1)
 	}
 	return log, rt, gatewayVia(t, co)
@@ -107,49 +130,98 @@ func wantNextEvent(ctx context.Context, t *testing.T, ws *websocket.Conn, seq ui
 	}
 }
 
-// A class runs out while somebody has it open, and somebody else then writes to it. The write is
-// confirmed, so everybody has to see it. The one who had it open is disconnected with a code that says
+// A class runs out while somebody has it open, and somebody else then writes to it. The writes are
+// confirmed, so everybody has to see them. The one who had it open is disconnected with a code that says
 // "come back", joins with the cursor it has, as the SDK does, and is answered with a snapshot of the new
-// log in place of a resume: the new write is in it, the old state is not, and new events follow on.
+// log in place of a resume: the new writes are in it, the old state is not, and new events follow on. Also
+// when the new log has reached the old cursor by then, or passed it, so that the numbers look right.
 func TestAClientOfARoomThatStartedOverIsGivenTheNewOne(t *testing.T) {
+	for _, tc := range []struct{ old, writes uint64 }{{5, 1}, {1, 1}, {5, 5}, {5, 8}, {1, 8}} {
+		t.Run(fmt.Sprintf("%d events, then %d", tc.old, tc.writes), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			log, rt, gw := expiryRig(t, tc.old)
+			ws := dial(ctx, t, gw, "watcher")
+			if j := joinFrom(ctx, t, ws, 0); j.GetSnapshot().GetRoomSeq() != tc.old {
+				t.Fatalf("a fresh join = %v, want a snapshot at %d", j, tc.old)
+			}
+			// A resume within the log is what it was: no snapshot.
+			ws2 := dial(ctx, t, gw, "watcher")
+			if j := joinFrom(ctx, t, ws2, 1); j.GetSnapshot() != nil || j.GetCurrentSeq() != 1 {
+				t.Fatalf("a resume from 1 = %v, want no snapshot", j)
+			}
+			_ = ws2.Close(websocket.StatusNormalClosure, "")
+
+			log.expire()
+			write := func(seq uint64) error {
+				_, _, err := rt.Commit(ctx, "room", "student", seq, kvBody("new", fmt.Sprint(seq)))
+				return err
+			}
+			_ = write(1) // a conflict, unless the watcher's stream has found out first
+			for seq := range tc.writes {
+				if err := write(seq + 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantSentBack(ctx, t, ws)
+
+			ws = dial(ctx, t, gw, "watcher")
+			defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
+			j := joinFrom(ctx, t, ws, tc.old)
+			entries := j.GetSnapshot().GetState().GetEntries()
+			if j.GetSnapshot().GetRoomSeq() != tc.writes || j.GetCurrentSeq() != tc.writes ||
+				string(entries["new"]) != fmt.Sprint(tc.writes) || len(entries) != 1 {
+				t.Fatalf("joining with the old cursor = %v, want a snapshot of the new log at %d", j, tc.writes)
+			}
+			if err := write(tc.writes + 1); err != nil {
+				t.Fatal(err)
+			}
+			wantNextEvent(ctx, t, ws, tc.writes+1)
+		})
+	}
+}
+
+// The owner finds the log shorter than a client's cursor, and before the snapshot is made others have
+// written up to that cursor. It is still the snapshot the client needs.
+func TestASnapshotForAnOldCursorCountsWhateverItsRoomSeq(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	log, rt, gw := expiryRig(t)
+	log, rt, gw := expiryRig(t, 1)
+	log.mu.Lock()
+	log.afterHead = sync.OnceFunc(func() { commitAt(t, rt, 2) })
+	log.mu.Unlock()
 	ws := dial(ctx, t, gw, "watcher")
-	if j := joinFrom(ctx, t, ws, 0); j.GetSnapshot().GetRoomSeq() != 5 {
-		t.Fatalf("a fresh join = %v, want a snapshot at 5", j)
+	defer func() { _ = ws.CloseNow() }()
+	if j := joinFrom(ctx, t, ws, 2); j.GetSnapshot().GetRoomSeq() != 2 {
+		t.Fatalf("joining from 2, past the log's 1 = %v, want the snapshot at 2", j)
 	}
-	// A resume within the log is what it was: no snapshot.
-	ws2 := dial(ctx, t, gw, "watcher")
-	if j := joinFrom(ctx, t, ws2, 3); j.GetSnapshot() != nil || j.GetCurrentSeq() != 3 {
-		t.Fatalf("a resume from 3 = %v, want no snapshot", j)
-	}
-	_ = ws2.Close(websocket.StatusNormalClosure, "")
+}
 
-	log.expire()
-	write := func(seq uint64) error {
-		_, _, err := rt.Commit(ctx, "room", "student", seq, kvBody("new", fmt.Sprint(seq)))
-		return err
+// The owner needs longer than resumeCheckTimeout to read the room's log, and a client is there with a
+// cursor past its end. It may be sent back once, not round and round: the owner makes the snapshot
+// before it is sent, so it is there when the client is back.
+func TestASlowReplayDoesNotSendAClientRoundInCircles(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	log, co := &swapLog{LogStore: logstore.NewMemory()}, coord.NewMemory()
+	for seq := range uint64(5) {
+		commitAt(t, roomruntime.New(log, fanout.NewMemory()), seq+1)
 	}
-	if err := write(1); err == nil {
-		t.Fatal("the first write fitted the old log: this tests nothing")
-	}
-	if err := write(1); err != nil {
-		t.Fatal(err)
+	log.slowReplay = 1500 * time.Millisecond
+	_, ln := ownerOn(t, log, co)
+	mustClaim(t, co, "room", "A", ln.Addr().String(), time.Now(), time.Hour)
+	gw := gatewayVia(t, co)
+
+	ws := dial(ctx, t, gw, "watcher")
+	if j := joinFrom(ctx, t, ws, 7); j.GetSnapshot() != nil {
+		t.Fatalf("the first join = %v: it had the snapshot in time, so this tests nothing", j)
 	}
 	wantSentBack(ctx, t, ws)
-
 	ws = dial(ctx, t, gw, "watcher")
-	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
-	j := joinFrom(ctx, t, ws, 5)
-	entries := j.GetSnapshot().GetState().GetEntries()
-	if j.GetSnapshot() == nil || j.GetSnapshot().GetRoomSeq() != 1 || string(entries["new"]) != "1" || len(entries) != 1 {
-		t.Fatalf("joining with the old cursor = %v, want a snapshot of the new log at 1", j)
+	defer func() { _ = ws.CloseNow() }()
+	if j := joinFrom(ctx, t, ws, 7); j.GetSnapshot().GetRoomSeq() != 5 {
+		t.Fatalf("the second join = %v, want the snapshot at 5", j)
 	}
-	if err := write(2); err != nil {
-		t.Fatal(err)
-	}
-	wantNextEvent(ctx, t, ws, 2)
 }
 
 // The class runs out and nobody writes. The owner still has the old state in memory, and must not hand
@@ -158,7 +230,7 @@ func TestAClientOfARoomThatStartedOverIsGivenTheNewOne(t *testing.T) {
 func TestAClientOfARoomThatRanOutGetsAnEmptyOne(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	log, rt, gw := expiryRig(t)
+	log, rt, gw := expiryRig(t, 5)
 	ws := dial(ctx, t, gw, "watcher")
 	joinFrom(ctx, t, ws, 0)
 	log.expire()
@@ -216,7 +288,10 @@ func TestAResumeGoesByTheOwnersAnswer(t *testing.T) {
 		{"an older owner sends the whole snapshot", func(context.Context, *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {
 			return &aetherv1.GetSnapshotResponse{RoomSeq: 9, State: state, LastClientSeq: 4}, nil
 		}, false, 7},
-		{"the log is shorter", func(context.Context, *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {
+		{"the room started over and the log has passed the cursor", func(context.Context, *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {
+			return &aetherv1.GetSnapshotResponse{RoomSeq: 9, State: state, LastClientSeq: 4, StartedOver: true}, nil
+		}, true, 9},
+		{"an older owner, and the log is shorter", func(context.Context, *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {
 			return &aetherv1.GetSnapshotResponse{RoomSeq: 6, State: state, LastClientSeq: 4}, nil
 		}, true, 6},
 		{"the owner fails", func(context.Context, *aetherv1.GetSnapshotRequest) (*aetherv1.GetSnapshotResponse, error) {

@@ -448,9 +448,9 @@ const resumeCheckTimeout = time.Second
 //   - from_seq  > 0 (resume): the client already holds state up to its cursor, so SKIP the snapshot
 //     and relay only the gap (events > from_seq) then live — the cheap reconnect path. The owner's
 //     Subscribe replays the gap from the log, so it's correct even across a gateway change or
-//     re-home. The owner is asked first whether its log reaches the cursor (one RPC, one small read):
-//     if not, the room started over, and the client gets a snapshot like a fresh join. (Once
-//     compaction exists, also for a from_seq below the log floor.)
+//     re-home. The owner is asked first whether the client can go on from its cursor (one RPC, one
+//     small read): if not, the room started over, and the client gets a snapshot like a fresh join.
+//     (Once compaction exists, also for a from_seq below the log floor.)
 //
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
 // as the client is gone; a Join served while the queue drains starts none.
@@ -497,8 +497,8 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	}
 
 	// fromSeq is the cursor the relay streams events after. A fresh join sets it from the snapshot; a
-	// resume takes the client's own cursor and gets no snapshot, unless the room's log is shorter than
-	// that: then the room started over, and what the client holds is of a log that is gone.
+	// resume takes the client's own cursor and gets no snapshot, unless the owner says that the room
+	// started over: then what the client holds is of a log that is gone.
 	//
 	// client_id is the HMAC-derived id above, never one from the frame: the mark GetSnapshot returns
 	// tells the client which of its commits are durable, so it may only ever be the caller's own.
@@ -518,7 +518,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
 		resp, err := owner.GetSnapshot(cctx, connect.NewRequest(ask))
 		cancel()
-		if err == nil && resp.Msg.GetRoomSeq() < fromSeq {
+		if err == nil && (resp.Msg.GetStartedOver() || resp.Msg.GetRoomSeq() < fromSeq) {
 			snap = resp.Msg
 		}
 	}
@@ -593,7 +593,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
 		}
-		if startedOver {
+		if startedOver && c.snapshotReady(ctx, roomID, owner, cursor) {
 			c.sendBackToJoin()
 			return
 		}
@@ -672,6 +672,18 @@ func (c *conn) streamRoom(
 // outOfRange reports whether the owner itself said that a cursor means nothing in the room's log.
 func outOfRange(err error) bool {
 	return connect.IsWireError(err) && connect.CodeOf(err) == connect.CodeOutOfRange
+}
+
+// snapshotReady has the owner make the snapshot that the client is about to be sent back for, with the
+// ordinary time limit of an owner call. The client's next Join waits only resumeCheckTimeout for it. An
+// owner that needs longer would have it come back without one, be refused, and be sent back again, about
+// once a second, each time throwing away what the owner had read so far. If the owner cannot make it now,
+// the room freezes and is tried again like after any other failure.
+func (c *conn) snapshotReady(
+	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64,
+) bool {
+	_, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: roomID, FromSeq: cursor}))
+	return err == nil
 }
 
 // sendBackToJoin drops the connection because a room on it started over: what the client holds of that

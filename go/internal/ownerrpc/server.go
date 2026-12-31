@@ -113,17 +113,17 @@ func (s *Server) GetSnapshot(
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
 	opts := []roomruntime.JoinOption{roomruntime.ForClient(req.Msg.GetClientId())}
 	if from := req.Msg.GetFromSeq(); from > 0 {
-		head, err := s.rt.Head(ctx, req.Msg.GetRoomId())
+		head, ok, err := s.rt.Reaches(ctx, req.Msg.GetRoomId(), from)
 		if ce := routingError(err); ce != nil {
 			return nil, ce
 		}
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, err)
 		}
-		if head >= from {
+		if ok {
 			return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: head}), nil // resume from it
 		}
-		opts = append(opts, roomruntime.CheckCopy()) // the room started over: this node may not know yet
+		opts = append(opts, roomruntime.CheckCopy())
 	}
 	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId(), opts...)
 	if ce := routingError(err); ce != nil {
@@ -137,6 +137,7 @@ func (s *Server) GetSnapshot(
 		RoomSeq:       snap.GetRoomSeq(),
 		State:         snap.GetState(),
 		LastClientSeq: joined.GetLastClientSeq(),
+		StartedOver:   req.Msg.GetFromSeq() > 0, // and not for room_seq to tell: it may have passed from_seq by now
 	}), nil
 }
 

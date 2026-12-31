@@ -2,8 +2,10 @@ package roomruntime
 
 import (
 	"context"
+	"errors"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
 
 // Tail streams a room's committed events to send in strict room_seq order, gap-free, starting just
@@ -31,8 +33,9 @@ import (
 // fan-out will later deliver cross-node wakes directly, but the poll stays the floor beneath it —
 // re-reading the bus-independent log is what keeps reads correct even if Redis itself is down.
 //
-// (A fromSeq below the log floor — once compaction exists — will return a "too old" signal so the
-// caller can fall back to a snapshot. No floor exists yet, so every fromSeq is replayable today.)
+// If the room's log starts over (it expired while it was open), Tail returns logstore.ErrCursorAhead, at
+// the start or later on: the cursor is of a log that is gone, and the caller has to start from a snapshot.
+// (Once compaction exists, a fromSeq below the log floor will need its own signal for the same.)
 func (r *Runtime) Tail(
 	ctx context.Context, roomID string, fromSeq uint64, send func(*aetherv1.Event) error, opts ...TailOption,
 ) error {
@@ -67,13 +70,25 @@ func (r *Runtime) Tail(
 
 	next := fromSeq + 1 // the next room_seq we owe the caller
 	ready := cfg.ready  // fired once, then nil
+	read := false       // whether the log has been read from this stream's cursor once
 	for {
 		events, err := r.log.Read(ctx, roomID, next-1) // events with room_seq > next-1
 		if err != nil {
+			if errors.Is(err, logstore.ErrCursorAhead) && read {
+				// The log had this cursor when this stream last read. (In a first read it is only what
+				// some client says, and proves nothing about the room.) If the stream's set is no longer
+				// the room's, it has been ended already, and the streams there now are of the new log.
+				r.mu.Lock()
+				if r.active[roomID] == set {
+					r.noteStartedOverLocked(roomID, next-1, 0)
+				}
+				r.mu.Unlock()
+			}
 			return err
 		}
 		// From here a log shorter than this ends the stream (ensureRoom), so it comes before ready.
 		set.gave(next - 1 + uint64(len(events))) // a Read has no gaps
+		read = true
 		select {
 		case <-set.ended:
 			// Before anything read is passed on: if the room started over, this read may be of the new

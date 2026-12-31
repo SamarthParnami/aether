@@ -130,7 +130,8 @@ Go-only (both sides are Go); generated with the Connect-Go plugin. Reuses the en
 - `Commit` → `CommitResponse{committed | nack | duplicate}` (three outcomes mirror `Runtime.Commit`).
 - `GetSnapshot(client_id, from_seq)` → current materialized state for a fresh join, plus that
   client's dedup mark `last_client_seq` (read with the state; relayed as `Joined.last_client_seq`). With
-  `from_seq` (a resume) it answers the log's `room_seq` alone if the log reaches the cursor, else the snapshot.
+  `from_seq` (a resume) it answers the log's `room_seq` alone if the client can go on from there, else the
+  snapshot with `started_over`.
 - `Subscribe(from_seq)` → `stream Event`, **strict `room_seq` order, gap-free** — catch-up then live.
 - `Broadcast` → fire-and-forget ephemeral fan-out.
 - `SubscribeEphemeral` → `stream Ephemeral` (separate stream so a cursor flood can't reorder/stall events).
@@ -236,7 +237,7 @@ The first layer that faces the client. Holds **no durable state**.
   `opsLoop` (a single worker draining room frames off the read loop so a slow owner RPC can't stall
   keepalive), `writeLoop` (the sole socket writer), `pingLoop` (WS keepalive). Handlers: `handleJoin`
   (fresh → `GetSnapshot`+`Joined`; resume → relay the gap without a snapshot, unless the owner says the
-  room's log is shorter than the cursor: then as a fresh join), `handleCommit` (→ owner
+  room started over: then as a fresh join), `handleCommit` (→ owner
   `Commit`; failures → `Nack{UNAVAILABLE}`; enforces `NOT_JOINED`), `handleBroadcast`, `handleLeave`.
   The **`relay` supervisor** per room: subscribes the owner's event + paired ephemeral streams and, on
   an owner-side failure (death / re-home), emits `RoomStatus{FROZEN}`, re-resolves, and re-subscribes
@@ -333,8 +334,9 @@ briefs → [01](01-design-backbone.md) → [05](05-design-gateway.md) → this i
   (no Redis). The interfaces exist; the AWS-backed impls do not.
 - **No TS SDK / React / web app** — only the shared `protocol` reducer.
 - **No snapshots-to-logstore / compaction** — there's no log floor yet, so every cursor of the current log
-  replays. A cursor past the head (the room expired and started over) is answered with a snapshot; one that
-  the new log has already passed is not recognised.
+  replays. A room that expired and started over sends its readers a snapshot. The owner tells by the log
+  being shorter, and remembers for an hour; an owner that did not see it happen does not recognise a cursor
+  that the new log has already passed.
 - **No background lease-renewal loop** — ownership is "claim-on-serve" (each Commit/Join renews); a quiet
   room's lease lapses and is re-homed on next touch.
 - **Gateway G11 + full-stack chaos harness** (`test/chaos/`) — pending; the current DST is owner-layer only.

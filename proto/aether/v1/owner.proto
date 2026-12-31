@@ -87,10 +87,11 @@ message GetSnapshotRequest {
   // client's frames. When set, the response carries that client's dedup mark (last_client_seq).
   // Fields 2 and 3 are taken: the may_place flag planned in 07-design-placement.md must use 4 or later.
   string client_id = 2;
-  // from_seq is the cursor of a client that is resuming, 0 for a fresh join. If the room's log
-  // reaches it, the client can go on from it, and the response carries room_seq alone. If the log is
-  // shorter, the room started over since, and the response is the snapshot the client needs instead.
-  // An owner that does not know the field always sends the snapshot; room_seq tells the two apart.
+  // from_seq is the cursor of a client that is resuming, 0 for a fresh join. If the client can go on
+  // from it, the response carries room_seq alone. If the room started over since (its log is shorter,
+  // or the owner has seen it happen), the response is the snapshot the client needs instead, with
+  // started_over set. An owner that does not know the field always sends the snapshot, without the
+  // mark: then the client has to start over only if room_seq is below from_seq.
   uint64 from_seq = 3;
 }
 
@@ -102,6 +103,9 @@ message GetSnapshotResponse {
   // commits folded into this snapshot. 0 means none or unknown (no commits, client_id unset, or an
   // older owner). The gateway relays it as Joined.last_client_seq.
   uint64 last_client_seq = 3;
+  // started_over answers a request with from_seq: that cursor is of a log that is gone, and this
+  // snapshot takes its place, whatever its room_seq (the new log may have grown past from_seq).
+  bool started_over = 4;
 }
 
 message SubscribeRequest {
