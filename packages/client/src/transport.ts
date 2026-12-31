@@ -16,7 +16,10 @@ export interface TransportHandlers {
   onMessage(data: Uint8Array): void;
   /** The connection dropped (peer close, network error, or transport failure). Fires at most once. */
   onClose(reason?: Error): void;
-  /** How the Room's platform opens a WebSocket, for a transport that needs one. */
+  /**
+   * How the Room's platform opens a WebSocket, for a transport that needs one. If you wrap a
+   * transport, pass these handlers on as they are, or spread them: without this it uses the default.
+   */
   openSocket?: Platform['openSocket'];
 }
 

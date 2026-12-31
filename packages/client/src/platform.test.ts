@@ -27,11 +27,25 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const neverDials: Dialer = () => {
+  throw new Error('not dialed here');
+};
+
 /** The globals of React Native: a `window` that is the global object itself, and no page. */
 function likeReactNative(): void {
   vi.stubGlobal('window', globalThis);
   vi.stubGlobal('document', undefined);
   vi.stubGlobal('crypto', undefined);
+}
+/** Some libraries add half a page: a document without events, or one next to a window without them. */
+function stubDocument(): void {
+  likeReactNative();
+  vi.stubGlobal('document', {});
+  vi.stubGlobal('addEventListener', () => undefined);
+}
+function onlyDocument(): void {
+  likeReactNative();
+  vi.stubGlobal('document', new EventTarget());
 }
 function nothingThere(): void {
   for (const name of ['window', 'document', 'crypto']) vi.stubGlobal(name, undefined);
@@ -148,7 +162,7 @@ describe('openSocket', () => {
     }
     const open = (): WebSocket =>
       newSocket(Browser as unknown as typeof WebSocket, `ws://x?access_token=${TOKEN}`, headers);
-    expect(open).toThrow('cannot open a WebSocket with headers');
+    expect(open).toThrow('a browser cannot send any');
     try {
       open();
     } catch (error) {
@@ -160,6 +174,69 @@ describe('openSocket', () => {
   it('says so when there is no WebSocket at all', () => {
     vi.stubGlobal('WebSocket', undefined);
     expect(() => defaultPlatform.openSocket('ws://x')).toThrow('no WebSocket on this platform');
+  });
+
+  it.each([
+    ['no WebSocket at all', undefined, 'no WebSocket on this platform'],
+    [
+      'a browser, given headers',
+      class {
+        constructor() {
+          throw new SyntaxError(`${TOKEN} is not a protocol`);
+        }
+      },
+      'a browser cannot send any',
+    ],
+  ])('the app hears of it once, and the Room keeps trying: %s', async (_, WebSocket, message) => {
+    vi.stubGlobal('WebSocket', WebSocket);
+    const onError = vi.fn<(code: string, message: string) => void>();
+    let dials = 0;
+    const room = new Room({
+      roomId: 'r',
+      onError,
+      reconnectDelayMs: () => 0,
+      dial: () => (dials++, webSocketTransport(`ws://x?access_token=${TOKEN}`, { headers })),
+    });
+    room.connect().catch(() => undefined);
+    await vi.waitFor(() => expect(dials).toBeGreaterThan(3));
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).toHaveBeenCalledWith('no_socket', expect.stringContaining(message));
+    expect(JSON.stringify(onError.mock.calls)).not.toContain(TOKEN);
+    expect(room.status()).toBe('connecting');
+    room.close();
+  });
+
+  it('a WebSocketCtor wins over the platform, and gets the headers', async () => {
+    const made: unknown[][] = [];
+    class Own {
+      onopen?: () => void;
+      constructor(...args: unknown[]) {
+        made.push(args);
+        queueMicrotask(() => this.onopen?.());
+      }
+    }
+    const openSocket = vi.fn<Platform['openSocket']>();
+    await webSocketTransport('ws://x', {
+      headers,
+      WebSocketCtor: Own as unknown as typeof WebSocket,
+    }).open({ onMessage: () => undefined, onClose: () => undefined, openSocket });
+    expect(made).toEqual([['ws://x', { headers }, { headers }]]);
+    expect(openSocket).not.toHaveBeenCalled();
+  });
+
+  it('closed while its headers are fetched, a transport opens no socket', async () => {
+    let give: (h: typeof headers) => void = () => undefined;
+    const openSocket = vi.fn<Platform['openSocket']>();
+    const transport = webSocketTransport('ws://x', {
+      headers: () => new Promise((resolve) => (give = resolve)),
+    });
+    const handlers = { onMessage: () => undefined, onClose: () => undefined, openSocket };
+    const opening = transport.open(handlers);
+    await Promise.resolve();
+    transport.close();
+    give(headers);
+    await expect(opening).rejects.toThrow('closed before open');
+    expect(openSocket).not.toHaveBeenCalled();
   });
 
   it("a transport uses the Room's own openSocket", async () => {
@@ -207,6 +284,71 @@ function fakePage(): { win: Window; fire: (type: string) => void; hide: (h: bool
   };
 }
 
+describe('replacing parts of it', () => {
+  const options = { roomId: 'r', dial: neverDials };
+
+  it('takes an object with methods, and keeps its `this`', () => {
+    class Phone {
+      private readonly listeners = new Set<() => void>();
+      private made = 0;
+      randomId(): string {
+        return `phone-${++this.made}`;
+      }
+      onForeground(fn: () => void): () => void {
+        this.listeners.add(fn);
+        return () => void this.listeners.delete(fn);
+      }
+      wake(): void {
+        for (const fn of this.listeners) fn();
+      }
+    }
+    const phone = new Phone();
+    const room = new Room({ ...options, platform: phone });
+    const check = vi.spyOn(room, 'checkConnection');
+    const stop = watchConnectivity(room);
+    phone.wake();
+    stop();
+    phone.wake();
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(room.platform.randomId()).toBe('phone-2'); // the Room itself took the first
+    expect(room.platform.inBackground()).toBe(false); // what it does not have is the default
+  });
+
+  it('takes undefined for "the default", like every other option', () => {
+    const nothing = {
+      randomId: undefined,
+      onForeground: undefined,
+    } as unknown as Partial<Platform>;
+    const room = new Room({ ...options, platform: nothing });
+    expect(room.platform.randomId()).not.toBe('');
+    watchConnectivity(room)();
+  });
+
+  it("the Room goes by its platform's clock", async () => {
+    vi.useFakeTimers();
+    let now = 0;
+    const dials: number[] = [];
+    const room = new Room({
+      ...options,
+      platform: { now: () => now },
+      reconnectDelayMs: () => 60_000,
+      dial: () => {
+        dials.push(now);
+        throw new Error('no network');
+      },
+    });
+    room.connect().catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    room.checkConnection(); // too soon after the last dial
+    expect(dials).toEqual([0]);
+    now = 2000;
+    room.checkConnection();
+    expect(dials).toEqual([0, 2000]);
+    room.close();
+    vi.useRealTimers();
+  });
+});
+
 describe('the life of a page', () => {
   it('tells background, foreground and closing apart, and leaves no listener behind', () => {
     const { win, fire, hide, listeners } = fakePage();
@@ -253,6 +395,8 @@ describe('the life of a page', () => {
   it.each([
     ['nothing there', nothingThere],
     ['React Native', likeReactNative],
+    ['a document without events', stubDocument],
+    ['a window without events', onlyDocument],
   ])('without a page there is nothing to hear, and no error: %s', (_, remove) => {
     remove();
     const { onBackground, onForeground, onClosing, inBackground } = defaultPlatform;
@@ -277,10 +421,6 @@ describe('the life of a page', () => {
     expect(wake).toBeUndefined();
   });
 });
-
-const neverDials: Dialer = () => {
-  throw new Error('not dialed here');
-};
 
 // ===== a whole life of a Room, with nothing of a browser around =====
 

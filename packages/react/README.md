@@ -89,9 +89,9 @@ place, `platform.ts` in the client: an id, a clock, opening a WebSocket, and hea
 to the background, came back or is closing. Each has a default that uses what is there; replace any of
 them with `options={{ platform: { … } }}`.
 
-- **Without a page, nothing says that the app came back.** On a phone, pass `onForeground` and
-  `onBackground` (from React Native's `AppState`), or a dead connection is noticed only by the next
-  keepalive.
+- **Without a page, nothing says that the app came back.** On a phone, pass `onForeground`,
+  `onBackground` and `inBackground` (from React Native's `AppState`), or a dead connection is noticed
+  only by the next keepalive.
 - **React Native needs a global `TextDecoder`.** 0.88 is the first version that has one; before that,
   load a polyfill ahead of the SDK.
 - **Only Node and React Native can send headers** with a WebSocket (`webSocketTransport(url, { headers })`).
