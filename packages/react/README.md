@@ -43,6 +43,12 @@ function Lesson() {
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
 - **The server decides who may do what.** A refused write rejects with a `NackError`. `role` in
   `useParticipants()` is only what that person's client claims.
+- **When the token ends in mid-class**, the server closes with code 4401 and the room reconnects with
+  whatever `dial` gives it. If you cache tokens, drop yours when `dial` is called with
+  `lastClose.code === CLOSE_TOKEN_ENDED`, and also after a dial that failed: a token that ended while
+  you were offline is refused, and that looks like no network. `createDialer` in
+  [the demo](../../apps/web/src/session.ts) does both. `useRoom().lastClose()` has the code of the last
+  connection that ended.
 - **A new `dial` function does not reconnect; a new `roomId` does.** To join as another user, change
   the provider's `key`.
 - **Closing a room loses the writes it has not sent yet.** That is a page reload, unmounting the

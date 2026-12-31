@@ -49,7 +49,7 @@ class RoomEntry {
     private dial: Dialer,
     options: RoomProviderProps['options'],
   ) {
-    this.room = new Room({ ...options, roomId, dial: () => this.dial() });
+    this.room = new Room({ ...options, roomId, dial: (context) => this.dial(context) });
   }
 
   setDial(dial: Dialer): void {

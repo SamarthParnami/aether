@@ -1,4 +1,9 @@
-import { SignInRefusedError, type Transport, webSocketTransport } from '@aether/client';
+import {
+  CLOSE_TOKEN_ENDED,
+  type Dialer,
+  SignInRefusedError,
+  webSocketTransport,
+} from '@aether/client';
 import { Role } from '@aether/protocol';
 
 export type RoleName = 'student' | 'tutor' | 'admin';
@@ -45,13 +50,14 @@ const ttlSeconds = Number(new URLSearchParams(location.search).get('ttl')) || 36
 
 /**
  * A dialer that signs in as `session`. The token is reused across reconnects while it is fresh, and
- * dropped when a dial fails: a browser cannot tell "token refused" from "no network", so the next
- * attempt simply starts with a new one.
+ * dropped when the server says that it ended, whatever our own clock says, or when a dial fails: a
+ * browser cannot tell "token refused" from "no network", so the next attempt simply starts with a new
+ * one.
  *
  * `/v1/dev/mint` hands a token to anyone who asks. It exists only on a development server; a real
  * app would call its own sign-in here.
  */
-export function createDialer(session: Session): () => Transport {
+export function createDialer(session: Session): Dialer {
   let token: Token | undefined;
 
   const url = async (): Promise<string> => {
@@ -78,7 +84,8 @@ export function createDialer(session: Session): () => Transport {
     return `${scheme}://${location.host}/v1/ws?access_token=${encodeURIComponent(token.value)}`;
   };
 
-  return () => {
+  return (context) => {
+    if (context?.lastClose?.code === CLOSE_TOKEN_ENDED) token = undefined;
     const transport = webSocketTransport(url);
     return {
       ...transport,
