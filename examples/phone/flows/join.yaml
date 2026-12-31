@@ -1,0 +1,15 @@
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible: Join a class
+    timeout: 60000
+- tapOn:
+    id: link
+- inputText: ${LINK}
+- pressKey: Enter
+- extendedWaitUntil:
+    visible: 'Status: live'
+    timeout: 30000
+- runScript: { file: tell.js, env: { STEP: joined } }

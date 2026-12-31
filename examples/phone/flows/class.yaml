@@ -1,0 +1,20 @@
+# A class: the phone and Ola, who is not on a phone, see what the other does.
+appId: ${APP_ID}
+---
+- runFlow: join.yaml
+- extendedWaitUntil: { visible: 'People: Ola, Sam', timeout: 10000 }
+- tapOn: Next
+- extendedWaitUntil: { visible: 'Slide 2', timeout: 10000 }
+- runScript: { file: tell.js, env: { STEP: ola-turns-to-slide-6 } }
+- extendedWaitUntil: { visible: 'Slide 6', timeout: 10000 }
+- tapOn: Raise hand
+- extendedWaitUntil: { visible: 'Hands: sam', timeout: 10000 }
+- runScript: { file: tell.js, env: { STEP: ola-lowers-the-hand } }
+- extendedWaitUntil: { visible: 'Hands: none', timeout: 10000 }
+- tapOn: Write 50
+- extendedWaitUntil: { visible: 'Writes: 50 confirmed, 0 failed', timeout: 30000 }
+- runScript: { file: tell.js, env: { STEP: look-at-the-log } }
+- extendedWaitUntil: { visible: 'Position: ${output.position}', timeout: 10000 }
+- tapOn: Leave
+- extendedWaitUntil: { visible: Join a class, timeout: 10000 }
+- runScript: { file: tell.js, env: { STEP: left } }

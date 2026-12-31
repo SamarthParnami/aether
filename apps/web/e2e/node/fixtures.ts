@@ -96,6 +96,7 @@ export class Person {
 
 export class Lesson {
   private readonly people: Person[] = [];
+  private readonly others = new Set<string>();
 
   constructor(
     readonly room: string,
@@ -107,6 +108,11 @@ export class Lesson {
     this.people.push(person);
     await person.room.connect();
     return person;
+  }
+
+  /** Someone who is not a Person, such as a phone, writes too: `verify` leaves these keys to the test. */
+  expectWritesOf(name: string): void {
+    this.others.add(name);
   }
 
   /**
@@ -125,7 +131,9 @@ export class Lesson {
     const log = await readLog(this.server.port, this.room);
     log.forEach((e, i) => expect(e.roomSeq, 'the log has no gap').toBe(BigInt(i + 2)));
     const keys = log.flatMap(({ originClientId, body }) =>
-      body?.kind.case === 'kvSet' ? [{ originClientId, key: body.kind.value.key }] : [],
+      body?.kind.case === 'kvSet' && !this.others.has(body.kind.value.key.split('/')[0] ?? '')
+        ? [{ originClientId, key: body.kind.value.key }]
+        : [],
     );
     const asked = this.people.flatMap((p) => p.asked);
     expect(keys, 'the log has these writes and no others').toHaveLength(asked.length);

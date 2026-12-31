@@ -1,6 +1,8 @@
 import { defineConfig, devices } from '@playwright/test';
 
 const NODE = '**/node/*.spec.ts'; // the SDK alone, in Node: no browser needed
+const PHONE = '**/phone/*.spec.ts'; // the sample app: needs an emulator, see examples/phone
+const NO_PAGE = [NODE, PHONE];
 const CHROMIUM_ONLY = ['**/hidden.spec.ts', '**/leak.spec.ts'];
 
 export default defineConfig({
@@ -16,8 +18,14 @@ export default defineConfig({
   use: { trace: 'off' },
   projects: [
     { name: 'node', testMatch: NODE },
-    { name: 'chromium', use: devices['Desktop Chrome'], testIgnore: NODE },
-    { name: 'firefox', use: devices['Desktop Firefox'], testIgnore: [NODE, ...CHROMIUM_ONLY] },
-    { name: 'webkit', use: devices['Desktop Safari'], testIgnore: [NODE, ...CHROMIUM_ONLY] },
+    { name: 'chromium', use: devices['Desktop Chrome'], testIgnore: NO_PAGE },
+    {
+      name: 'firefox',
+      use: devices['Desktop Firefox'],
+      testIgnore: [...NO_PAGE, ...CHROMIUM_ONLY],
+    },
+    { name: 'webkit', use: devices['Desktop Safari'], testIgnore: [...NO_PAGE, ...CHROMIUM_ONLY] },
+    // One phone, so one test at a time.
+    ...(process.env.AETHER_PHONE ? [{ name: 'phone', testMatch: PHONE, workers: 1 }] : []),
   ],
 });

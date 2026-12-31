@@ -1,0 +1,110 @@
+# The sample app on React Native, in an Android emulator and an iOS simulator, against the real server
+# behind the fault proxy. Not a required check. Everything runs inside the runner; standard runners are
+# free for a public repo.
+#
+# Only for changes that can reach a phone. A change of the server alone does not start it: the `node`
+# lane of e2e.yml runs the same SDK against it.
+name: phone
+
+on:
+  pull_request:
+    paths:
+      - 'examples/phone/**'
+      - 'packages/client/**'
+      - 'packages/protocol/**'
+      - 'packages/react/**'
+      - 'packages/react-native/**'
+      - 'proto/**'
+      - 'buf.gen.yaml'
+      - 'scripts/phone.mjs'
+      - 'apps/web/playwright.config.ts'
+      - 'apps/web/e2e/*.ts'
+      - 'apps/web/e2e/node/fixtures.ts'
+      - 'apps/web/e2e/phone/**'
+      - '.github/actions/phone-setup/**'
+      - '.github/workflows/phone.yml'
+      - '!**/*.md'
+      - '!**/*.test.ts'
+      - '!**/*.test.tsx'
+      - '!apps/web/e2e/*.spec.ts'
+  schedule:
+    - cron: '41 3 * * 2' # weekly, for what changes around us: the server, the runners, the emulator
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: phone (android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/phone-setup
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build the app
+        working-directory: examples/phone/android
+        run: ./gradlew --no-daemon assembleRelease -PreactNativeArchitectures=x86_64
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            adb install examples/phone/android/app/build/outputs/apk/release/app-release.apk
+            node scripts/phone.mjs test android
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: android-results
+          path: examples/phone/results
+
+  ios:
+    name: phone (ios)
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/phone-setup
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install the pods
+        working-directory: examples/phone/ios
+        run: pod install
+      - name: Build the app
+        working-directory: examples/phone/ios
+        run: |
+          xcodebuild -workspace HelloWorld.xcworkspace -scheme HelloWorld -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO -quiet
+      - name: Start a simulator
+        run: |
+          id=$(xcrun simctl list devices available --json | node -e '
+            const { devices } = JSON.parse(require("fs").readFileSync(0));
+            const runtimes = Object.keys(devices).filter((r) => r.includes("iOS")).sort().reverse();
+            console.log(runtimes.flatMap((r) => devices[r]).find((d) => /^iPhone/.test(d.name)).udid);')
+          xcrun simctl boot "$id"
+          xcrun simctl bootstatus "$id" -b
+          xcrun simctl install "$id" examples/phone/ios/build/Build/Products/Release-iphonesimulator/HelloWorld.app
+      - name: Test
+        run: node scripts/phone.mjs test ios
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: ios-results
+          path: examples/phone/results
