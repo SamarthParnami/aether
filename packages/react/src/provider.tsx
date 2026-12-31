@@ -24,10 +24,15 @@ export interface RoomProviderProps {
   roomId: string;
   /** Mints a transport per (re)connect. May be an inline function: a new identity does not reconnect. */
   dial: Dialer;
-  /** Timing knobs, read when a Room is created. */
+  /** Timing knobs and the platform, read when a Room is created. */
   options?: Pick<
     RoomOptions,
-    'commitMaxAttempts' | 'commitRetryMs' | 'keepAliveMs' | 'reconnectDelayMs' | 'responseTimeoutMs'
+    | 'commitMaxAttempts'
+    | 'commitRetryMs'
+    | 'keepAliveMs'
+    | 'platform'
+    | 'reconnectDelayMs'
+    | 'responseTimeoutMs'
   >;
   children?: ReactNode;
 }

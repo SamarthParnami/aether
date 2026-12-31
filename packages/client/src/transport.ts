@@ -8,6 +8,7 @@
  * fast. A Transport is single-use (like a WebSocket, it can't reopen); reconnection creates a fresh
  * one via a {@link Dialer}, mirroring the gateway relay re-dialing its owner.
  */
+import { defaultPlatform, newSocket, type Platform, type SocketHeaders } from './platform.js';
 
 /** Callbacks the SDK registers when it opens a transport. */
 export interface TransportHandlers {
@@ -15,6 +16,8 @@ export interface TransportHandlers {
   onMessage(data: Uint8Array): void;
   /** The connection dropped (peer close, network error, or transport failure). Fires at most once. */
   onClose(reason?: Error): void;
+  /** How the Room's platform opens a WebSocket, for a transport that needs one. */
+  openSocket?: Platform['openSocket'];
 }
 
 /** A single-use duplex byte-frame channel to the gateway. */
@@ -50,14 +53,20 @@ export type Dialer = () => Transport;
 // ===== Production transport: browser / Node-22 global WebSocket =====
 
 export interface WebSocketTransportOptions {
-  /** Override the WebSocket constructor (defaults to `globalThis.WebSocket`) — for injection/tests. */
+  /** Override the WebSocket constructor (defaults to the platform's) — for injection/tests. */
   WebSocketCtor?: typeof WebSocket;
+  /**
+   * Request headers, for a token that should not be in the URL. Like `url`, a function is called on
+   * every dial. Node and React Native send them; in a browser, which cannot, every dial fails.
+   */
+  headers?: SocketHeaders | (() => SocketHeaders | Promise<SocketHeaders>);
 }
 
 /**
- * A {@link Transport} over a real WebSocket. Uses the global `WebSocket` (browsers and Node ≥22),
- * with `binaryType='arraybuffer'` so frames arrive as bytes. Non-binary frames are dropped (the SDK
- * envelope is binary-only, matching the gateway's `errNonBinaryFrame` handling).
+ * A {@link Transport} over a real WebSocket: the global one (browsers, Node ≥22 and React Native),
+ * unless the Room's {@link Platform} opens sockets another way. With `binaryType='arraybuffer'`
+ * frames arrive as bytes. Non-binary frames are dropped (the SDK envelope is binary-only, matching
+ * the gateway's `errNonBinaryFrame` handling).
  *
  * A single connect attempt yields exactly ONE outcome: `open()` resolves on `onopen`, or rejects on a
  * pre-open `error`/`close` — never both, and a pre-open failure does NOT also fire `onClose` (which is
@@ -81,16 +90,17 @@ export function webSocketTransport(
   url: string | (() => string | Promise<string>),
   opts: WebSocketTransportOptions = {},
 ): Transport {
-  const Ctor = opts.WebSocketCtor ?? globalThis.WebSocket;
   let ws: WebSocket | undefined;
   let opened = false;
   let closed = false;
   let closedByUs = false;
   let opening = false;
 
-  const dial = (target: string, h: TransportHandlers): Promise<void> =>
+  const dial = (target: string, h: TransportHandlers, headers?: SocketHeaders): Promise<void> =>
     new Promise<void>((resolve, reject) => {
-      const sock = new Ctor(target);
+      const sock = opts.WebSocketCtor
+        ? newSocket(opts.WebSocketCtor, target, headers)
+        : (h.openSocket ?? defaultPlatform.openSocket)(target, headers);
       sock.binaryType = 'arraybuffer';
       ws = sock;
       sock.onopen = () => {
@@ -120,10 +130,12 @@ export function webSocketTransport(
       if (closed) throw new Error('transport: closed before open');
       if (opening) throw new Error('transport: already opened');
       opening = true;
-      if (typeof url === 'string') return dial(url, h);
-      const target = await url();
-      if (closed) throw new Error('transport: closed before open'); // closed while fetching the url
-      return dial(target, h);
+      if (typeof url === 'string' && typeof opts.headers !== 'function')
+        return dial(url, h, opts.headers);
+      const target = typeof url === 'string' ? url : await url();
+      const headers = typeof opts.headers === 'function' ? await opts.headers() : opts.headers;
+      if (closed) throw new Error('transport: closed before open'); // closed while fetching those
+      return dial(target, h, headers);
     },
     send: (data) => {
       if (closed || !ws) throw new Error('transport: send before open or after close');

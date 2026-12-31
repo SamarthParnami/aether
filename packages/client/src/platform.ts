@@ -1,0 +1,117 @@
+/**
+ * Platform — the few things the SDK needs that browsers, Node and React Native each do their own way.
+ *
+ * This is the only file of the SDK that may touch `window`, `document` or `crypto` (ESLint checks it).
+ * Everything is looked up when it is used, not when this file loads, so the SDK can be imported and a
+ * Room created anywhere. What a platform does not have is replaced through `RoomOptions.platform`.
+ */
+export interface Platform {
+  /**
+   * An id that nobody else has. It need not be secret, but a Room whose id repeats an earlier one has
+   * its writes dropped as repeats. Asked for once in a Room's life.
+   */
+  readonly randomId: () => string;
+  /** A clock in ms that never goes back. Only the difference between two readings means anything. */
+  readonly now: () => number;
+  /** Open a WebSocket. Throws if there are `headers` and the platform cannot send them. */
+  readonly openSocket: (url: string, headers?: SocketHeaders) => WebSocket;
+  /** Out of sight right now. */
+  readonly inBackground: () => boolean;
+  /** Call `fn` when the app goes out of sight. Like the next two, returns a function that stops it. */
+  readonly onBackground: (fn: () => void) => () => void;
+  /** Call `fn` when the app is back on screen or the network changed: check the connection. */
+  readonly onForeground: (fn: () => void) => () => void;
+  /** Call `fn` when the page is going away, to say goodbye. It can come back: see `onForeground`. */
+  readonly onClosing: (fn: () => void) => () => void;
+}
+
+export type SocketHeaders = Readonly<Record<string, string>>;
+
+type Lifecycle = Pick<Platform, 'inBackground' | 'onBackground' | 'onForeground' | 'onClosing'>;
+
+let idsMade = 0;
+
+function randomId(): string {
+  // React Native has no `crypto`, and a page served over plain http has one without `randomUUID`.
+  const { crypto } = globalThis as { crypto?: Partial<Crypto> };
+  if (crypto?.randomUUID) return crypto.randomUUID();
+  // The count keeps two ids of this process apart, the rest those of two processes.
+  const random = (): string => Math.random().toString(36).slice(2);
+  return `${Date.now().toString(36)}-${(++idsMade).toString(36)}-${random()}${random()}`;
+}
+
+/** `new Ctor(url)`, with headers where the platform can send them. */
+export function newSocket(
+  Ctor: typeof WebSocket | undefined,
+  url: string,
+  headers?: SocketHeaders,
+): WebSocket {
+  if (!Ctor) throw new Error('no WebSocket on this platform: set platform.openSocket');
+  if (!headers) return new Ctor(url);
+  // Node takes the options second and React Native third, and each ignores the other. A browser takes
+  // the second for a protocol name and throws.
+  const WithHeaders = Ctor as unknown as new (url: string, node: object, rn: object) => WebSocket;
+  try {
+    return new WithHeaders(url, { headers }, { headers });
+  } catch {
+    // Without the cause, which may quote the URL and so the token in it.
+    throw new Error('this platform cannot open a WebSocket with headers');
+  }
+}
+
+function listen(target: EventTarget, types: readonly string[], fn: () => void): () => void {
+  const listener = (): void => fn(); // one of its own, so that the same `fn` can be passed twice
+  for (const type of types) target.addEventListener(type, listener);
+  return () => {
+    for (const type of types) target.removeEventListener(type, listener);
+  };
+}
+
+/** The life of a page, from the events of its window. */
+export function pageLifecycle(win: Window): Lifecycle {
+  const { document } = win;
+  const onVisibility = (state: DocumentVisibilityState, fn: () => void): (() => void) =>
+    listen(document, ['visibilitychange'], () => {
+      if (document.visibilityState === state) fn();
+    });
+  return {
+    inBackground: () => document.visibilityState === 'hidden',
+    onBackground: (fn) => onVisibility('hidden', fn),
+    onForeground: (fn) => {
+      // `offline` too: it turns a silent loss into a prompt "reconnecting" on screen.
+      const stops = [
+        listen(win, ['online', 'offline', 'pageshow'], fn),
+        onVisibility('visible', fn),
+      ];
+      return () => stops.forEach((stop) => stop());
+    },
+    onClosing: (fn) => listen(win, ['pagehide'], fn),
+  };
+}
+
+/** Node, or React Native without its lifecycle plugged in: always on screen, and nothing to tell. */
+const never = (): (() => void) => () => undefined;
+const noLifecycle: Lifecycle = {
+  inBackground: () => false,
+  onBackground: never,
+  onForeground: never,
+  onClosing: never,
+};
+
+function lifecycle(): Lifecycle {
+  // Not `typeof window`: React Native has a `window` as well, but no document and no events.
+  const { window: win } = globalThis as { window?: Partial<Window> };
+  return win?.document && win.addEventListener ? pageLifecycle(win as Window) : noLifecycle;
+}
+
+/** What a Room uses unless `RoomOptions.platform` says otherwise: whatever is there. */
+export const defaultPlatform: Platform = {
+  randomId,
+  now: () => (globalThis as { performance?: Performance }).performance?.now() ?? Date.now(),
+  openSocket: (url, headers) =>
+    newSocket((globalThis as { WebSocket?: typeof WebSocket }).WebSocket, url, headers),
+  inBackground: () => lifecycle().inBackground(),
+  onBackground: (fn) => lifecycle().onBackground(fn),
+  onForeground: (fn) => lifecycle().onForeground(fn),
+  onClosing: (fn) => lifecycle().onClosing(fn),
+};
