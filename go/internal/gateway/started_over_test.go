@@ -345,6 +345,9 @@ func TestAClientIsSentBackOnlyWhenTheSnapshotIsThere(t *testing.T) {
 	}
 	close(owner.seen)
 	for owner.asked.Load() < 4 { // the Join's check, and three tries for the snapshot
+		if ctx.Err() != nil {
+			t.Fatalf("the relay asked %d times, want it to go on asking", owner.asked.Load())
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	owner.broken.Store(false)
@@ -409,10 +412,22 @@ func TestAnUnansweredCheckIsAskedAgain(t *testing.T) {
 				}
 				return
 			}
-			if from := <-owner.from; from != 7 || asked.Load() != 3 {
+			if from := next(ctx, t, "a Subscribe", owner.from); from != 7 || asked.Load() != 3 {
 				t.Errorf("subscribed from %d after %d questions, want 7 after 3", from, asked.Load())
 			}
 		})
+	}
+}
+
+// next is the next value of ch, or the end of the test if there is none in time.
+func next[T any](ctx context.Context, t *testing.T, what string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-ctx.Done():
+		t.Fatalf("no %s", what)
+		panic("unreachable")
 	}
 }
 
@@ -468,7 +483,7 @@ func TestAResumeGoesByTheOwnersAnswer(t *testing.T) {
 			if took := time.Since(start); took > 4*time.Second {
 				t.Errorf("the resume took %v", took)
 			}
-			if req := <-asked; req.GetFromSeq() != 7 || req.GetClientId() != j.GetClientId() {
+			if req := next(ctx, t, "a GetSnapshot", asked); req.GetFromSeq() != 7 || req.GetClientId() != j.GetClientId() {
 				t.Errorf("the owner was asked %v, want from_seq 7 for %q", req, j.GetClientId())
 			}
 			if (j.GetSnapshot() != nil) != tc.snapshot || j.GetCurrentSeq() != tc.from {
@@ -480,7 +495,7 @@ func TestAResumeGoesByTheOwnersAnswer(t *testing.T) {
 			if !tc.snapshot && j.GetLastClientSeq() != 0 {
 				t.Errorf("a resume carries last_client_seq %d, want none", j.GetLastClientSeq())
 			}
-			if from := <-owner.from; from != tc.from {
+			if from := next(ctx, t, "a Subscribe", owner.from); from != tc.from {
 				t.Errorf("the relay subscribed from %d, want %d", from, tc.from)
 			}
 		})
