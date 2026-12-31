@@ -71,14 +71,23 @@ export function writtenBy(events: Event[], clientId: string): (EventBody | undef
   return events.filter((e) => e.originClientId === clientId).map((e) => e.body);
 }
 
-/** The address that lets `sub` into the room as an admin. */
-export async function signIn(port: number, roomId: string, sub: string): Promise<string> {
+/** A token that lets `sub` into the room as an admin, for `ttlSeconds`. */
+export async function mint(
+  port: number,
+  roomId: string,
+  sub: string,
+  ttlSeconds?: number,
+): Promise<string> {
   const res = await fetch(`http://127.0.0.1:${port}/v1/dev/mint`, {
     method: 'POST',
-    body: JSON.stringify({ sub, role: 'admin', rooms: [roomId] }),
+    body: JSON.stringify({ sub, role: 'admin', rooms: [roomId], ttl_seconds: ttlSeconds }),
   });
-  const { token } = (await res.json()) as { token: string };
-  return `ws://127.0.0.1:${port}/v1/ws?access_token=${token}`;
+  return ((await res.json()) as { token: string }).token;
+}
+
+/** The address that lets `sub` into the room as an admin. */
+export async function signIn(port: number, roomId: string, sub: string): Promise<string> {
+  return `ws://127.0.0.1:${port}/v1/ws?access_token=${await mint(port, roomId, sub)}`;
 }
 
 type Received = ReturnType<typeof decode>;

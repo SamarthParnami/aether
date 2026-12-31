@@ -17,6 +17,7 @@
     "demo": "node scripts/demo.mjs",
     "e2e": "node scripts/demo.mjs e2e",
     "check:size": "node scripts/check-bundle-size.mjs",
+    "baseline": "yarn build && node --expose-gc scripts/sdk-baseline.mjs",
     "verify:dual-build": "yarn build && node scripts/check-dual-build.mjs",
     "test": "vitest run",
     "test:cov": "vitest run --coverage",
