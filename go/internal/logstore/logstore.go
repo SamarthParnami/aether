@@ -10,7 +10,7 @@
 //     for the same room_seq only one wins; the loser gets ErrConflict.
 //   - Epoch fencing: every write carries the writer's epoch (its coord lease token). Each room
 //     stores a fencing epoch that only ever rises. A write below it fails with ErrFenced. A new
-//     owner will call Fence with its token before serving, so from that moment the old owner can
+//     owner calls Fence with its token before serving, so from that moment the old owner can
 //     write nothing — not even the next room_seq, which the sequence guard alone would allow
 //     if the new owner has not written yet. (This package provides the contract; roomruntime
 //     fences the log with its lease token before serving a new term, and writes at that token.)

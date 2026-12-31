@@ -1,9 +1,11 @@
 package dynamolog_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"strconv"
 	"sync"
@@ -858,4 +860,99 @@ func TestRetentionReleaseSnapshotFinishesAnInterruptedPass(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Somebody opens a big class 12 days after it ended, to read it, and writes nothing. Taking the room
+// fences it, and that one Fence is the only write there is. It has to finish the refresh pass it
+// starts, however long: half done, the room would be broken from day 15 until day 27 (#118 review
+// M1). Here a pass is 34 chunks of 3 (the last carries the snapshot), against an Append's 4.
+func TestRetentionOneFenceKeepsAnOldRoomWhole(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	s := r.store(0, dynamolog.WithRefreshChunk(3))
+	const room = "looked-at"
+	appendN(t, s, room, 1, 100, 1)
+	if err := s.WriteSnapshot(bg(t), room, 100, 1, []byte("s100")); err != nil {
+		t.Fatal(err)
+	}
+	r.clock.Advance(12 * day)
+	r.reap(t)
+	if err := s.Fence(bg(t), room, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.metaItem(t, room)["ref_next"]; ok {
+		t.Fatal("the Fence left its refresh pass half done")
+	}
+	for _, back := range []time.Duration{4 * day, 8 * day} { // day 16, past the events' first expiry; day 24
+		r.clock.Advance(back)
+		r.reap(t)
+		wantLog(t, s, room, 0, 100)
+		if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != 100 {
+			t.Fatalf("ReadSnapshot = @%d %v %v, want @100", seq, ok, err)
+		}
+	}
+	if err := s.Fence(bg(t), room, 3); err != nil {
+		t.Fatalf("taking the room again on day 24: %v", err)
+	}
+	appendN(t, s, room, 101, 101, 3)
+	wantLog(t, s, room, 0, 101)
+
+	// And with nobody opening it again, all of it expires together.
+	r.clock.Advance(dynamolog.DefaultRetention + time.Hour)
+	r.reap(t)
+	if h, err := s.Head(bg(t), room); err != nil || h != 0 {
+		t.Fatalf("Head = %d, %v after the retention period, want an empty room", h, err)
+	}
+	appendN(t, s, room, 1, 1, 4)
+}
+
+// cutHTTP passes left requests on, then ends the caller's context instead of sending the next one: a
+// call whose time ran out part way, without waiting for the time.
+type cutHTTP struct {
+	mu     sync.Mutex
+	left   int
+	cancel func()
+}
+
+func (c *cutHTTP) Do(req *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	c.left--
+	cut := c.left < 0
+	c.mu.Unlock()
+	if cut {
+		c.cancel()
+		return nil, context.Canceled
+	}
+	return http.DefaultClient.Do(req)
+}
+
+// A pass longer than one call may take is not lost: the Fence fails as unavailable, keeps the chunks
+// it did, and the retry finishes the rest.
+func TestRetentionAFenceThatTimesOutResumes(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	s := r.store(0, dynamolog.WithRefreshChunk(3))
+	const room = "very-long"
+	appendN(t, s, room, 1, 100, 1)
+	r.clock.Advance(12 * day)
+	ctx, cancel := context.WithCancel(bg(t))
+	defer cancel()
+	stop := dynamolog.New(newClient(t, &cutHTTP{left: 5, cancel: cancel}), r.tables, dynamolog.WithCallTimeout(suiteTimeout),
+		dynamolog.WithClock(r.clock.Now), dynamolog.WithRefreshChunk(3))
+	if err := stop.Fence(ctx, room, 2); err == nil {
+		t.Fatal("the interrupted Fence succeeded")
+	}
+	left, ok := numAttr(t, r.metaItem(t, room), "ref_next")
+	if !ok || left == 0 || left >= 97 {
+		t.Fatalf("ref_next = %d (%v) after an interrupted Fence, want a pass part way down", left, ok)
+	}
+	if err := s.Fence(bg(t), room, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.metaItem(t, room)["ref_next"]; ok {
+		t.Fatal("the retry left the pass half done")
+	}
+	r.clock.Advance(4 * day)
+	r.reap(t)
+	wantLog(t, s, room, 0, 100)
 }

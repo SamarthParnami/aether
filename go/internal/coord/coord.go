@@ -19,7 +19,8 @@
 // E−t refused requests (a Claim, a Fence and a Release each), but it then shares epoch E with
 // the last term that fenced the log at E. Against that term's writer only the log's room_seq
 // condition still holds, which is the hard guard that predates fencing. That writer stops
-// within one renewal interval, when its Renew meets the rewound row.
+// within one renewal interval, when its Renew meets the rewound row (a room nobody is streaming is
+// not renewed; its writer stops at its first request in the second half of the lease, on its Claim).
 //
 // That is accepted on purpose. A strict fence for a new term (equal refused, only a higher
 // epoch accepted) would close the window. But the log could then not tell a retry of a term's
