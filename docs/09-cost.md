@@ -128,6 +128,9 @@ on them.
 | Membership heartbeat + view, every 2 s per aether-node, over the fleet shape (3.95 node-months at 1,000) | 1 WRU + 1 RRU | — | — | 4 → 4 (≈ $1.1/node-month) |
 | **Total requests** | | 49,993 WRU + 66,058 RRU | 4,304 WRU + 1,624 RRU | **8,088 → 596** (4,654 with the loop) |
 
+Not in the table: each resuming join asks the owner whether the room's log still reaches its cursor, one
+small consistent read. That is 62 RRU per class-hour, about $1.6/mo at 1,000.
+
 Idle ticks per stream-hour = 600 × q/(1−q), with q = e^(−(r_d/60)·T_poll) = e^(−0.5), which gives
 925. Under Poisson commits the ticker fires about 1.54 times per silent gap, because every wake
 resets it.

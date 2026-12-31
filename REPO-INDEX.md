@@ -128,8 +128,10 @@ unauthorised commit before it is appended. New kinds are **additive** oneof memb
 Go-only (both sides are Go); generated with the Connect-Go plugin. Reuses the envelope's
 `Event`/`Nack`/`EventBody`/`EphemeralBody`/`RoomState`. Five RPCs:
 - `Commit` → `CommitResponse{committed | nack | duplicate}` (three outcomes mirror `Runtime.Commit`).
-- `GetSnapshot(client_id)` → current materialized state for a fresh/deep-resume join, plus that
-  client's dedup mark `last_client_seq` (read with the state; relayed as `Joined.last_client_seq`).
+- `GetSnapshot(client_id, from_seq)` → current materialized state for a fresh join, plus that
+  client's dedup mark `last_client_seq` (read with the state; relayed as `Joined.last_client_seq`). With
+  `from_seq` (a resume) it answers the log's `room_seq` alone if the client can go on from there, else the
+  snapshot with `started_over`.
 - `Subscribe(from_seq)` → `stream Event`, **strict `room_seq` order, gap-free** — catch-up then live.
 - `Broadcast` → fire-and-forget ephemeral fan-out.
 - `SubscribeEphemeral` → `stream Ephemeral` (separate stream so a cursor flood can't reorder/stall events).
@@ -225,7 +227,8 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
   `RoomServiceHandler`. Maps `Runtime.Commit`'s three outcomes to `CommitResponse{committed|nack|duplicate}`;
   pipes `Tail`→`Subscribe` and `TailEphemeral`→`SubscribeEphemeral`. **Error mapping:** `ErrNotOwner` /
   `ErrConflict` / `ErrFenced` → Connect `FAILED_PRECONDITION` (gateway re-resolves); a cancelled ctx is a clean end,
-  not a failed stream. `OUT_OF_RANGE` (deep-resume) is a documented TODO pending compaction.
+  not a failed stream. `ErrCursorAhead` (the room's log started over) → `OUT_OF_RANGE`: the client must start
+  from a snapshot. A cursor below a log floor joins it once compaction exists.
 - [limits.go](go/internal/ownerrpc/limits.go): `NewHandler` — the mount every owner uses, with a 512 KiB
   request limit (`RESOURCE_EXHAUSTED` over it); a body over `protocol.MaxEventBodyBytes`
   (`roomruntime.ErrEventBodyTooLarge`) is answered `Nack{INVALID}`, a response, so nothing retries it.
@@ -236,12 +239,13 @@ The first layer that faces the client. Holds **no durable state**.
   per-connection `conn`. A `conn` runs four goroutines — `readLoop` (decode frames, answer `Ping` inline),
   `opsLoop` (a single worker draining room frames off the read loop so a slow owner RPC can't stall
   keepalive), `writeLoop` (the sole socket writer), `pingLoop` (WS keepalive). Handlers: `handleJoin`
-  (fresh → `GetSnapshot`+`Joined`; resume → skip snapshot, relay the gap), `handleCommit` (→ owner
+  (fresh → `GetSnapshot`+`Joined`; resume → relay the gap without a snapshot, unless the owner says the
+  room started over: then as a fresh join), `handleCommit` (→ owner
   `Commit`; failures → `Nack{UNAVAILABLE}`; enforces `NOT_JOINED`), `handleBroadcast`, `handleLeave`.
   The **`relay` supervisor** per room: subscribes the owner's event + paired ephemeral streams and, on
   an owner-side failure (death / re-home), emits `RoomStatus{FROZEN}`, re-resolves, and re-subscribes
   from the cursor (`LIVE` on recovery) — gap-free because the cursor drives the re-subscribe and the log
-  is shared. Backpressure: `send` disconnects a slow client (it resumes from `lastSeq`), `sendEphemeral`
+  is shared. `OUT_OF_RANGE` closes the connection (1012), so the client joins again and gets a snapshot. Backpressure: `send` disconnects a slow client (it resumes from `lastSeq`), `sendEphemeral`
   drops first (ephemerals are lossy).
 - [locator.go](go/internal/gateway/locator.go): `OwnerLocator` — resolves `coord.Current(room)` → owner
   addr, pools one Connect `RoomServiceClient` per address, `Invalidate(addr)` on failover. An empty
@@ -334,8 +338,10 @@ briefs → [01](01-design-backbone.md) → [05](05-design-gateway.md) → this i
 - **No real infra adapters** — `logstore`/`coord` are in-memory (no DynamoDB); `fanout` is in-memory
   (no Redis). The interfaces exist; the AWS-backed impls do not.
 - **No TS SDK / React / web app** — only the shared `protocol` reducer.
-- **No snapshots-to-logstore / compaction / deep resume** — the contract reserves it
-  (`Subscribe` `OUT_OF_RANGE`, `Joined.snapshot`), but there's no log floor yet, so every cursor replays.
+- **No snapshots-to-logstore / compaction** — there's no log floor yet, so every cursor of the current log
+  replays. A room that expired and started over sends its readers a snapshot. The owner tells by the log
+  being shorter, and remembers for an hour; an owner that did not see it happen does not recognise a cursor
+  that the new log has already passed.
 - **No background lease-renewal loop** — ownership is "claim-on-serve" (each Commit/Join renews); a quiet
   room's lease lapses and is re-homed on next touch.
 - **Gateway G11 + full-stack chaos harness** (`test/chaos/`) — pending; the current DST is owner-layer only.
