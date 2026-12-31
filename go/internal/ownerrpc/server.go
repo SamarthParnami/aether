@@ -52,6 +52,10 @@ func routingError(err error) *connect.Error {
 		// INTERNAL — clients and gRPC retry policy treat those differently, and INTERNAL asserts
 		// "this is a bug" about what is usually a brownout that clears itself.
 		return connect.NewError(connect.CodeUnavailable, err)
+	case errors.Is(err, logstore.ErrCursorAhead):
+		// The reader's cursor belongs to a log that is gone (a Subscribe; the room's ephemeral streams end
+		// with it).
+		return connect.NewError(connect.CodeOutOfRange, err)
 	case errors.Is(err, context.Canceled):
 		// The caller gave up. Checked AFTER the unavailability cases on purpose: an adapter's own
 		// timeout is wrapped as unavailability and must stay UNAVAILABLE.
@@ -107,7 +111,21 @@ func (s *Server) Commit(
 func (s *Server) GetSnapshot(
 	ctx context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
-	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId(), roomruntime.ForClient(req.Msg.GetClientId()))
+	opts := []roomruntime.JoinOption{roomruntime.ForClient(req.Msg.GetClientId())}
+	if from := req.Msg.GetFromSeq(); from > 0 {
+		head, err := s.rt.Head(ctx, req.Msg.GetRoomId())
+		if ce := routingError(err); ce != nil {
+			return nil, ce
+		}
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+		if head >= from {
+			return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: head}), nil // resume from it
+		}
+		opts = append(opts, roomruntime.CheckCopy()) // the room started over: this node may not know yet
+	}
+	joined, err := s.rt.Join(ctx, req.Msg.GetRoomId(), opts...)
 	if ce := routingError(err); ce != nil {
 		return nil, ce
 	}
@@ -155,8 +173,7 @@ func (s *Server) Subscribe(
 		return ce
 	}
 	// TODO(compaction): when Tail gains a log-floor check, map its "from_seq too old" sentinel to
-	// connect.CodeOutOfRange here, so the gateway's deep-resume fallback (GetSnapshot + Subscribe
-	// from the snapshot seq) triggers — the G1 contract already declares OUT_OF_RANGE for it.
+	// connect.CodeOutOfRange too: the gateway then has the client start over from a snapshot.
 	return err // a real mid-stream Send/read failure (or nil)
 }
 

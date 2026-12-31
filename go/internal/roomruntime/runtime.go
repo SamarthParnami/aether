@@ -448,6 +448,15 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 	if err != nil {
 		return nil, err
 	}
+	var jo joinOptions
+	for _, opt := range opts {
+		opt(&jo)
+	}
+	if jo.checkCopy {
+		if err := r.dropStaleCopy(ctx, roomID); err != nil {
+			return nil, err
+		}
+	}
 	room, err := r.ensureRoom(ctx, roomID, token)
 	if err != nil {
 		return nil, err
@@ -461,10 +470,6 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 		CurrentSeq: snap.RoomSeq,
 		Snapshot:   &aetherv1.Snapshot{RoomSeq: snap.RoomSeq, State: snap.State},
 	}
-	var jo joinOptions
-	for _, opt := range opts {
-		opt(&jo)
-	}
 	if jo.clientID != "" {
 		// Read from the SAME snapshot as the state, under the room's lock (held across Apply+Append), so the
 		// mark counts exactly the commits folded into snap.RoomSeq.
@@ -476,12 +481,47 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 // JoinOption configures a single Join.
 type JoinOption func(*joinOptions)
 
-type joinOptions struct{ clientID string }
+type joinOptions struct {
+	clientID  string
+	checkCopy bool
+}
 
 // ForClient makes Join report clientID's dedup high-water mark as of the snapshot. The caller must
 // pass an id it derived itself (the gateway's HMAC id), never one a client supplied: the mark tells
 // the client which of its commits are already durable. An empty id reports 0.
 func ForClient(clientID string) JoinOption { return func(o *joinOptions) { o.clientID = clientID } }
+
+// CheckCopy makes Join compare this node's copy of the room with the log first, one small read more. A
+// copy is normally as good as the log, because only the owner writes; but a room that expired while it
+// was open is gone from the log and still in the copy, until the next write finds out.
+func CheckCopy() JoinOption { return func(o *joinOptions) { o.checkCopy = true } }
+
+// dropStaleCopy drops this node's copy of the room if the log is shorter than it. Caller must hold the
+// room's lock, and not r.mu.
+func (r *Runtime) dropStaleCopy(ctx context.Context, roomID string) error {
+	r.mu.Lock()
+	room := r.rooms[roomID]
+	r.mu.Unlock()
+	if room == nil {
+		return nil
+	}
+	head, err := r.log.Head(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	if head < room.Seq() {
+		r.mu.Lock()
+		delete(r.rooms, roomID)
+		r.mu.Unlock()
+	}
+	return nil
+}
+
+// Head is the room_seq of the last event in the room's log, 0 if there is none. It asks the log, not
+// this node's copy, so it needs no ownership and does not wait for the room.
+func (r *Runtime) Head(ctx context.Context, roomID string) (uint64, error) {
+	return r.log.Head(ctx, roomID)
+}
 
 // SetDraining marks this node as accepting no NEW rooms (or clears that). Rooms already owned are
 // unaffected and keep being served until Released, so a drain is a handover rather than a cut.
@@ -1040,6 +1080,10 @@ func (l *leaseRecord) extendMaybe(t time.Time) {
 func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (*roomcore.Room, error) {
 	r.mu.Lock()
 	room := r.rooms[roomID]
+	var given uint64 // how far this node's readers are. Taken before the read: the log only grows.
+	if set := r.active[roomID]; set != nil {
+		given = set.given.Load()
+	}
 	r.mu.Unlock()
 	if room != nil {
 		return room, nil
@@ -1053,6 +1097,13 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (
 	defer r.mu.Unlock()
 	if !r.servesLocked(roomID, token) {
 		return nil, termEnded(roomID)
+	}
+	if room.Seq() < given {
+		// The log is shorter than what readers here were given from it: the room expired while it was
+		// open, and starts over. Their cursors belong to the log that is gone, and the new one may pass
+		// them before they read again. So they end now, before this node writes anything to it.
+		r.endStreamsForLocked(roomID, fmt.Errorf("room %q: readers are at %d, the log at %d: %w",
+			roomID, given, room.Seq(), logstore.ErrCursorAhead))
 	}
 	r.rooms[roomID] = room
 	return room, nil

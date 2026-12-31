@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/SamarthParnami/aether/go/internal/coord"
@@ -430,16 +431,28 @@ func (r *Runtime) checkOwners(ctx context.Context, checks []check, now time.Time
 
 // streamSet is the live Tail/TailEphemeral streams on one room, from the first one opened until none
 // is left or this node learns that its ownership has ended. ended is closed then; every stream in the
-// set returns ErrNotOwner, and streams opened later join a fresh set.
+// set returns why (ErrNotOwner, mostly), and streams opened later join a fresh set.
 type streamSet struct {
 	n     int
 	ended chan struct{}
+	why   error         // what each stream returns; set before ended is closed
+	given atomic.Uint64 // the furthest any Tail in the set has read; see ensureRoom
+}
+
+// gave records that a Tail read up to room_seq seq.
+func (s *streamSet) gave(seq uint64) {
+	for {
+		was := s.given.Load()
+		if seq <= was || s.given.CompareAndSwap(was, seq) {
+			return
+		}
+	}
 }
 
 // openStream admits a Tail/TailEphemeral stream: it confirms ownership exactly like a write and
 // registers the stream, so renewal passes keep the room's lease while it is open. The stream must
-// return termEnded when the set's ended channel closes, and every successful openStream must be
-// paired with closeStream.
+// return the set's why when its ended channel closes, and every successful openStream must be paired
+// with closeStream.
 func (r *Runtime) openStream(ctx context.Context, roomID string) (*streamSet, error) {
 	var set *streamSet
 	err := r.confirm(ctx, roomID, func() {
@@ -484,8 +497,12 @@ func (r *Runtime) closeStream(roomID string, set *streamSet) {
 // cursor — rather than trailing the new owner through the log poll, up to a poll late, with its
 // ephemerals silently gone. A lapse alone, with the store unreachable, does NOT end them (see
 // RenewOwned). Caller must hold r.mu.
-func (r *Runtime) endStreamsLocked(roomID string) {
+func (r *Runtime) endStreamsLocked(roomID string) { r.endStreamsForLocked(roomID, termEnded(roomID)) }
+
+// endStreamsForLocked is endStreamsLocked with another reason: every stream returns why.
+func (r *Runtime) endStreamsForLocked(roomID string, why error) {
 	if set := r.active[roomID]; set != nil {
+		set.why = why
 		close(set.ended)
 		delete(r.active, roomID)
 	}

@@ -113,7 +113,7 @@ func (r *Runtime) TailEphemeral(
 		case <-set.ended:
 			// Ownership moved: this node's bus no longer carries the room's broadcasts, and with no log
 			// behind this tier nothing else would ever tell the subscriber. Hand it back to re-home.
-			return termEnded(roomID)
+			return set.why
 		case e := <-ch:
 			if err := send(e); err != nil {
 				return err

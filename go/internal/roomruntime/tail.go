@@ -72,6 +72,15 @@ func (r *Runtime) Tail(
 		if err != nil {
 			return err
 		}
+		// From here a log shorter than this ends the stream (ensureRoom), so it comes before ready.
+		set.gave(next - 1 + uint64(len(events))) // a Read has no gaps
+		select {
+		case <-set.ended:
+			// Before anything read is passed on: if the room started over, this read may be of the new
+			// log, and the cursor is of the old one.
+			return set.why
+		default:
+		}
 		// Held, subscribed, and read from fromSeq: from here this stream can serve every event, so
 		// this — not the subscribe above — is the moment it is real. After the first SUCCESSFUL
 		// read, because an owner that holds the lease but cannot read its log (a throttled store)
@@ -96,7 +105,7 @@ func (r *Runtime) Tail(
 		case <-set.ended:
 			// This node's ownership of the room ended (lost, refused by the log, released, or
 			// shutting down): hand the reader back so its gateway re-subscribes at the new owner.
-			return termEnded(roomID)
+			return set.why
 		case <-wake:
 			// A commit on this node fired its fan-out — read everything new, and push the poll out:
 			// the backstop should only fire after tailPoll of actual silence, so a healthy

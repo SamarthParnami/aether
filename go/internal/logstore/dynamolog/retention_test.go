@@ -207,6 +207,12 @@ func notShort(t *testing.T, s logstore.LogStore, room string, from, head uint64)
 	if errors.Is(err, logstore.ErrTooOld) {
 		return
 	}
+	if errors.Is(err, logstore.ErrCursorAhead) {
+		if h, err := s.Head(bg(t), room); err != nil || h >= from {
+			t.Fatalf("Read(%q, %d) says the cursor is past the head, which is %d (%v)", room, from, h, err)
+		}
+		return // the room is gone (META expired), or has started over
+	}
 	if err != nil {
 		t.Fatalf("Read(%q, %d): %v", room, from, err)
 	}
@@ -556,8 +562,9 @@ func TestRetentionRoomIDReuse(t *testing.T) {
 	// Read from 0 stops at META's head, so even a reader whose clock lags by more than the skew
 	// allowance (to it, the old lifetime's 6..50 still look live) reads only the new log.
 	wantLog(t, r.store(-2*time.Hour), room, 0, 5)
-	if got, err := s.Read(bg(t), room, 30); err != nil || len(got) != 0 {
-		t.Fatalf("Read(30) past the new head = %d events, %v; want none", len(got), err)
+	// A reader that still holds a cursor of the old lifetime is told, not left waiting.
+	if got, err := s.Read(bg(t), room, 30); !errors.Is(err, logstore.ErrCursorAhead) {
+		t.Fatalf("Read(30) past the new head = %d events, %v; want ErrCursorAhead", len(got), err)
 	}
 	if err := s.WriteSnapshot(bg(t), room, 5, 2, []byte("new@5")); err != nil {
 		t.Fatal(err)

@@ -32,9 +32,10 @@ service RoomService {
   // gap-free: the owner replays history from the log then continues live (repairing fan-out
   // reordering from the log). It serves both the live tail and resume catch-up.
   //
-  // If from_seq is below the log floor (after snapshots/compaction land — not yet), the owner
-  // fails the stream with a Connect OUT_OF_RANGE error ("from_seq too old"); the gateway then
-  // falls back to GetSnapshot + Subscribe(snapshotSeq) — the deep-resume path.
+  // OUT_OF_RANGE says that from_seq means nothing in this room's log, at the start or later on: the
+  // room expired and started over (from_seq is past its head). The client has to start from a
+  // snapshot, so the gateway drops its connection, and its next Join is answered with one (see
+  // GetSnapshotRequest.from_seq). (Once compaction lands, also for a from_seq below the log floor.)
   //
   // A refusal (not the owner, draining, at capacity) and a dial failure both surface on the
   // caller's FIRST Receive, not when the call returns — a Connect server stream reports its status
@@ -84,8 +85,13 @@ message GetSnapshotRequest {
   string room_id = 1;
   // client_id is the joining connection's gateway-derived (HMAC) id, never a value taken from the
   // client's frames. When set, the response carries that client's dedup mark (last_client_seq).
-  // Field 2 is taken: the may_place flag planned in 07-design-placement.md must use 3 or later.
+  // Fields 2 and 3 are taken: the may_place flag planned in 07-design-placement.md must use 4 or later.
   string client_id = 2;
+  // from_seq is the cursor of a client that is resuming, 0 for a fresh join. If the room's log
+  // reaches it, the client can go on from it, and the response carries room_seq alone. If the log is
+  // shorter, the room started over since, and the response is the snapshot the client needs instead.
+  // An owner that does not know the field always sends the snapshot; room_seq tells the two apart.
+  uint64 from_seq = 3;
 }
 
 message GetSnapshotResponse {

@@ -435,15 +435,19 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 	}
 }
 
+// resumeCheckTimeout bounds how long a resuming Join waits to hear whether the room's log reaches the
+// client's cursor.
+const resumeCheckTimeout = time.Second
+
 // handleJoin serves a Join: derive the client's stable id, resolve the room's owner, and start the
 // paired event + ephemeral relays. from_seq selects the catch-up strategy:
 //   - from_seq == 0 (fresh): fetch the snapshot and reply Joined carrying it; relay events after it.
 //   - from_seq  > 0 (resume): the client already holds state up to its cursor, so SKIP the snapshot
 //     and relay only the gap (events > from_seq) then live — the cheap reconnect path. The owner's
 //     Subscribe replays the gap from the log, so it's correct even across a gateway change or
-//     re-home. (A from_seq below the log floor will deep-resume via snapshot once compaction exists;
-//     no floor today, so every cursor is replayable — see ownerrpc Subscribe's OUT_OF_RANGE TODO.
-//     That snapshot reply must carry Joined.last_client_seq exactly as the fresh path does.)
+//     re-home. The owner is asked first whether its log reaches the cursor (one RPC, one small read):
+//     if not, the room started over, and the client gets a snapshot like a fresh join. (Once
+//     compaction exists, also for a from_seq below the log floor.)
 //
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
 // as the client is gone; a Join served while the queue drains starts none.
@@ -489,39 +493,46 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		return
 	}
 
-	// fromSeq is the cursor the relay streams events after. Fresh join sets it from the snapshot;
-	// resume takes the client's supplied cursor and skips the snapshot entirely.
+	// fromSeq is the cursor the relay streams events after. A fresh join sets it from the snapshot; a
+	// resume takes the client's own cursor and gets no snapshot, unless the room's log is shorter than
+	// that: then the room started over, and what the client holds is of a log that is gone.
+	//
+	// client_id is the HMAC-derived id above, never one from the frame: the mark GetSnapshot returns
+	// tells the client which of its commits are durable, so it may only ever be the caller's own.
 	fromSeq := join.GetFromSeq()
+	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: clientID, FromSeq: fromSeq}
+	var snap *aetherv1.GetSnapshotResponse // nil: resume
 	if fromSeq == 0 {
-		// client_id is the HMAC-derived id above, never one from the frame: the mark it returns
-		// tells the client which of its commits are durable, so it may only ever be the caller's own.
-		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{
-			RoomId: room, ClientId: clientID,
-		}))
+		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(ask))
 		if err != nil {
 			c.send(errorFrame("UNAVAILABLE", "could not fetch room snapshot"))
 			return
 		}
-		fromSeq = resp.Msg.GetRoomSeq()
-		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: &aetherv1.Joined{
-			RoomId:     room,
-			ClientId:   clientID,
-			CurrentSeq: fromSeq,
-			Snapshot:   &aetherv1.Snapshot{RoomSeq: fromSeq, State: resp.Msg.GetState()},
-			// The relay streams only events after the snapshot, so a commit the snapshot already
-			// holds is never acked by an Event; this mark is how the client learns it is durable.
-			LastClientSeq:           resp.Msg.GetLastClientSeq(),
-			PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
-		}}})
+		snap = resp.Msg
 	} else {
-		// Resume: no snapshot — the client keeps its state and the relay fills the gap from its cursor.
-		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: &aetherv1.Joined{
-			RoomId:                  room,
-			ClientId:                clientID,
-			CurrentSeq:              fromSeq,
-			PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
-		}}})
+		// An owner that does not answer in time must not hold up a reconnect: the client resumes, as it
+		// would have, and if its cursor turns out to be of an old log the relay sends it back here.
+		cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
+		resp, err := owner.GetSnapshot(cctx, connect.NewRequest(ask))
+		cancel()
+		if err == nil && resp.Msg.GetRoomSeq() < fromSeq {
+			snap = resp.Msg
+		}
 	}
+	joined := &aetherv1.Joined{
+		RoomId:                  room,
+		ClientId:                clientID,
+		PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
+	}
+	if snap != nil {
+		fromSeq = snap.GetRoomSeq()
+		joined.Snapshot = &aetherv1.Snapshot{RoomSeq: fromSeq, State: snap.GetState()}
+		// The relay streams only events after the snapshot, so a commit the snapshot already holds is
+		// never acked by an Event; this mark is how the client learns it is durable.
+		joined.LastClientSeq = snap.GetLastClientSeq()
+	}
+	joined.CurrentSeq = fromSeq
+	c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: joined}})
 
 	// Relay events strictly after fromSeq — no gap (Subscribe replays from the cursor), no dup
 	// (fresh: snapshot is state ≤ fromSeq; resume: client already holds ≤ fromSeq). A re-Join
@@ -574,10 +585,14 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 			continue
 		}
 
-		var confirmed bool
-		cursor, confirmed = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+		var confirmed, startedOver bool
+		cursor, confirmed, startedOver = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
+		}
+		if startedOver {
+			c.sendBackToJoin()
+			return
 		}
 		// The stream ended for an owner-side reason: drop the stale owner so the next resolve re-dials.
 		c.srv.locator.Invalidate(addr)
@@ -596,6 +611,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 // to the client until the event stream ends or ctx is cancelled. It returns the highest room_seq
 // delivered, so the supervisor can re-subscribe without a gap, and whether the owner CONFIRMED the
 // subscription, so the supervisor resets its backoff only after a node actually served the room.
+// startedOver says that the cursor means nothing in the room's log any more (OUT_OF_RANGE).
 //
 // LIVE waits for that confirmation — the owner's ready marker (requested with want_ready) or, from
 // an owner too old to send one, the first Event — and never for Subscribe merely returning. A Connect
@@ -609,7 +625,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
 // commit. Starting it first lets ephemerals flow immediately on join.
 func (c *conn) streamRoom(
 	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64, frozen *bool,
-) (uint64, bool) {
+) (reached uint64, confirmed, startedOver bool) {
 	// Pair the ephemeral relay to this attempt: re-subscribed with the event stream, torn down with it.
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	defer attemptCancel()
@@ -625,11 +641,10 @@ func (c *conn) streamRoom(
 		RoomId: roomID, FromSeq: cursor, WantReady: true,
 	}))
 	if err != nil {
-		return cursor, false
+		return cursor, false, outOfRange(err)
 	}
 	defer func() { _ = stream.Close() }()
 
-	confirmed := false
 	for stream.Receive() {
 		msg := stream.Msg()
 		ev := msg.GetEvent()
@@ -648,7 +663,23 @@ func (c *conn) streamRoom(
 		}
 		cursor = ev.GetRoomSeq()
 	}
-	return cursor, confirmed
+	return cursor, confirmed, outOfRange(stream.Err())
+}
+
+// outOfRange reports whether the owner itself said that a cursor means nothing in the room's log.
+func outOfRange(err error) bool {
+	return connect.IsWireError(err) && connect.CodeOf(err) == connect.CodeOutOfRange
+}
+
+// sendBackToJoin drops the connection because a room on it started over: what the client holds of that
+// room is of a log that is gone. A client takes a snapshot only as the answer to a Join of its own, so
+// there is no way to hand it one here. It reconnects, joins with its cursor, and handleJoin answers
+// with the snapshot. The other rooms on the connection resume. (Close first, then cancel: see expire.)
+func (c *conn) sendBackToJoin() {
+	if sc, ok := c.ft.(statusCloser); ok {
+		_ = sc.closeWithStatus(websocket.StatusServiceRestart, "a room started over: join again")
+	}
+	c.cancel()
 }
 
 // ephemeralRelay streams a room's live ephemerals from its owner to the client WS until the relay

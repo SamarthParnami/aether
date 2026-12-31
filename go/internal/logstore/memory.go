@@ -108,7 +108,10 @@ func (m *Memory) ReadWithEpochs(ctx context.Context, roomID string, fromSeq uint
 	defer m.mu.Unlock()
 
 	r := m.room(roomID)
-	if fromSeq >= uint64(len(r.events)) {
+	switch head := uint64(len(r.events)); {
+	case fromSeq > head:
+		return nil, fmt.Errorf("read %q from %d, head %d: %w", roomID, fromSeq, head, ErrCursorAhead)
+	case fromSeq == head:
 		return nil, nil
 	}
 	tail := r.events[fromSeq:]
