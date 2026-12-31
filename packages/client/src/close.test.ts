@@ -1,4 +1,4 @@
-import { ServerMessageSchema } from '@aether/protocol';
+import { ServerMessageSchema } from '@aether-rt/protocol';
 import { create, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 

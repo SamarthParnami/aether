@@ -3,7 +3,7 @@ import {
   SignInRefusedError,
   type Transport,
   type TransportHandlers,
-} from '@aether/client';
+} from '@aether-rt/client';
 import {
   type ClassroomState,
   classroomToRoomState,
@@ -16,7 +16,7 @@ import {
   NackReason,
   type ServerMessage,
   ServerMessageSchema,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { create, fromBinary, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
 
 type Reply = MessageInitShape<typeof ServerMessageSchema>['body'];

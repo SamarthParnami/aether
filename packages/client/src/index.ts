@@ -1,5 +1,5 @@
 /**
- * @aether/client — the TypeScript SDK for the Aether real-time state backbone.
+ * @aether-rt/client — the TypeScript SDK for the Aether real-time state backbone.
  *
  * One disposable WebSocket per client; correctness via recovery (cursor resume + idempotent replay),
  * not redundant connections — the same contract the Go backbone enforces. This entrypoint exposes

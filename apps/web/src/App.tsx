@@ -1,4 +1,4 @@
-import { PresenceProvider, RoomProvider } from '@aether/react';
+import { PresenceProvider, RoomProvider } from '@aether-rt/react';
 import { type ReactNode, useMemo, useState } from 'react';
 
 import { Classroom } from './Classroom.js';

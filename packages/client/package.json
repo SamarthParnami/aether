@@ -1,5 +1,5 @@
 {
-  "name": "@aether/client",
+  "name": "@aether-rt/client",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -29,7 +29,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@aether/protocol": "workspace:*",
+    "@aether-rt/protocol": "workspace:*",
     "@bufbuild/protobuf": "^2.12.1"
   }
 }

@@ -55,7 +55,7 @@ import {
   type RoomStatus,
   RoomStatus_Status,
   type ServerMessage,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 

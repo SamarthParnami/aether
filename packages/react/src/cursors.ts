@@ -1,6 +1,6 @@
 'use client';
 
-import type { Platform } from '@aether/client';
+import type { Platform } from '@aether-rt/client';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { type EphemeralInit, useBroadcast, useEphemeral } from './ephemeral.js';

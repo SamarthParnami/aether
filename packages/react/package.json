@@ -1,5 +1,5 @@
 {
-  "name": "@aether/react",
+  "name": "@aether-rt/react",
   "version": "0.0.0",
   "private": true,
   "type": "module",
@@ -29,8 +29,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@aether/client": "workspace:*",
-    "@aether/protocol": "workspace:*",
+    "@aether-rt/client": "workspace:*",
+    "@aether-rt/protocol": "workspace:*",
     "@bufbuild/protobuf": "^2.12.1"
   },
   "peerDependencies": {

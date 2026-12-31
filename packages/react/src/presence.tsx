@@ -1,7 +1,7 @@
 'use client';
 
-import type { Room } from '@aether/client';
-import { type EphemeralBody, EphemeralBodySchema, NackReason, Role } from '@aether/protocol';
+import type { Room } from '@aether-rt/client';
+import { type EphemeralBody, EphemeralBodySchema, NackReason, Role } from '@aether-rt/protocol';
 import { create } from '@bufbuild/protobuf';
 import {
   createContext,

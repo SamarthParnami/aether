@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { NackError, Room } from '@aether/client';
-import { type EventBody, EventBodySchema, NackReason } from '@aether/protocol';
+import { NackError, Room } from '@aether-rt/client';
+import { type EventBody, EventBodySchema, NackReason } from '@aether-rt/protocol';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { act, cleanup, render, renderHook, screen } from '@testing-library/react';
 import { type ReactNode, StrictMode, useEffect, useState } from 'react';

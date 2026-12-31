@@ -7,7 +7,7 @@ import {
   EventBodySchema,
   foldClassroom,
   ServerMessageSchema,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { create, fromBinary, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
 
 type Body = MessageInitShape<typeof ClientMessageSchema>['body'];

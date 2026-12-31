@@ -6,7 +6,7 @@ import {
   Room,
   type RoomOptions,
   watchConnectivity,
-} from '@aether/client';
+} from '@aether-rt/client';
 import {
   createContext,
   type ReactNode,

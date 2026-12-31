@@ -7,8 +7,8 @@ import {
   type RoomOptions,
   type Transport,
   webSocketTransport,
-} from '@aether/client';
-import { type Event, EventBodySchema } from '@aether/protocol';
+} from '@aether-rt/client';
+import { type Event, EventBodySchema } from '@aether-rt/protocol';
 import { create } from '@bufbuild/protobuf';
 import { expect, test as base } from '@playwright/test';
 
