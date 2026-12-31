@@ -28,6 +28,9 @@ export type BackgroundMode = 'close' | 'stay';
  */
 export class Background {
   private readonly rooms = new Set<Room>();
+  private readonly look = (): void => {
+    if (this.away && this.away() >= this.closeAfterMs) this.sleep();
+  };
   private readonly goodbyes = new Set<() => void>();
   private stops: (() => void)[] = [];
   private mode: BackgroundMode = 'close';
@@ -54,10 +57,14 @@ export class Background {
         this.platform.onForeground(() => this.wake()),
       ];
     this.rooms.add(room);
+    // Android stops timers in the background, but messages still arrive.
+    const deaf = [room.subscribe(this.look), room.subscribeEphemeral(this.look)];
     if (this.asleep) room.pause();
     else if (this.platform.inBackground()) this.count(); // started there, by a notification
     return () => {
+      for (const stop of deaf) stop();
       this.rooms.delete(room);
+      if (this.asleep) room.resume(); // it may go on with another client
       if (this.rooms.size > 0) return;
       for (const stop of this.stops) stop();
       this.stopCounting();
@@ -76,11 +83,6 @@ export class Background {
     }
   }
 
-  /** Something runs: is it time? */
-  look(): void {
-    if (this.away && this.away() >= this.closeAfterMs) this.sleep();
-  }
-
   private count(): void {
     if (this.mode === 'stay' || this.away || this.asleep) return;
     this.away = timeSince(this.platform.now);
@@ -96,7 +98,14 @@ export class Background {
 
   private sleep(): void {
     this.stopCounting();
-    for (const goodbye of [...this.goodbyes]) goodbye();
+    for (const goodbye of [...this.goodbyes])
+      try {
+        goodbye();
+      } catch (err) {
+        queueMicrotask(() => {
+          throw err; // the app's own mistake: it surfaces, and the connection is closed all the same
+        });
+      }
     this.pause();
   }
 
@@ -110,7 +119,8 @@ export class Background {
 
   private pause(): void {
     this.asleep = true;
-    for (const room of this.rooms) room.pause();
+    // Each Room tells the app, which may say `stay` there and then: so look again before each.
+    for (const room of this.rooms) if (this.asleep) room.pause();
   }
 
   private resume(): void {

@@ -3,7 +3,6 @@ import {
   type Client,
   type ClientOptions,
   createClient as createCoreClient,
-  type Dialer,
   platformWith,
 } from '@aether-rt/client';
 import { Platform as ReactNative } from 'react-native';
@@ -44,6 +43,11 @@ export function createClient({ background = {}, ...options }: NativeClientOption
   const own = options.platform?.onClosing;
   const client = createCoreClient({
     ...options,
+    // With the default port written out, Origin and Host differ by it, and the server refuses that.
+    url: options.url.replace(
+      /^(wss:\/\/[^/?]+):443(?=[/?]|$)|^(ws:\/\/[^/?]+):80(?=[/?]|$)/,
+      '$1$2',
+    ),
     platform: { ...platform, ...(!own && { onClosing: (fn) => rooms.onClosing(fn) }) },
   });
   const [onScreen, inBackground] = [backoff(ON_SCREEN_MS), backoff(IN_BACKGROUND_MS)];
@@ -53,23 +57,6 @@ export function createClient({ background = {}, ...options }: NativeClientOption
     reconnectDelayMs: (attempt) =>
       platform.inBackground() ? inBackground(attempt) : onScreen(attempt),
     attach: (room) => rooms.attach(room),
-    dialer: (roomId): Dialer => {
-      const dial = client.dialer(roomId);
-      return (context) => {
-        const transport = dial(context);
-        return {
-          ...transport,
-          open: (handlers) =>
-            transport.open({
-              ...handlers,
-              onMessage: (data) => {
-                rooms.look(); // Android stops timers in the background, but messages still arrive
-                handlers.onMessage(data);
-              },
-            }),
-        };
-      };
-    },
     setBackground: (mode) => rooms.setMode(mode),
   };
 }

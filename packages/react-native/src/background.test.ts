@@ -145,6 +145,36 @@ describe('in the background', () => {
     room.close();
   });
 
+  it('nor is it when the audio ends there, or a room opens', async () => {
+    AppState.currentState = 'inactive';
+    const { client, room } = await joined();
+    client.setBackground('stay');
+    client.setBackground('close');
+    await settle(60_000);
+    expect(room.status()).toBe('live');
+    room.close();
+  });
+
+  it('a goodbye that throws does not keep the connection open', async () => {
+    const { client, room } = await joined();
+    const late = vi.fn();
+    client.platform.onClosing(() => {
+      throw new Error('a mistake in the app');
+    });
+    client.platform.onClosing(late);
+    const uncaught = vi.fn();
+    process.once('uncaughtException', uncaught);
+    move('background');
+    await settle(31_000);
+    expect(server.open()).toHaveLength(0);
+    expect(late).toHaveBeenCalledTimes(1);
+    room.close();
+    vi.useRealTimers();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(uncaught).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+  });
+
   it('time in the background is not added up over several visits', async () => {
     const { room } = await joined();
     move('background');
@@ -220,6 +250,7 @@ describe('while class audio plays', () => {
     await settle(20_000);
     client.setBackground('stay');
     await settle(60_000);
+    expect(room.status()).toBe('live');
     expect(dials()).toBe(1);
     client.setBackground('close');
     await settle(31_000);
@@ -251,6 +282,24 @@ describe('while class audio plays', () => {
 });
 
 describe('rooms that come and go', () => {
+  it('the app may say `stay` just as they are being closed: none is left behind', async () => {
+    const { client } = setup();
+    const heard = (live: boolean): void => {
+      if (!live) client.setBackground('stay');
+    };
+    const first = new Room({ client, roomId: 'maths', onStatus: heard });
+    const second = new Room({ client, roomId: 'physics' });
+    await first.connect();
+    await second.connect();
+    move('background');
+    await settle(31_000);
+    move('active');
+    await settle(1000);
+    expect([first.status(), second.status()]).toEqual(['live', 'live']);
+    first.close();
+    second.close();
+  });
+
   it('one that opens in the background gets its 30 seconds too', async () => {
     AppState.currentState = 'background'; // a notification started the app
     const { room } = await joined();
@@ -344,6 +393,23 @@ describe('the network is gone', () => {
     room.close();
   });
 
+  it('a dial that hangs is not waited for when the app is back on screen', async () => {
+    const { room } = await joined();
+    server.silent = true; // the network swallows everything
+    server.dropAll();
+    await settle(100_000); // by now a dial may take a minute
+    expect(room.status()).toBe('reconnecting');
+    server.silent = false;
+    move('background');
+    await settle(2000);
+    const before = dials();
+    move('active');
+    await settle(100);
+    expect(room.status()).toBe('live');
+    expect(dials()).toBe(before + 1);
+    room.close();
+  });
+
   it('back on screen it dials at once', async () => {
     const { client, room } = await joined();
     client.setBackground('stay');
@@ -363,6 +429,17 @@ describe('the network is gone', () => {
 });
 
 describe('the platform', () => {
+  it.each([
+    ['wss://rt.example:443/v1/ws', 'wss://rt.example/v1/ws'],
+    ['ws://rt.example:80/v1/ws', 'ws://rt.example/v1/ws'],
+    ['wss://rt.example:4430/v1/ws', 'wss://rt.example:4430/v1/ws'],
+    ['wss://rt.example:80/v1/ws', 'wss://rt.example:80/v1/ws'],
+  ])('leaves out a default port, which the server would refuse: %s', async (url, visited) => {
+    const { room } = await joined({ url });
+    expect(server.handshakes[0]?.url).toBe(visited);
+    room.close();
+  });
+
   it('is what the app says, where it says something', async () => {
     const goodbye = vi.fn(() => () => undefined);
     const { client } = setup({

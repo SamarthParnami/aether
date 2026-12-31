@@ -114,6 +114,14 @@ describe('where the token travels', () => {
     expect(defaultPlatform.sendsHeaders()).toBe(true);
   });
 
+  it('React Native does, even if some library made up a document', () => {
+    vi.stubGlobal('process', { env: {} });
+    const target = { addEventListener: () => undefined };
+    vi.stubGlobal('window', { ...target, document: target });
+    vi.stubGlobal('navigator', { product: 'ReactNative' });
+    expect(defaultPlatform.sendsHeaders()).toBe(true);
+  });
+
   it('a page does not, not even in a desktop app that has Node as well', () => {
     const target = { addEventListener: () => undefined };
     vi.stubGlobal('window', { ...target, document: target });

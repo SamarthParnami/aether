@@ -4,11 +4,14 @@ import { FakeServer, type FakeSocket } from '../../../react/src/testing/fakeServ
 
 /** The React packages' fake server, behind WebSockets, and what the phone sent to open them. */
 export class PhoneServer extends FakeServer {
+  /** While true, a dial gets no answer at all. */
+  silent = false;
   readonly handshakes: { url: string; headers: SocketHeaders | undefined }[] = [];
 
   openSocket = (url: string, headers?: SocketHeaders): WebSocket => {
     this.handshakes.push({ url, headers });
     const transport: FakeSocket = this.dial() as FakeSocket;
+    if (this.silent) return { close: () => undefined } as unknown as WebSocket;
     const socket = {
       send: (data: Uint8Array) => transport.send(data),
       close: () => transport.close(),

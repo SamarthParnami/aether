@@ -116,6 +116,30 @@ it('a new client does not reconnect, and the next connection uses it', async () 
   expect(shown()).toContain('live');
 });
 
+it('a new client, or a dial in its place, looks after the room from then on', async () => {
+  const log: string[] = [];
+  const watched = (name: string): Client => ({
+    ...fakeClient(name, []),
+    attach: () => {
+      log.push(`+${name}`);
+      return () => void log.push(`-${name}`);
+    },
+  });
+  const { rerender, unmount } = render(app(watched('a')));
+  await settle();
+  rerender(app(watched('b')));
+  await settle();
+  expect(log).toEqual(['+a', '-a', '+b']);
+  const listen = vi.spyOn(window, 'addEventListener');
+  rerender(app(watched('b'), 'maths', server.dial));
+  await settle();
+  expect(log).toEqual(['+a', '-a', '+b', '-b']);
+  expect(listen.mock.calls.filter(([type]) => type === 'online')).toHaveLength(1);
+  unmount();
+  await settle();
+  expect(log).toHaveLength(4);
+});
+
 it('a dial of its own wins over the client', async () => {
   const dials: string[] = [];
   render(app(fakeClient('a', dials), 'maths', server.dial));
