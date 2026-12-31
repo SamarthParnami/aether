@@ -45,6 +45,9 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `node/queue.spec.ts` | paging through slides offline: only the newest reaches the class |
 | `node/two-rooms.spec.ts` | the same way: two Rooms of one class in one app, and one reopened in mid-write |
 
+`phone/phone.spec.ts` drives the sample app in an emulator or a simulator, with the same server and proxy.
+It has [a README of its own](../../examples/phone/README.md), and only runs with `yarn phone test`.
+
 The tests in `node/` take the SDK from its source, as the web app does. That the built packages load is
 checked by `yarn verify:dual-build`.
 
