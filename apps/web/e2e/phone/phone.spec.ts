@@ -6,7 +6,8 @@ import { expect, note, OS, type Phone, say, slideSet, type Steps, test } from '.
 // The sample app on React Native, in the Android emulator or the iOS simulator, against the real server.
 // The flows are in examples/phone/flows.
 
-test.beforeEach(() => test.setTimeout(300_000));
+// A simulator on GitHub's Macs is slow, above all in its first minutes.
+test.beforeEach(() => test.setTimeout(OS === 'ios' ? 900_000 : 300_000));
 
 /** Everyone's first step: the phone is in, and this is how it got there. */
 const joined = (phone: Phone) => async (): Promise<void> => {
@@ -73,7 +74,8 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
         return;
       }
       note(`it hung up after ${((closedAt - since) / 1000).toFixed(1)} s in the background`);
-      expect(closedAt - since).toBeGreaterThan(29_000);
+      // Counted from when the flow says so, a second or two after the app went.
+      expect(closedAt - since).toBeGreaterThan(26_000);
       expect(closedAt - since).toBeLessThan(34_000);
       expect(phone.here, 'and said goodbye').toBe(false);
       expect(phone.net.handshakes, 'and did not come back by itself').toHaveLength(1);

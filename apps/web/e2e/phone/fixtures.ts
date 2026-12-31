@@ -22,6 +22,9 @@ export const say = (
 export const slideSet = (slideIndex: number): EventBody =>
   say({ case: 'slideSet', value: { deckId: 'demo', slideIndex } });
 
+/** Maestro puts a driver of its own on the phone. On iOS that takes a minute or two, so do it once. */
+let driverIsThere = false;
+
 /** The test's side of each step of a flow. What it returns is in the flow's `output`. */
 export type Steps = Record<string, () => Promise<Record<string, unknown> | void>>;
 
@@ -98,13 +101,20 @@ export class Phone {
       new URL(`../../../../examples/phone/results/${flow}`, import.meta.url),
     );
     const args = ['test', '--debug-output', results, '--flatten-debug-output', ...env];
+    if (driverIsThere) args.push('--no-reinstall-driver');
     const maestro = spawn(process.env.MAESTRO ?? 'maestro', [...args, `${FLOWS}${flow}.yaml`], {
       stdio: ['ignore', 'inherit', 'inherit'],
-      env: { ...process.env, MAESTRO_CLI_NO_ANALYTICS: '1' },
+      env: {
+        ...process.env,
+        MAESTRO_CLI_NO_ANALYTICS: '1',
+        MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
+        MAESTRO_DRIVER_STARTUP_TIMEOUT: '600000',
+      },
     });
     const [code] = (await once(maestro, 'exit')) as [number];
     control.closeAllConnections();
     control.close();
+    driverIsThere = code === 0;
     if (broken) throw broken as Error;
     expect(code, `the flow ${flow} got to its end`).toBe(0);
   }
