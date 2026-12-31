@@ -122,10 +122,9 @@ export class Phone {
     expect(keys, 'each of the phone’s writes is in the log exactly once').toEqual(
       upTo(count).map((n) => `sam/${n}`),
     );
-    const [first] = mine;
-    const sam = log.filter((e) => e.originClientId === first?.originClientId);
-    expect(new Set(mine.map((e) => e.originClientId)).size, 'it was one client all along').toBe(1);
-    const numbers = sam.map((e) => e.originClientSeq);
+    const sam = new Set(mine.map((e) => e.originClientId));
+    expect(sam.size, 'it was one client all along').toBe(count > 0 ? 1 : 0);
+    const numbers = log.filter((e) => sam.has(e.originClientId)).map((e) => e.originClientSeq);
     expect(numbers).toEqual([...new Set(numbers)].sort((a, b) => Number(a - b)));
     return log;
   }

@@ -84,6 +84,14 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       note(`it dialled ${phone.connection().openedAt - since} ms after it was asked back`);
       await expect.poll(() => phone.here).toBe(true);
     },
+    quiet: async () => {
+      since = Date.now();
+      await sleep(50_000);
+      const { closedAt } = phone.connection();
+      note(
+        `in a silent room: ${closedAt ? `hung up after ${closedAt - since} ms` : 'still connected after 50 s'}`,
+      );
+    },
     'look-at-the-log': lookAtTheLog(phone, 100),
   });
 });
@@ -101,7 +109,7 @@ test('the background while class audio plays', async ({ phone }) => {
       await sleep(4000);
       expect(phone.net.handshakes).toHaveLength(1);
       expect(phone.connection().closedAt).toBeUndefined();
-      await phone.verify(0);
+      await phone.verify(50);
     },
   });
 });

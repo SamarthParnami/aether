@@ -2,6 +2,8 @@
 appId: ${APP_ID}
 ---
 - runFlow: join.yaml
+- tapOn: Write 50
+- extendedWaitUntil: { visible: 'Writes: 50 confirmed, 0 failed', timeout: 30000 }
 - tapOn: { id: audio }
 - extendedWaitUntil: { visible: 'Class audio: on', timeout: 5000 }
 - pressKey: Home
