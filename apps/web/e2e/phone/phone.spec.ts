@@ -150,7 +150,8 @@ test('the network: cut, refused, silent', async ({ phone }) => {
       return { position: log.length + 1 };
     },
   });
-  expect(phone.net.handshakes.length).toBeGreaterThan(5);
+  // Joined, cut twice, refused, silent.
+  expect(phone.net.handshakes.length).toBeGreaterThanOrEqual(5);
 });
 
 test('tokens that end in mid-class', async ({ phone }) => {
