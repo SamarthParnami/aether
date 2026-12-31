@@ -440,7 +440,10 @@ describe('Room recovery', () => {
   });
 
   describe('writes already inside the snapshot we rejoin with', () => {
-    /** Three commits on a room we joined empty; the first reaches the server, then the link drops. */
+    /**
+     * Three commits on a room we joined empty; the first reaches the server, then the link drops. To
+     * three keys: of two for the same one, only the newest would be left (see queue.test.ts).
+     */
     async function rejoin(reply: { roomSeq: bigint; lastClientSeq: bigint; snapshot?: boolean }) {
       const { dial, servers } = harness();
       const room = new Room({ dial, roomId: 'r', reconnectDelayMs: () => 0 });
@@ -452,7 +455,7 @@ describe('Room recovery', () => {
 
       const settled: string[] = [];
       for (const v of ['1', '2', '3'])
-        room.commit(kvBody('slide', v)).then(
+        room.commit(kvBody(`key ${v}`, v)).then(
           () => settled.push(v),
           () => settled.push(`${v} failed`),
         );

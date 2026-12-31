@@ -30,7 +30,9 @@
  *    {@link Room.checkConnection} runs the same probe at once, for "the laptop just woke" signals.
  *
  * Commits go out strictly ONE AT A TIME (see `sendHead`) — the owner's per-client high-water dedup
- * makes an out-of-order arrival unrecoverable, so a queue is the only safe shape. A commit already
+ * makes an out-of-order arrival unrecoverable, so a queue is the only safe shape. While the room is
+ * not live, a commit that was never sent gives way to a newer one for the same slide, person or key
+ * (see `dropReplaced`), so a class is not walked through every slide of an outage. A commit already
  * inside the snapshot we rejoined with is never re-fanned; `Joined.last_client_seq` acks it. With a
  * server that does not send that, it fails with {@link CommitUnconfirmedError} rather than retrying
  * forever.
@@ -188,10 +190,44 @@ interface Waiter {
   reject: (err: Error) => void;
 }
 
-interface Outstanding extends Waiter {
+interface Outstanding {
   body: EventBody; // retained so recovery can re-send it
+  waiters: Waiter[]; // its caller, and those of the writes that it replaced: they end together
   attempts: number; // sends a live server ignored, so an unackable commit fails instead of looping
   sent: boolean; // at least once
+}
+
+/** The most writes that may wait while the room is not live. */
+export const MAX_WAITING_COMMITS = 500;
+
+/**
+ * Rejection of a {@link Room.commit} made while the room is not live and {@link MAX_WAITING_COMMITS}
+ * writes wait already. It was not queued, and those that wait are kept: ask the user to wait for the
+ * connection.
+ */
+export class QueueFullError extends Error {
+  constructor() {
+    super(`${MAX_WAITING_COMMITS} writes are waiting for the connection already`);
+    this.name = 'QueueFullError';
+  }
+}
+
+/**
+ * What a write sets, if a newer one for the same makes it pointless. An admin override never is: each
+ * carries its reason. Nor is a kind that this version does not know.
+ */
+function target({ kind }: EventBody): string | undefined {
+  switch (kind.case) {
+    case 'slideSet':
+      return kind.case;
+    case 'muteSet':
+    case 'handRaise':
+      return `${kind.case} ${kind.value.participantId}`;
+    case 'kvSet':
+      return `${kind.case} ${kind.value.key}`;
+    default:
+      return undefined;
+  }
 }
 
 /**
@@ -426,6 +462,10 @@ export class Room {
    * transient — the commit stays buffered and is re-driven by recovery), or at once if the body is
    * over {@link MAX_BODY_BYTES}. Assigns the next per-client
    * `client_seq`, which together with `client_id` is the server's exactly-once dedup key.
+   *
+   * While the room is not live, only the newest unsent commit for the same slide, person's mute,
+   * person's hand or key is kept. The promise of one that was replaced ends together with that of the
+   * newest. With {@link MAX_WAITING_COMMITS} waiting, it rejects with a {@link QueueFullError}.
    */
   commit(body: EventBody): Promise<void> {
     // A closed Room can never re-drive anything: send() is a no-op with no transport and armRetry()
@@ -441,10 +481,14 @@ export class Room {
     } catch (error) {
       return Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
+    if (!this.isLive() && this.outstanding.size >= MAX_WAITING_COMMITS && !this.replaces(copy))
+      return Promise.reject(new QueueFullError());
     this.clientSeq += 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
-      this.outstanding.set(seq, { body: copy, resolve, reject, attempts: 0, sent: false });
+      const waiters = [{ resolve, reject }];
+      this.outstanding.set(seq, { body: copy, waiters, attempts: 0, sent: false });
+      if (!this.isLive()) this.dropReplaced();
       this.sendHead(); // queued behind any earlier un-acked commit — see sendHead
       this.armRetry();
       this.connectionListeners.emit();
@@ -529,7 +573,7 @@ export class Room {
     this.joinWaiter = undefined;
     rejectAll(this.pings.values(), err);
     this.pings.clear();
-    rejectAll(this.outstanding.values(), err);
+    for (const o of this.outstanding.values()) rejectAll(o.waiters, err);
     this.outstanding.clear();
     this.notifiedStatus = 'closed';
     this.connectionListeners.emit();
@@ -870,7 +914,7 @@ export class Room {
     }
     this.outstanding.delete(n.clientSeq);
     this.stopRetryIfDrained();
-    o.reject(new NackError(n.reason));
+    rejectAll(o.waiters, new NackError(n.reason));
     this.sendHead();
     this.connectionListeners.emit();
   }
@@ -893,12 +937,39 @@ export class Room {
     for (const [seq, o] of this.outstanding) {
       if (seq > mark || !o.sent) break; // in commit order; one never sent cannot be in there
       this.outstanding.delete(seq);
-      o.resolve();
+      resolveAll(o.waiters);
       settled = true;
     }
     if (!settled) return;
     this.stopRetryIfDrained();
     this.connectionListeners.emit();
+  }
+
+  /** Whether an unsent commit in the queue is for the same as `body`. */
+  private replaces(body: EventBody): boolean {
+    const what = target(body);
+    if (what === undefined) return false;
+    return [...this.outstanding.values()].some((o) => !o.sent && target(o.body) === what);
+  }
+
+  /**
+   * Of the commits that were never sent, keep only the newest for each target. It stays where it is,
+   * behind everything written before it, so the order between different targets holds. One that was
+   * sent even once stays too: it may be in the log already.
+   */
+  private dropReplaced(): void {
+    const latest = new Map<string, [seq: bigint, o: Outstanding]>();
+    for (const [seq, o] of this.outstanding) {
+      const what = o.sent ? undefined : target(o.body);
+      if (what === undefined) continue;
+      const older = latest.get(what);
+      latest.set(what, [seq, o]);
+      if (!older) continue;
+      this.outstanding.delete(older[0]);
+      // Onto the older list, which may be long: someone can drag a slider through a whole outage.
+      for (const waiter of o.waiters) older[1].waiters.push(waiter);
+      o.waiters = older[1].waiters;
+    }
   }
 
   private ackCommit(clientSeq: bigint): void {
@@ -908,7 +979,7 @@ export class Room {
       if (this.inFlight === clientSeq) this.inFlight = undefined;
       this.probeStreak = 0;
       this.stopRetryIfDrained();
-      o.resolve();
+      resolveAll(o.waiters);
       this.sendHead(); // the next queued commit may now go out
       this.connectionListeners.emit();
     }
@@ -939,7 +1010,7 @@ export class Room {
     // CommitUnconfirmedError). Give up loudly rather than resending forever.
     if (this.commitMaxAttempts > 0 && o.attempts >= this.commitMaxAttempts) {
       this.outstanding.delete(seq);
-      o.reject(new CommitUnconfirmedError(seq));
+      rejectAll(o.waiters, new CommitUnconfirmedError(seq));
       this.stopRetryIfDrained();
       this.sendHead(); // unblock whatever queued behind it
       this.connectionListeners.emit();
@@ -1021,6 +1092,7 @@ export class Room {
   private setLive(live: boolean): void {
     if (this.liveValue !== live) {
       this.liveValue = live;
+      if (!live) this.dropReplaced(); // what queued up before we knew
       callApp(() => this.onStatus?.(live));
     }
     this.notifyStatus(); // even if unchanged: frozen → reconnecting is not a change of `live`
@@ -1086,6 +1158,10 @@ function callApp(fn: () => void): void {
       throw err;
     });
   }
+}
+
+function resolveAll(waiters: Iterable<Waiter>): void {
+  for (const w of waiters) w.resolve();
 }
 
 /** Reject a batch of pending waiters with the same error. */
