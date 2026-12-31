@@ -206,7 +206,8 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
   - `Release`: graceful lease release + drop the room so a survivor claims instantly.
   - `acquire`/`ensureRoom`: the ownership gate + log-replay rebuild (`RestoreAndReplay`).
   - Two ownership guards: **soft** = the coord lease (`ErrNotOwner`); **hard** = the log's conditional
-    `Append`. A single Runtime-wide mutex serializes all rooms (a deliberate Phase-1 simplification).
+    `Append`. Each room has its own lock ([roomlock.go](go/internal/roomruntime/roomlock.go)), held across
+    its store calls, so a slow store call in one room stalls no other; a runtime-wide mutex guards the maps only.
 - [tail.go](go/internal/roomruntime/tail.go): `Tail(roomID, fromSeq, send)` — streams events in strict
   `room_seq` order, gap-free, replaying history from the log then going live. **The fan-out bus is only
   a wakeup;** events are always read from the log, so the stream is immune to fan-out reorder/dup. A

@@ -196,9 +196,10 @@ func (r *Runtime) Stop() {
 // would grab it back just for having a reader on it.
 //
 // Per room, never per subscriber: one Renew per held room per pass, however many students are
-// watching it. And never under the node-wide lock: the work list is copied under it, the Renews go
-// out without it (WithLeaseParallelism at a time), and the answers are written back under it —
-// otherwise a coord brownout would convoy every commit on the node behind one renewal pass.
+// watching it. And under no lock: the work list is copied under r.mu, the Renews go out without it
+// (WithLeaseParallelism at a time), and the answers are written back under it. Nor does a pass take
+// the rooms' own locks: a room whose commit is stuck in the log would then lose its lease for want of
+// a renewal. So a pass runs side by side with the requests on its rooms, Claims included.
 //
 // What each answer means:
 //   - renewed: the confirmed expiry moves to now+ttl.

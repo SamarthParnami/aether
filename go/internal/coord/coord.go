@@ -83,18 +83,15 @@ type Lease struct {
 // # Four requirements on any durable implementation
 //
 // 1. BOUND EVERY CALL, well under the lease TTL. Not a suggestion: roomruntime.acquire calls Claim
-// as the first thing inside the Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and
-// Broadcast paths. That lock is a documented Phase-1 simplification accepted for logstore.Append,
-// which fails fast and is conditional per room — a coord brownout is the opposite: slow, node-wide,
-// and correlated across every room at once. An unbounded retry budget inside that lock converts a
-// store brownout into a full node stall, and this layer's whole thesis is that ambiguity should
-// freeze rather than storm — which assumes the node can still answer in order to say "frozen".
-// Convoyed behind one mutex it cannot. The timeout belongs to the implementation; the requirement
+// first thing under the room's lock, on the Join, Commit, Tail, TailEphemeral and Broadcast paths. So
+// a call that hangs holds up that room, and a coord brownout is slow, node-wide and correlated: it
+// hangs a call in every room at once. This layer's whole thesis is that ambiguity should freeze
+// rather than storm, which assumes the node can still answer in order to say "frozen". A room queued
+// behind an unbounded retry budget cannot. The timeout belongs to the implementation; the requirement
 // belongs here, where the interface is set. coordtest.Run cannot check it (it cannot stall a
-// store), so each durable adapter needs its own stalled-endpoint test. (Renew is called OUTSIDE
-// that lock — the runtime's renewal pass copies its work list under the lock and renews without
-// it — but the bound still matters there: an unbounded Renew delays every other room's renewal in
-// the same pass.)
+// store), so each durable adapter needs its own stalled-endpoint test. (Renew is called under no
+// lock at all, but the bound still matters there: an unbounded Renew delays every other room's
+// renewal in the same pass.)
 //
 // 2. HONOUR ctx. A cancelled context must produce an error, never a silent success. Memory checks
 // ctx for this reason even though an in-memory map cannot block: a cancelled context means the

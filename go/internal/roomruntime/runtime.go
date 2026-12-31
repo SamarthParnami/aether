@@ -883,7 +883,9 @@ func (r *Runtime) confirm(ctx context.Context, roomID string, then func()) error
 // fence makes sure the log has been fenced at this term's token before anything is served under it.
 // From the moment the fence lands every older term's write is refused, so the Read that rebuilds the
 // room (ensureRoom, after this) sees everything a predecessor will ever write. Once per term — one
-// store write per takeover, not per request. Caller must hold the room's lock, and not r.mu.
+// store write per takeover, not per request. While the log does not answer, every request on the room
+// tries again, a cursor included, one after the other under the room's lock; other rooms do not
+// notice. Caller must hold the room's lock, and not r.mu.
 func (r *Runtime) fence(ctx context.Context, roomID string, token uint64) error {
 	if token == 0 {
 		// 0 is the log's epoch before any fence, and "never fenced" here: a term at token 0 would

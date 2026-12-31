@@ -42,14 +42,11 @@ func (r *Runtime) lockRoom(ctx context.Context, roomID string) (unlock func(), e
 
 	select {
 	case l.slot <- struct{}{}:
-		if ctx.Err() == nil {
-			return func() { <-l.slot; r.unrefLock(roomID, l) }, nil
-		}
-		<-l.slot // both were ready: the caller has gone, so spend nothing on it
+		return func() { <-l.slot; r.unrefLock(roomID, l) }, nil
 	case <-ctx.Done():
+		r.unrefLock(roomID, l)
+		return nil, fmt.Errorf("waiting for room %q, which is busy: %w", roomID, ctx.Err())
 	}
-	r.unrefLock(roomID, l)
-	return nil, fmt.Errorf("waiting for room %q, which is busy: %w", roomID, ctx.Err())
 }
 
 // lockRequest is lockRoom for a request that wants the room served. A node that has shut down refuses

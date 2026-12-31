@@ -159,7 +159,7 @@ func async(f func() error) <-chan error {
 	return done
 }
 
-func commitErr(rt *roomruntime.Runtime, ctx context.Context, room, client string, seq uint64) error {
+func commitErr(ctx context.Context, rt *roomruntime.Runtime, room, client string, seq uint64) error {
 	_, _, err := rt.Commit(ctx, room, client, seq, kvBody("k", fmt.Sprint(seq)))
 	return err
 }
@@ -192,7 +192,7 @@ var bg = context.Background()
 // TestASlowStoreCallInOneRoomStallsNoOther is what the lock per room is for. Whatever store call one
 // room is stuck in, every kind of request on another room goes through meanwhile.
 func TestASlowStoreCallInOneRoomStallsNoOther(t *testing.T) {
-	commit := func(n *lockRig) error { return commitErr(n.Runtime, bg, "slow", "x", 1) }
+	commit := func(n *lockRig) error { return commitErr(bg, n.Runtime, "slow", "x", 1) }
 	for _, tc := range []struct {
 		op    string
 		setup func(t *testing.T, n *lockRig)
@@ -222,8 +222,8 @@ func TestASlowStoreCallInOneRoomStallsNoOther(t *testing.T) {
 					name string
 					f    func() error
 				}{
-					{"a commit that takes a new room", func() error { return commitErr(n.Runtime, bg, "other", "y", 1) }},
-					{"a commit on a room it holds", func() error { return commitErr(n.Runtime, bg, "other", "y", 2) }},
+					{"a commit that takes a new room", func() error { return commitErr(bg, n.Runtime, "other", "y", 1) }},
+					{"a commit on a room it holds", func() error { return commitErr(bg, n.Runtime, "other", "y", 2) }},
 					{"a join", func() error { _, err := n.Join(bg, "other"); return err }},
 					{"a broadcast", func() error { return n.Broadcast(bg, "other", "y", &aetherv1.EphemeralBody{}) }},
 					{"a stream open", func() error {
@@ -267,7 +267,7 @@ func TestManyRoomsCommitSideBySideOnASlowStore(t *testing.T) {
 		for i := range rooms {
 			wg.Go(func() {
 				for seq := range uint64(perRoom) {
-					if err := commitErr(rt, bg, fmt.Sprint("room-", i), "x", seq+1); err != nil {
+					if err := commitErr(bg, rt, fmt.Sprint("room-", i), "x", seq+1); err != nil {
 						t.Errorf("room-%d commit %d: %v", i, seq+1, err)
 						return
 					}
@@ -340,7 +340,7 @@ func TestOneRoomIsStillOneWriterAtATime(t *testing.T) {
 			wg.Go(func() {
 				for seq := range uint64(perClient) {
 					for range 2 { // the second is a duplicate: dedup drops it
-						if err := commitErr(rt, bg, "room", client, seq+1); err != nil {
+						if err := commitErr(bg, rt, "room", client, seq+1); err != nil {
 							t.Errorf("%s/%d: %v", client, seq+1, err)
 						}
 					}
@@ -402,16 +402,16 @@ func TestAWaiterLeavesWhenItsCallerDoes(t *testing.T) {
 		n := newLockRig()
 		mustCommit(t, n.Runtime, "room", "x", 1)
 		open := n.g.arm("append", "room")
-		first := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 2) })
+		first := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
 		parked(t, "the first commit", first)
 
 		short, cancel := context.WithTimeout(bg, time.Second)
 		defer cancel()
 		waiters := map[string]<-chan error{
-			"commit": async(func() error { return commitErr(n.Runtime, short, "room", "stale", 1) }),
+			"commit": async(func() error { return commitErr(short, n.Runtime, "room", "stale", 1) }),
 			"join":   async(func() error { _, err := n.Join(short, "room"); return err }),
 		}
-		live := async(func() error { return commitErr(n.Runtime, bg, "room", "live", 1) })
+		live := async(func() error { return commitErr(bg, n.Runtime, "room", "live", 1) })
 		for name, w := range waiters {
 			parked(t, "the "+name+" behind it", w)
 		}
@@ -449,7 +449,7 @@ func TestCursorsPassASlowCommitInTheirOwnRoom(t *testing.T) {
 		n := newLockRig()
 		mustCommit(t, n.Runtime, "room", "x", 1)
 		open := n.g.arm("append", "room")
-		commit := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 2) })
+		commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
 		parked(t, "the commit", commit)
 		if err := settled(t, "a broadcast", async(func() error {
 			return n.Broadcast(bg, "room", "y", presenceBody(&aetherv1.Presence{ParticipantId: "y"}))
@@ -479,13 +479,13 @@ func TestTheRoomCapHoldsWhileClaimsAreInFlight(t *testing.T) {
 		n := newLockRig(roomruntime.WithMaxRooms(2))
 		mustCommit(t, n.Runtime, "room-1", "x", 1)
 		open := n.g.arm("claim", "room-2")
-		second := async(func() error { return commitErr(n.Runtime, bg, "room-2", "x", 1) })
+		second := async(func() error { return commitErr(bg, n.Runtime, "room-2", "x", 1) })
 		parked(t, "room-2's claim", second)
 
-		if err := commitErr(n.Runtime, bg, "room-3", "x", 1); !errors.Is(err, roomruntime.ErrAtCapacity) {
+		if err := commitErr(bg, n.Runtime, "room-3", "x", 1); !errors.Is(err, roomruntime.ErrAtCapacity) {
 			t.Fatalf("a third room while the second is being claimed = %v, want ErrAtCapacity", err)
 		}
-		if err := commitErr(n.Runtime, bg, "room-1", "x", 2); err != nil {
+		if err := commitErr(bg, n.Runtime, "room-1", "x", 2); err != nil {
 			t.Fatalf("a room already held, at the cap: %v", err)
 		}
 		open()
@@ -500,10 +500,10 @@ func TestTheRoomCapHoldsWhileClaimsAreInFlight(t *testing.T) {
 		n.g.arm("claim", "room-4")
 		short, cancel := context.WithTimeout(bg, time.Second)
 		defer cancel()
-		if err := commitErr(n.Runtime, short, "room-4", "x", 1); !errors.Is(err, context.DeadlineExceeded) {
+		if err := commitErr(short, n.Runtime, "room-4", "x", 1); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("room-4 = %v, want its caller's deadline", err)
 		}
-		if err := commitErr(n.Runtime, bg, "room-3", "x", 1); err != nil {
+		if err := commitErr(bg, n.Runtime, "room-3", "x", 1); err != nil {
 			t.Fatalf("room-3 once room-4's claim has failed: %v", err)
 		}
 	})
@@ -518,11 +518,12 @@ func TestShutdownHandsBackARoomWhoseClaimIsInFlight(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n := newLockRig()
 				open := n.g.arm(at, "room")
-				commit := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 1) })
+				commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 1) })
 				parked(t, "the commit", commit)
 				down := async(func() error { return n.Shutdown(bg) })
 				parked(t, "Shutdown", down)
 
+				n.g.arm("fence", "room") // the refused request must not start a term Shutdown is about to end
 				open()
 				if err := settled(t, "Shutdown", down); err != nil {
 					t.Fatal(err)
@@ -552,7 +553,7 @@ func TestShutdownStillEndsWhenARoomNeverLetsGo(t *testing.T) {
 		mustCommit(t, n.Runtime, "stuck", "x", 1)
 		mustCommit(t, n.Runtime, "fine", "x", 1)
 		open := n.g.arm("append", "stuck")
-		commit := async(func() error { return commitErr(n.Runtime, bg, "stuck", "x", 2) })
+		commit := async(func() error { return commitErr(bg, n.Runtime, "stuck", "x", 2) })
 		parked(t, "the commit", commit)
 
 		ctx, cancel := context.WithTimeout(bg, time.Second)
@@ -587,7 +588,7 @@ func TestReleaseWaitsForTheRequestInFlight(t *testing.T) {
 		mustCommit(t, n.Runtime, "room", "x", 1)
 		openAppend := n.g.arm("append", "room")
 		openRelease := n.g.arm("release", "room")
-		commit := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 2) })
+		commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
 		parked(t, "the commit", commit)
 		release := async(func() error { return n.Release(bg, "room") })
 		parked(t, "Release", release)
@@ -636,7 +637,7 @@ func TestALateRenewCapsAClaimStillInFlight(t *testing.T) {
 		parked(t, "the pass", pass) // asks for start+TTL
 		time.Sleep(testTTL - time.Second)
 		openClaim := n.g.arm("claim-answer", "room")
-		commit := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 2) })
+		commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
 		parked(t, "the commit", commit) // its Claim has landed, for start+2×TTL-1s
 
 		openRenew()
@@ -678,7 +679,7 @@ func TestALostAnswerDoesNotHideAClaimInFlight(t *testing.T) {
 				}
 				time.Sleep(testTTL - time.Second)
 				openClaim := n.g.arm("claim", "room")
-				commit := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 2) })
+				commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 2) })
 				parked(t, "the commit", commit)
 
 				if stats := n.RenewOwned(bg); stats.Lost != 1 {
@@ -724,7 +725,7 @@ func TestAClaimOutlivingItsOwnLeaseIsStillOnRecord(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newLockRig()
 		open := n.g.arm("claim", "room")
-		commit := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 1) })
+		commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 1) })
 		parked(t, "the commit", commit)
 		time.Sleep(testTTL + time.Second)
 		if stats := n.RenewOwned(bg); stats.Expired != 0 {
@@ -750,7 +751,7 @@ func TestADirectoryAnswerWaitsForAClaimInFlight(t *testing.T) {
 		defer done()
 		time.Sleep(testTTL + time.Second)
 		open := n.g.arm("claim", "room")
-		commit := async(func() error { return commitErr(n.Runtime, bg, "room", "x", 1) })
+		commit := async(func() error { return commitErr(bg, n.Runtime, "room", "x", 1) })
 		parked(t, "the commit", commit)
 		if stats := n.RenewOwned(bg); stats.Ended != 0 {
 			t.Fatalf("the pass: %+v, want the reader left alone", stats)
@@ -776,7 +777,7 @@ func TestATermThatEndsUnderARequestIsNotServed(t *testing.T) {
 		request  func(n *lockRig) error
 	}{
 		{"a join reading the log", "read", func(n *lockRig) error { _, err := n.Join(bg, "room"); return err }},
-		{"a commit reading the log", "read", func(n *lockRig) error { return commitErr(n.Runtime, bg, "room", "x", 1) }},
+		{"a commit reading the log", "read", func(n *lockRig) error { return commitErr(bg, n.Runtime, "room", "x", 1) }},
 		{"a stream open fencing the log", "fence", func(n *lockRig) error { _, _, err := n.OpenStream(bg, "room"); return err }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
