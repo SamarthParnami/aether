@@ -593,7 +593,9 @@ export class Room {
   }
 
   private onTransportClose(reason?: Error, close?: CloseInfo): void {
-    if (close || this.joined) this.lastCloseValue = close; // a failed dial keeps it: see lastClose()
+    // A dial that failed or hung keeps it (see lastClose()). Once a Join is on its way, the server has
+    // let the new connection in, so what ended the one before no longer matters.
+    if (close || this.joined || this.joinPending) this.lastCloseValue = close;
     // Pings are transient RTT probes — fail them. Outstanding commits SURVIVE for the resend on
     // reconnect (the whole point of recovery). A user close() is handled in close(), not here.
     this.dropTransport();
@@ -751,6 +753,7 @@ export class Room {
     }
 
     // Transient: tear the connection down so the normal reconnect path retries with backoff.
+    this.lastCloseValue = undefined; // we end this one ourselves
     this.transport?.close();
     this.dropTransport();
     this.scheduleReconnect();

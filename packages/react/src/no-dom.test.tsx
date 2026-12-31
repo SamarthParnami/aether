@@ -1,5 +1,11 @@
 // @vitest-environment node
-import { CLOSE_TOKEN_ENDED, type Dialer, type Platform, type Room } from '@aether/client';
+import {
+  CLOSE_TOKEN_ENDED,
+  type Dialer,
+  type Platform,
+  type Room,
+  webSocketTransport,
+} from '@aether/client';
 import { type EphemeralBody, Role } from '@aether/protocol';
 import { act, type ReactNode, StrictMode } from 'react';
 import { create, type ReactTestRenderer } from 'react-test-renderer';
@@ -140,6 +146,15 @@ it("a token that ended reaches the app's dial, and the screen", async () => {
   expect(dial.mock.lastCall).toEqual([{ lastClose: ended }]);
   expect(a.screen.room.lastClose()).toEqual(ended);
   expect(a.screen.room.status()).toBe('live');
+  act(() => a.tree.unmount());
+  await settle();
+});
+
+it('an app on the hooks hears that no WebSocket can be made here', async () => {
+  vi.stubGlobal('WebSocket', undefined);
+  const onError = vi.fn<(code: string, message: string) => void>();
+  const a = await open('a', { onError }, () => webSocketTransport('ws://x'));
+  expect(onError.mock.calls).toEqual([['no_socket', expect.stringContaining('openSocket')]]);
   act(() => a.tree.unmount());
   await settle();
 });

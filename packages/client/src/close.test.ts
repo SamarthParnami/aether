@@ -139,6 +139,46 @@ describe('a Room whose connection is closed', () => {
     room.close();
   });
 
+  // Its new token was accepted, so an app must not throw that one away as well.
+  it.each([
+    ['the Join is refused for now', { case: 'error', value: { code: 'UNAVAILABLE' } } as const],
+    ['no Joined ever comes', undefined],
+  ])('forgets it once a new connection was let in, even if %s', async (_, answer) => {
+    const { room, servers, contexts, join } = setup({ responseTimeoutMs: 5000 });
+    await join();
+    servers[0]?.close(undefined, TOKEN_ENDED);
+    await settle(1000);
+    expect(lastClose(contexts)).toEqual(TOKEN_ENDED);
+    if (answer) reply(servers[1], answer);
+    await settle(20_000);
+    expect(contexts.length).toBeGreaterThanOrEqual(3);
+    for (const context of contexts.slice(2)) expect(context).toEqual({ lastClose: undefined });
+    room.close();
+  });
+
+  it('does not listen to a transport that it already gave up on', async () => {
+    let late: ((close: CloseInfo) => void) | undefined;
+    const { room, servers, contexts, instead, join } = setup({ responseTimeoutMs: 5000 });
+    await join();
+    instead.push((t) => ({
+      ...t,
+      open: (h) => ((late = (close) => h.onClose(undefined, close)), t.open(h)),
+    }));
+    servers[0]?.close(undefined, NETWORK);
+    await settle(1000);
+    await join();
+    room.checkConnection(); // nobody answers for 3 s
+    await settle(3000);
+    expect(room.status()).toBe('reconnecting');
+    if (!late) throw new Error('the second dial was not ours');
+    late(TOKEN_ENDED);
+    expect(room.lastClose()).toBeUndefined();
+    await settle(1000);
+    expect(contexts).toHaveLength(3);
+    expect(contexts[2]).toEqual({ lastClose: undefined });
+    room.close();
+  });
+
   it('hears a 4401 that comes before the Joined', async () => {
     const { room, servers, contexts } = setup();
     await settle();
