@@ -26,7 +26,9 @@ export class Person {
   readonly room: Room;
   /** How each connection ended that was up; undefined is one that the SDK gave up on. */
   readonly drops: (CloseInfo | undefined)[] = [];
-  /** The keys of the writes that were confirmed, in that order. */
+  /** The keys of all writes, in the order in which the test made them. */
+  readonly asked: string[] = [];
+  /** Those that were confirmed, in the order in which that happened. */
   readonly confirmed: string[] = [];
   readonly failed: string[] = [];
   dials = 0;
@@ -75,6 +77,7 @@ export class Person {
     for (let n = from; n <= to; n++) {
       const key = `${this.name}/${n}`;
       const value = new TextEncoder().encode(String(n));
+      this.asked.push(key);
       this.room
         .commit(create(EventBodySchema, { kind: { case: 'kvSet', value: { key, value } } }))
         .then(
@@ -102,24 +105,28 @@ export class Lesson {
   }
 
   /**
-   * The promise Aether makes. Every write was confirmed and is in the log exactly once, in its
-   * writer's order; the log has no gap; and everyone's state is what the log says.
+   * The promise Aether makes. Every write that the test made was confirmed and is in the log exactly
+   * once, in its writer's order, and nothing else is; the log has no gap; and everyone's state is what
+   * the log says.
    */
   async verify(timeout = 30_000): Promise<Event[]> {
-    for (const { name, room, failed } of this.people) {
+    for (const { name, room, asked, confirmed, failed } of this.people) {
       await expect
         .poll(() => room.pendingCommits(), { message: `${name}'s writes are settled`, timeout })
         .toBe(0);
-      expect(failed, `${name}'s writes were all confirmed`).toEqual([]);
+      expect(failed, `${name}'s writes did not fail`).toEqual([]);
+      expect(confirmed, `${name}'s writes were all confirmed, in order`).toEqual(asked);
     }
     const log = await readLog(this.server.port, this.room);
     log.forEach((e, i) => expect(e.roomSeq, 'the log has no gap').toBe(BigInt(i + 2)));
     const keys = log.flatMap(({ originClientId, body }) =>
       body?.kind.case === 'kvSet' ? [{ originClientId, key: body.kind.value.key }] : [],
     );
-    for (const { name, room, confirmed } of this.people) {
+    const asked = this.people.flatMap((p) => p.asked);
+    expect(keys, 'the log has these writes and no others').toHaveLength(asked.length);
+    for (const { name, room, asked } of this.people) {
       const written = keys.filter((k) => k.originClientId === room.clientId()).map((k) => k.key);
-      expect(written, `${name}'s writes are in the log, each once and in order`).toEqual(confirmed);
+      expect(written, `${name}'s writes are in the log, each once and in order`).toEqual(asked);
     }
     const entries = foldEntries(log);
     for (const { name, room } of this.people) {

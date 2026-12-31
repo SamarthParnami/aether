@@ -8,11 +8,11 @@ Run it again with `yarn baseline`. It takes under a minute.
 
 | What | Result |
 |---|---|
-| Core (`client`, with `protocol` and the Protobuf runtime) | 26.0 kB |
-| Core and hooks, without React | 29.5 kB |
-| One durable event (100-byte value) | about 20 µs (18.6 and 21.2) |
-| One pointer signal | about 10 µs (10.4 and 9.6) |
-| Memory kept per reconnect | 50 to 100 bytes over 2,000 reconnects, 15 over the last 4,000 of a longer run |
+| Core (`client`, with `protocol` and the Protobuf runtime) | 26.2 kB |
+| Core and hooks, without React | 29.7 kB |
+| One durable event (100-byte value) | 14 to 21 µs, in three runs |
+| One pointer signal | about 10 µs |
+| Memory kept per reconnect | 100 bytes, then 53, in two runs of 2,000 reconnects |
 
 Measured on December 31, 2026 with Node 22.24 on a busy 8-core AMD EPYC virtual machine. The sizes are the same on
 every machine; the times are not, so compare a new time only with an old one measured next to it.

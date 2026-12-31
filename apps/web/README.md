@@ -43,6 +43,9 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `node/faults.spec.ts` | the SDK alone in Node: cut off, silence, refused connections, a slow link, the server killed, a token that ends |
 | `node/two-rooms.spec.ts` | the same way: two Rooms of one class in one app, and one reopened in mid-write |
 
+The tests in `node/` take the SDK from its source, as the web app does. That the built packages load is
+checked by `yarn verify:dual-build`.
+
 A test that passes on a second try is a finding, so there are no retries.
 
 | Variable | |

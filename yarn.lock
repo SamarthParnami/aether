@@ -1451,6 +1451,7 @@ __metadata:
     eslint-plugin-react-hooks: "npm:^7.1.1"
     eslint-plugin-simple-import-sort: "npm:^12.1.1"
     prettier: "npm:^3.4.2"
+    rolldown: "npm:^1.6.0"
     typescript: "npm:^5.7.2"
     typescript-eslint: "npm:^8.18.1"
     vitest: "npm:^3.2.4"
@@ -3153,7 +3154,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"rolldown@npm:~1.6.0":
+"rolldown@npm:^1.6.0, rolldown@npm:~1.6.0":
   version: 1.6.0
   resolution: "rolldown@npm:1.6.0"
   dependencies:

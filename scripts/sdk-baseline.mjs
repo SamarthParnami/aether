@@ -67,8 +67,11 @@ async function join() {
 const MESSAGES = 10_000;
 const median = (xs) => xs.toSorted((a, b) => a - b)[Math.floor(xs.length / 2)];
 
-/** Microseconds from the socket's event to the last listener, the median of several runs. */
-async function microseconds(message) {
+/**
+ * Microseconds from the socket's event to the last listener, the median of several runs. `applied` of
+ * the messages must have changed the room.
+ */
+async function microseconds(message, applied) {
   const runs = [];
   for (let run = 0; run < 9; run++) {
     const room = await join();
@@ -76,8 +79,7 @@ async function microseconds(message) {
     const start = performance.now();
     for (const f of frames) socket.onmessage(f);
     runs.push(((performance.now() - start) * 1000) / MESSAGES);
-    const applied = Number(room.currentSeq());
-    if (applied !== 0 && applied !== MESSAGES) throw new Error(`only ${applied} were applied`);
+    if (room.currentSeq() !== BigInt(applied)) throw new Error(`applied ${room.currentSeq()}`);
     room.close();
   }
   return median(runs.slice(2)); // the first two warm up
@@ -150,8 +152,8 @@ const kept = await bytesPerReconnect();
 const rows = [
   ['Core (`client`, with `protocol` and the Protobuf runtime)', `${core.toFixed(1)} kB`],
   ['Core and hooks, without React', `${both.toFixed(1)} kB`],
-  ['One durable event (100-byte value)', `${(await microseconds(kvSet)).toFixed(1)} µs`],
-  ['One pointer signal', `${(await microseconds(pointer)).toFixed(1)} µs`],
+  ['One durable event (100-byte value)', `${(await microseconds(kvSet, MESSAGES)).toFixed(1)} µs`],
+  ['One pointer signal', `${(await microseconds(pointer, 0)).toFixed(1)} µs`],
   [
     `Kept per reconnect, two runs of ${RECONNECTS}`,
     `${kept.map((b) => b.toFixed(0)).join(' and ')} bytes`,

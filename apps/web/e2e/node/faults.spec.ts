@@ -67,6 +67,9 @@ test('a slow link that stalls, and drops now and then', async ({ lesson }) => {
     stallChance: 0.05,
     stallMs: 2000,
   });
+  const start = performance.now();
+  await nora.room.ping('how slow');
+  expect(performance.now() - start, 'there and back').toBeGreaterThanOrEqual(100);
   const writing = Promise.all([nora.write(1, 30, 200), ola.write(1, 30, 200)]);
   for (let i = 0; i < 2; i++) {
     await sleep(2500);
