@@ -290,12 +290,18 @@ type failingOwner struct {
 	aetherv1connect.UnimplementedRoomServiceHandler
 	broken            atomic.Bool
 	asked, subscribed atomic.Int64
+	seen              chan struct{} // the first try for the snapshot hangs until the test closes it
 }
 
 func (o *failingOwner) GetSnapshot(
-	context.Context, *connect.Request[aetherv1.GetSnapshotRequest],
+	ctx context.Context, _ *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
-	o.asked.Add(1)
+	if o.asked.Add(1) == 2 {
+		select {
+		case <-o.seen:
+		case <-ctx.Done():
+		}
+	}
 	if o.broken.Load() {
 		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the log is down"))
 	}
@@ -320,7 +326,7 @@ func (o *failingOwner) Subscribe(
 func TestAClientIsSentBackOnlyWhenTheSnapshotIsThere(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	owner := &failingOwner{}
+	owner := &failingOwner{seen: make(chan struct{})}
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
 	srv := httptest.NewServer(mux)
@@ -330,9 +336,14 @@ func TestAClientIsSentBackOnlyWhenTheSnapshotIsThere(t *testing.T) {
 	ws := dial(ctx, t, gatewayVia(t, co), "watcher")
 	defer func() { _ = ws.CloseNow() }()
 	joinFrom(ctx, t, ws, 7)
+	start := time.Now()
 	if st := readFrame(ctx, t, ws).GetRoomStatus(); st.GetStatus() != aetherv1.RoomStatus_STATUS_FROZEN {
 		t.Fatalf("after the refusal: %v, want FROZEN", st)
 	}
+	if took := time.Since(start); took > gateway.DefaultOwnerCallTimeout/2 {
+		t.Errorf("FROZEN came after %v: only when the owner had failed, not when the room was known to have started over", took)
+	}
+	close(owner.seen)
 	for owner.asked.Load() < 4 { // the Join's check, and three tries for the snapshot
 		time.Sleep(10 * time.Millisecond)
 	}
