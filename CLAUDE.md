@@ -169,9 +169,10 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   unset. Production must inject a shared cluster secret (every gateway must share it).
 - **`ErrNotOwner` is expected**, not exceptional — the gateway re-resolves the owner and retries; the
   owner-side single-threaded DST can't reach it, but the gateway path can.
-- **`Runtime` uses one global mutex** across all rooms and holds it across the append — a Phase-1
-  simplification. Fan-out happens *outside* the lock on purpose (a slow subscriber must not stall
-  commits or deadlock a re-entrant call).
+- **`Runtime` has one lock per room, held across that room's store calls, plus `r.mu`, which guards the
+  maps and is NEVER held across a store call.** Order: room lock, then `r.mu`. State read under `r.mu`
+  may be stale once a store call has answered; check again (`servesLocked`). Fan-out happens *outside*
+  both on purpose (a slow subscriber must not stall commits or deadlock a re-entrant call).
 - **The status in `01-design-backbone.md` header ("pre-build") is stale** — Phase 1 is well underway.
   Trust the code and [REPO-INDEX.md](REPO-INDEX.md) for current state.
 
