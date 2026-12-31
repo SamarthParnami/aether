@@ -137,7 +137,7 @@ describe('in the background', () => {
   });
 
   it('someone else being there is message enough: in a quiet class nothing else comes', async () => {
-    const { client, room } = await joined();
+    const { room } = await joined();
     move('background');
     frozen(31_000);
     const value = { participantId: 'ola', displayName: 'Ola', role: Role.TEACHER };
