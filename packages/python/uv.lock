@@ -31,7 +31,7 @@ dev = [
 requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "typing-extensions", marker = "python_full_version < '3.12'", specifier = ">=4.12" },
-    { name = "websockets", specifier = ">=15,<19" },
+    { name = "websockets", specifier = ">=15" },
 ]
 
 [package.metadata.requires-dev]

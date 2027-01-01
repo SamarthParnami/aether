@@ -163,6 +163,29 @@ def test_the_room_example_of_the_readme(
     assert next_seq(node, "maths-7b") == before + 6
 
 
+async def test_the_live_example_of_the_readme(
+    node: Node, run_example: Callable[..., dict[str, Any]], capsys: pytest.CaptureFixture[str]
+) -> None:
+    room_id = f"live-{secrets.token_hex(4)}"
+    assist = run_example("live.py")["assist"]
+    async with (
+        AsyncAether(node.url, secret=node.secrets["admin"]) as aether,
+        AsyncAether(node.url, secret=node.secrets["admin"]) as office,
+    ):
+        room = office.room(room_id)
+        await room.set_slide(deck_id="algebra-1", slide_index=3)
+        assisting = asyncio.create_task(assist(aether, room_id))
+        said = ""
+        async with asyncio.timeout(10):
+            while "question" not in said:
+                await room.set_hand("sam", False)
+                await room.set_hand("sam", True)
+                said += capsys.readouterr().out
+        assert said.startswith("Slide(deck_id='algebra-1', slide_index=3)\nsam has a question\n")
+        await aether.aclose()
+        await assisting
+
+
 def test_one_plain_client_for_many_threads(node: Node) -> None:
     from concurrent.futures import ThreadPoolExecutor
 

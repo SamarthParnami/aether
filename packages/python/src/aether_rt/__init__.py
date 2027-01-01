@@ -1,4 +1,4 @@
-"""Aether for your backend: sign your users in to live rooms."""
+"""Aether for your backend: sign your users in to live rooms, and act in them."""
 
 from ._client import Aether, AsyncAether
 from ._errors import AetherError, AetherErrorCode

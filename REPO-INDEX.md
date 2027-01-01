@@ -31,6 +31,7 @@ service binaries are not written yet.
 | TS `protocol` — generated types + reducer parity | ✅ | [packages/protocol/](packages/protocol/) |
 | TS `client`, `react`, `react-native` | ✅ SDK (join, resume, commit, recovery), React hooks, and both for phones | `packages/client`, `packages/react`, `packages/react-native` |
 | TS `server` | ✅ for backends: tokens, calls into a room, and live rooms, many on one connection | [packages/server/](packages/server/) |
+| Python `aether-rt` | ✅ the same for backends on Python, with a core of its own for live rooms | [packages/python/](packages/python/) |
 | TS `media` — provider-neutral media, LiveKit + Dyte adapters, failover controller | 🟡 tested on fakes only | [packages/media/](packages/media/) |
 | TS `apps/web` | ✅ demo classroom (teacher, student, admin) | [apps/web/](apps/web/) |
 | Service binaries (`cmd/aether-node`) | ❌ not started | |
@@ -87,7 +88,8 @@ aether/
 │       └── src/gen/              #   generated protobuf-es (gitignored)
 ├── apps/                         # (Phase 2) React app — EMPTY (.gitkeep)
 ├── test/chaos/                   # (Phase-1 exit) full-stack DST — EMPTY (.gitkeep); owner DST is in-package
-├── testdata/golden/              # cross-language golden vectors (Go fold == TS reducer): roomcore, classroom
+├── testdata/golden/              # cross-language golden vectors (Go fold == TS and Python reducer): roomcore, classroom
+├── testdata/sessions/            # recorded sessions of live rooms, which the TypeScript and the Python SDK both play
 ├── infra/                        # (later) Terraform + Devtron — EMPTY (.gitkeep)
 │
 ├── Taskfile.yml                  # unified entrypoint (go + buf + yarn)
@@ -291,6 +293,9 @@ The first layer that faces the client. Holds **no durable state**.
 - [packages/server/](packages/server/): for backends, on Node: `tokens.create` asks the token address for what signs
   a user in, `room(id)` writes into a room, and `room(id).join()` stays in it (`live.ts`, on the client's
   `Room`s, which share one connection: `packages/client/src/shared.ts`). See its [README](packages/server/README.md).
+- [packages/python/](packages/python/): the same for Python. `_session.py` is the core of live rooms, without clock, socket
+  or asyncio (that is `_socket.py`), and does exactly what `shared.ts` and `room.ts` do: `testdata/sessions` holds both to it.
+  `_wire.py` reads and writes the messages, and its tests hold it against Google's Protobuf.
 - [packages/protocol/src/reducer.ts](packages/protocol/src/reducer.ts): the **client-side mirror** of Go's
   `roomcore` fold — `MaterializedState = Map<string, Uint8Array>`, `fold`, `replay`. It is an independent
   implementation kept in lockstep with Go by the shared golden vectors (`.slice()` mirrors Go's defensive copy).

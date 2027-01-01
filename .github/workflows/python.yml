@@ -1,11 +1,13 @@
-# The Python package: its own checks, and the shared sign-in cases and the README against the real server.
+# The Python package: its own checks, the recorded sessions that the TypeScript package plays too, and the shared
+# sign-in cases, live rooms and the README against the real server.
 name: python
 
 on:
   pull_request:
     paths:
       - 'packages/python/**'
-      - 'testdata/signin/**'
+      - 'testdata/**'
+      - 'proto/**'
       - 'go/internal/signin/**'
       - 'go/internal/gateway/**'
       - 'go/internal/node/**'

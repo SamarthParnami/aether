@@ -201,11 +201,14 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 ## Where to change what
 
 - **New event type** → add an additive oneof member in [events.proto](proto/aether/v1/events.proto),
-  regenerate, extend `roomcore.fold` (`classroom.go`) **and** the TS `classroom.ts`, add a case to
-  `testdata/golden/classroom.json` — both reducers must stay in lockstep. Also give it a rule in
+  regenerate, extend `roomcore.fold` (`classroom.go`), the TS `classroom.ts` **and** Python's `_wire.py` and `_state.py`, add a case to
+  `testdata/golden/classroom.json` — all three reducers must stay in lockstep. Also give it a rule in
   `policy/classroom` (until you do, it is denied and `TestEveryBodyKindHasAnExplicitDecision` fails).
   The policy denies any body with fields it does not know, so a new type or field must reach every
   gateway **before** clients send it (servers first, then clients).
+- **How live rooms of a backend behave** (joins, resends, tokens, timing) → `packages/client/src/{shared,room,refresh}.ts` **and**
+  `packages/python/src/aether_rt/_session.py`. Record the sessions again (`packages/server/src/sessions.test.ts` says how), read
+  what changed in `testdata/sessions`, and make Python do the same. A message or a field that they read also goes into `_wire.py`.
 - **New wire message / RPC** → [aether.proto](proto/aether/v1/aether.proto) /
   [owner.proto](proto/aether/v1/owner.proto) (additive only), regenerate, wire the handler in
   `gateway` / `ownerrpc`.

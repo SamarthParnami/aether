@@ -7,6 +7,8 @@ tells then. This one has to do the same. ``packages/server/src/sessions.test.ts`
 import base64
 import heapq
 import json
+import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import asdict, is_dataclass
 from itertools import count
@@ -272,3 +274,9 @@ def test_does_what_typescript_did(path: Path) -> None:
 
 def test_there_are_some() -> None:
     assert len(SESSIONS) > 10
+
+
+def test_who_joins_no_room_loads_no_websocket_library() -> None:
+    code = "import sys, aether_rt; print([m for m in sys.modules if m.startswith('websockets')])"
+    out = subprocess.run([sys.executable, "-c", code], check=True, capture_output=True, text=True)
+    assert out.stdout.strip() == "[]"

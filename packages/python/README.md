@@ -1,7 +1,7 @@
 # aether-rt
 
 Aether for your backend, on Python 3.11 or newer. It gets the tokens that sign your users in, and it can act in
-a room without joining it. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
+a room, without joining it or while it stays there. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
 
 ```bash
 pip install aether-rt
@@ -116,8 +116,45 @@ good: everybody in it sees it, and whoever joins later too. Nobody has to be the
   whatever token they have, for as long as it exists. Their app gets a `RemovedError` and does not come back.
   `readmit_participant` lets them in again. Stop making tokens for them too, or they can still enter other rooms.
 - Calls that are under way at the same time may arrive in either order. With `AsyncAether` start as many as you like:
-  20 go out at a time, and one that is still waiting after 10 seconds fails as `UNAVAILABLE`.
+  20 go out at a time into each room, and 50 in all. One that is still waiting after 10 seconds fails as
+  `UNAVAILABLE`, so for more than about a thousand give each a key, and try those again.
 - The package gets a token of its own for this, for 5 minutes, and uses it for every call.
+
+## Stay in rooms
+
+For a backend that wants to know what happens in a room, such as an assistant. It needs `AsyncAether`.
+
+<!-- runs: live.py -->
+
+```python
+from aether_rt import AsyncAether, HandChanged
+
+
+async def assist(aether: AsyncAether, room_id: str) -> None:
+    async with aether.room(room_id).join() as live:
+        await live.set_value("assistant", "listening")
+        print(live.state().slide)  # how the room is now
+        async for event in live.events():
+            match event:
+                case HandChanged(participant_id=who, raised=True):
+                    print(who, "has a question")
+```
+
+Without `async with` it is `live = await aether.room(room_id).join()`, and `await live.leave()` in the end.
+
+- **You get each event once, in order,** from your call of `events()` on, also those of a moment in which the
+  connection was gone. What happened before is in `state()`. `seq` counts them, and `own` says that it was you. A few may
+  be missing after a long time away, or if your loop is far too slow: then a `Reset` comes, and `state()` is right again.
+- **The loop ends** when you leave, and raises an `AetherError` if Aether will not let you in any more.
+- **It reconnects by itself,** and gets its next token in time. Meanwhile `live.status` is `waiting`, and what you write
+  waits.
+- **All rooms of one `AsyncAether` share one connection,** up to 1,000 of them. So make one, and join as many rooms as you
+  need, each in a task of its own.
+- **Writes are those from above,** in the order of your calls. Each counts once, so there is no `idempotency_key`.
+- **Signals are left out:** where people point, and who is there. They are most of what happens in a room.
+  If you need them, `join(signals=True)` and `async for signal in live.signals()`.
+- **Nobody sees you** among the people in the room.
+- `join()` tries for half a minute and then fails with `UNAVAILABLE`. Call it again if you still want in.
 
 ## When it fails
 
@@ -127,7 +164,7 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 |---|---|---|
 | `UNAVAILABLE` | yes | Aether cannot be reached, or cannot answer now. |
 | `SECRET_REFUSED` | no | Aether does not know this secret, or no longer. Put the current one in the settings. |
-| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length, or not act in that room. |
+| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length, or not be or act in that room. |
 | `INVALID_REQUEST` | no | This can never work, such as an empty user id. The message says why. |
 | `INVALID_OPTIONS` | no | The client got something it cannot use. |
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
