@@ -52,6 +52,9 @@ func (r *Room) Removed(participantID string) bool {
 	return slices.Contains(r.state.GetRemoved(), participantID)
 }
 
+// AllRemoved returns who was removed from the room.
+func (r *Room) AllRemoved() []string { return slices.Clone(r.state.GetRemoved()) }
+
 // foldOverride pins or releases a value in the overlay. It never touches the base (slide, mutes),
 // which keeps folding underneath, so a release brings back the latest base value.
 func foldOverride(state *aetherv1.RoomState, o *aetherv1.AdminOverride) {

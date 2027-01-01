@@ -57,7 +57,7 @@ func routingError(err error) *connect.Error {
 		// with it).
 		return connect.NewError(connect.CodeOutOfRange, err)
 	case errors.Is(err, roomruntime.ErrRemoved):
-		// Whoever joins or reads was removed from the room. No other error may use this code: the gateway
+		// Whoever joins, reads or broadcasts was removed from the room. No other error may use this code: the gateway
 		// closes the connection for good on it.
 		return connect.NewError(connect.CodePermissionDenied, err)
 	case errors.Is(err, context.Canceled):
@@ -209,7 +209,7 @@ func (s *Server) Broadcast(
 	ctx context.Context, req *connect.Request[aetherv1.BroadcastRequest],
 ) (*connect.Response[aetherv1.BroadcastResponse], error) {
 	m := req.Msg
-	err := s.rt.Broadcast(ctx, m.GetRoomId(), m.GetOriginClientId(), m.GetBody())
+	err := s.rt.Broadcast(ctx, m.GetRoomId(), m.GetOriginClientId(), m.GetBody(), roomruntime.FromParticipant(m.GetParticipantId()))
 	if ce := routingError(err); ce != nil {
 		return nil, ce
 	}
