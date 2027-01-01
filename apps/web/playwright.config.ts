@@ -29,7 +29,10 @@ export default defineConfig({
       testIgnore: [...NO_PAGE, ...CHROMIUM_ONLY],
     },
     { name: 'webkit', use: devices['Desktop Safari'], testIgnore: [...NO_PAGE, ...CHROMIUM_ONLY] },
-    // One phone, so one test at a time.
-    ...(process.env.AETHER_PHONE ? [{ name: 'phone', testMatch: PHONE, workers: 1 }] : []),
+    // One phone, so one test at a time. A second try is only for a test in which iOS ended the app: see its
+    // fixtures. Any other fails at once.
+    ...(process.env.AETHER_PHONE
+      ? [{ name: 'phone', testMatch: PHONE, workers: 1, retries: 1 }]
+      : []),
   ],
 });

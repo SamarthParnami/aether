@@ -60,6 +60,8 @@ function readHandshake(chunk: Buffer): Handshake | undefined {
 export class FaultProxy {
   /** Every connection ever accepted, so a test can count reconnects. */
   accepted = 0;
+  /** When the first of them came. */
+  firstAt: number | undefined;
   /** Every WebSocket ever asked for, whether the server let it in or not. */
   readonly handshakes: Handshake[] = [];
   private mode: Mode = 'pass';
@@ -101,6 +103,7 @@ export class FaultProxy {
 
   private accept(client: Socket, targetPort: number): void {
     this.accepted++;
+    this.firstAt ??= Date.now();
     if (this.mode === 'refuse') return void client.resetAndDestroy();
     const target = connect(targetPort, '127.0.0.1');
     const pair: [Socket, Socket] = [client, target];
