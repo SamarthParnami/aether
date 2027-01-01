@@ -9,7 +9,7 @@ import { Aether } from '@aether-rt/server';
 // Once, when your server starts.
 const aether = new Aether({ url: process.env.AETHER_URL, secret: process.env.AETHER_SECRET });
 
-app.post('/aether-token', async (req, res, next) => {
+app.post('/aether-token', async (req, res) => {
   try {
     const user = await requireUser(req); // your own checks: who is it, and
     await requireMember(user, req.body.roomId); // may they be in this class?
@@ -23,7 +23,8 @@ app.post('/aether-token', async (req, res, next) => {
       }),
     );
   } catch (err) {
-    next(err); // Express 4 does not do this by itself: your server would stop when Aether is down
+    console.error(err);
+    res.status(503).end(); // the app tries again by itself
   }
 });
 ```
@@ -65,8 +66,8 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 | `INVALID_OPTIONS` | no | `new Aether()` got something it cannot use. |
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
 
-**Answer your app with an error too**, such as a 503, and let its `getToken` throw. The app then goes on trying
-by itself. A `null` would mean that the user is signed out, and the room would close for good.
+**Answer your app with an error too**, such as the 503 above, and let its `getToken` throw. The app then goes on
+trying by itself. Give that request a time limit in the app, below 10 seconds. A `null` would mean that the user is signed out, and the room would close for good.
 
 While Aether is down, every browser asks for a new token about 16 times a minute, and a phone on screen up to
 60 times. The package tries a call a second time only while most calls succeed, so it does not add to that.
