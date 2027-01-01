@@ -172,6 +172,15 @@ message Snapshot {
 message Error {
   string code = 1;
   string message = 2;
+  // Says more than the code does, which stays what it was for SDKs that do not know the reason.
+  ErrorReason reason = 3;
+}
+
+enum ErrorReason {
+  ERROR_REASON_UNSPECIFIED = 0;
+  // With PERMISSION_DENIED, the answer to a Join: this participant was removed from the room
+  // (RemovalSet). A connection that is open when it happens is closed with 4403 instead.
+  ERROR_REASON_REMOVED = 1;
 }
 
 message Pong {

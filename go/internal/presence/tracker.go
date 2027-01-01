@@ -124,6 +124,19 @@ func (t *Tracker) Expire(now time.Time) []Gone {
 	return gone
 }
 
+// Remove drops every connection of the participant and returns them, sorted by client id.
+func (t *Tracker) Remove(participantID string) []Gone {
+	var gone []Gone
+	for cid, e := range t.entries {
+		if e.participantID == participantID {
+			gone = append(gone, Gone{ClientID: cid, ParticipantID: participantID})
+			delete(t.entries, cid)
+		}
+	}
+	slices.SortFunc(gone, func(a, b Gone) int { return strings.Compare(a.ClientID, b.ClientID) })
+	return gone
+}
+
 // Next is the earliest time Expire may have something to return; ok is false when the table is
 // empty. It may be earlier than the true earliest deadline, never later.
 func (t *Tracker) Next() (next time.Time, ok bool) {

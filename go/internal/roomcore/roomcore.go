@@ -98,6 +98,8 @@ func fold(state *aetherv1.RoomState, body *aetherv1.EventBody) {
 		foldHand(state, k.HandRaise)
 	case *aetherv1.EventBody_AdminOverride:
 		foldOverride(state, k.AdminOverride)
+	case *aetherv1.EventBody_RemovalSet:
+		foldRemoval(state, k.RemovalSet)
 	}
 }
 
