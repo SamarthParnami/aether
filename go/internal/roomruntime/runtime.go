@@ -598,6 +598,18 @@ func (r *Runtime) Reaches(ctx context.Context, roomID string, cursor uint64) (he
 	return head, head >= cursor, nil
 }
 
+// LogMark stands for the log the room has now, as far as this node can tell: 0 until it sees the room start
+// over, and then another number for each time. Ask before you read what the mark is to be of: a stream from
+// there is then refused if the room started over at any time in between (WithLogMark).
+func (r *Runtime) LogMark(roomID string) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if at, noted := r.startedOver[roomID]; noted && r.now().Before(at.Add(startOverMemory)) {
+		return uint64(at.UnixNano()) //nolint:gosec // only ever compared
+	}
+	return 0
+}
+
 // startOverMemory is how long a node remembers that a room started over. Readers who were connected are
 // back within seconds. It is longer for those whose device was asleep, at the price of a snapshot for
 // every resume of that one room in the meantime.

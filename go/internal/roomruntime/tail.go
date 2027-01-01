@@ -3,6 +3,7 @@ package roomruntime
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
@@ -89,6 +90,13 @@ func (r *Runtime) Tail(
 		}
 		// From here a log shorter than this ends the stream (ensureRoom), so it comes before ready.
 		set.gave(next - 1 + uint64(len(events))) // a Read has no gaps
+		if !read && fromSeq > 0 && cfg.mark != nil {
+			// A start-over before this stream was opened did not end it. This node notes one before it writes
+			// to the new log, so if this read has anything of that in it, the note is there by now.
+			if mark := r.LogMark(roomID); mark != 0 && mark != *cfg.mark {
+				return fmt.Errorf("room %q started over after the cursor %d was given out: %w", roomID, fromSeq, logstore.ErrCursorAhead)
+			}
+		}
 		read = true
 		select {
 		case <-set.ended:
@@ -154,6 +162,13 @@ type TailOption func(*tailConfig)
 
 type tailConfig struct {
 	ready func() error
+	mark  *uint64
+}
+
+// WithLogMark has Tail end with logstore.ErrCursorAhead if this node has seen the room start over since it gave
+// out that LogMark: the cursor is then of the log before, however far the new one has got. Nil changes nothing.
+func WithLogMark(mark *uint64) TailOption {
+	return func(c *tailConfig) { c.mark = mark }
 }
 
 // WithTailReady has Tail call ready exactly once, when the room is held, subscribed, and read from

@@ -350,9 +350,9 @@ briefs → [01](01-design-backbone.md) → [05](05-design-gateway.md) → this i
 - **No real infra adapters** — `logstore`/`coord` are in-memory (no DynamoDB); `fanout` is in-memory
   (no Redis). The interfaces exist; the AWS-backed impls do not.
 - **No TS SDK / React / web app** — only the shared `protocol` reducer.
-- **No id for a log's lifetime** — a room that expired and started over sends its readers a snapshot. The owner
-  tells by the log being shorter, and remembers for an hour; an owner that did not see it happen does not
-  recognise a cursor that the new log has already passed.
+- **No id for a log's lifetime in the store** — a room that expired and started over sends its readers a snapshot.
+  The owner tells by the log being shorter, remembers for an hour, and gives each cursor out with a mark
+  (`Runtime.LogMark`). An owner that did not see it happen does not recognise a cursor that the new log has passed.
 - **No background lease-renewal loop** — ownership is "claim-on-serve" (each Commit/Join renews); a quiet
   room's lease lapses and is re-homed on next touch.
 - **Gateway G11 + full-stack chaos harness** (`test/chaos/`) — pending; the current DST is owner-layer only.

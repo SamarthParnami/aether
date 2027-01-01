@@ -120,6 +120,7 @@ func (s *Server) GetSnapshot(
 	ctx context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
 	who := req.Msg.GetParticipantId()
+	mark := s.rt.LogMark(req.Msg.GetRoomId()) // before anything is read: see there
 	opts := []roomruntime.JoinOption{roomruntime.ForClient(req.Msg.GetClientId()), roomruntime.ForParticipant(who)}
 	if from := req.Msg.GetFromSeq(); from > 0 {
 		head, ok, err := s.rt.Reaches(ctx, req.Msg.GetRoomId(), from)
@@ -138,7 +139,7 @@ func (s *Server) GetSnapshot(
 			}
 		}
 		if ok {
-			return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: head}), nil // resume from it
+			return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: head, LogMark: &mark}), nil // resume from it
 		}
 		opts = append(opts, roomruntime.CheckCopy(head))
 	}
@@ -155,6 +156,7 @@ func (s *Server) GetSnapshot(
 		State:         snap.GetState(),
 		LastClientSeq: joined.GetLastClientSeq(),
 		StartedOver:   req.Msg.GetFromSeq() > 0, // and not for room_seq to tell: it may have passed from_seq by now
+		LogMark:       &mark,
 	}), nil
 }
 
@@ -185,7 +187,7 @@ func (s *Server) Subscribe(
 			return nil
 		}
 		return stream.Send(&aetherv1.SubscribeResponse{Ready: true})
-	}))
+	}), roomruntime.WithLogMark(m.LogMark))
 
 	// A cancelled context means the client (or the server) is gone — a clean end, regardless of
 	// whether the cancel surfaced from Tail's own select or as a stream.Send failure mid-disconnect.
