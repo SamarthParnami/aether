@@ -9,7 +9,8 @@
     "paths": {
       "@aether-rt/protocol": ["../../packages/protocol/src/index.ts"],
       "@aether-rt/client": ["../../packages/client/src/index.ts"],
-      "@aether-rt/react": ["../../packages/react/src/index.ts"]
+      "@aether-rt/react": ["../../packages/react/src/index.ts"],
+      "@aether-rt/server": ["../../packages/server/src/index.ts"]
     }
   },
   "include": ["src", "e2e", "vite.config.ts", "playwright.config.ts"]

@@ -62,7 +62,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@aether-rt/server@workspace:packages/server":
+"@aether-rt/server@workspace:*, @aether-rt/server@workspace:packages/server":
   version: 0.0.0-use.local
   resolution: "@aether-rt/server@workspace:packages/server"
   dependencies:
@@ -77,6 +77,7 @@ __metadata:
     "@aether-rt/client": "workspace:*"
     "@aether-rt/protocol": "workspace:*"
     "@aether-rt/react": "workspace:*"
+    "@aether-rt/server": "workspace:*"
     "@playwright/test": "npm:^1.66.1"
     "@testing-library/dom": "npm:^10.4.2"
     "@testing-library/react": "npm:^16.3.3"

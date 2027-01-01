@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const server = `${root}.dev/aether-e2e`;
+const node = `${root}.dev/aether-node`; // the real one, for the sign-in tests
 const generated = `${root}.dev/generated`; // when buf last ran here
 
 function run(cmd, args, options = {}) {
@@ -122,9 +123,14 @@ The class is kept in .dev/demo; delete that folder to start over. Ctrl-C stops e
 
 function e2e(args) {
   build();
+  run('go', ['build', '-o', node, './cmd/aether-node'], { cwd: `${root}go` });
   run('yarn', ['workspace', '@aether/web', 'build']);
   run('yarn', ['workspace', '@aether/web', 'playwright', 'test', ...args], {
-    env: { ...process.env, AETHER_SERVER_BIN: process.env.AETHER_SERVER_BIN ?? server },
+    env: {
+      ...process.env,
+      AETHER_SERVER_BIN: process.env.AETHER_SERVER_BIN ?? server,
+      AETHER_NODE_BIN: process.env.AETHER_NODE_BIN ?? node,
+    },
   });
 }
 

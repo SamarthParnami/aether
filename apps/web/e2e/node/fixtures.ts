@@ -41,7 +41,7 @@ export class Person {
   constructor(
     readonly name: string,
     readonly net: FaultProxy,
-    private readonly lesson: Lesson,
+    private readonly lesson: Lesson<{ port: number }>,
     { ttl, client, ...options }: JoinOptions,
   ) {
     this.room = new Room({
@@ -94,13 +94,14 @@ export class Person {
   }
 }
 
-export class Lesson {
+/** `S` is the server it is on. */
+export class Lesson<S extends { port: number } = AetherServer> {
   private readonly people: Person[] = [];
   private readonly others = new Set<string>();
 
   constructor(
     readonly room: string,
-    readonly server: AetherServer,
+    readonly server: S,
   ) {}
 
   async join(name: string, options: JoinOptions = {}): Promise<Person> {
