@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -55,7 +55,6 @@ type Tokens struct {
 	check   *gateway.JWTAuthenticator
 	now     func() time.Time
 	asked   func(c Caller, code string)
-	rand    func(n int64) int64 // 0 to n-1
 }
 
 // NewTokens signs with keys for whoever is in the list of secrets. asked, if not nil, hears of every
@@ -72,9 +71,7 @@ func NewTokens(secrets *Secrets, keys *Keys, now func() time.Time, asked func(c 
 	if asked == nil {
 		asked = func(Caller, string) {}
 	}
-	return &Tokens{
-		adapter: secrets, secrets: secrets, keys: keys, check: check, now: now, asked: asked, rand: rand.Int64N,
-	}, nil
+	return &Tokens{adapter: secrets, secrets: secrets, keys: keys, check: check, now: now, asked: asked}, nil
 }
 
 // Authenticate implements gateway.Authenticator: it checks a token as the gateway does, and that the
@@ -112,8 +109,6 @@ type refusal struct {
 	Message string `json:"message"` // for people; it may change
 }
 
-func (r *refusal) Error() string { return r.Code + ": " + r.Message }
-
 func invalid(format string, args ...any) *refusal {
 	return &refusal{http.StatusBadRequest, CodeInvalidRequest, fmt.Sprintf(format, args...)}
 }
@@ -149,12 +144,12 @@ func (t *Tokens) serve(w http.ResponseWriter, r *http.Request) (Caller, tokenAns
 	case err != nil:
 		return Caller{}, tokenAnswer{}, &refusal{http.StatusServiceUnavailable, CodeUnavailable, "cannot check who is asking"}
 	}
-	data, err := readAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
 		return caller, tokenAnswer{}, invalid("the body is cut short, or over %d bytes", maxBodyBytes)
 	}
 	var ask tokenRequest
-	if err := strictJSON(data, &ask); err != nil {
+	if err := strictJSON(data, &ask, "participantId", "name", "role", "rooms", "ttlSeconds"); err != nil {
 		return caller, tokenAnswer{}, invalid("the body must be a JSON object with participantId, name, role, rooms and ttlSeconds: %v", err)
 	}
 	ttl, no := checkAsk(caller, &ask)
@@ -174,7 +169,7 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 	case len(id) > maxIDBytes:
 		return 0, invalid("participantId is over %d bytes", maxIDBytes)
 	case !plainID(id):
-		return 0, invalid("participantId has a control character or broken text in it, or a space at one end")
+		return 0, invalid("participantId has a character in it that nobody can see, broken text, or a space at one end")
 	case len(id) >= len(ServicePrefix) && strings.EqualFold(id[:len(ServicePrefix)], ServicePrefix):
 		return 0, invalid("participantId starts with %q, which is for backends", ServicePrefix)
 	case ask.Role == "": // gateway.ParseRole would read it as student
@@ -219,11 +214,10 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 	return time.Duration(s) * time.Second, nil
 }
 
-// plainID: two different ids must never become the same one on the way (broken UTF-8 turns into
-// U+FFFD), nor look the same in a log.
+// plainID: two different ids must never become the same one on the way (broken text turns into
+// U+FFFD), nor look the same to a person.
 func plainID(id string) bool {
-	return utf8.ValidString(id) && strings.TrimSpace(id) == id &&
-		!strings.ContainsFunc(id, func(c rune) bool { return c == utf8.RuneError || unicode.IsControl(c) })
+	return utf8.ValidString(id) && strings.TrimSpace(id) == id && !strings.ContainsFunc(id, gateway.Hidden)
 }
 
 // issue signs the token. It ends up to a tenth early, at random: a class that signed in together must
@@ -235,7 +229,7 @@ func (t *Tokens) issue(c Caller, ask tokenRequest, ttl time.Duration) (tokenAnsw
 	}
 	now := t.now()
 	seconds := int64(ttl / time.Second)
-	expires := now.Unix() + seconds - t.rand(seconds/10+1)
+	expires := now.Unix() + seconds - rand.Int64N(seconds/10+1)
 	claims := jwt.MapClaims{
 		"iss": issuer, "aud": issuer, "sub": ask.ParticipantID, "role": ask.Role, "rooms": ask.Rooms,
 		"iat": now.Unix(), "exp": expires, secretClaim: c.Credential,

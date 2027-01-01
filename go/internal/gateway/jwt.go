@@ -471,12 +471,18 @@ func ValidRoomID(id string) bool {
 		return false
 	}
 	for _, c := range id {
-		if c == utf8.RuneError || unicode.IsSpace(c) || unicode.IsControl(c) ||
-			unicode.Is(unicode.Cf, c) || unicode.Is(unicode.Co, c) || isNoncharacter(c) {
+		if unicode.IsSpace(c) || Hidden(c) {
 			return false
 		}
 	}
 	return true
+}
+
+// Hidden reports whether c has no place in an id, because a person would not see it, or would see
+// something else: a control, format, private-use or broken character, or a noncharacter.
+func Hidden(c rune) bool {
+	return c == utf8.RuneError || unicode.IsControl(c) ||
+		unicode.Is(unicode.Cf, c) || unicode.Is(unicode.Co, c) || isNoncharacter(c)
 }
 
 // isNoncharacter reports the 66 Unicode noncharacters: U+FDD0–U+FDEF and the last two code points

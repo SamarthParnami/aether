@@ -175,6 +175,13 @@
       "status": 403
     },
     {
+      "name": "another room, for an admin",
+      "secret": "one-room-admin",
+      "ask": { "participantId": "head-1", "role": "admin", "rooms": ["physics-101"] },
+      "code": "NOT_ALLOWED",
+      "status": 403
+    },
+    {
       "name": "a second longer than allowed",
       "secret": "good",
       "ask": {

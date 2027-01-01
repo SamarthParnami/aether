@@ -71,7 +71,8 @@ func newSigningKey(args []string, stdout, stderr io.Writer) int {
 	line, err := json.Marshal(key)
 	if err == nil {
 		_, err = fmt.Fprintf(stdout, "A signing key, for \"keys\" in the key file of every Aether server. Keep it secret: whoever has it can sign\n"+
-			"anybody in. Servers sign with it from %s on, or at once if it is their first.\n\n"+
+			"anybody in. Servers sign with it from %s on, but not before they have known it for a few\n"+
+			"minutes. An only key signs at once.\n\n"+
 			"  %s\n", key.SignFrom.Format(time.RFC3339), line)
 	}
 	if err != nil {

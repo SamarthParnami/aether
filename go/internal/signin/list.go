@@ -115,7 +115,7 @@ func parseList(data []byte) ([]Entry, error) {
 			"treat that secret as leaked, and make a new one")
 	}
 	var f listFile
-	if err := strictJSON(data, &f); err != nil {
+	if err := strictJSON(data, &f, "secrets", "id", "backend", "sha256", "roles", "rooms", "maxTtlSeconds", "leaked"); err != nil {
 		return nil, fmt.Errorf("not a list of secrets: %w", err)
 	}
 	if f.Secrets == nil {

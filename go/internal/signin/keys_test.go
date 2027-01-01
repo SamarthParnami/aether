@@ -49,7 +49,7 @@ func TestNewKeyTakesOverOnceEveryServerKnowsIt(t *testing.T) {
 	if want := start.Add(15 * time.Minute); !a.SignFrom.Equal(want) {
 		t.Fatalf("it signs from %v, want %v", a.SignFrom, want)
 	}
-	loadKeys(t, NewKeys(time.Now), a)
+	loadKeys(t, NewKeys(time.Now, 0), a)
 }
 
 // Every server has the same file and comes to the same answer, whatever the order in it.
@@ -57,7 +57,7 @@ func TestWhichKeySigns(t *testing.T) {
 	old, current, next := newKey(start.Add(-48*time.Hour)), newKey(start), newKey(start.Add(time.Hour))
 	c := &clock{}
 	for _, order := range [][]Key{{old, current, next}, {next, current, old}, {current, next, old}} {
-		k := NewKeys(c.now)
+		k := NewKeys(c.now, 0)
 		if _, ok := k.signer(); ok {
 			t.Fatal("something signs without any key")
 		}
@@ -82,9 +82,55 @@ func TestWhichKeySigns(t *testing.T) {
 	}
 }
 
+// The file reaches the servers long after the key was made: the first one that reads it must not sign
+// with a key that the others do not know.
+func TestALateKeyWaitsUntilEveryServerKnowsIt(t *testing.T) {
+	c := &clock{start}
+	k := NewKeys(c.now, 5*time.Minute)
+	old, late, soon := newKey(start.Add(-time.Hour)), newKey(start.Add(-time.Minute)), newKey(start.Add(time.Hour))
+	signs := func(what string, at time.Duration, want Key) {
+		t.Helper()
+		c.t = start.Add(at)
+		if got, _ := k.signer(); got.id != want.ID {
+			t.Errorf("%s: %s signs, want %s", what, got.id, want.ID)
+		}
+	}
+	loadKeys(t, k, old)
+	loadKeys(t, k, old, late)
+	signs("just learned", 0, old)
+	if _, err := k.VerificationKey(t.Context(), late.ID); err != nil {
+		t.Errorf("it has to check tokens from the start: %v", err)
+	}
+	c.t = start.Add(4 * time.Minute)
+	loadKeys(t, k, old, late, soon) // another change of the file does not start the wait again
+	signs("a moment before", 5*time.Minute-time.Second, old)
+	signs("after the wait", 5*time.Minute, late)
+	signs("a key that came in time", time.Hour-time.Second, late)
+	signs("on its moment", time.Hour, soon)
+
+	// The moment is moved by hand: that counts.
+	sooner := soon
+	sooner.SignFrom = start.Add(30 * time.Minute)
+	c.t = start.Add(10 * time.Minute)
+	loadKeys(t, k, old, late, sooner)
+	signs("moved", 30*time.Minute, sooner)
+
+	// A key leaked, and another one is in its place: it is the only one, and signs at once.
+	instead := newKey(start.Add(99 * time.Hour))
+	loadKeys(t, k, instead)
+	signs("in place of a leaked one", 30*time.Minute, instead)
+
+	// A server that starts has the file as it is, and cannot tell what is new in it.
+	fresh := NewKeys(c.now, 5*time.Minute)
+	loadKeys(t, fresh, old, late)
+	if got, _ := fresh.signer(); got.id != late.ID {
+		t.Errorf("after a start: %s signs, want %s", got.id, late.ID)
+	}
+}
+
 func TestEveryKeyInTheFileChecks(t *testing.T) {
 	old, next := newKey(start), newKey(start.Add(time.Hour))
-	k := NewKeys((&clock{start}).now)
+	k := NewKeys((&clock{start}).now, 0)
 	loadKeys(t, k, old, next)
 	for _, key := range []Key{old, next} {
 		seed, _ := base64.StdEncoding.DecodeString(key.PrivateKey)
@@ -106,7 +152,7 @@ func TestKeyFilesThatAreRefused(t *testing.T) {
 	good, other := newKey(start), newKey(start.Add(time.Hour))
 	change := func(k Key, f func(*Key)) Key { f(&k); return k }
 	ok := string(keyData(t, good))
-	k := NewKeys((&clock{start}).now)
+	k := NewKeys((&clock{start}).now, 0)
 	loadKeys(t, k, good)
 	for name, tc := range map[string]struct{ data, want string }{
 		"empty":            {"", "not a list of signing keys"},
@@ -119,7 +165,7 @@ func TestKeyFilesThatAreRefused(t *testing.T) {
 		"no signFrom":      {strings.Replace(ok, `"signFrom"`, `"signfrom2"`, 1), "not one of kid"},
 		"a key as a field": {strings.Replace(ok, `"kid"`, `"`+good.PrivateKey+`"`, 1), "not one of kid"},
 		"a key as a time":  {strings.Replace(ok, `"signFrom":"`, `"signFrom":"`+good.PrivateKey, 1), "not one of kid"},
-		"just a key":       {good.PrivateKey, "no JSON"},
+		"just a key":       {"x" + good.PrivateKey, "no JSON"},
 		"signFrom twice":   {strings.Replace(ok, `"kid"`, `"signFrom":"2020-01-01T00:00:00Z","kid"`, 1), "there twice"},
 		"signFrom zero":    {string(keyData(t, change(good, func(k *Key) { k.SignFrom = time.Time{} }))), "signFrom is missing"},
 		"kid twice":        {string(keyData(t, good, change(other, func(k *Key) { k.ID = good.ID }))), "kid is there twice"},
