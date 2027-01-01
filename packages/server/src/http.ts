@@ -37,7 +37,8 @@ export class Http {
   }
 
   /** Posts JSON and returns the JSON that comes back. Only for calls that may safely happen twice. */
-  async post(path: string, body: object): Promise<Record<string, unknown>> {
+  async post(path: string, request: object): Promise<Record<string, unknown>> {
+    const body = json(request);
     for (let second = false; ; second = true) {
       try {
         const answer = await this.#once(path, body);
@@ -52,42 +53,64 @@ export class Http {
     }
   }
 
-  async #once(path: string, body: object): Promise<Record<string, unknown>> {
+  async #once(path: string, body: string): Promise<Record<string, unknown>> {
     let status: number;
     let text: string;
     try {
       const res = await fetch(this.#url + path, {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.#secret}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body,
         // Following one would send the secret to wherever it points.
         redirect: 'manual',
         signal: AbortSignal.timeout(TRY_MS),
       });
       status = res.status;
       text = await res.text();
-    } catch (cause) {
-      throw new AetherError('UNAVAILABLE', 'could not reach Aether', { retryable: true, cause });
+    } catch (err) {
+      const why = withoutSecrets(reasons(err).join(': '));
+      throw new AetherError('UNAVAILABLE', `could not reach Aether: ${why}`, { retryable: true });
     }
-    const answer = jsonObject(text);
+    // Whatever answered was sent the secret, so make sure that it is not in what it says.
+    const answer = jsonObject(withoutSecrets(text));
     if (status === 200 && answer) return answer;
     // 502 to 504 and 429 come from something in between, mostly as a page of HTML.
     if (status >= 500 || status === 429)
-      throw new AetherError('UNAVAILABLE', this.#say(answer, `Aether answered ${status}`), {
+      throw new AetherError('UNAVAILABLE', said(answer, `Aether answered ${status}`), {
         retryable: true,
       });
-    if (answer && typeof answer.code === 'string')
-      throw new AetherError(answer.code, this.#say(answer, answer.code));
+    // Aether's own codes look like this. Something in between may have a `code` too.
+    if (answer && typeof answer.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(answer.code))
+      throw new AetherError(answer.code, said(answer, answer.code));
     throw new AetherError(
       'UNEXPECTED_ANSWER',
       `got ${status} from something that is not Aether’s token address: check url`,
     );
   }
+}
 
-  /** What the server said. Whatever answered was sent the secret, so make sure that it is not in there. */
-  #say(answer: Record<string, unknown> | undefined, otherwise: string): string {
-    const said = typeof answer?.message === 'string' ? answer.message : otherwise;
-    return said.replaceAll(this.#secret, 'aether_sk_…').slice(0, 500);
+/**
+ * What went wrong, from the outside in: `fetch failed`, and then why. Only the texts: the error itself can
+ * hold everything that came back, and whatever answered may have sent our own request back.
+ */
+function reasons(err: unknown): string[] {
+  if (!(err instanceof Error)) return [String(err)];
+  const { code } = err as { code?: unknown };
+  const own = err.message || (typeof code === 'string' ? code : err.name);
+  return err.cause === undefined ? [own] : [own, ...reasons(err.cause)];
+}
+
+/** Any secret, also one that is cut short. */
+const withoutSecrets = (text: string): string => text.replace(/aether_sk_\w*/gi, 'aether_sk_…');
+
+const said = (answer: Record<string, unknown> | undefined, otherwise: string): string =>
+  (typeof answer?.message === 'string' ? answer.message : otherwise).slice(0, 500);
+
+function json(request: object): string {
+  try {
+    return JSON.stringify(request);
+  } catch {
+    throw new AetherError('INVALID_REQUEST', 'the request has something in it that JSON has not');
   }
 }
 

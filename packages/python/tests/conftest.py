@@ -55,6 +55,14 @@ class FakeAether:
         self.answers.append(answer)
         return self
 
+    def says_raw(self, data: bytes) -> "FakeAether":
+        def answer(handler: BaseHTTPRequestHandler) -> None:
+            handler.connection.sendall(data)
+            handler.close_connection = True
+
+        self.answers.append(answer)
+        return self
+
     def hangs_up(self) -> "FakeAether":
         self.answers.append(lambda handler: handler.connection.close())
         return self

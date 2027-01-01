@@ -6,6 +6,7 @@ import logging
 import pickle
 import time
 import traceback
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -147,6 +148,27 @@ async def test_does_not_double_the_calls_while_aether_is_down(
     assert await calls_of_one() == 2
 
 
+async def test_does_not_try_twice_for_long_while_every_other_call_fails(
+    fake: FakeAether, connect: Connect, secret: str
+) -> None:
+    create = connect(fake.url, secret)
+    for _ in range(60):
+        fake.says(503, {}).says(200, TOKEN)
+    for _ in range(60):
+        with contextlib.suppress(AetherError):
+            await create(**ASHA)
+    assert len(fake.calls) <= 67
+
+
+async def test_sends_nothing_that_it_cannot_write_down_and_does_not_blame_aether(
+    fake: FakeAether, connect: Connect, secret: str
+) -> None:
+    err = await failure(connect(fake.url, secret), **{**ASHA, "participant_id": uuid.uuid4()})
+    assert (err.code, err.retryable) == ("INVALID_REQUEST", False)
+    assert "UUID" in str(err)
+    assert fake.calls == []
+
+
 async def test_gives_up_on_a_server_that_never_answers(
     fake: FakeAether, connect: Connect, secret: str
 ) -> None:
@@ -154,14 +176,14 @@ async def test_gives_up_on_a_server_that_never_answers(
     started = time.monotonic()
     err = await failure(connect(fake.url, secret))
     assert (err.code, err.retryable) == ("UNAVAILABLE", True)
-    assert type(err.__cause__).__name__ == "ReadTimeout"
+    assert str(err).startswith("could not reach Aether: ReadTimeout")
     assert time.monotonic() - started < 6  # an app gives its getToken ten seconds
 
 
 async def test_nobody_listens(connect: Connect, secret: str) -> None:
     err = await failure(connect("http://127.0.0.1:1", secret))
     assert (err.code, err.retryable) == ("UNAVAILABLE", True)
-    assert type(err.__cause__).__name__ == "ConnectError"
+    assert str(err).startswith("could not reach Aether: ConnectError: ")
 
 
 @pytest.mark.parametrize(
@@ -174,8 +196,18 @@ async def test_nobody_listens(connect: Connect, secret: str) -> None:
         (200, {"token": "a.b.c"}),
         (404, "404 page not found"),
         (401, "who are you?"),
+        (404, {"code": "route_not_found", "message": "no"}),
     ],
-    ids=["a page", "another JSON", "a list", "an empty token", "no length", "404", "a login page"],
+    ids=[
+        "a page",
+        "another JSON",
+        "a list",
+        "an empty token",
+        "no length",
+        "404",
+        "a login page",
+        "a gateway with codes of its own",
+    ],
 )
 async def test_something_that_is_not_aether(
     fake: FakeAether, connect: Connect, secret: str, status: int, body: object
@@ -258,21 +290,34 @@ async def test_the_secret_is_in_nothing_that_can_be_printed(
     fake.answers.clear()
     fake.says(502, f"<pre>Authorization: Bearer {secret}</pre>")
     proxied = await failure(create)
+    fake.answers.clear()
+    fake.says(400, {"code": f"NO_{secret}", "message": f"cut short: {secret[:40]}"})
+    in_the_code = await failure(create)
+    # Not HTTP at all. httpx then quotes what it got.
+    fake.answers.clear()
+    fake.says_raw(f"HTTP/1.1 200 OK\r\nYou sent: Bearer {secret}\r\n\r\n".encode())
+    with caplog.at_level(logging.INFO):  # at DEBUG, httpcore logs such an answer as it came
+        not_http = await failure(create)
+    assert (not_http.code, not_http.retryable) == ("UNAVAILABLE", True)
+    # An answer that says it is packed, and is not.
+    fake.answers.clear()
+    fake.says(200, f"Bearer {secret}", {"Content-Encoding": "gzip"})
+    not_packed = await failure(create)
+    assert (not_packed.code, not_packed.retryable) == ("UNAVAILABLE", True)
     gone = await failure(connect("http://127.0.0.1:1", secret))
     fake.answers.clear()
     fake.never_answers()
     silent = await failure(create)
 
     printed = [caplog.text]
-    for err in (echoed, proxied, gone, silent):
+    for err in (echoed, proxied, in_the_code, not_http, not_packed, gone, silent):
         printed += [
             repr(err),
             *traceback.TracebackException.from_exception(err, capture_locals=True).format(),
         ]
-        cause = err.__cause__
-        if cause is not None:
-            request = cause.request  # type: ignore[attr-defined]
-            printed += [repr(vars(cause)), repr(request.headers.raw)]
+        # What httpx raised has the request and all that came back, so nothing may lead there.
+        assert err.__cause__ is None
+        assert err.__context__ is None
     with Aether(fake.url, secret=secret) as aether:
         printed += [repr(aether), repr(vars(aether)), repr(vars(aether.tokens))]
     text = "\n".join(printed)

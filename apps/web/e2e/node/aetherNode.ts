@@ -49,11 +49,16 @@ export class AetherNode {
   static async start(): Promise<AetherNode> {
     const dir = await mkdtemp(join(tmpdir(), 'aether-node-'));
     const node = new AetherNode(await freePort(), await freePort(), dir);
-    await node.setSecrets();
-    await node.setKeys(await node.newKey());
-    await writeFile(join(dir, 'client-id'), randomBytes(32).toString('hex'), { mode: 0o600 });
-    await node.up();
-    return node;
+    try {
+      await node.setSecrets();
+      await node.setKeys(await node.newKey());
+      await writeFile(join(dir, 'client-id'), randomBytes(32).toString('hex'), { mode: 0o600 });
+      await node.up();
+      return node;
+    } catch (err) {
+      await node.remove(); // nobody else has it yet
+      throw err;
+    }
   }
 
   private async up(): Promise<void> {

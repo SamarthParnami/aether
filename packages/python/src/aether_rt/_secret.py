@@ -31,12 +31,13 @@ class Secret:
         """Return the secret itself, for the one header that it goes into."""
         return self._value
 
-    def hide_in(self, text: str) -> str:
-        """Take the secret out of a text that came from somewhere else."""
-        return text.replace(self._value, "aether_sk_…")
-
     def __repr__(self) -> str:
         return "Secret(aether_sk_…)"
+
+
+def without_secrets(text: str) -> str:
+    """Take out any secret, also one that is cut short, of a text that came from elsewhere."""
+    return re.sub(r"aether_sk_\w*", "aether_sk_…", text, flags=re.ASCII | re.IGNORECASE)
 
 
 def checksum(text: str) -> str:

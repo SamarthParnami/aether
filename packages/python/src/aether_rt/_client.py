@@ -44,11 +44,14 @@ class AsyncAether(_Calls):
             await asyncio.sleep(pause)
 
     async def _once(self, path: str, body: Mapping[str, object]) -> Answer:
+        request = self._request(path, body)
         try:
-            response = await self._http.post(**self._request(path, body))
-        except httpx.TransportError as err:
-            raise self._unreachable(err) from err
-        return self._read(response)
+            response = await self._http.post(**request)
+        except httpx.RequestError as err:
+            failed = self._unreachable(err)
+        else:
+            return self._read(response)
+        raise failed  # out here, so that it does not lead to what httpx raised
 
     async def aclose(self) -> None:
         """Close its connections."""
@@ -88,11 +91,14 @@ class Aether(_Calls):
             time.sleep(pause)
 
     def _once(self, path: str, body: Mapping[str, object]) -> Answer:
+        request = self._request(path, body)
         try:
-            response = self._http.post(**self._request(path, body))
-        except httpx.TransportError as err:
-            raise self._unreachable(err) from err
-        return self._read(response)
+            response = self._http.post(**request)
+        except httpx.RequestError as err:
+            failed = self._unreachable(err)
+        else:
+            return self._read(response)
+        raise failed  # out here, so that it does not lead to what httpx raised
 
     def close(self) -> None:
         """Close its connections."""
