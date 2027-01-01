@@ -37,7 +37,8 @@ export class Http {
   }
 
   /** Posts JSON and returns the JSON that comes back. Only for calls that may safely happen twice. */
-  async post(path: string, body: object): Promise<Record<string, unknown>> {
+  async post(path: string, request: object): Promise<Record<string, unknown>> {
+    const body = json(request);
     for (let second = false; ; second = true) {
       try {
         const answer = await this.#once(path, body);
@@ -52,14 +53,14 @@ export class Http {
     }
   }
 
-  async #once(path: string, body: object): Promise<Record<string, unknown>> {
+  async #once(path: string, body: string): Promise<Record<string, unknown>> {
     let status: number;
     let text: string;
     try {
       const res = await fetch(this.#url + path, {
         method: 'POST',
         headers: { Authorization: `Bearer ${this.#secret}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body,
         // Following one would send the secret to wherever it points.
         redirect: 'manual',
         signal: AbortSignal.timeout(TRY_MS),
@@ -78,7 +79,8 @@ export class Http {
       throw new AetherError('UNAVAILABLE', said(answer, `Aether answered ${status}`), {
         retryable: true,
       });
-    if (answer && typeof answer.code === 'string')
+    // Aether's own codes look like this. Something in between may have a `code` too.
+    if (answer && typeof answer.code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(answer.code))
       throw new AetherError(answer.code, said(answer, answer.code));
     throw new AetherError(
       'UNEXPECTED_ANSWER',
@@ -99,10 +101,18 @@ function reasons(err: unknown): string[] {
 }
 
 /** Any secret, also one that is cut short. */
-const withoutSecrets = (text: string): string => text.replace(/aether_sk_\w*/g, 'aether_sk_…');
+const withoutSecrets = (text: string): string => text.replace(/aether_sk_\w*/gi, 'aether_sk_…');
 
 const said = (answer: Record<string, unknown> | undefined, otherwise: string): string =>
   (typeof answer?.message === 'string' ? answer.message : otherwise).slice(0, 500);
+
+function json(request: object): string {
+  try {
+    return JSON.stringify(request);
+  } catch {
+    throw new AetherError('INVALID_REQUEST', 'the request has something in it that JSON has not');
+  }
+}
 
 function jsonObject(text: string): Record<string, unknown> | undefined {
   try {

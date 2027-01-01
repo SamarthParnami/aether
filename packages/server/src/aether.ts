@@ -40,10 +40,10 @@ function refuseOutsideAServer(): void {
   // test that pretends to be a browser still has one.
   const { process } = globalThis as { process?: { versions?: Record<string, string | undefined> } };
   const versions = process?.versions;
-  if (versions?.node && !versions.electron) return;
+  if (versions?.node && !versions.electron && !versions.nw) return;
   throw new AetherError(
     'INVALID_OPTIONS',
-    '@aether-rt/server only runs on a server: in a browser or an app, everybody could read the ' +
+    '@aether-rt/server needs a server with Node 22 or newer: in a browser or an app, everybody could read the ' +
       'secret. Use @aether-rt/client there, and get its token from your backend.',
   );
 }
