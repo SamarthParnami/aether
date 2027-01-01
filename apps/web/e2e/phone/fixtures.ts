@@ -234,24 +234,27 @@ export class Phone {
 const isMine = ({ body }: Event): boolean =>
   body?.kind.case === 'kvSet' && body.kind.value.key.startsWith('sam/');
 
+/** The background tasks that UIKit begins in any app. */
+const UIKITS =
+  /^(com\.apple\.|_UI|Launch Background Task for Coalescing$|Persistent SceneSession Map Update$)/;
+
 /**
  * Whether iOS ended the app because a background task had not ended in time (0x2182BAD2). On a busy machine the
- * app gets no time at all in the background, and then it is UIKit's own task for its drawing. Any other end of
- * the app, a crash above all, is a finding.
+ * app gets no time at all in the background, and then it is a task of UIKit's own. If the app had any other task,
+ * it may be that one, and a finding. So is any other end of the app, a crash above all.
  */
 function iosEndedTheApp(results: string): boolean {
   if (OS !== 'ios' || !existsSync(results)) return false;
   return readdirSync(results, { recursive: true, encoding: 'utf8' })
     .filter((file) => file.endsWith('device-simulator.log'))
-    .some((file) =>
-      readFileSync(`${results}/${file}`, 'latin1')
-        .split('\n')
-        .some((line) =>
-          ['Terminating with context', 'code:0x2182BAD2', `app<${APP_ID}`].every((s) =>
-            line.includes(s),
-          ),
-        ),
-    );
+    .some((file) => {
+      const lines = readFileSync(`${results}/${file}`, 'latin1').split('\n');
+      const marks = ['Terminating with context', 'code:0x2182BAD2', `app<${APP_ID}`];
+      const ended = lines.some((line) => marks.every((mark) => line.includes(mark)));
+      const begun = / HelloWorld\[\d+\].* Created background task .*taskName = (.*), creationTime/;
+      const tasks = lines.flatMap((line) => begun.exec(line)?.[1] ?? []);
+      return ended && tasks.every((name) => UIKITS.test(name));
+    });
 }
 
 /** Says in the log when this process, or the server, stands still for seconds: then so does the phone. */
