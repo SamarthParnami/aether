@@ -315,10 +315,10 @@ it places every room its clients touch on itself and takes each over. The second
 the deposed owner's next acquire is refused and its next append conflicts, so the room never has
 two owners writing and no committed event is lost. The cost is a needless takeover per room touched.
 **How often:** only when a node's clock is ahead of the owner's by more than the lease's remaining
-time (up to the 10s TTL), so never on NTP-synced nodes (well under 100ms apart). **What it costs
-when it happens:** one in-flight write from the deposed owner can still land before its next append
-conflicts, and the log stays linear (one writer per `room_seq`); the deposed owner's watchers keep
-reading off the shared log on its 3s poll until they reconnect; and rooms pile onto the skewed
+time (up to the TTL, 6 s in `aether-node`), so never on NTP-synced nodes (well under 100ms apart). **What it costs
+when it happens:** one in-flight write from the deposed owner can still land until the new owner has fenced
+the log (`ErrFenced` from then on), and the log stays linear (one writer per `room_seq`); the deposed owner's
+renewal pass ends its watchers' streams within a third of the TTL, and they go to the new owner; and rooms pile onto the skewed
 node, so if it then dies they freeze for TTL plus the skew before anyone may take them.
 `TestKnownLimitCoLocatedFastNodeTakesALiveRoom` pins this as a known limit. The fix belongs in
 `coord.Claim`: take a lease over only once it has been expired for longer than the maximum
@@ -705,7 +705,7 @@ it, and §3.2 is the one that stands.
 ```text
 1. stop the heartbeat loop            ← new; easy to omit and silently wrong if omitted
 2. Registry.Deregister(nodeID)        ← immediate; does not wait out the registration TTL
-3. wait 2× the view refresh interval  ← gateways converge on the node's absence
+3. wait 4× the view refresh interval  ← gateways converge on the node's absence (gateway.ViewMaxAge, plus one)
 4. Runtime.SetDraining(true)          ← refuse NEW rooms; catches whatever slipped through
 5. release each room                  ← survivors claim at once instead of after a lease TTL
 6. exit
