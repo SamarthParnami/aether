@@ -57,7 +57,7 @@ const (
 // pause is what a room remembers of a store that does not answer. Guarded by Runtime.mu.
 type pause struct {
 	fails int       // calls in a row that went unanswered
-	since time.Time // the first of them
+	since time.Time // the one that began the first pause
 	err   error     // what the last of them said
 	until time.Time // no call before this
 }
@@ -70,8 +70,8 @@ func longestPause(ttl time.Duration) time.Duration { return max(ttl/6, 1) }
 
 // failed notes a call for the room that the store did not answer, at now.
 func (p *pause) failed(roomID string, now time.Time, ttl time.Duration, err error) {
-	if p.fails == 0 {
-		p.since = now
+	if p.fails < pauseAfter {
+		p.since = now // the ones before it may be old, in a room where little happens
 	}
 	p.fails++
 	p.err = err
@@ -267,16 +267,25 @@ func (r *Runtime) dropCopyLocked(roomID string) {
 // the copy, which is that event if it landed. If this node has lost the room meanwhile and does not know it, the next
 // owner's events come too. They belong there as well, and the next write is refused.
 //
-// The copy has to be the beginning of that log. So the copy's last event is read again with them, if there is one to
-// compare. If it is another one, or the log does not get that far, the room has expired and started over: the copy is
-// dropped, and ok is false.
+// The copy has to be the beginning of that log. So the copy's last event is read again with them. If it is another
+// one, or the log does not get that far, the room has expired and started over: the copy is dropped, and ok is false.
+// It is false too for a copy that is as its snapshot was, and has no event to compare. To read that room again costs
+// little more. Until that is done the copy stays, and cursors go on by it.
 //
 // An Append can land after this has looked. The next one then finds its place taken, and the copy is dropped.
 //
 // Caller must hold the room's lock, and not r.mu, with token from acquire.
 func (r *Runtime) catchUp(ctx context.Context, roomID string, token uint64, c *roomCopy) (ok bool, err error) {
 	from := c.Seq()
-	if c.last != nil {
+	if from > 0 {
+		if c.last == nil {
+			r.mu.Lock()
+			defer r.mu.Unlock()
+			if rec := r.owned[roomID]; rec != nil {
+				rec.was = from
+			}
+			return false, nil
+		}
 		from--
 	}
 	events, err := r.log.Read(ctx, roomID, from)

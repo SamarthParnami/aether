@@ -710,6 +710,100 @@ func TestACatchUpThatFindsAnotherLog(t *testing.T) {
 	}
 }
 
+// TestACatchUpOfARestoredRoom: the copy of a room that was taken over ends with the last event after the snapshot, and
+// that one is compared. If there was none after it, nothing can be, and the room is read anew: its log may be another.
+func TestACatchUpOfARestoredRoom(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		events             uint64 // in the log when the room is taken over, with a snapshot at 4
+		log                string // the one that the room has after the write that was not answered
+		want               uint64 // how many events are in that one
+		rebuilds, caughtUp uint64
+	}{
+		{"events after the snapshot", 6, "old", 6, 1, 1},
+		{"none after it", 4, "old", 4, 2, 0},
+		{"none after it, and another log that is longer", 4, "new", 6, 2, 0},
+		{"none after it, and another log that is shorter", 4, "new", 2, 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fill := func(log logstore.LogStore, name string, events uint64, opts ...roomruntime.Option) {
+					rt := roomruntime.New(log, fanout.NewMemory(), opts...)
+					for seq := range events {
+						if _, _, err := rt.Commit(bg, "room", "somebody", seq+1, kvBody(fmt.Sprint(name, seq+1), "v")); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				log := &scriptLog{Memory: logstore.NewMemory()}
+				fill(log, "old", tc.events, roomruntime.WithSnapshotEvery(4), roomruntime.WithSnapshotsAtOnce())
+				rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(), roomruntime.WithLeaseTTL(time.Hour))
+				if _, err := rt.Join(bg, "room"); err != nil {
+					t.Fatal(err)
+				}
+				log.onAppend = silent
+				_ = commitErr(bg, rt, "room", "student", 1)
+				log.onAppend, log.onRead = nil, func() error { return errSilent }
+				if _, err := rt.Join(bg, "room"); !errors.Is(err, logstore.ErrUnavailable) {
+					t.Fatalf("a join while the log is down = %v, want ErrUnavailable", err)
+				}
+				if err := rt.Broadcast(bg, "room", "c", cursor(1), roomruntime.FromParticipant("ada")); err != nil {
+					t.Fatalf("a cursor while the log is down = %v, want it to go through", err)
+				}
+				log.onRead = nil
+				if tc.log == "new" {
+					log.Memory = logstore.NewMemory()
+					fill(log.Memory, tc.log, tc.want)
+				}
+				j, err := rt.Join(bg, "room")
+				if err != nil {
+					t.Fatal(err)
+				}
+				entries := j.GetSnapshot().GetState().GetEntries()
+				for seq := range tc.want {
+					if _, ok := entries[fmt.Sprint(tc.log, seq+1)]; !ok || j.GetCurrentSeq() != tc.want || len(entries) != int(tc.want) {
+						t.Fatalf("a join = %v, want the %d events of the %s log and no others", j, tc.want, tc.log)
+					}
+				}
+				if shorter := tc.want < tc.events; shorter != (rt.StartedOverRooms() == 1) {
+					t.Fatalf("the node knows of %d rooms that started over; its log is shorter: %v", rt.StartedOverRooms(), shorter)
+				}
+				if c := rt.StoreCounters(); c.Rebuilds != tc.rebuilds || c.CaughtUp != tc.caughtUp {
+					t.Fatalf("counted %+v, want %d rebuilds and %d catch-ups", c, tc.rebuilds, tc.caughtUp)
+				}
+			})
+		})
+	}
+}
+
+// TestOldFailuresDoNotMakeAPauseLonger: a pause is as long as the store's silence calls for, and ten minutes in which
+// nobody wrote are not silence.
+func TestOldFailuresDoNotMakeAPauseLonger(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 24 * time.Second
+		rt, log := pauseRig(t, roomruntime.WithLeaseTTL(ttl))
+		_, done, err := rt.OpenStream(bg, "room")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer done()
+		log.onAppend = silent
+		_ = commitErr(bg, rt, "room", "student", 1)
+		_ = commitErr(bg, rt, "room", "student", 1)
+		for range 100 { // the class only watches
+			time.Sleep(ttl / 4)
+			_ = rt.RenewOwned(bg)
+		}
+		_ = commitErr(bg, rt, "room", "student", 1)
+		log.onAppend = nil
+		if err := commitErr(bg, rt, "room", "student", 1); err == nil {
+			t.Fatal("a write right after the third failure went through, want a pause")
+		}
+		time.Sleep(ttl / 96)
+		mustCommit(t, rt, "room", "student", 1)
+	})
+}
+
 // TestASuccessEndsTheCount: after a Claim that is granted and a Fence that lands, two more failures are free.
 func TestASuccessEndsTheCount(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
