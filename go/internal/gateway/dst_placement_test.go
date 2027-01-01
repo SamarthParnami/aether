@@ -1416,7 +1416,7 @@ func (r rogueCoord) Renew(
 func (r rogueCoord) believe(
 	ctx context.Context, roomID, owner string, now time.Time, ttl time.Duration,
 ) (coord.Lease, bool, error) {
-	l, _, err := r.Coordinator.Current(ctx, roomID, now)
+	l, _, err := r.Current(ctx, roomID, now)
 	return coord.Lease{Owner: owner, Addr: owner, Expiry: now.Add(ttl), Token: l.Token}, err == nil, err
 }
 
