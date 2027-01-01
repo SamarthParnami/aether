@@ -5,12 +5,7 @@ on:
   merge_group:
   push:
     branches: [main]
-  workflow_dispatch: # for the release pull request: see release.yml
-  workflow_call: # once more, before a release
-    inputs:
-      ref:
-        description: The release's tag
-        type: string
+  workflow_call: # once more, before a release: see release.yml
 
 concurrency:
   # "ci" as well, because in a release github.workflow is the name of that one.
@@ -27,7 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }} # empty: what started this
           fetch-depth: 0
       - uses: bufbuild/buf-setup-action@v1
         with:
@@ -67,7 +61,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }} # empty: what started this
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
@@ -133,7 +126,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }} # empty: what started this
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:

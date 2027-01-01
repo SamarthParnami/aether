@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import json
 import random
 import string
@@ -26,6 +27,7 @@ class Call:
     method: str
     path: str
     authorization: str | None
+    cookie: str | None
     body: Any
 
 
@@ -63,6 +65,23 @@ class FakeAether:
         self.answers.append(answer)
         return self
 
+    def says_slowly(self, seconds: float) -> "FakeAether":
+        """Answer a byte at a time, so that each read gets something in time."""
+
+        def answer(handler: BaseHTTPRequestHandler) -> None:
+            data = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + b" " * 1000
+            until = time.monotonic() + seconds
+            with contextlib.suppress(OSError):  # whoever asked has gone
+                for byte in data:
+                    handler.connection.sendall(bytes([byte]))
+                    time.sleep(0.1)
+                    if time.monotonic() > until:
+                        break
+            handler.close_connection = True
+
+        self.answers.append(answer)
+        return self
+
     def hangs_up(self) -> "FakeAether":
         self.answers.append(lambda handler: handler.connection.close())
         return self
@@ -82,7 +101,13 @@ def fake() -> Iterator[FakeAether]:
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             it.calls.append(
-                Call(self.command, self.path, self.headers["Authorization"], json.loads(body))
+                Call(
+                    self.command,
+                    self.path,
+                    self.headers["Authorization"],
+                    self.headers["Cookie"],
+                    json.loads(body),
+                )
             )
             answer = it.answers.pop(0) if len(it.answers) > 1 else it.answers[0]
             answer(self)
