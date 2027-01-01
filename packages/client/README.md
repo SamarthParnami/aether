@@ -4,8 +4,8 @@ Live rooms that recover by themselves: everybody in a room sees the same state, 
 connection, a closed laptop or a crashed server it goes on where it was. This package is the core, for
 browsers and Node 22 or newer.
 
-**Building with React?** Use [@aether-rt/react](../react/README.md), or
-[@aether-rt/react-native](../react-native/README.md) on a phone. They are made of this, and say how
+**Building with React?** Use [@aether-rt/react](https://github.com/SamarthParnami/aether/blob/main/packages/react/README.md), or
+[@aether-rt/react-native](https://github.com/SamarthParnami/aether/blob/main/packages/react-native/README.md) on a phone. They are made of this, and say how
 signing in, going offline and errors work.
 
 <!-- runs: join.ts -->

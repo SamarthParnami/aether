@@ -20,7 +20,8 @@ export default defineConfig({
   use: { trace: 'off' },
   projects: [
     { name: 'node', testMatch: NODE },
-    { name: 'outside', use: devices['Desktop Chrome'], testMatch: OUTSIDE },
+    // Each packs the packages of this checkout, so one at a time.
+    { name: 'outside', use: devices['Desktop Chrome'], testMatch: OUTSIDE, workers: 1 },
     { name: 'chromium', use: devices['Desktop Chrome'], testIgnore: NO_PAGE },
     {
       name: 'firefox',

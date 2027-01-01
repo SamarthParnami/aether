@@ -13,9 +13,6 @@ on:
   workflow_dispatch:
   workflow_call: # see release.yml
     inputs:
-      ref:
-        description: The release's tag
-        type: string
       released:
         description: Run the tests with this version of the package, from PyPI
         type: string
@@ -43,8 +40,6 @@ jobs:
       UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }} # empty: what started this
       - uses: astral-sh/setup-uv@v7
       - uses: actions/setup-go@v5
         with:
@@ -70,8 +65,12 @@ jobs:
         env:
           VERSION: ${{ inputs.released }}
         run: |
-          # PyPI takes a moment to show a new version to everybody.
-          for _ in $(seq 20); do uv pip install --refresh "aether-rt==$VERSION" && break; sleep 10; done
+          # PyPI takes a moment to show a new version to everybody. uv sync has put this checkout here, which
+          # says that it is that version too: so install it again.
+          for _ in $(seq 20); do
+            uv pip install --refresh --reinstall-package aether-rt "aether-rt==$VERSION" && break
+            sleep 10
+          done
           uv run --no-sync python -c "import aether_rt; assert 'site-packages' in aether_rt.__file__, aether_rt.__file__"
           uv run --no-sync pytest
       # As pip would install it, next to nothing of this repo, and with the oldest versions it allows.
