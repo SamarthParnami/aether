@@ -2,7 +2,7 @@
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from threading import Lock
 from time import monotonic
 from typing import Any, Protocol
@@ -26,7 +26,7 @@ LEAST = 5.0
 # So this many go out, and the rest wait for their turn: up to TURN seconds, because nothing waits
 # for ever. A room that does not answer must not hold up the others, so most of it goes by room.
 AT_ONCE_IN_A_ROOM = 20
-AT_ONCE = 100
+AT_ONCE = 50
 TURN = 10.0
 
 
@@ -311,7 +311,7 @@ class AsyncRoom:
         self,
         room_id: str,
         commit: Callable[[str, EventBody, str | None], Awaitable[None]],
-        join: Callable[[str, bool], Awaitable[LiveRoom]],
+        join: Callable[[str, bool], Coroutine[Any, Any, LiveRoom]],
     ) -> None:
         self._room_id = room_id
         self._commit = commit

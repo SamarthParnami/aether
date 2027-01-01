@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncIterator, Callable, Generator
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from types import TracebackType
 from typing import Any, Generic, Literal, TypeAlias, TypeVar
 from weakref import WeakSet
@@ -316,16 +316,37 @@ async def join(rooms: LiveRooms, room_id: str, *, signals: bool) -> LiveRoom:
         raise
 
 
-class Joining:
-    """What ``join`` returns: ``await`` it, or go in with ``async with`` and leave with its end."""
+class Joining(Coroutine[Any, Any, LiveRoom]):
+    """What ``join`` returns: ``await`` it, or go in with ``async with`` and leave with its end.
 
-    def __init__(self, join: Callable[[], Any]) -> None:
+    It is a coroutine, so that ``asyncio.create_task`` takes it too. Nothing happens before.
+    """
+
+    def __init__(self, join: Callable[[], Coroutine[Any, Any, LiveRoom]]) -> None:
         self._join = join
+        self._joining: Coroutine[Any, Any, LiveRoom] | None = None
         self._room: LiveRoom | None = None
+
+    def send(self, value: Any, /) -> Any:
+        """Go on, as any coroutine does."""
+        if not self._joining:
+            self._joining = self._join()
+        return self._joining.send(value)
+
+    def throw(self, *args: Any) -> Any:
+        """Go on with an error, as any coroutine does."""
+        if not self._joining:
+            self._joining = self._join()
+        return self._joining.throw(*args)
+
+    def close(self) -> None:
+        """End it, as any coroutine does."""
+        if self._joining:
+            self._joining.close()
 
     def __await__(self) -> Generator[Any, None, LiveRoom]:
         """Go in."""
-        return self._join().__await__()  # type: ignore[no-any-return]
+        return self._join().__await__()
 
     async def __aenter__(self) -> LiveRoom:
         self._room = await self

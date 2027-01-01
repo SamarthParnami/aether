@@ -1,18 +1,10 @@
-"""Against the real aether-node: the shared sign-in cases, and the examples of the README.
-
-It needs the binary: ``AETHER_NODE_BIN``. Without it these tests are skipped, except in CI.
-"""
+"""Against the real aether-node: the shared sign-in cases, and the examples of the README."""
 
 import asyncio
 import json
-import os
 import re
 import secrets
-import socket
-import subprocess
-import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,94 +15,22 @@ from websockets.sync.client import connect as open_socket
 
 from aether_rt import Aether, AetherError, AsyncAether
 
-from .conftest import Connect, Enter, new_secret
+from .conftest import Connect, Enter
+from .real import Node, needs_the_node
 from .test_tokens import CASES, asked
 
-BINARY = os.environ.get("AETHER_NODE_BIN")
-if not BINARY and os.environ.get("CI"):
-    pytest.fail("set AETHER_NODE_BIN to the aether-node binary", pytrace=False)
-pytestmark = pytest.mark.skipif(not BINARY, reason="AETHER_NODE_BIN is not set")
+pytestmark = needs_the_node
 
 SHARED = json.loads(
     (Path(__file__).parents[3] / "testdata/signin/cases.json").read_text(encoding="utf-8")
 )
 
 
-def command(*args: str) -> str:
-    assert BINARY
-    return subprocess.run([BINARY, *args], check=True, capture_output=True, text=True).stdout
-
-
-def entry_in(out: str) -> dict[str, Any]:
-    """The commands print the entry on a line of its own."""
-    line = next(line for line in out.splitlines() if line.strip().startswith("{"))
-    entry: dict[str, Any] = json.loads(line)
-    return entry
-
-
-@dataclass
-class Node:
-    url: str  # for backends
-    apps: str  # for apps
-    secrets: dict[str, str]  # by their name in the shared cases
-
-
-def free_port() -> int:
-    with socket.create_server(("127.0.0.1", 0)) as s:
-        port: int = s.getsockname()[1]
-        return port
-
-
 @pytest.fixture(scope="session")
 def node(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Node]:
-    folder = tmp_path_factory.mktemp("node")
-    made, entries = {"unknown": new_secret()}, []
-    for name, limits in SHARED["secrets"].items():
-        out = command(
-            *("new-secret", "-backend", limits["backend"], "-roles", ",".join(limits["roles"])),
-            *("-rooms", ",".join(limits["rooms"]), "-max-ttl", f"{limits['maxTtlSeconds']}s"),
-        )
-        made[name] = re.findall(r"aether_sk_\w+", out)[0]
-        state = limits.get("state")
-        if state != "removed":
-            entries.append({**entry_in(out), "leaked": state == "leaked"})
-    files = {
-        "secrets.json": json.dumps({"secrets": entries}),
-        "keys.json": json.dumps({"keys": [entry_in(command("new-signing-key"))]}),
-        "client-id": secrets.token_hex(32),
-    }
-    for name, content in files.items():
-        (folder / name).write_text(content, encoding="utf-8")
-    apps, backends = free_port(), free_port()
-    assert BINARY
-    with (folder / "log").open("w") as log:
-        process = subprocess.Popen(
-            [BINARY],
-            stderr=log,
-            env={
-                "AETHER_NODE_ID": "python",
-                "AETHER_HTTP_ADDR": f"127.0.0.1:{apps}",
-                "AETHER_TOKEN_ADDR": f"127.0.0.1:{backends}",
-                "AETHER_RPC_ADDR": "127.0.0.1:0",
-                "AETHER_METRICS_ADDR": "off",
-                "AETHER_ADMIN_ADDR": "off",
-                "AETHER_AUTH_MODE": "secret",
-                "AETHER_SECRETS_FILE": str(folder / "secrets.json"),
-                "AETHER_SIGNING_KEYS_FILE": str(folder / "keys.json"),
-                "AETHER_CLIENT_ID_SECRET_FILE": str(folder / "client-id"),
-            },
-        )
-    for _ in range(200):
-        try:
-            if httpx.get(f"http://127.0.0.1:{apps}/readyz").is_success:
-                break
-        except httpx.TransportError:
-            time.sleep(0.05)
-    else:
-        pytest.fail((folder / "log").read_text(encoding="utf-8"))
-    yield Node(f"http://127.0.0.1:{backends}", f"ws://127.0.0.1:{apps}/v1/ws", made)
-    process.terminate()
-    process.wait()
+    node = Node(tmp_path_factory.mktemp("node"), SHARED["secrets"])
+    yield node
+    node.kill()
 
 
 def opens_the_door(node: Node, token: str) -> None:

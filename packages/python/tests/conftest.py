@@ -105,15 +105,14 @@ def fake() -> Iterator[FakeAether]:
 
         def do_POST(self) -> None:
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            it.calls.append(
-                Call(
-                    self.command,
-                    self.path,
-                    self.headers["Authorization"],
-                    self.headers["Cookie"],
-                    json.loads(body),
-                )
+            self.call = Call(
+                self.command,
+                self.path,
+                self.headers["Authorization"],
+                self.headers["Cookie"],
+                json.loads(body),
             )
+            it.calls.append(self.call)
             if not it.answers:
                 known = self.path in it.by_path
                 it.says(200 if known else 503, it.by_path.get(self.path, {}))
