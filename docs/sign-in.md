@@ -16,7 +16,7 @@ of a cluster shares:
 | `AETHER_SECRETS_FILE` | required | [The list](#the-list) of the backends' secrets. |
 | `AETHER_SIGNING_KEYS_FILE` | required | [The keys](#the-signing-keys) that sign the tokens. Keep this one secret. |
 | `AETHER_SIGN_IN_REFRESH` | `1m` | How often a node reads both files again. At most `4m`. |
-| `AETHER_TOKEN_ADDR` | `:9092` | The address for backends: tokens, and [calls](calls.md). `off` on a node that takes neither. |
+| `AETHER_TOKEN_ADDR` | `:9092` | The address for backends: tokens, [calls](calls.md), and live rooms. `off` on a node that takes neither. |
 
 A node uses either this or `AETHER_AUTH_MODE=jwt`, where backends sign the tokens themselves. Settings of
 the other kind are an error. Nodes of one kind refuse the tokens of the other, so change a cluster over
