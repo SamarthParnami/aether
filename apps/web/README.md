@@ -44,6 +44,7 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `node/client.spec.ts` | `createClient` in Node: a token that ends in mid-class or while offline, in a header and in the address, and signing out |
 | `node/queue.spec.ts` | paging through slides offline: only the newest reaches the class |
 | `node/two-rooms.spec.ts` | the same way: two Rooms of one class in one app, and one reopened in mid-write |
+| `node/sign-in.spec.ts` | the real `aether-node` with secrets, and a small backend with `@aether-rt/server`: the secret and the signing key change in mid-class, a secret leaks (a minute), the shared sign-in cases, and 300 phones asking while Aether is down |
 
 `phone/phone.spec.ts` drives the sample app in an emulator or a simulator, with the same server and proxy.
 It has [a README of its own](../../examples/phone/README.md), and only runs with `yarn phone test`.
