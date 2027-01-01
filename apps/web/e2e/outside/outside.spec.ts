@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { join } from 'node:path';
 
@@ -196,6 +196,11 @@ class Backend {
 
 /** Serves the built page, and hands /aether-token on to the backend, as a web server in front would. */
 async function serve(dir: string, backendPort: number) {
+  const files = new Map<string, Buffer>();
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    const path = join(entry.parentPath, entry.name);
+    if (entry.isFile()) files.set(path.slice(dir.length), await readFile(path));
+  }
   const server = createServer((req, res) => {
     const { url = '/', method, headers } = req;
     if (url === '/aether-token')
@@ -205,16 +210,10 @@ async function serve(dir: string, backendPort: number) {
           answer.pipe(res);
         }),
       );
-    const file = url === '/' ? 'index.html' : url;
-    readFile(join(dir, file)).then(
-      (data) =>
-        res
-          .writeHead(200, {
-            'Content-Type': file.endsWith('.js') ? 'text/javascript' : 'text/html',
-          })
-          .end(data),
-      () => res.writeHead(404).end(),
-    );
+    const file = files.get(url === '/' ? '/index.html' : url);
+    if (!file) return void res.writeHead(404).end();
+    const type = url.endsWith('.js') ? 'text/javascript' : 'text/html';
+    res.writeHead(200, { 'Content-Type': type }).end(file);
   });
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
   const { port } = server.address() as { port: number };
