@@ -55,5 +55,10 @@ At the end of each, every confirmed write is in the log exactly once, all from o
 phone stands at the end of the log. Every handshake must bring the token in the `Authorization` header,
 and an `Origin` that is the server's own.
 
+The machines that run iOS for GitHub are small, and some are very busy. So the test takes the time that the
+phone needs to bring the app back apart from the time that the SDK needs to connect, and says in the log when
+everything stands still. iOS also ends an app that got no time in the background (`0x2182BAD2` in the phone's
+log). Then, and only then, a test is run once more.
+
 They run in GitHub Actions ([phone.yml](../../.github/workflows/phone.yml)) for changes that can reach a
 phone, and once a week. **No real phone is in any of this.**
