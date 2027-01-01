@@ -234,7 +234,7 @@ func (r *Runtime) storeSnapshot(ctx context.Context, snap *snapshot) (tidy bool,
 // what it restored from, with the bytes of the events after it.
 //
 // The caller has fenced the log: nobody else compacts it in the meantime.
-func (r *Runtime) restore(ctx context.Context, roomID string) (*roomcore.Room, snapRecord, error) {
+func (r *Runtime) restore(ctx context.Context, roomID string) (*roomCopy, snapRecord, error) {
 	var broken error
 	for before := uint64(math.MaxUint64); ; {
 		blob, seq, ok, err := r.log.ReadSnapshotBefore(ctx, roomID, before)
@@ -261,7 +261,11 @@ func (r *Runtime) restore(ctx context.Context, roomID string) (*roomcore.Room, s
 		for _, ev := range events {
 			rec.count(ev)
 		}
-		return roomcore.RestoreAndReplay(from, events), rec, nil
+		var last *aetherv1.Event
+		if len(events) > 0 {
+			last = events[len(events)-1]
+		}
+		return copyOf(roomcore.RestoreAndReplay(from, events), last), rec, nil
 	}
 }
 

@@ -155,7 +155,8 @@ func TestNothingIsServedUntilTheTermsFenceLands(t *testing.T) {
 	ctx := context.Background()
 	log := &flakyFenceLog{LogStore: logstore.NewMemory()}
 	clk := &fakeClock{t: time.Unix(1000, 0)}
-	a := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithClock(clk.now), roomruntime.WithLeaseTTL(testTTL))
+	a := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithClock(clk.now), roomruntime.WithLeaseTTL(testTTL),
+		roomruntime.WithManualRenewal())
 
 	log.failing.Store(true)
 	for i := range 3 { // the claim lands; the lease is fresh; still nothing is served

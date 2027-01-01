@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
@@ -17,13 +20,16 @@ import (
 // class then asks again, some 200 times a second and class, and a table that is throttled gets many times its
 // ordinary load. This keeps it at about the ordinary one:
 //
-//   - A pause per room. When three calls in a row have gone unanswered, the room makes no such call for a moment:
-//     TTL/48, and twice as long each time after that, up to TTL/6 (from an eighth of a second to a second). So a
-//     class asks about once a second, however many people are in it. One failure or two start no pause: a store
-//     that refuses some calls and takes others is best asked again.
-//   - What a request does in a pause. A write, a join or a new stream waits until it is over, once, if its caller
-//     has the time, and then has its try (patiently). To send it away at once would cost it more: its client comes back
-//     after 2 s. A cursor is refused at once with the store's last error. Later it is worth nothing.
+//   - A pause per room. After three calls in a row that were not answered, the room makes no such call for a
+//     moment: 1/32 of the time that the store has refused it without a break, TTL/96 at least and TTL/6 at most (from
+//     60 ms to a second). So a store that lets some calls through gets many tries, and the room goes on: if one in five
+//     gets through, in a fraction of a second. One that refuses everything is asked some 13 times a second and room at
+//     first, and about once a second after half a minute, however many people are in the room. Rooms that began to fail
+//     together spread out.
+//   - What a request does in a pause. A write, a join or a new stream waits for the end of it, and of the next, for TTL/6
+//     in all, if its caller has the time (patiently). To send it away at once would cost it more: its client comes back
+//     after 2 s. On the connection of whoever writes, their cursors for that room wait behind it. Any other cursor is
+//     refused at once with the store's last error. Later it is worth nothing.
 //   - A room keeps its copy when an Append goes unanswered (persist). It used to drop it and read the whole log
 //     again at the next write, from the very table that had just refused one. Now it reads what comes after
 //     the copy, which is that event or nothing (catchUp).
@@ -50,30 +56,36 @@ const (
 
 // pause is what a room remembers of a store that does not answer. Guarded by Runtime.mu.
 type pause struct {
-	fails int       // calls in a row that went unanswered. Three start a pause
+	fails int       // calls in a row that went unanswered
+	since time.Time // the first of them
 	err   error     // what the last of them said
 	until time.Time // no call before this
 }
 
+// pauseAfter is how many calls in a row have to go unanswered before the first pause.
+const pauseAfter = 3
+
 // longestPause is how long a pause gets under that TTL.
 func longestPause(ttl time.Duration) time.Duration { return max(ttl/6, 1) }
 
-// failed notes a call that the store did not answer, at now.
-func (p *pause) failed(now time.Time, ttl time.Duration, err error) {
+// failed notes a call for the room that the store did not answer, at now.
+func (p *pause) failed(roomID string, now time.Time, ttl time.Duration, err error) {
+	if p.fails == 0 {
+		p.since = now
+	}
 	p.fails++
 	p.err = err
 	if p.fails < pauseAfter {
 		return
 	}
-	length := longestPause(ttl)
-	if doubled := p.fails - pauseAfter; doubled < 3 {
-		length = min(length, ttl/48<<doubled)
-	}
+	length := min(max(now.Sub(p.since)/32, ttl/96), longestPause(ttl))
+	// Up to a quarter shorter, by the room and the try: rooms that failed at the same moment would otherwise all ask
+	// again at the same moment. It is no random number, so that a simulation can be repeated.
+	h := fnv.New32a()
+	_, _ = fmt.Fprint(h, roomID, p.fails)
+	length -= length / 4 * time.Duration(h.Sum32()%256) / 256
 	p.until = now.Add(length)
 }
-
-// pauseAfter is how many calls in a row have to fail before the first pause.
-const pauseAfter = 3
 
 // running returns the error that requests share during a pause, or nil if a call may be made. Of a clock that
 // was set back it believes no more than the longest pause.
@@ -98,35 +110,41 @@ func (e *pausedError) Error() string {
 
 func (e *pausedError) Unwrap() error { return e.err }
 
-// patiently runs a request, and if that meets a pause, waits until it is over and runs it once more. The
-// requests that waited then come all at once, one after the other under the room's lock: if the first gets
-// through, so do the others, and if not, there is a new pause and they fail with it. It does not wait if the
-// caller will be gone by then, nor in a simulation (manualRenewal).
+// patiently runs a request, and while that meets a pause, waits until it is over and runs it again, for TTL/6 in all.
+// A request that met one has made no write yet, so none is made twice. Those that waited come all at once, one after the
+// other under the room's lock: if the first gets through, so do the others, and if not, they meet the next pause. It does
+// not wait if the caller will be gone by then, nor in a simulation (manualRenewal).
 func (r *Runtime) patiently(ctx context.Context, request func() error) error {
-	err := request()
-	var met *pausedError
-	if !errors.As(err, &met) || r.manualRenewal {
-		return err
-	}
-	if until, ok := ctx.Deadline(); ok && time.Until(until) <= met.left {
-		return err
-	}
-	over := time.NewTimer(met.left)
-	defer over.Stop()
-	select {
-	case <-over.C:
-		return request()
-	case <-ctx.Done():
-		return fmt.Errorf("waiting for a store that does not answer: %w", ctx.Err())
+	patience := longestPause(r.ttl)
+	for {
+		err := request()
+		var met *pausedError
+		if !errors.As(err, &met) || met.left > patience || r.manualRenewal {
+			return err
+		}
+		if until, ok := ctx.Deadline(); ok && time.Until(until) <= met.left {
+			return err
+		}
+		patience -= met.left
+		over := time.NewTimer(met.left)
+		select {
+		case <-over.C:
+		case <-r.stopping:
+			over.Stop()
+			return ErrNotOwner
+		case <-ctx.Done():
+			over.Stop()
+			return fmt.Errorf("waiting for a store that does not answer: %w", ctx.Err())
+		}
 	}
 }
 
 // StoreCounters count since New, for the node's metrics.
 type StoreCounters struct {
-	// The pauses begun, by the kind of call that was not answered. They go up by about one a second for each class
+	// The pauses begun, by the kind of call that was not answered. They go up by one a second or a few for each room
 	// that is waiting for the store.
 	ClaimPauses, LogReadPauses, LogWritePauses uint64
-	// Spared are the calls that were not made because of one. A request that waited and met the next counts twice.
+	// Spared are the calls that were not made because of one. A request that waited counts for each.
 	Spared uint64
 	// Rebuilds are the rooms read from the log, from their newest snapshot on. CaughtUp are those that kept their
 	// copy after a write that was not answered, and read only what came after it.
@@ -162,7 +180,7 @@ func (r *Runtime) noteLocked(ctx context.Context, roomID string, call storeCall,
 	if ctx.Err() != nil {
 		return
 	}
-	p.failed(r.now(), r.ttl, err)
+	p.failed(roomID, r.now(), r.ttl, err)
 	if p.fails < pauseAfter {
 		return
 	}
@@ -200,8 +218,8 @@ func (r *Runtime) pausedLocked(roomID string, call storeCall, now time.Time) err
 // that did not say, and after a write nobody knows then whether it landed (logstore.LogStore).
 func answered(err error) bool {
 	for _, definite := range []error{
-		logstore.ErrFenced, logstore.ErrConflict, logstore.ErrInvalidEvent, logstore.ErrTooOld, logstore.ErrCursorAhead,
-		ErrRoomUnrecoverable,
+		logstore.ErrFenced, logstore.ErrConflict, logstore.ErrInvalidEvent, logstore.ErrCursorAhead,
+		logstore.ErrTooOld, // ErrRoomUnrecoverable too
 	} {
 		if errors.Is(err, definite) {
 			return true
@@ -246,19 +264,30 @@ func (r *Runtime) dropCopyLocked(roomID string) {
 }
 
 // catchUp brings a copy up to date with the log after an Append that was not answered: it reads what comes after
-// the copy, which is that event if it landed. If the log does not go on from there, because the room expired
-// meanwhile, the copy is dropped and ok is false. The same term wrote everything that is in the copy and the log
-// (claimed drops the copy with the term), so the one is the beginning of the other.
+// the copy, which is that event if it landed. If this node has lost the room meanwhile and does not know it, the next
+// owner's events come too. They belong there as well, and the next write is refused.
+//
+// The copy has to be the beginning of that log. So the copy's last event is read again with them, if there is one to
+// compare. If it is another one, or the log does not get that far, the room has expired and started over: the copy is
+// dropped, and ok is false.
 //
 // An Append can land after this has looked. The next one then finds its place taken, and the copy is dropped.
 //
 // Caller must hold the room's lock, and not r.mu, with token from acquire.
 func (r *Runtime) catchUp(ctx context.Context, roomID string, token uint64, c *roomCopy) (ok bool, err error) {
-	events, err := r.log.Read(ctx, roomID, c.Seq())
+	from := c.Seq()
+	if c.last != nil {
+		from--
+	}
+	events, err := r.log.Read(ctx, roomID, from)
 	r.note(ctx, roomID, logReads, err)
 	gone := errors.Is(err, logstore.ErrCursorAhead) || errors.Is(err, logstore.ErrTooOld)
 	if err != nil && !gone {
 		return false, err
+	}
+	if c.last != nil && !gone {
+		gone = len(events) == 0 || !proto.Equal(events[0], c.last)
+		events = events[min(1, len(events)):]
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

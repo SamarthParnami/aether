@@ -113,7 +113,7 @@ func TestAWriteThatWasNotAnswered(t *testing.T) {
 				if err != nil || j.GetCurrentSeq() != want || j.GetLastClientSeq() != mark {
 					t.Fatalf("a join = %v, %v; want room_seq %d and the student's mark %d", j, err, want, mark)
 				}
-				wantReads(t, log, 3)
+				wantReads(t, log, 2) // the copy's last event, to see that it is this log, and what comes after it
 
 				// The student sends it again, as a client does: it is in the log once.
 				ev, applied, err := rt.Commit(bg, "room", "student", 1, kvBody("k", "1"))
@@ -239,39 +239,50 @@ func TestARemovalThatWasNotAnswered(t *testing.T) {
 	})
 }
 
-// TestThePauseOfAStoreThatDoesNotAnswer: how it begins, how long it gets, and how it ends. TTL is 24 s here, so
-// the pauses are 0.5, 1, 2 and 4 s.
+// TestThePauseOfAStoreThatDoesNotAnswer: how it begins, how long it gets, and how it ends. TTL is 24 s here, so a
+// pause is 1/32 of the time since the first failure, 0.25 s at least and 4 s at most, and up to a quarter shorter.
 func TestThePauseOfAStoreThatDoesNotAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rt, log := pauseRig(t, roomruntime.WithLeaseTTL(24*time.Second))
-		log.onAppend = silent
-		write := func() error { return commitErr(bg, rt, "room", "student", 1) }
-		tries := func(want int64, when string) {
-			t.Helper()
-			before := log.appends.Load()
-			if err := write(); !errors.Is(err, logstore.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("%s: the write = %v, want ErrUnavailable", when, err)
+		const ttl, step = 24 * time.Second, 20 * time.Millisecond
+		rt, log := pauseRig(t, roomruntime.WithLeaseTTL(ttl))
+		began := time.Now()
+		var calls []time.Duration
+		log.onAppend = func(func() error) error { calls = append(calls, time.Since(began)); return errSilent }
+		requests := 0
+		for time.Since(began) < 3*time.Minute {
+			for range 3 { // three at once, fifty times a second
+				requests++
+				if err := commitErr(bg, rt, "room", "student", 1); !errors.Is(err, logstore.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("a write = %v, want ErrUnavailable", err)
+				}
 			}
-			if got := log.appends.Load() - before; got != want {
-				t.Fatalf("%s: %d calls to the log, want %d", when, got, want)
-			}
-		}
-		tries(1, "the first")
-		tries(1, "the second, at once")
-		tries(1, "the third: two failures are no reason to wait")
-		for i, pause := range []time.Duration{time.Second / 2, time.Second, 2 * time.Second, 4 * time.Second, 4 * time.Second, 4 * time.Second} {
-			tries(0, fmt.Sprintf("in pause %d", i+1))
-			time.Sleep(pause - time.Millisecond)
 			_ = rt.RenewOwned(bg)
-			tries(0, fmt.Sprintf("at the end of pause %d", i+1))
-			time.Sleep(time.Millisecond)
-			tries(1, fmt.Sprintf("after pause %d", i+1))
+			time.Sleep(step)
 		}
-		if c := rt.StoreCounters(); c.LogWritePauses != 7 || c.Spared != 12 || c.ClaimPauses+c.LogReadPauses != 0 {
-			t.Fatalf("counted %+v, want 7 pauses of writes and 12 calls spared", c)
+		if len(calls) < 50 || calls[2] != 0 {
+			t.Fatalf("the calls were at %v, want the first three at once: two failures are no reason to wait", calls)
 		}
+		different := map[time.Duration]bool{}
+		for i := 3; i < len(calls); i++ {
+			pause := calls[i] - calls[i-1]
+			want := min(max(calls[i-1]/32, ttl/96), ttl/6)
+			if pause < want*3/4 || pause > want+step {
+				t.Fatalf("after %v of silence the pause was %v, want %v or up to a quarter less", calls[i-1], pause, want)
+			}
+			if want == ttl/6 {
+				different[pause] = true
+			}
+		}
+		if len(different) < 3 {
+			t.Errorf("the longest pauses were all of %v, want them spread", different)
+		}
+		c := rt.StoreCounters()
+		if c.LogWritePauses != uint64(len(calls)-2) || c.Spared != uint64(requests-len(calls)) || c.ClaimPauses+c.LogReadPauses != 0 {
+			t.Fatalf("counted %+v for %d requests and %d calls", c, requests, len(calls))
+		}
+
 		// It answers again: one write goes through, and it is all as before, with two failures free.
-		time.Sleep(4 * time.Second)
+		time.Sleep(ttl / 6)
 		log.onAppend = nil
 		mustCommit(t, rt, "room", "student", 1)
 		log.onAppend = silent
@@ -322,7 +333,7 @@ func TestReadsThatFailArePausedToo(t *testing.T) {
 		}
 		wantReads(t, log, 0, 0, 0)
 		log.onRead = nil
-		time.Sleep(time.Hour / 48)
+		time.Sleep(time.Hour / 96)
 		if j, err := rt.Join(bg, "room"); err != nil || j.GetCurrentSeq() != 3 {
 			t.Fatalf("a join after the pause = %v, %v", j, err)
 		}
@@ -344,7 +355,7 @@ func TestAFenceThatFailsIsPausedToo(t *testing.T) {
 			t.Fatalf("ten cursors made %d Fences, want 3 and then a pause", log.fences.Load())
 		}
 		log.onFence = nil
-		time.Sleep(time.Hour / 48)
+		time.Sleep(time.Hour / 96)
 		if err := rt.Broadcast(bg, "room", "c", cursor(1)); err != nil || log.fences.Load() != 4 {
 			t.Fatalf("a cursor after the pause = %v, %d Fences", err, log.fences.Load())
 		}
@@ -462,7 +473,7 @@ func TestAPauseAndAClockThatIsSetBack(t *testing.T) {
 }
 
 // patientRig is pauseRig with requests that wait, in a room whose log takes no writes and that is in the first
-// pause of 0.5 s.
+// pause, of 0.25 s at most. The requests have a patience of 4 s.
 func patientRig(t *testing.T) (*roomruntime.Runtime, *scriptLog) {
 	t.Helper()
 	_, log := pauseRig(t)
@@ -480,8 +491,8 @@ func patientRig(t *testing.T) (*roomruntime.Runtime, *scriptLog) {
 	return rt, log
 }
 
-// TestAWriteWaitsForTheEndOfThePause: it is in the log half a second later, and its client never hears of it. Were it
-// sent away, the client would come back after two.
+// TestAWriteWaitsForTheEndOfThePause: it is in the log a moment later, and its client never hears of it. Were it sent
+// away, the client would come back after two seconds.
 func TestAWriteWaitsForTheEndOfThePause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt, log := patientRig(t)
@@ -500,7 +511,7 @@ func TestAWriteWaitsForTheEndOfThePause(t *testing.T) {
 		if log.appends.Load() != 0 {
 			t.Fatalf("%d calls in the pause", log.appends.Load())
 		}
-		time.Sleep(time.Second / 2)
+		time.Sleep(time.Second / 4)
 		for i, w := range writes {
 			if err := settled(t, "a write after the pause", w); err != nil {
 				t.Fatalf("write %d after %v = %v", i, time.Since(began), err)
@@ -512,9 +523,9 @@ func TestAWriteWaitsForTheEndOfThePause(t *testing.T) {
 	})
 }
 
-// TestThoseWhoWaitedShareOneTry: the store is still down when the pause is over. One of them finds out for all, and
-// they wait no second time: the next pause is the next request's.
-func TestThoseWhoWaitedShareOneTry(t *testing.T) {
+// TestThoseWhoWaitedTakeTurns: the store is still down when the pause is over. Each time one of them finds out for all,
+// and the others wait for the next, until nobody is left.
+func TestThoseWhoWaitedTakeTurns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt, log := patientRig(t)
 		began := time.Now()
@@ -522,14 +533,45 @@ func TestThoseWhoWaitedShareOneTry(t *testing.T) {
 		for i := range 5 {
 			writes = append(writes, async(func() error { return commitErr(bg, rt, "room", fmt.Sprint("s", i), 1) }))
 		}
-		time.Sleep(time.Second / 2)
-		for _, w := range writes {
-			if err := settled(t, "a write after the pause", w); !errors.Is(err, logstore.ErrUnavailable) {
-				t.Fatalf("a write after %v = %v, want ErrUnavailable", time.Since(began), err)
+		for done := 0; done < len(writes); {
+			time.Sleep(time.Second / 4)
+			synctest.Wait()
+			now := 0
+			for _, w := range writes {
+				now += len(w)
+			}
+			if int64(now) != log.appends.Load() || now < done || now > done+2 {
+				t.Fatalf("after %v %d writes are over and %d calls were made, want one call for each, a pause apart", time.Since(began), now, log.appends.Load())
+			}
+			if done = now; time.Since(began) > 2*time.Second {
+				t.Fatalf("%d of 5 writes are over after %v", done, time.Since(began))
 			}
 		}
-		if log.appends.Load() != 1 {
-			t.Fatalf("%d calls for 5 writes that waited, want 1", log.appends.Load())
+		for _, w := range writes {
+			if err := <-w; !errors.Is(err, logstore.ErrUnavailable) {
+				t.Fatalf("a write that had its turn = %v, want ErrUnavailable", err)
+			}
+		}
+	})
+}
+
+// TestPatienceEnds: a store that has been silent for long is asked about every 4 s, and many wait for it. Those who
+// have not had a turn by then are told after 4 s.
+func TestPatienceEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, _ := patientRig(t)
+		for range 400 { // some two minutes of silence and more
+			_ = commitErr(bg, rt, "room", "student", 1)
+		}
+		var writes []<-chan error
+		for i := range 50 {
+			writes = append(writes, async(func() error { return commitErr(bg, rt, "room", fmt.Sprint("s", i), 1) }))
+		}
+		time.Sleep(4*time.Second + time.Millisecond)
+		for _, w := range writes {
+			if err := settled(t, "a write after 4 s", w); !errors.Is(err, logstore.ErrUnavailable) {
+				t.Fatalf("a write after 4 s = %v, want ErrUnavailable", err)
+			}
 		}
 	})
 }
@@ -539,7 +581,7 @@ func TestThoseWhoWaitedShareOneTry(t *testing.T) {
 func TestWhoDoesNotWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt, log := patientRig(t)
-		short, cancel := context.WithTimeout(bg, time.Second/2)
+		short, cancel := context.WithTimeout(bg, 50*time.Millisecond)
 		defer cancel()
 		began := time.Now()
 		if err := commitErr(short, rt, "room", "student", 1); !errors.Is(err, logstore.ErrUnavailable) || time.Since(began) != 0 {
@@ -577,12 +619,183 @@ func TestJoinsAndStreamsWaitAndCursorsDoNot(t *testing.T) {
 			t.Fatalf("a cursor in the pause = %v after %v, want ErrCoordUnavailable at once", err, time.Since(began))
 		}
 		co.silent.Store(false)
-		time.Sleep(time.Second / 2)
+		time.Sleep(time.Second / 4)
 		if err := settled(t, "the join", join); err != nil {
 			t.Fatalf("the join = %v", err)
 		}
 		if err := settled(t, "the stream", stream); err != nil {
 			t.Fatalf("the stream = %v", err)
+		}
+	})
+}
+
+// TestAdmitsWaitsToo: the gateway's Subscribe asks whether the participant is still admitted, and that may have the
+// room read from the log. The log did not answer, and does again.
+func TestAdmitsWaitsToo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, log := pauseRig(t)
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithLeaseTTL(24*time.Second))
+		log.onRead = func() error { return errSilent }
+		move := func() error { return rt.Broadcast(bg, "room", "c", cursor(1), roomruntime.FromParticipant("ada")) }
+		for range 3 {
+			_ = move()
+		}
+		log.onRead = nil
+		began := time.Now()
+		if err := move(); !errors.Is(err, logstore.ErrUnavailable) || time.Since(began) != 0 {
+			t.Fatalf("a cursor in the pause = %v after %v, want ErrUnavailable at once", err, time.Since(began))
+		}
+		if err := rt.Admits(bg, "room", "ada"); err != nil {
+			t.Fatalf("Admits after %v = %v", time.Since(began), err)
+		}
+	})
+}
+
+// TestTheWholeLogIsDown: a write was not answered, and now nothing is. The room must not read again for each request.
+func TestTheWholeLogIsDown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, log := pauseRig(t)
+		log.onAppend, log.onRead = silent, func() error { return errSilent }
+		for range 20 {
+			if err := commitErr(bg, rt, "room", "student", 1); !errors.Is(err, logstore.ErrUnavailable) {
+				t.Fatalf("a write = %v, want ErrUnavailable", err)
+			}
+		}
+		if log.appends.Load() != 1 || len(log.reads) != 3 {
+			t.Fatalf("20 writes made %d Appends and %d reads, want 1 and 3, and then a pause", log.appends.Load(), len(log.reads))
+		}
+	})
+}
+
+// TestACatchUpThatFindsAnotherLog: the log goes on from the copy's place, but it is not the copy's log: the room has
+// started over and has got further already. Or the events after the copy are gone. Either way the room is read anew.
+func TestACatchUpThatFindsAnotherLog(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, log *scriptLog)
+	}{
+		{"another one, and longer", func(t *testing.T, log *scriptLog) {
+			log.Memory = logstore.NewMemory()
+			other := roomruntime.New(log.Memory, fanout.NewMemory())
+			for seq := range uint64(5) {
+				if _, _, err := other.Commit(bg, "room", "somebody", seq+1, kvBody("new", "v")); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{"too old", func(_ *testing.T, log *scriptLog) {
+			log.onRead = func() error { log.onRead = nil; return logstore.ErrTooOld }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt, log := pauseRig(t)
+				log.onAppend = silent
+				_ = commitErr(bg, rt, "room", "student", 1)
+				log.onAppend = nil
+				tc.change(t, log)
+				j, err := rt.Join(bg, "room")
+				if err != nil {
+					t.Fatal(err)
+				}
+				head, _ := log.Head(bg, "room")
+				if _, mixed := j.GetSnapshot().GetState().GetEntries()["k"]; j.GetCurrentSeq() != head || (mixed && head == 5) {
+					t.Fatalf("a join = %v, want the log's %d events and nothing of the one before", j, head)
+				}
+				if c := rt.StoreCounters(); c.Rebuilds != 2 || c.CaughtUp != 0 {
+					t.Fatalf("counted %+v, want a second rebuild and no catch-up", c)
+				}
+			})
+		})
+	}
+}
+
+// TestASuccessEndsTheCount: after a Claim that is granted and a Fence that lands, two more failures are free.
+func TestASuccessEndsTheCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := &silentLeases{Coordinator: coord.NewMemory()}
+		log := &scriptLog{Memory: logstore.NewMemory()}
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithCoordinator(co), roomruntime.WithManualRenewal(),
+			roomruntime.WithLeaseTTL(24*time.Second))
+		move := func() error { return rt.Broadcast(bg, "room", "c", cursor(1)) }
+		twice := func(what string, calls func() int64, set func(silent bool)) {
+			t.Helper()
+			for round := range 3 {
+				before := calls()
+				set(true)
+				_, _ = move(), move()
+				set(false)
+				if err := move(); err != nil || calls() != before+3 {
+					t.Fatalf("%s, round %d: %v after %d calls, want it to go through with the third", what, round, err, calls()-before)
+				}
+				time.Sleep(25 * time.Second) // the lease runs out: the next Claim begins a new term, which has to fence
+			}
+		}
+		twice("Claims", co.claims.Load, func(s bool) { co.silent.Store(s) })
+		twice("Fences", log.fences.Load, func(s bool) {
+			log.onFence = nil
+			if s {
+				log.onFence = silent
+			}
+		})
+	})
+}
+
+// TestADrainIsToldInAPause: a node that does not take rooms says so, and not that its store is down: the caller has to
+// go to another node.
+func TestADrainIsToldInAPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := &silentLeases{Coordinator: coord.NewMemory()}
+		co.silent.Store(true)
+		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithCoordinator(co))
+		for range 3 {
+			_ = rt.Broadcast(bg, "room", "c", cursor(1))
+		}
+		rt.SetDraining(true)
+		if err := rt.Broadcast(bg, "room", "c", cursor(1)); !errors.Is(err, roomruntime.ErrDraining) {
+			t.Fatalf("a cursor = %v, want ErrDraining", err)
+		}
+	})
+}
+
+// TestShutdownDoesNotWaitForThoseWhoWait: one waits for the end of a pause, another for a place to read its room.
+func TestShutdownDoesNotWaitForThoseWhoWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := &scriptLog{Memory: logstore.NewMemory()}
+		co := coord.NewMemory()
+		fillRooms(t, log.Memory, co, 2, 2)
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithCoordinator(co), roomruntime.WithNodeID("A"),
+			roomruntime.WithRebuildParallelism(1), roomruntime.WithLeaseTTL(time.Hour))
+		mustCommit(t, rt, "room", "teacher", 1)
+		log.onAppend = silent
+		for range 3 {
+			_ = commitErr(bg, rt, "room", "student", 1)
+		}
+		write := async(func() error { return commitErr(bg, rt, "room", "student", 1) })
+		parked(t, "the write", write)
+		free := make(chan struct{})
+		log.onRead = func() error { <-free; return nil }
+		reading := async(func() error { _, err := rt.Join(bg, stormRoom(0)); return err })
+		parked(t, "the room that is being read", reading)
+		waiting := async(func() error { _, err := rt.Join(bg, stormRoom(1)); return err })
+		parked(t, "the room that waits for a place", waiting)
+
+		ctx, cancel := context.WithTimeout(bg, time.Second)
+		defer cancel()
+		down := async(func() error { return rt.Shutdown(ctx) })
+		if err := settled(t, "the room that waits for a place", waiting); !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("the room that waits for a place = %v, want ErrNotOwner", err)
+		}
+		if err := settled(t, "the write", write); !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("the write = %v, want ErrNotOwner", err)
+		}
+		close(free)
+		_ = settled(t, "the room that was being read", reading)
+		if err := settled(t, "Shutdown", down); err != nil {
+			t.Fatalf("Shutdown = %v, want every lease handed back", err)
+		}
+		if left := rt.LeaseRecords(); len(left) != 0 {
+			t.Fatalf("leases left: %v", left)
 		}
 	})
 }
@@ -625,24 +838,34 @@ func TestWaitingToReadARoom(t *testing.T) {
 }
 
 // TestASnapshotAfterACatchUp: an event that the room took from the log counts towards the next snapshot like any
-// other, by its size here, and is in it.
+// other, by its size here, and is in it. The one before it, which was only read to compare it, does not count again.
 func TestASnapshotAfterACatchUp(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt, log := pauseRig(t, roomruntime.WithSnapshotEvery(0), roomruntime.WithSnapshotBytes(5000), roomruntime.WithSnapshotsAtOnce())
+		if _, _, err := rt.Commit(bg, "room", "teacher", 4, kvBody("big", strings.Repeat("x", 3000))); err != nil {
+			t.Fatal(err)
+		}
 		log.onAppend = landed
-		_, _, _ = rt.Commit(bg, "room", "student", 1, kvBody("big", strings.Repeat("x", 5000))) // the fourth
+		_ = commitErr(bg, rt, "room", "teacher", 5)
 		log.onAppend = nil
-		mustCommit(t, rt, "room", "student", 2) // the fifth
+		mustCommit(t, rt, "room", "teacher", 6)
+		if c := rt.SnapshotCounters(); c.Written != 0 {
+			t.Fatalf("%+v after 3,000 bytes and a catch-up, want no snapshot before 5,000", c)
+		}
+		log.onAppend = landed
+		_, _, _ = rt.Commit(bg, "room", "student", 1, kvBody("big", strings.Repeat("x", 2500)))
+		log.onAppend = nil
+		mustCommit(t, rt, "room", "student", 2) // the eighth
 		if c := rt.SnapshotCounters(); c.Written != 1 {
 			t.Fatalf("%+v, want one snapshot", c)
 		}
 		next := roomruntime.New(log, fanout.NewMemory())
 		log.reads = nil
 		j, err := next.Join(bg, "room", roomruntime.ForClient("student"))
-		if err != nil || j.GetCurrentSeq() != 5 || j.GetLastClientSeq() != 2 {
-			t.Fatalf("the next owner has %v, %v; want all 5 events and the student's mark 2", j, err)
+		if err != nil || j.GetCurrentSeq() != 8 || j.GetLastClientSeq() != 2 {
+			t.Fatalf("the next owner has %v, %v; want all 8 events and the student's mark 2", j, err)
 		}
-		wantReads(t, log, 5)
+		wantReads(t, log, 8)
 	})
 }
 

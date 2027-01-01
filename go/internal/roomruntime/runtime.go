@@ -139,11 +139,14 @@ const defaultLeaseParallelism = 16
 
 // defaultRebuildParallelism bounds how many rooms a node reads from the log at once (ensureRoom). A node that is
 // handed the rooms of one that died gets them all within seconds, and without a bound holds all their logs in
-// memory at the same time, on top of its own rooms, until it dies too and hands on both. A log is a snapshot and
-// some 300 events after it: a few hundred KB, some 5 MB at the worst, so 32 of them are 160 MB at the worst.
+// memory at the same time, on top of its own rooms, until it dies too and hands on both. A rebuild reads the newest
+// snapshot and the events after it, about 100 or 1 MiB of them: mostly some 100 KB, and a few MB where the events are
+// big. Nothing bounds the state of a room, though.
 //
-// It is not lower because a takeover waits for it. At 10 ms a room, 32 at once are 3,000 rooms a second. On a
-// store that takes 400 ms a call they are 40, and 250 rooms take 6 s.
+// Here rooms do wait for each other, which pause.go avoids for the calls that need no memory: if reads hang, a healthy
+// room can wait for a place for as long as they do. With 64 rooms hanging for 2 s at a time it waited up to 2 s, with 128
+// up to 5 s. It is not lower because a takeover waits for it too. At 10 ms a room, 32 at once are 3,000 rooms a second.
+// On a store that takes 400 ms a call they are 40, and 250 rooms take 6 s.
 const defaultRebuildParallelism = 32
 
 // leaseRecord is what this node knows about its lease on one room. Two instants rather than one,
@@ -277,7 +280,9 @@ type Runtime struct {
 	// snaps writes the rooms' snapshots (snapshot.go).
 	snaps snapshotter
 	// rebuilds has one place for each room that is being read from the log (ensureRoom).
-	rebuilds    chan struct{}
+	rebuilds chan struct{}
+	// stopping is closed when closed is set, for those who wait for something else than a lock.
+	stopping    chan struct{}
 	storeTotals StoreCounters // guarded by mu
 }
 
@@ -381,6 +386,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
 		rebuilds:         make(chan struct{}, defaultRebuildParallelism),
+		stopping:         make(chan struct{}),
 		logger:           slog.Default(),
 	}
 	r.initSnapshots()
@@ -787,6 +793,9 @@ func (r *Runtime) stopServingLocked(roomID string) {
 // with. Use context.WithTimeout(context.Background(), …) sized under the lease TTL instead.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
+	if !r.closed {
+		close(r.stopping)
+	}
 	r.closed = true
 	for _, roomID := range sortedKeys(r.active) {
 		r.endStreamsLocked(roomID)
@@ -1260,6 +1269,8 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (
 	select {
 	case r.rebuilds <- struct{}{}:
 		defer func() { <-r.rebuilds }()
+	case <-r.stopping:
+		return nil, ErrNotOwner // and Shutdown can have the room's lock
 	case <-ctx.Done():
 		return nil, fmt.Errorf("waiting to read room %q from the log: %w", roomID, ctx.Err())
 	}
@@ -1269,12 +1280,11 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (
 		given = set.given.Load()
 	}
 	r.mu.Unlock()
-	restored, snap, err := r.restore(ctx, roomID)
+	room, snap, err := r.restore(ctx, roomID)
 	r.note(ctx, roomID, logReads, err)
 	if err != nil {
 		return nil, err
 	}
-	room = copyOf(restored)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.servesLocked(roomID, token) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,16 +24,26 @@ import (
 
 const refuseIn = 5 * time.Millisecond
 
-// stormCoord is a lease table that refuses writes while down is set.
+// stormCoord is a lease table that refuses writes while down is set: all of them, or those that share says.
 type stormCoord struct {
 	coord.Coordinator
 	down   atomic.Bool
+	mu     sync.Mutex
+	share  func() bool
 	claims atomic.Int64
 }
 
 func (c *stormCoord) refuse() error {
 	if !c.down.Load() {
 		return nil
+	}
+	if c.share != nil {
+		c.mu.Lock()
+		refused := c.share()
+		c.mu.Unlock()
+		if !refused {
+			return nil
+		}
 	}
 	time.Sleep(refuseIn)
 	return errors.New("throttled")
@@ -128,46 +139,67 @@ func fillRooms(t *testing.T, log logstore.LogStore, co coord.Coordinator, rooms,
 	}
 }
 
-// TestAStormOfCursorsOnTheLeaseTable: the lease table refuses writes, and every class on the node has 30
-// people who move their cursors. Once the leases are at half their life each cursor needs a Claim.
+// cursorClass has people in a room who each move their cursor again every time a moment has passed.
+type cursorClass struct {
+	moved, lost atomic.Int64
+	last, still atomic.Int64 // when one got through last, and the longest time without any, in ms since began
+}
+
+func (c *cursorClass) move(ctx context.Context, rt *roomruntime.Runtime, room string, began time.Time, every time.Duration) {
+	for ctx.Err() == nil {
+		err := rt.Broadcast(ctx, room, "c", ephBody("cursor", "1"))
+		now := time.Since(began).Milliseconds()
+		if err != nil {
+			c.lost.Add(1)
+		} else {
+			c.moved.Add(1)
+			if gap := now - c.last.Swap(now); gap > c.still.Load() {
+				c.still.Store(gap)
+			}
+		}
+		time.Sleep(every)
+	}
+}
+
+// TestAStormOfCursorsOnTheLeaseTable: the lease table refuses writes, and every class on the node has ten people who
+// move their cursors. Once the leases are at half their life each cursor needs a Claim. Without a limit that is 200
+// Claims a second and class.
 func TestAStormOfCursorsOnTheLeaseTable(t *testing.T) {
-	const rooms, people = 20, 10
+	const rooms, people = 10, 10
 	synctest.Test(t, func(t *testing.T) {
 		co := &stormCoord{Coordinator: coord.NewMemory()}
 		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithCoordinator(co),
 			roomruntime.WithNodeID("A"), roomruntime.WithManualRenewal())
 		ctx, stop := context.WithCancel(bg)
 		var all sync.WaitGroup
-		var served [rooms]atomic.Int64 // when a cursor last got through, in ms
+		var classes [rooms]cursorClass
 		began := time.Now()
 		for i := range rooms {
 			mustCommit(t, rt, stormRoom(i), "teacher", 1)
 			for range people {
-				all.Go(func() {
-					for ctx.Err() == nil {
-						if rt.Broadcast(ctx, stormRoom(i), "c", ephBody("cursor", "1")) == nil {
-							served[i].Store(time.Since(began).Milliseconds())
-						}
-						time.Sleep(50 * time.Millisecond)
-					}
-				})
+				all.Go(func() { classes[i].move(ctx, rt, stormRoom(i), began, 50*time.Millisecond) })
 			}
 		}
 		co.down.Store(true)
-		time.Sleep(8 * time.Second) // all leases have run out, and the pauses have reached their length
-		co.claims.Store(0)
-		time.Sleep(10 * time.Second)
-		perRoom := float64(co.claims.Load()) / 10 / rooms
-		t.Logf("%.0f refused Claims a second from the node, %.2f from each class", perRoom*rooms, perRoom)
-		if perRoom > 1.1 {
-			t.Errorf("each class sends %.1f Claims a second to a table that refuses them, want 1", perRoom)
+		time.Sleep(3 * time.Second) // half the life of the leases
+		for _, phase := range []struct {
+			lasts time.Duration
+			most  float64 // Claims a second and class
+		}{{time.Second, 20}, {29 * time.Second, 5}, {10 * time.Second, 1.5}} {
+			co.claims.Store(0)
+			time.Sleep(phase.lasts)
+			each := float64(co.claims.Load()) / rooms / phase.lasts.Seconds()
+			t.Logf("over %v: %.1f refused Claims a second and class", phase.lasts, each)
+			if each > phase.most || each == 0 {
+				t.Errorf("over %v each class sends %.1f Claims a second to a table that refuses them, want %v at the most", phase.lasts, each, phase.most)
+			}
 		}
 
 		co.down.Store(false)
 		back := time.Since(began).Milliseconds()
 		time.Sleep(1200 * time.Millisecond)
-		for i := range served {
-			if served[i].Load() < back {
+		for i := range classes {
+			if classes[i].last.Load() < back {
 				t.Errorf("%s has not had a cursor through 1.2 s after the table answers again", stormRoom(i))
 			}
 		}
@@ -176,17 +208,64 @@ func TestAStormOfCursorsOnTheLeaseTable(t *testing.T) {
 	})
 }
 
+// TestALeaseTableThatRefusesMostCalls: four in five, whatever the adapter has tried itself. There is no storm then: a
+// Claim soon gets through. A class must not stand still for long because the node is careful.
+func TestALeaseTableThatRefusesMostCalls(t *testing.T) {
+	const rooms, people = 20, 10
+	synctest.Test(t, func(t *testing.T) {
+		co := &stormCoord{Coordinator: coord.NewMemory()}
+		rng := rand.New(rand.NewPCG(1, 2))
+		co.share = func() bool { return rng.Float64() < 0.8 }
+		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithCoordinator(co), roomruntime.WithNodeID("A"))
+		ctx, stop := context.WithCancel(bg)
+		var all sync.WaitGroup
+		var classes [rooms]cursorClass
+		began := time.Now()
+		for i := range rooms {
+			mustCommit(t, rt, stormRoom(i), "teacher", 1)
+			if _, _, err := rt.OpenStream(bg, stormRoom(i)); err != nil {
+				t.Fatal(err)
+			}
+			for p := range people { // not in step: one of them moves every 20 ms
+				all.Go(func() {
+					time.Sleep(time.Duration(p) * 20 * time.Millisecond)
+					classes[i].move(ctx, rt, stormRoom(i), began, 200*time.Millisecond)
+				})
+			}
+		}
+		rt.Start()
+		co.down.Store(true)
+		time.Sleep(time.Minute)
+		var moved, lost, still int64
+		for i := range classes {
+			moved, lost, still = moved+classes[i].moved.Load(), lost+classes[i].lost.Load(), max(still, classes[i].still.Load())
+		}
+		share := float64(lost) / float64(moved+lost)
+		t.Logf("%.1f%% of the cursors lost, %d ms the longest any class stood still, %d Claims", 100*share, still, co.claims.Load())
+		if share > 0.15 || still > 8000 {
+			t.Errorf("%.1f%% of the cursors lost, and a class stood still for %d ms; want 15%% and 8 s at the most", 100*share, still)
+		}
+		stop()
+		all.Wait()
+		rt.Stop()
+	})
+}
+
 // TestAStormOfWritesOnTheLog: the log refuses writes and answers reads. Every class has ten people with a
 // write on their hands that they send again every 2 s, as the SDK does.
 func TestAStormOfWritesOnTheLog(t *testing.T) {
-	const rooms, people, events = 20, 10, 200
+	const rooms, people, events = 10, 10, 200
 	synctest.Test(t, func(t *testing.T) {
 		log := &stormLog{Memory: logstore.NewMemory()}
 		co := coord.NewMemory()
 		fillRooms(t, log, co, rooms, events)
 		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithCoordinator(co), roomruntime.WithNodeID("A"),
 			roomruntime.WithSnapshotEvery(0), roomruntime.WithSnapshotBytes(0))
+		rt.Start()
 		for i := range rooms {
+			if _, _, err := rt.OpenStream(bg, stormRoom(i)); err != nil {
+				t.Fatal(err)
+			}
 			if _, err := rt.Join(bg, stormRoom(i)); err != nil {
 				t.Fatal(err)
 			}
@@ -194,7 +273,6 @@ func TestAStormOfWritesOnTheLog(t *testing.T) {
 		log.noWrites.Store(true)
 		log.wholeReads.Store(0)
 		log.eventsRead.Store(0)
-		log.appends.Store(0)
 		var all sync.WaitGroup
 		for i := range rooms {
 			for p := range people {
@@ -210,17 +288,21 @@ func TestAStormOfWritesOnTheLog(t *testing.T) {
 				})
 			}
 		}
-		time.Sleep(20 * time.Second)
-		t.Logf("in 20 s: %d Appends, %d whole logs read, %d small reads, %d events read again",
-			log.appends.Load(), log.wholeReads.Load(), log.tailReads.Load(), log.eventsRead.Load())
+		time.Sleep(35 * time.Second)
+		log.appends.Store(0)
+		time.Sleep(10 * time.Second)
+		each := float64(log.appends.Load()) / 10 / rooms
+		t.Logf("after 35 s: %.1f Appends a second and class; %d whole logs read, %d small reads, %d events read again",
+			each, log.wholeReads.Load(), log.tailReads.Load(), log.eventsRead.Load())
+		if each > 1.5 {
+			t.Errorf("each class sends %.1f Appends a second to a table that refuses them, want 1.5 at the most", each)
+		}
 		if n := log.wholeReads.Load(); n != 0 {
 			t.Errorf("%d whole logs were read from a table that is in trouble, want none: the copies are good", n)
 		}
-		if per := float64(log.appends.Load()) / 20 / rooms; per > 1.2 {
-			t.Errorf("each class sends %.1f Appends a second to a table that refuses them, want 1", per)
-		}
 		log.noWrites.Store(false)
 		all.Wait() // everybody gets both writes in
+		rt.Stop()
 		for i := range rooms {
 			if head, err := log.Head(bg, stormRoom(i)); err != nil || head != events+2*people {
 				t.Errorf("%s has %d events, %v; want %d, each write once", stormRoom(i), head, err, events+2*people)

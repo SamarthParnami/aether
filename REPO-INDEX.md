@@ -216,9 +216,9 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
     `Append`. Each room has its own lock ([roomlock.go](go/internal/roomruntime/roomlock.go)), held across
     its store calls, so a slow store call in one room stalls no other; a runtime-wide mutex guards the maps only.
 - [pause.go](go/internal/roomruntime/pause.go): what a node asks of a store in trouble. After three unanswered calls
-  in a row a room makes no such call for TTL/48, then twice as long each time up to TTL/6 (1 s), for Claims, log
-  reads and log writes apart. Writes and joins wait for the end of that, cursors are refused. At most 32 rooms are read
-  from the log at once (`WithRebuildParallelism`).
+  in a row a room makes no such call for 1/32 of the time the store has been silent (60 ms to 1 s), for Claims, log
+  reads and log writes apart. Writes and joins wait for the end of that (1 s in all), cursors are refused. At most 32 rooms
+  are read from the log at once (`WithRebuildParallelism`).
 - [snapshot.go](go/internal/roomruntime/snapshot.go): a snapshot every 100 events or 1 MiB of them, in the
   background, fenced with the lease token; then prune to three and compact below the oldest. `restore` falls back to
   an older one if the newest cannot be read, and serves nothing rather than part of a room (`ErrRoomUnrecoverable`).
