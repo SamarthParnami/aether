@@ -5,45 +5,68 @@ __metadata:
   version: 8
   cacheKey: 10c0
 
-"@aether/client@workspace:*, @aether/client@workspace:packages/client":
+"@aether-rt/client@workspace:*, @aether-rt/client@workspace:packages/client":
   version: 0.0.0-use.local
-  resolution: "@aether/client@workspace:packages/client"
+  resolution: "@aether-rt/client@workspace:packages/client"
   dependencies:
-    "@aether/protocol": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
     "@bufbuild/protobuf": "npm:^2.12.1"
   languageName: unknown
   linkType: soft
 
-"@aether/media@workspace:packages/media":
+"@aether-rt/media@workspace:packages/media":
   version: 0.0.0-use.local
-  resolution: "@aether/media@workspace:packages/media"
+  resolution: "@aether-rt/media@workspace:packages/media"
   languageName: unknown
   linkType: soft
 
-"@aether/protocol@workspace:*, @aether/protocol@workspace:packages/protocol":
+"@aether-rt/protocol@workspace:*, @aether-rt/protocol@workspace:packages/protocol":
   version: 0.0.0-use.local
-  resolution: "@aether/protocol@workspace:packages/protocol"
+  resolution: "@aether-rt/protocol@workspace:packages/protocol"
   dependencies:
     "@bufbuild/protobuf": "npm:^2.12.1"
   languageName: unknown
   linkType: soft
 
-"@aether/react@workspace:*, @aether/react@workspace:packages/react":
+"@aether-rt/react-native@workspace:packages/react-native":
   version: 0.0.0-use.local
-  resolution: "@aether/react@workspace:packages/react"
+  resolution: "@aether-rt/react-native@workspace:packages/react-native"
   dependencies:
-    "@aether/client": "workspace:*"
-    "@aether/protocol": "workspace:*"
+    "@aether-rt/client": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
+    "@aether-rt/react": "workspace:*"
+  peerDependencies:
+    react: ">=19.3.0"
+    react-native: ">=0.88.0"
+  languageName: unknown
+  linkType: soft
+
+"@aether-rt/react@workspace:*, @aether-rt/react@workspace:packages/react":
+  version: 0.0.0-use.local
+  resolution: "@aether-rt/react@workspace:packages/react"
+  dependencies:
+    "@aether-rt/client": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
     "@bufbuild/protobuf": "npm:^2.12.1"
     "@testing-library/dom": "npm:^10.4.2"
     "@testing-library/react": "npm:^16.3.3"
     "@types/react": "npm:^19.3.4"
     "@types/react-dom": "npm:^19.2.0"
+    "@types/react-test-renderer": "npm:^19.3.1"
     jsdom: "npm:^31.3.0"
     react: "npm:^19.3.1"
     react-dom: "npm:^19.3.1"
+    react-test-renderer: "npm:^19.3.1"
   peerDependencies:
     react: ">=18"
+  languageName: unknown
+  linkType: soft
+
+"@aether-rt/server@workspace:*, @aether-rt/server@workspace:packages/server":
+  version: 0.0.0-use.local
+  resolution: "@aether-rt/server@workspace:packages/server"
+  dependencies:
+    "@aether-rt/client": "workspace:*"
   languageName: unknown
   linkType: soft
 
@@ -51,9 +74,11 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@aether/web@workspace:apps/web"
   dependencies:
-    "@aether/client": "workspace:*"
-    "@aether/protocol": "workspace:*"
-    "@aether/react": "workspace:*"
+    "@aether-rt/client": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
+    "@aether-rt/react": "workspace:*"
+    "@aether-rt/server": "workspace:*"
+    "@playwright/test": "npm:^1.66.1"
     "@testing-library/dom": "npm:^10.4.2"
     "@testing-library/react": "npm:^16.3.3"
     "@types/node": "npm:^26.6.12"
@@ -719,6 +744,17 @@ __metadata:
   languageName: node
   linkType: hard
 
+"@playwright/test@npm:^1.66.1":
+  version: 1.66.1
+  resolution: "@playwright/test@npm:1.66.1"
+  dependencies:
+    playwright: "npm:1.66.1"
+  bin:
+    playwright: cli.js
+  checksum: 10c0/4b1f0bb01762a97bd96c1d83e425a90537dd116ce0322439d1ba005525733cee1a05ab54f8a68f76b00a264ec5177e46b276028a6a002f7e2c31154afd61cb95
+  languageName: node
+  linkType: hard
+
 "@rolldown/binding-android-arm-eabi@npm:1.6.0":
   version: 1.6.0
   resolution: "@rolldown/binding-android-arm-eabi@npm:1.6.0"
@@ -1116,7 +1152,16 @@ __metadata:
   languageName: node
   linkType: hard
 
-"@types/react@npm:^19.3.4":
+"@types/react-test-renderer@npm:^19.3.1":
+  version: 19.3.1
+  resolution: "@types/react-test-renderer@npm:19.3.1"
+  dependencies:
+    "@types/react": "npm:*"
+  checksum: 10c0/330305cd5dbefa21233a04e432d06b6d3b8ba6bad83a3e9773eba8b1731d6c9b7bdc634999d590d042e5ca7f3543e04921b963d392fbda2bbd1ba2655851dfa0
+  languageName: node
+  linkType: hard
+
+"@types/react@npm:*, @types/react@npm:^19.3.4":
   version: 19.3.4
   resolution: "@types/react@npm:19.3.4"
   dependencies:
@@ -1428,6 +1473,7 @@ __metadata:
     eslint-plugin-react-hooks: "npm:^7.1.1"
     eslint-plugin-simple-import-sort: "npm:^12.1.1"
     prettier: "npm:^3.4.2"
+    rolldown: "npm:^1.6.0"
     typescript: "npm:^5.7.2"
     typescript-eslint: "npm:^8.18.1"
     vitest: "npm:^3.2.4"
@@ -3007,6 +3053,26 @@ __metadata:
   languageName: node
   linkType: hard
 
+"playwright-core@npm:1.66.1":
+  version: 1.66.1
+  resolution: "playwright-core@npm:1.66.1"
+  bin:
+    playwright-core: cli.js
+  checksum: 10c0/756f1267b1f2d280dce04b21779852c4f39654f42da74270fa3123145a732c44077574f204f7bbc979e54fac8a75ebbf884372b5e1885f07fc2f763b66d55d9b
+  languageName: node
+  linkType: hard
+
+"playwright@npm:1.66.1":
+  version: 1.66.1
+  resolution: "playwright@npm:1.66.1"
+  dependencies:
+    playwright-core: "npm:1.66.1"
+  bin:
+    playwright: cli.js
+  checksum: 10c0/e1083bd9909303333a81b134ed51b11d0f8c8784cc3a5625103b0f7c0eb182bdd67802367c8270680de857e63dc52b809016d4a998f480c1ca8f1334bf112456
+  languageName: node
+  linkType: hard
+
 "postcss@npm:^8.5.35, postcss@npm:^8.5.6":
   version: 8.5.35
   resolution: "postcss@npm:8.5.35"
@@ -3077,6 +3143,25 @@ __metadata:
   languageName: node
   linkType: hard
 
+"react-is@npm:^19.3.1":
+  version: 19.3.1
+  resolution: "react-is@npm:19.3.1"
+  checksum: 10c0/428e02d986d56f1859c57756084489f6d2900fd686905003c405b32f1168738b78772bfa4bb6c706f5ac821199171522c28bf6434281f524f901459390a19606
+  languageName: node
+  linkType: hard
+
+"react-test-renderer@npm:^19.3.1":
+  version: 19.3.1
+  resolution: "react-test-renderer@npm:19.3.1"
+  dependencies:
+    react-is: "npm:^19.3.1"
+    scheduler: "npm:^0.28.0"
+  peerDependencies:
+    react: ^19.3.1
+  checksum: 10c0/5c777dfad9c35011f0618ff854a3bc755e2f4ff168573cc91fea784b3c156258fca57e900f13ed9bdbb7fb144e4a2d82efe05c6abba2359675f0f6a91523b511
+  languageName: node
+  linkType: hard
+
 "react@npm:^19.3.1":
   version: 19.3.1
   resolution: "react@npm:19.3.1"
@@ -3091,7 +3176,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"rolldown@npm:~1.6.0":
+"rolldown@npm:^1.6.0, rolldown@npm:~1.6.0":
   version: 1.6.0
   resolution: "rolldown@npm:1.6.0"
   dependencies:

@@ -1,12 +1,13 @@
 'use client';
 
 import {
+  type Client,
   type ConnectionStatus,
   type Dialer,
   Room,
   type RoomOptions,
   watchConnectivity,
-} from '@aether/client';
+} from '@aether-rt/client';
 import {
   createContext,
   type ReactNode,
@@ -18,36 +19,93 @@ import {
 } from 'react';
 
 export const RoomContext = createContext<Room | undefined>(undefined);
+const ClientContext = createContext<Client | undefined>(undefined);
+
+/** Gives every RoomProvider inside it the app's {@link Client}. */
+export function AetherProvider({
+  client,
+  children,
+}: {
+  client: Client;
+  children?: ReactNode;
+}): ReactNode {
+  return <ClientContext.Provider value={client}>{children}</ClientContext.Provider>;
+}
 
 export interface RoomProviderProps {
   /** Changing it leaves the old room and joins the new one; no state carries over. */
   roomId: string;
-  /** Mints a transport per (re)connect. May be an inline function: a new identity does not reconnect. */
-  dial: Dialer;
-  /** Timing knobs, read when a Room is created. */
+  /**
+   * How to connect, where there is no {@link AetherProvider}: mints a transport per (re)connect. May
+   * be an inline function: a new identity does not reconnect.
+   */
+  dial?: Dialer;
+  /** Timing knobs, the platform and `onError`, read when a Room is created. */
   options?: Pick<
     RoomOptions,
-    'commitMaxAttempts' | 'commitRetryMs' | 'keepAliveMs' | 'reconnectDelayMs' | 'responseTimeoutMs'
+    | 'commitMaxAttempts'
+    | 'commitRetryMs'
+    | 'keepAliveMs'
+    | 'onError'
+    | 'platform'
+    | 'reconnectDelayMs'
+    | 'responseTimeoutMs'
   >;
   children?: ReactNode;
 }
 
-/** A Room plus who is using it. Lives outside React: effects only call `retain` and `setDial`. */
+/** A Room plus who is using it. Lives outside React: effects only call `retain` and `setSource`. */
 class RoomEntry {
   readonly room: Room;
+  private dial: Dialer;
+  /** Tells whoever looks after the Room to stop: its client, or else watchConnectivity. */
+  private detach: (() => void) | undefined;
+  /** Then the Room itself says when that begins and ends: from connect() to close(). */
+  private readonly hasClient: boolean;
   private holds = 0; // mounted effects: 0, 1, or briefly 0 between StrictMode's two mounts
   private closed = false;
 
   constructor(
     readonly roomId: string,
-    private dial: Dialer,
+    private source: Client | Dialer,
     options: RoomProviderProps['options'],
   ) {
-    this.room = new Room({ ...options, roomId, dial: () => this.dial() });
+    this.dial = this.dialer();
+    this.hasClient = typeof source !== 'function';
+    const dial: Dialer = (context) => this.dial(context);
+    this.room = new Room(
+      typeof source === 'function'
+        ? { ...options, roomId, dial }
+        : {
+            ...options,
+            roomId,
+            client: { ...source, dialer: () => dial, attach: () => this.attach() },
+          },
+    );
   }
 
-  setDial(dial: Dialer): void {
-    this.dial = dial;
+  private attach(): () => void {
+    const { source, room } = this;
+    this.detach = typeof source === 'function' ? watchConnectivity(room) : source.attach(room);
+    return () => {
+      const detach = this.detach;
+      this.detach = undefined;
+      detach?.();
+    };
+  }
+
+  private dialer(): Dialer {
+    const { source, roomId } = this;
+    return typeof source === 'function' ? source : source.dialer(roomId);
+  }
+
+  setSource(source: Client | Dialer): void {
+    if (source === this.source) return; // a client's dialer holds this Room's token
+    this.source = source;
+    this.dial = this.dialer();
+    if (!this.detach) return;
+    this.detach();
+    this.attach();
   }
 
   /** Connect, and stay connected until the returned function is called. False if already closed. */
@@ -58,9 +116,9 @@ class RoomEntry {
       // A refused Join is reported through useConnection(), not as an unhandled rejection.
       if (this.holds > 0) this.room.connect().catch(() => undefined);
     });
-    const unwatch = watchConnectivity(this.room);
+    const unwatch = this.hasClient ? undefined : this.attach();
     return () => {
-      unwatch();
+      unwatch?.();
       this.holds--;
       queueMicrotask(() => {
         if (this.holds > 0) return;
@@ -83,19 +141,22 @@ class RoomEntry {
  * To join the same room as a different user, give the provider a `key` that changes with the user.
  */
 export function RoomProvider({ roomId, dial, options, children }: RoomProviderProps): ReactNode {
-  const [entry, setEntry] = useState(() => new RoomEntry(roomId, dial, options));
+  const client = useContext(ClientContext);
+  const source = dial ?? client;
+  if (!source) throw new Error('<RoomProvider> needs a client from <AetherProvider>, or a dial');
+  const [entry, setEntry] = useState(() => new RoomEntry(roomId, source, options));
   // Adjusted during render, so no child ever sees the old room's state under the new room id.
-  if (entry.roomId !== roomId) setEntry(new RoomEntry(roomId, dial, options));
+  if (entry.roomId !== roomId) setEntry(new RoomEntry(roomId, source, options));
 
-  useEffect(() => entry.setDial(dial), [entry, dial]);
+  useEffect(() => entry.setSource(source), [entry, source]);
   useEffect(() => {
     const release = entry.retain();
     if (release) return release;
     // Effects can be torn down and restored much later with state kept (<Activity>), and a closed
     // Room is terminal. No loop: a new entry is never closed.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setEntry(new RoomEntry(entry.roomId, dial, options));
-    // Only a new entry may re-run this; a new dial or options object must not reconnect.
+    setEntry(new RoomEntry(entry.roomId, source, options));
+    // Only a new entry may re-run this; a new client, dial or options object must not reconnect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entry]);
 

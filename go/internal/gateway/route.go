@@ -54,11 +54,16 @@ func (c *conn) withOwner(
 	ctx context.Context, roomID string, policy resolvePolicy, call func(aetherv1connect.RoomServiceClient) error,
 ) error {
 	var err error
+	// The resolve's ctx. After a refusal it carries a read mark (see current, STALENESS): time passed
+	// during the call, so a read in flight now may predate the refusal. A failed resolve needs none:
+	// its answer came from a read that has already ended, and every read the next attempt can join
+	// started after that one.
+	rctx := ctx
 	for attempt := 1; attempt <= maxResolveAttempts; attempt++ {
-		owner, addr, rerr := c.srv.locator.OwnerOrPlace(ctx, roomID)
+		owner, addr, rerr := c.srv.locator.OwnerOrPlace(rctx, roomID)
 		if rerr != nil {
 			gap := errors.Is(rerr, ErrNoOwner) || errors.Is(rerr, ErrNoPlacement)
-			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.waitRetry(ctx, relayRetryBase) {
+			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.rideOut(ctx) {
 				return rerr
 			}
 			continue
@@ -67,7 +72,10 @@ func (c *conn) withOwner(
 			return nil
 		}
 		if connect.IsWireError(err) && connect.CodeOf(err) == connect.CodeFailedPrecondition {
-			continue // "not me": the directory names whoever is — re-resolve onto it
+			// "Not me": the directory names whoever is — re-resolve onto it, from a read that started
+			// after this refusal (a shared read from before it would name the refuser again).
+			rctx = withReadsAfter(ctx, c.srv.locator.readMark())
+			continue
 		}
 		if !connect.IsWireError(err) && ctx.Err() == nil {
 			c.srv.locator.Invalidate(addr)

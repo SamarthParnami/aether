@@ -247,12 +247,14 @@ func (n *Node) refuseWhileStopping(next http.Handler) http.Handler {
 }
 
 // finish closes what the drain leaves running: the client HTTP listener (health and metrics stay
-// up through the drain so probes and scrapes see it happen), the admin listener and the backends.
+// up through the drain so probes and scrapes see it happen), the admin listener and the backends. The
+// token address stays up as long: a token is good on every node.
 func (n *Node) finish() {
 	n.stopPlacement() // the gateway has no client left to place a room for
+	n.stopWatching()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	for _, srv := range []*http.Server{n.httpSrv, n.metrics, n.admin} {
+	for _, srv := range []*http.Server{n.httpSrv, n.metrics, n.tokens, n.admin} {
 		if srv == nil {
 			continue
 		}

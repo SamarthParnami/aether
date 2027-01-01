@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -257,7 +258,7 @@ func TestARoomCapIsRefusedWhilePlacementIsOn(t *testing.T) {
 		t.Fatalf("Load with AETHER_MAX_ROOMS=500: err = %v, want it refused", err)
 	}
 	var stderr bytes.Buffer
-	if code := Main([]string{"-dev"}, MapEnv(testEnv("node-1", map[string]string{"AETHER_MAX_ROOMS": "500"})), &stderr); code != 2 {
+	if code := Main([]string{"-dev"}, MapEnv(testEnv("node-1", map[string]string{"AETHER_MAX_ROOMS": "500"})), io.Discard, &stderr); code != 2 {
 		t.Fatalf("Main with AETHER_MAX_ROOMS=500 exited %d, want 2; stderr:\n%s", code, stderr.String())
 	}
 	if _, err := Load(Flags{Dev: true}, MapEnv(testEnv("node-1", map[string]string{"AETHER_MAX_ROOMS": "0"}))); err != nil {

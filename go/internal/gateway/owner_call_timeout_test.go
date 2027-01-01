@@ -98,12 +98,11 @@ func serveOwnerHandler(n *dstNet, addr string, h aetherv1connect.RoomServiceHand
 	ln := newMemListener()
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(h))
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	stop := serveMem(ln, mux)
 	n.mu.Lock()
 	n.listeners[addr] = ln
 	n.mu.Unlock()
-	return func() { _ = srv.Close(); _ = ln.Close() }
+	return stop
 }
 
 // serveBlackHole registers addr on the in-mem network as an owner that accepts connections and then
@@ -136,9 +135,10 @@ func ephemeral(key, val string) *aetherv1.EphemeralBody {
 	}
 }
 
-func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string) *roomruntime.Runtime {
-	return roomruntime.New(log, fanout.NewMemory(),
-		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co))
+func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string, opts ...roomruntime.Option) *roomruntime.Runtime {
+	return roomruntime.New(log, fanout.NewMemory(), append([]roomruntime.Option{
+		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co),
+	}, opts...)...)
 }
 
 // dialGateway runs a gateway connection for principal over a frame pipe and returns the client end
@@ -519,12 +519,14 @@ type resolveBlockingDir struct {
 	coord.Coordinator
 	blocked atomic.Bool
 	parked  atomic.Int32
+	ended   atomic.Int32 // parked reads whose ctx has since ended
 }
 
 func (d *resolveBlockingDir) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
 	if d.blocked.Load() {
 		d.parked.Add(1)
 		<-ctx.Done()
+		d.ended.Add(1)
 		return coord.Lease{}, false, ctx.Err()
 	}
 	return d.Coordinator.Current(ctx, roomID, now)
@@ -567,5 +569,16 @@ func TestBroadcastBoundCoversTheOwnerResolve(t *testing.T) {
 			t.Fatalf("%d directory reads parked, want the broadcast's resolve to have hung", got)
 		}
 		dir.blocked.Store(false)
+
+		// The resolve is a shared directory read (the locator's per-room singleflight), detached
+		// from the Broadcast that started it: the Broadcast stopped waiting at its own bound above,
+		// and the read itself ends at the locator's read bound, DefaultOwnerCallTimeout with the
+		// owner-call bound off. It must end there, not hang on: wait for it, so nothing outlives the
+		// bubble.
+		time.Sleep(DefaultOwnerCallTimeout - broadcastCallTimeout)
+		synctest.Wait()
+		if parked, ended := dir.parked.Load(), dir.ended.Load(); ended != parked {
+			t.Fatalf("%d of %d parked directory reads ended by the read bound", ended, parked)
+		}
 	})
 }

@@ -15,10 +15,20 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SamarthParnami/aether/go/internal/gateway"
+	"github.com/SamarthParnami/aether/go/internal/presence"
+)
+
+// Log retention bounds (AETHER_LOG_RETENTION).
+const (
+	defaultLogRetention = 15 * 24 * time.Hour
+	minLogRetention     = 24 * time.Hour
 )
 
 // Store backends.
@@ -29,8 +39,20 @@ const (
 
 // Auth modes.
 const (
-	AuthJWT = "jwt"
-	AuthDev = "dev"
+	AuthJWT    = "jwt"    // backends sign the tokens themselves; the node checks them
+	AuthSecret = "secret" // backends ask the node for a token, with a secret (package signin)
+	AuthDev    = "dev"
+)
+
+// A leaked secret must be out of use everywhere within 5 minutes: after the next read of the list
+// (AETHER_SIGN_IN_REFRESH), and the minute over which its connections are closed
+// (gateway.DefaultRevokeSpread).
+const (
+	defaultSignInRefresh = time.Minute
+	maxSignInRefresh     = 5*time.Minute - gateway.DefaultRevokeSpread
+	// keyHoldRefreshes: a node signs with a new key once it has known it for this many refreshes, so that
+	// every other node has read it too, also where the file itself does not change everywhere at once.
+	keyHoldRefreshes = 5
 )
 
 // HTTP/2 concurrent-stream limits for the owner RPC listener. Every relayed room on a gateway holds
@@ -55,6 +77,7 @@ type Config struct {
 	HTTPAddr    string // client WebSocket + /healthz /readyz (the only listener the client LB targets)
 	RPCAddr     string // owner RoomService over h2c
 	MetricsAddr string // Prometheus /metrics; "" disables. Not on HTTPAddr: it names the node and its load
+	TokenAddr   string // POST /v1/token, with AuthSecret only; "" disables. Only backends call it, so it has no place on HTTPAddr
 	AdminAddr   string // /debug/pprof, /metrics (and chaos hooks in chaos builds); "" disables
 
 	// AdvertiseRPC is the host:port other nodes dial to reach this node's RPC listener; it is
@@ -73,7 +96,16 @@ type Config struct {
 	AuthMode           string
 	AllowDevAuth       bool
 	JWT                JWTConfig
+	SignIn             SignInConfig
 	ClientIDSecretFile string // cluster HMAC key for client_id derivation
+
+	// AllowedOrigins are the browser origins, besides the node's own, that may open the client
+	// WebSocket (AETHER_ALLOWED_ORIGINS, comma-separated). Each is a coder/websocket OriginPatterns
+	// pattern: path.Match, case-insensitive, on the Origin's host ("class.example.com",
+	// "localhost:*"), or on scheme://host when it holds "://" ("https://class.example.com").
+	// Empty: same-origin only. A handshake with no Origin header (a non-browser client) is not
+	// origin-checked; the token is what authenticates it. Origin checks cost nothing to run.
+	AllowedOrigins []string
 
 	// Timing defaults and what they cost. Prices are DynamoDB on-demand list prices (us-east-1 after
 	// the Nov-2024 cut: $0.625 per million write units, $0.125 per million read units; ap-south-1 is
@@ -98,11 +130,29 @@ type Config struct {
 	// $1.1/node-month above). Buys: a joining or departing node is seen within 2s; the drain waits 4×
 	// this (8s: viewWait) before refusing rooms.
 	ViewRefresh time.Duration
+	// LogRetention 360h (15 days): how long the DynamoDB log keeps a room's events (AETHER_LOG_RETENTION).
+	// COST (docs/09-cost.md §3 "Storage, PITR, TTL", Mumbai): the log grows ≈ 51 GB/month at 1,000
+	// classes, so 15 days hold ≈ 26 GB: ≈ $6/mo storage + PITR, against ≈ $19/mo at 30 days; TTL
+	// deletes are free. Buys: two weeks to replay or audit a class, counted from the last write to it; a
+	// room not written to for longer is gone and starts empty. 0 keeps every event forever (no expiry written): storage then grows without
+	// bound, +$26/mo for every month kept at 1,000 classes (docs/09-cost.md §6).
+	LogRetention time.Duration
 	// DrainCloseSpread 5s: no running cost; turns a drained node's reconnects into a 5s trickle.
 	DrainCloseSpread time.Duration
 	RPCTimeout       time.Duration // bound on each unary gateway→owner RPC (Commit, GetSnapshot, Broadcast)
 	MaxRooms         int           // per-node room cap; 0 = unlimited
 	RPCMaxStreams    uint32        // HTTP/2 concurrent streams per gateway→owner connection
+
+	// Presence beat intervals (D-PRES). PresenceInterval (30s) is the default every Joined
+	// advertises; a beat may state any interval in [PresenceIntervalMin, PresenceIntervalMax]
+	// (20s–120s), and one outside it is refused Nack INVALID. The owner declares a participant gone
+	// after 3 × its interval + 10s without a beat. The floor is 20s because a browser runs a hidden
+	// tab's timers about once a minute: 3 × 20 + 10 = 70s still covers it, 15s (55s) would not.
+	// COST: no store traffic at all (the owner's table is memory only); 60s beats halve presence
+	// fan-out messages against 30s (docs/09-cost.md).
+	PresenceInterval    time.Duration
+	PresenceIntervalMin time.Duration
+	PresenceIntervalMax time.Duration
 
 	LogLevel  string // debug | info | warn | error
 	LogFormat string // json | text
@@ -124,12 +174,25 @@ type DynamoDBConfig struct {
 }
 
 // JWTConfig is the client sign-in verification setting. Exactly one key source must be set.
+//
+// Verification is local: a key file is read once at Start, and every handshake is one signature
+// check in memory — no call to the issuer, so sign-in adds no running cost and keeps working when
+// the issuer is down. (A JWKS URL would add one fetch per key rotation; it is refused until it is
+// built.)
 type JWTConfig struct {
 	Issuer          string
 	Audience        string
 	HS256SecretFile string
 	PublicKeyFile   string
 	JWKSURL         string
+}
+
+// SignInConfig is the setting of AuthSecret: two files that are read again every Refresh, so that a
+// secret or a key can change while the node runs. See docs/sign-in.md.
+type SignInConfig struct {
+	SecretsFile     string // the backends' secrets: a hash and the limits of each
+	SigningKeysFile string // the keys that sign tokens; secret
+	Refresh         time.Duration
 }
 
 // Getenv looks up one environment variable; os.LookupEnv in production, a map in tests.
@@ -151,8 +214,9 @@ var ErrInvalidConfig = errors.New("invalid configuration")
 // Flags holds the command-line flags. The environment is the primary interface (NODE-CONTRACT.md);
 // flags exist for the two things a human types at a terminal.
 type Flags struct {
-	Dev     bool
-	Version bool
+	Dev          bool
+	Version      bool
+	CreateTables bool
 }
 
 // ParseFlags parses the command line. Usage and errors are written to out.
@@ -163,8 +227,12 @@ func ParseFlags(args []string, out io.Writer) (Flags, error) {
 	fs.BoolVar(&f.Dev, "dev", false,
 		"single-node development mode: in-memory store, dev auth allowed, loopback listeners (same as AETHER_DEV=1)")
 	fs.BoolVar(&f.Version, "version", false, "print the build version and exit")
+	fs.BoolVar(&f.CreateTables, "create-tables", false,
+		"create the DynamoDB tables in DynamoDB Local (needs AETHER_STORE=dynamodb and AETHER_DYNAMODB_ENDPOINT) and exit")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version]\n\n"+
+		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version] [-create-tables]\n"+
+			"       aether-node "+NewSecretCommand+" -backend <name> [-roles …] [-rooms …] [-max-ttl …]\n"+
+			"       aether-node "+NewSigningKeyCommand+"\n\n"+
 			"aether-node is configured from the environment; see NODE-CONTRACT.md for every AETHER_* variable.\n\n")
 		fs.PrintDefaults()
 	}
@@ -252,7 +320,10 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 
 	c.AuthMode = strings.ToLower(p.str("AETHER_AUTH_MODE", devOr(AuthDev, AuthJWT)))
 	allowDevAuth := p.boolean("AETHER_ALLOW_DEV_AUTH", false) // parsed even under -dev
-	c.AllowDevAuth = dev || allowDevAuth
+	// -dev allows dev auth on its own only with the memory store. Against a durable store (shared
+	// with other nodes, holding real classes) a forgotten AETHER_DEV=1 would otherwise open every
+	// room to whoever names an identity, so dev auth there needs its own explicit opt-in (#74 S5).
+	c.AllowDevAuth = allowDevAuth || (dev && c.Store == StoreMemory)
 	c.JWT = JWTConfig{
 		Issuer:          p.str("AETHER_JWT_ISSUER", ""),
 		Audience:        p.str("AETHER_JWT_AUDIENCE", ""),
@@ -260,10 +331,29 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 		PublicKeyFile:   p.str("AETHER_JWT_PUBLIC_KEY_FILE", ""),
 		JWKSURL:         p.str("AETHER_JWT_JWKS_URL", ""),
 	}
+	var defaultTokenAddr string
+	var defaultRefresh time.Duration
+	if c.AuthMode == AuthSecret {
+		defaultRefresh = defaultSignInRefresh
+		// Every interface outside dev, as the metrics: backends reach it inside the network, and the
+		// internet does not as long as the client load balancer targets AETHER_HTTP_ADDR only.
+		defaultTokenAddr = devOr("127.0.0.1:9092", ":9092")
+	}
+	c.SignIn = SignInConfig{
+		SecretsFile:     p.str("AETHER_SECRETS_FILE", ""),
+		SigningKeysFile: p.str("AETHER_SIGNING_KEYS_FILE", ""),
+		Refresh:         p.duration("AETHER_SIGN_IN_REFRESH", defaultRefresh),
+	}
+	c.TokenAddr = p.str("AETHER_TOKEN_ADDR", defaultTokenAddr)
+	if strings.EqualFold(c.TokenAddr, "off") {
+		c.TokenAddr = ""
+	}
 	c.ClientIDSecretFile = p.str("AETHER_CLIENT_ID_SECRET_FILE", "")
+	c.AllowedOrigins = splitList(p.str("AETHER_ALLOWED_ORIGINS", ""))
 
 	c.LeaseTTL = p.duration("AETHER_LEASE_TTL", 6*time.Second)
 	c.DrainTimeout = p.duration("AETHER_DRAIN_TIMEOUT", 25*time.Second)
+	c.LogRetention = p.duration("AETHER_LOG_RETENTION", defaultLogRetention)
 	c.HeartbeatInterval = p.duration("AETHER_HEARTBEAT_INTERVAL", 2*time.Second)
 	c.MembershipTTL = p.duration("AETHER_MEMBERSHIP_TTL", 3*c.HeartbeatInterval)
 	c.ViewRefresh = p.duration("AETHER_VIEW_REFRESH", devDur(500*time.Millisecond, 2*time.Second))
@@ -279,6 +369,10 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 
 	c.LogLevel = strings.ToLower(p.str("AETHER_LOG_LEVEL", "info"))
 	c.LogFormat = strings.ToLower(p.str("AETHER_LOG_FORMAT", devOr("text", "json")))
+
+	c.PresenceInterval = p.duration("AETHER_PRESENCE_INTERVAL", presence.DefaultInterval)
+	c.PresenceIntervalMin = p.duration("AETHER_PRESENCE_INTERVAL_MIN", presence.DefaultMinInterval)
+	c.PresenceIntervalMax = p.duration("AETHER_PRESENCE_INTERVAL_MAX", presence.DefaultMaxInterval)
 
 	if err := joinSorted(append(p.errs, c.validate()...)); err != nil {
 		return Config{}, err
@@ -297,6 +391,11 @@ func joinSorted(errs []error) error {
 // too.
 func (c *Config) Validate() error { return joinSorted(c.validate()) }
 
+// PresenceIntervals is the presence beat setting the gateway and the owner are both given.
+func (c *Config) PresenceIntervals() presence.Intervals {
+	return presence.Intervals{Default: c.PresenceInterval, Min: c.PresenceIntervalMin, Max: c.PresenceIntervalMax}
+}
+
 func (c *Config) validate() []error {
 	var errs []error
 	bad := func(key string, format string, args ...any) {
@@ -311,7 +410,9 @@ func (c *Config) validate() []error {
 			bad(key, "%v", err)
 		}
 	}
-	for key, addr := range map[string]string{"AETHER_ADMIN_ADDR": c.AdminAddr, "AETHER_METRICS_ADDR": c.MetricsAddr} {
+	for key, addr := range map[string]string{
+		"AETHER_ADMIN_ADDR": c.AdminAddr, "AETHER_METRICS_ADDR": c.MetricsAddr, "AETHER_TOKEN_ADDR": c.TokenAddr,
+	} {
 		if addr == "" {
 			continue // "off"
 		}
@@ -369,7 +470,12 @@ func (c *Config) validate() []error {
 	switch c.AuthMode {
 	case AuthDev:
 		if !c.AllowDevAuth {
-			bad("AETHER_AUTH_MODE", "dev auth trusts an unauthenticated header; it refuses to start unless AETHER_ALLOW_DEV_AUTH=1 (or -dev)")
+			if c.Dev {
+				bad("AETHER_AUTH_MODE", "dev auth with AETHER_STORE=%s needs AETHER_ALLOW_DEV_AUTH=1 even under -dev: "+
+					"the store is shared and durable, and dev auth lets any client name any identity in every room", c.Store)
+			} else {
+				bad("AETHER_AUTH_MODE", "dev auth trusts an unauthenticated header; it refuses to start unless AETHER_ALLOW_DEV_AUTH=1 (or -dev)")
+			}
 		}
 	case AuthJWT:
 		if c.JWT.Issuer == "" {
@@ -387,11 +493,35 @@ func (c *Config) validate() []error {
 		if n != 1 {
 			bad("AETHER_JWT_*", "exactly one of AETHER_JWT_HS256_SECRET_FILE, AETHER_JWT_PUBLIC_KEY_FILE, AETHER_JWT_JWKS_URL must be set (got %d)", n)
 		}
-		if c.ClientIDSecretFile == "" {
-			bad("AETHER_CLIENT_ID_SECRET_FILE", "required unless AETHER_AUTH_MODE=dev: every gateway must derive client ids with the same cluster secret")
+	case AuthSecret:
+		if c.SignIn.SecretsFile == "" {
+			bad("AETHER_SECRETS_FILE", "required with AETHER_AUTH_MODE=secret")
+		}
+		if c.SignIn.SigningKeysFile == "" {
+			bad("AETHER_SIGNING_KEYS_FILE", "required with AETHER_AUTH_MODE=secret")
+		}
+		if c.SignIn.Refresh <= 0 || c.SignIn.Refresh > maxSignInRefresh {
+			bad("AETHER_SIGN_IN_REFRESH", "must be more than 0 and at most %v (got %v), or a leaked secret is in use for over 5 minutes",
+				maxSignInRefresh, c.SignIn.Refresh)
 		}
 	default:
-		bad("AETHER_AUTH_MODE", "%q is not one of %q, %q", c.AuthMode, AuthJWT, AuthDev)
+		bad("AETHER_AUTH_MODE", "%q is not one of %q, %q, %q", c.AuthMode, AuthJWT, AuthSecret, AuthDev)
+	}
+	if c.AuthMode != AuthDev && c.ClientIDSecretFile == "" {
+		bad("AETHER_CLIENT_ID_SECRET_FILE", "required unless AETHER_AUTH_MODE=dev: every gateway must derive client ids with the same cluster secret")
+	}
+	// One node takes one kind of token. A setting of the other kind would have no effect, and whoever set
+	// it expects one.
+	if c.AuthMode == AuthSecret && c.JWT != (JWTConfig{}) {
+		bad("AETHER_JWT_*", "set with AETHER_AUTH_MODE=secret: a node checks its own tokens, or those that backends sign, not both")
+	}
+	if c.AuthMode != AuthSecret && (c.SignIn != (SignInConfig{}) || c.TokenAddr != "") {
+		bad("AETHER_{SECRETS_FILE,SIGNING_KEYS_FILE,SIGN_IN_REFRESH,TOKEN_ADDR}", "set without AETHER_AUTH_MODE=secret")
+	}
+	for _, pat := range c.AllowedOrigins {
+		if err := checkOriginPattern(pat, c.Dev); err != nil {
+			bad("AETHER_ALLOWED_ORIGINS", "%v", err)
+		}
 	}
 
 	positive := map[string]time.Duration{
@@ -410,6 +540,16 @@ func (c *Config) validate() []error {
 	if floor := c.minLeaseTTL(); c.LeaseTTL > 0 && c.LeaseTTL < floor {
 		bad("AETHER_LEASE_TTL", "(%v) is below %v: it is renewed every TTL/3, and a renewal faster than %v "+
 			"can be outrun by one slow store write, dropping the lease of a healthy owner", c.LeaseTTL, floor, floor/3)
+	}
+	if c.LogRetention < 0 {
+		bad("AETHER_LOG_RETENTION", "must be >= 0 (got %v); 0 keeps the log forever", c.LogRetention)
+	}
+	if c.LogRetention > 0 && c.LogRetention < minLogRetention {
+		bad("AETHER_LOG_RETENTION", "(%v) is below %v: a room's log must outlive a whole class day, or a client "+
+			"resuming the next morning finds its cursor deleted", c.LogRetention, minLogRetention)
+	}
+	if err := c.PresenceIntervals().Validate(); err != nil {
+		bad("AETHER_PRESENCE_INTERVAL{,_MIN,_MAX}", "%v", err)
 	}
 	if c.DrainCloseSpread < 0 {
 		bad("AETHER_DRAIN_CLOSE_SPREAD", "must be >= 0 (got %v)", c.DrainCloseSpread)
@@ -468,6 +608,91 @@ func (c *Config) minLeaseTTL() time.Duration {
 		return renewTicksPerTTL * minRenewTickDev
 	}
 	return renewTicksPerTTL * minRenewTick
+}
+
+// checkOriginPattern refuses an AETHER_ALLOWED_ORIGINS entry that would fail every handshake or
+// admit every site. coder/websocket compiles a pattern only when a browser presents an Origin, so a
+// malformed one ("[") would 403 every cross-origin page at run time instead of failing here; an
+// origin never has a path, so a pattern with one ("https://class.example.com/app") never matches.
+// A pattern that matches any origin ("*", "*://*") lets any web page a signed-in user visits open
+// sockets with a token it holds, so outside -dev it is refused: list the web app's origins.
+func checkOriginPattern(pat string, dev bool) error {
+	lower := strings.ToLower(pat)
+	if _, err := path.Match(lower, ""); err != nil {
+		return fmt.Errorf("%q is not a valid pattern: %w", pat, err)
+	}
+	host := lower
+	if _, rest, ok := strings.Cut(lower, "://"); ok {
+		host = rest
+	}
+	if host == "" || strings.Contains(host, "/") {
+		return fmt.Errorf("%q: an origin is [scheme://]host[:port], with no path", pat)
+	}
+	if !dev {
+		for _, probe := range originProbes {
+			if target := originTarget(lower, probe); target != "" {
+				if ok, _ := path.Match(lower, target); ok {
+					return fmt.Errorf("%q matches origins anyone can register (%s); list the web app's origins instead (allowed only with -dev)", pat, probe)
+				}
+			}
+		}
+		if !literalSite(host) {
+			return fmt.Errorf("%q leaves the site open: its last two host labels must be literal (like *.example.com); allowed only with -dev", pat)
+		}
+	}
+	return nil
+}
+
+// originProbes are origins an attacker can register. A pattern outside -dev that matches any of
+// them lets that attacker's page open sockets with its visitors' tokens.
+var originProbes = []string{
+	"attacker.invalid", "https://attacker.invalid", "http://attacker.invalid:8080",
+	"attacker.com", "https://attacker.com", "https://attacker.co.uk", "https://attacker.io",
+}
+
+// literalSite reports whether host's last two labels (its site, roughly: example.com) hold no
+// wildcard, so a pattern like *.com or *com cannot match a domain someone else owns. A one-label
+// host (localhost) and a bracketed IPv6 literal count as literal; the port is not a label.
+func literalSite(host string) bool {
+	if strings.HasPrefix(host, "[") { // [IPv6]:port: the address inside the brackets must be literal
+		end := strings.Index(host, "]")
+		return end > 1 && !strings.ContainsAny(host[1:end], "*?[\\")
+	}
+	h, _, _ := strings.Cut(host, ":")
+	labels := strings.Split(h, ".")
+	for _, l := range labels[max(0, len(labels)-2):] {
+		if l == "" || strings.ContainsAny(l, "*?[\\") {
+			return false
+		}
+	}
+	return true
+}
+
+// originTarget is what coder/websocket matches pat against for the origin probe ("scheme://host"
+// or "host"), or "" when the probe has no scheme and pat needs one.
+func originTarget(pat, probe string) string {
+	scheme, host, hasScheme := strings.Cut(probe, "://")
+	if !hasScheme {
+		host, scheme = probe, ""
+	}
+	if strings.Contains(pat, "://") {
+		if scheme == "" {
+			return ""
+		}
+		return scheme + "://" + host
+	}
+	return host
+}
+
+// splitList splits a comma-separated variable, trimming spaces and dropping empty entries.
+func splitList(v string) []string {
+	var out []string
+	for item := range strings.SplitSeq(v, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // checkBindAddr checks a listen address: host:port with a numeric port in range. The host may be

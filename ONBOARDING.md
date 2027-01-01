@@ -182,6 +182,12 @@ features + redundant video (LiveKit/Dyte)**. Reliability is built and proven *fi
 
 ---
 
+## See it work
+
+`yarn demo` starts a small class on a real local server and prints a link per role. Kill the
+server in mid-class and watch every tab catch up. Details:
+[apps/web](apps/web/README.md).
+
 ## Where to go next
 
 1. **The briefs** — [03-brief-leadership.md](03-brief-leadership.md) (plain language) and
