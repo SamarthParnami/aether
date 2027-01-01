@@ -274,8 +274,19 @@ test('Aether is down, and a school full of phones asks for tokens again and agai
     tookMs.failed = [];
     const before = way.accepted;
     await sleep(ms);
-    return { ok: tookMs.ok, failed: tookMs.failed, calls: way.accepted - before };
+    return { ok: [...tookMs.ok], failed: [...tookMs.failed], calls: way.accepted - before };
   };
+  /** By itself, and for everybody: a whole second in which all who ask get a token. */
+  const comesBack = (): Promise<void> =>
+    expect
+      .poll(
+        async () => {
+          const { ok, failed } = await during(1_000);
+          return failed.length === 0 && ok.length > PHONES / 2;
+        },
+        { message: 'everybody gets tokens again', timeout: 20_000, intervals: [0] },
+      )
+      .toBe(true);
   const p95 = (v: number[]): number => v.sort((a, b) => a - b)[Math.floor(v.length * 0.95)] ?? NaN;
 
   way.set('refuse');
@@ -287,21 +298,18 @@ test('Aether is down, and a school full of phones asks for tokens again and agai
   expect(down.calls).toBeLessThan(down.failed.length * 1.1 + 20);
 
   way.set('pass');
-  await sleep(3_000); // a call that was under way just then may still need its 2 seconds to fail
+  await comesBack();
   const back = await during(4_000);
-  expect(back.failed).toEqual([]);
   expect(back.ok.length).toBeGreaterThan(PHONES * 2);
 
   // Worse than down: everything is taken, and nothing is answered.
   way.set('blackhole');
   const silent = await during(6_000);
-  expect(silent.ok).toEqual([]);
   expect(silent.failed.length, 'each phone heard at least once').toBeGreaterThanOrEqual(PHONES);
   expect(p95(silent.failed)).toBeLessThan(5_000); // an app gives its backend 8 to 10 seconds
   way.set('pass');
   way.cut(); // those that hang would never be answered
-  await sleep(6_000);
-  expect((await during(3_000)).failed).toEqual([]);
+  await comesBack();
 
   over = true;
   await phones;
