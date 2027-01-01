@@ -143,7 +143,7 @@ primary at that scale (its write-up is not on `main` yet).
   | table     | actions | why (adapter call) |
   | --------- | ------- | ------------------ |
   | log       | `GetItem` `PutItem` `Query` `UpdateItem` | `Append` = one `TransactWriteItems` of an Update of the room's META row (`room_seq` 0) + a Put of the event; `Fence` updates META; `Head` gets META; reads are Queries |
-  | snapshots | `PutItem` `Query` | `WriteSnapshot` = `TransactWriteItems` (Update META on the log + Put here); `ReadSnapshot` is a Query. `DeleteItem` comes with pruning. |
+  | snapshots | `DeleteItem` `PutItem` `Query` `UpdateItem` | `WriteSnapshot` = `TransactWriteItems` (Update META on the log + Put here); `ReadSnapshot` is a Query; `PruneSnapshots` deletes the older ones; the refresh pass re-stamps the newest |
   | leases    | `GetItem` `UpdateItem` | `Claim`/`Renew`/`Release` are conditional UpdateItems; `Current` is a GetItem. No Put/Delete: the token must never be reset. |
   | members   | `DeleteItem` `GetItem` `PutItem` `Scan` `UpdateItem` | heartbeat, deregister, fleet view |
 

@@ -29,9 +29,10 @@ import (
 // discovers it has lost ownership.
 var ErrConflict = errors.New("logstore: sequence conflict")
 
-// ErrFenced is returned by Fence, Append and WriteSnapshot when the writer's epoch is below the
-// room's stored fencing epoch: a newer owner has taken over and this writer is deposed. It is
-// never retried by the store; the caller must stop acting as owner.
+// ErrFenced is returned by every write (Fence, Append, WriteSnapshot, PruneSnapshots, Compact)
+// when the writer's epoch is below the room's stored fencing epoch: a newer owner has taken over
+// and this writer is deposed. It is never retried by the store; the caller must stop acting as
+// owner.
 var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 
 // ErrInvalidEvent is returned by Append for an event that cannot be stored as given: its
@@ -40,15 +41,6 @@ var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 // definite — nothing was written, and the same input is always refused, so it must not be retried
 // — and it is not a lost-ownership error.
 var ErrInvalidEvent = errors.New("logstore: invalid event")
-
-// ErrTooOld is returned by Read when events the reader needs are no longer stored. The cause is
-// retention: a store that expires rooms (dynamolog's WithRetention) has deleted them, or may have.
-// It is never a short read. A Read returns a contiguous range or ErrTooOld, and retrying the same
-// cursor can never succeed. A store with retention also returns it from a write to a room whose
-// oldest events may have expired while its META has not: the room can be neither replayed nor
-// restarted until it expires. Such a write is definite: nothing was written. (#123 extends this
-// to reads below the log floor.)
-var ErrTooOld = errors.New("logstore: events are no longer stored")
 
 // ErrCursorAhead is returned by Read when fromSeq is past the room's head. A cursor that came from this
 // log cannot be, so it is of a log that is gone, and the room started over at room_seq 1 (it expired, or
@@ -69,12 +61,9 @@ var ErrCursorAhead = errors.New("logstore: the cursor is past the head: the room
 // Product limits on what a client may commit must sit well below it.
 const MaxEventBytes = 384 << 10
 
-// ErrTooLarge is returned by Append for an event over MaxEventBytes and, for now, by
-// WriteSnapshot for a blob over MaxEventBytes. It wraps ErrInvalidEvent: definite, never retried,
-// and checked in the same place (after a dead context, before ErrFenced).
-//
-// TODO(chunking): snapshots are to be any size, split by the store into parts with a manifest
-// written last; the snapshot cap is an interim measure until then.
+// ErrTooLarge is returned by Append for an event over MaxEventBytes. It wraps ErrInvalidEvent:
+// definite, never retried, and checked in the same place (after a dead context, before
+// ErrFenced). Snapshots have no such cap: a store splits a big blob (see Compaction).
 var ErrTooLarge = fmt.Errorf("%w: too large to store", ErrInvalidEvent)
 
 // ErrUnavailable wraps a failure of the store itself: it did not answer within the store's own
@@ -92,10 +81,13 @@ var ErrUnavailable = errors.New("logstore: store unavailable")
 // LogStore is a durable, append-only, per-room ordered event log plus snapshot storage.
 //
 // Fencing: each room has a fencing epoch, 0 until first raised. Every write (Fence, Append,
-// WriteSnapshot) at epoch e fails with ErrFenced if e is below it; a write that succeeds also
-// raises it to e, so a successful Append or WriteSnapshot is an implicit Fence. Consequently the
-// epochs recorded along a room's log never decrease. A rejected write changes nothing — not the
-// log, not the snapshot, not the fencing epoch.
+// WriteSnapshot, PruneSnapshots, Compact) at epoch e fails with ErrFenced if e is below it; a
+// write that succeeds also raises it to e, so a successful Append, WriteSnapshot, PruneSnapshots
+// or Compact is an implicit Fence. Consequently the epochs recorded along a room's log never
+// decrease. A rejected write changes nothing — not the log, not the snapshots, not the floor, not
+// the fencing epoch. All of this holds within one lifetime of a room: a store with retention lets
+// a whole room expire, and the next write under its id starts a new one at epoch 0 (see
+// Compaction, "Retention", for why that reset is safe).
 //
 // Precedence when several checks fail: a dead context first, then ErrInvalidEvent (ErrTooLarge
 // included), then ErrFenced (being deposed is the more fundamental fact), then ErrConflict.
@@ -125,27 +117,32 @@ type LogStore interface {
 	// within one call is the store's to resolve (DynamoDB's idempotency token does it).
 	Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error
 
-	// Read returns events with room_seq > fromSeq, in ascending order: none if fromSeq is the head,
-	// ErrCursorAhead if it is past it.
+	// Read returns events with room_seq > fromSeq, in ascending order, contiguous, up to at least the
+	// head and never above it: none if fromSeq is the head, ErrCursorAhead if it is past it. A fromSeq
+	// below the room's floor (see Compaction) is ErrTooOld once any of those events is gone. So is a run
+	// with an expired event in it: never a short read.
 	Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error)
 
-	// Head returns the highest room_seq stored for a room (0 if the room is empty).
+	// Head returns the highest room_seq stored for a room (0 if the room is empty, or has expired).
 	Head(ctx context.Context, roomID string) (uint64, error)
 
 	// WriteSnapshot stores an opaque snapshot blob taken at room_seq seq, fenced exactly like
 	// Append (ErrFenced below the room's fencing epoch, checked before anything about seq). The
 	// blob is produced by the owner (a serialized roomcore snapshot); logstore treats it as
-	// bytes. A later write at the same seq replaces the earlier one; a write below the stored
-	// snapshot's seq is accepted but never shadows it — and, like any successful write, still
-	// raises the fencing epoch. A snapshot describes a log prefix: callers must not write one at
-	// a seq above the log's head (stores do not check this), and a snapshot never moves the head.
-	// For now a blob over MaxEventBytes is refused with ErrTooLarge, before the fence is checked
-	// (see ErrTooLarge's TODO(chunking)).
+	// bytes, of any size (see Compaction for what that asks of a store with an item limit). A room
+	// keeps one snapshot per seq: a later write at the same seq replaces the earlier one; a write
+	// below the newest snapshot's seq is kept as an older one and never shadows the newest — and,
+	// like any successful write, still raises the fencing epoch. A snapshot describes a log
+	// prefix: a seq above the log's head is ErrInvalidArgument, and a snapshot never moves the head.
 	WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint64, data []byte) error
 
-	// ReadSnapshot returns the snapshot with the highest room_seq written so far, and that
-	// room_seq. ok is false if the room has no snapshot. An empty blob is a valid snapshot.
+	// ReadSnapshot returns the snapshot with the highest room_seq written so far in the room's
+	// lifetime, and that room_seq; never one of an expired lifetime. ok is false if the room has no
+	// snapshot. An empty blob is a valid snapshot.
 	ReadSnapshot(ctx context.Context, roomID string) (data []byte, seq uint64, ok bool, err error)
+
+	// Compaction: several snapshots per room, the log floor, and compaction below it.
+	Compaction
 }
 
 // EpochEvent is a stored event together with the fencing epoch of the writer that appended it.

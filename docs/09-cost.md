@@ -173,16 +173,15 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   |---|---|---|
   | Normal class, 1–2 h, 600–1,200 events | 0. The room never lives 2 days | **$0** |
   | Weekly recurring room, N events per session, before compaction | One pass per session, over everything still in the log: k·N events at session k. A weekly room never expires, so its log only grows | 2·k·N WRU at session k. For N = 600, session 10 = 12,000 WRU ≈ $0.009; a 26-week course ≈ 421k WRU ≈ **$0.30 per room** (≈ $0.05/room-month) |
-  | Same room once compaction lands (#123) | A refresh is WriteSnapshot(head) + Compact(head) (#123 D8). Only META and one snapshot need to stay live | ≈ **13 WRU** per refresh, whatever N |
+  | Same room with compaction (#123), as built | The pass still stamps every event, those below the floor too, and the newest snapshot (its manifest and parts) | as above, plus the snapshot's size in WRU |
+  | Follow-up: a refresh that is WriteSnapshot(head) + Compact(head) (#123 D8) | Only META and one snapshot would need to stay live: the pass would stamp nothing below the floor | ≈ **13 WRU** per refresh, whatever N |
   | A room that is opened and watched, and not written to | 1 WRU per opening (the Fence). Nothing is re-stamped: only writing keeps a room | ≈ **$0** |
 
-- **Reads cost the same.** A Read's Query now starts AT its cursor. From 0 it brings back META, whose
-  head bounds the read; otherwise it brings back the cursor's own event, which proves the log is
-  whole up to it. Both ride in the same Query, so a typical Tail read (a few 470 B items) stays at
-  1 RRU. The first page is capped at 8 items. A catch-up read of more than 7 events takes one more
-  request, ≤ 1 RRU of rounding. After a room id is reused, a Tail read pays for at most 8 stale items
-  until DynamoDB deletes them, instead of a 1 MB page. Only an unknown room, a cursor past the head,
-  or a room whose events expired costs 1 extra RRU, for a META read.
+- **Reads: nothing extra for a stream.** A Tail reads on from its own cursor, and the event at the cursor
+  rides in the same Query: if it is there and live, the log is whole up to it. Only a read from 0, or from a
+  cursor whose event is gone, reads META first (1 RRU, strongly consistent), for the head and the floor: once
+  when a room is opened or restored. To refuse every cursor below the floor, each Read would have to do that,
+  and the Tail-read line in §3.1 would double: +$1,213/mo at 1,000 classes today, +$39 as recommended.
 - **The window that remains.** A room is written for the last time at T, and its last refresh
   pass has completed. META then expires at T + 15 d. Its oldest events may expire up to 2 days
   earlier, from T + 13 d at the earliest: the refresh lag bounds how far they trail META once a

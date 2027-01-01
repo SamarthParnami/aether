@@ -66,10 +66,11 @@ package dynamolog
 // treats an item whose expiry is less than its clock plus the clock skew allowance (WithClockSkew,
 // default 1h) as already deleted: a stale item expired no later than the old META did, and the old
 // META had expired by the clock of the writer that reused the room, so the item is invisible to
-// any reader whose clock is within the allowance of that writer's. Read from 0 also reads META in
-// the same Query and stops at its head. (An incarnation id copied into every item would not depend
-// on clocks, but then the writer would have to read META before every Append, or the reader before
-// every Tail read, which is the largest read cost there is.)
+// any reader whose clock is within the allowance of that writer's. Read also reads META first
+// (for the floor, compaction.go) and Queries no further than its head, so it never sees an item of
+// an expired lifetime above the new head, whatever its clock. Snapshot manifests have no such
+// bound and rely on the skew allowance alone. (An incarnation id copied into every item would not
+// depend on clocks, but then every writer would have to read META before every Append.)
 //
 // A room whose META is live but whose oldest events may have expired is broken: it went quiet for
 // longer than the retention period minus the refresh lag without a write (after a completed
@@ -110,9 +111,11 @@ const (
 	DefaultRefreshLag = 48 * time.Hour
 	DefaultClockSkew  = time.Hour
 
-	// maxRefreshChunk is the most events one refresh transaction stamps: DynamoDB allows 100
-	// actions in a transaction, and the chunk also carries META and the newest snapshot.
-	maxRefreshChunk = 98
+	// maxRefreshChunk is the most events one refresh transaction stamps: DynamoDB allows
+	// maxTransactItems actions in a transaction, and the chunk also carries META and the newest
+	// snapshot (its manifest, and its parts when it has any: the last chunk is then smaller).
+	maxRefreshChunk  = 98
+	maxTransactItems = 100
 	// refreshChunksPerWrite bounds the refresh work one Append does before its own write.
 	// WriteSnapshot, KeepAlive and the background work (finishLater) finish the pass.
 	refreshChunksPerWrite = 4
@@ -206,6 +209,11 @@ type meta struct {
 	inPass  bool   // a refresh pass is in progress
 	refTo   uint64
 	refNext uint64
+	// compaction.go
+	hasFloor bool
+	floor    uint64
+	hasSnap  bool
+	snapMax  uint64 // the newest snapshot's seq: Compact's cover
 }
 
 func decodeMeta(item map[string]types.AttributeValue) (meta, error) {
@@ -229,6 +237,8 @@ func decodeMeta(item map[string]types.AttributeValue) (meta, error) {
 	m.live = field(attrLive, &m.hasLive)
 	m.refTo = field(attrRefTo, &m.inPass)
 	m.refNext = field(attrRefNext, nil)
+	m.floor = field(attrFloor, &m.hasFloor)
+	m.snapMax = field(attrSnapMax, &m.hasSnap)
 	return m, errors.Join(errs...)
 }
 
@@ -358,10 +368,15 @@ func (x *expr) condition() *string {
 type opKind int
 
 const (
-	opFence opKind = iota
+	opFence opKind = iota // also PruneSnapshots' META half
 	opAppend
 	opSnapshot
+	opCompact
 )
+
+// keepsExpiry says that the operation stores nothing new in the room, so it does not keep it either: it
+// moves no expiry and re-stamps nothing.
+func (op opKind) keepsExpiry() bool { return op == opFence || op == opCompact }
 
 // metaExpr is the META half of a write under plan p at clock now (seconds).
 func (s *Store) metaExpr(op opKind, seq, epoch uint64, p plan, now uint64) *expr {
@@ -375,7 +390,9 @@ func (s *Store) metaExpr(op opKind, seq, epoch uint64, p plan, now uint64) *expr
 		// The expired lifetime's head, epoch and refresh state do not count: start over.
 		x.n("#x", attrExp, "#l", attrLive, "#rt", attrRefTo, "#rn", attrRefNext).v(":now", now)
 		x.cond = []string{"#x < :now"}
-		x.remove = append(x.remove, "#rt", "#rn")
+		// So do its floor and cover (compaction.go): a new lifetime has neither.
+		x.n("#fl", attrFloor, "#sm", attrSnapMax)
+		x.remove = append(x.remove, "#rt", "#rn", "#fl", "#sm")
 		if op != opAppend {
 			x.n("#h", attrHead)
 			x.remove = append(x.remove, "#h")
@@ -408,7 +425,7 @@ func (s *Store) metaExpr(op opKind, seq, epoch uint64, p plan, now uint64) *expr
 		x.cond = append(x.cond, "(attribute_not_exists(#r) OR attribute_not_exists(#x))")
 		return x
 	}
-	if op == opFence {
+	if op.keepsExpiry() {
 		// Whatever expiry the room has stays; only a META this Fence creates gets one. The room must be
 		// live and not broken, but its events may be due: that is the next write's business.
 		x.n("#h", attrHead, "#l", attrLive, "#ret", attrRet).
@@ -452,6 +469,13 @@ type writeReq struct {
 	seq   uint64 // Append: expectedSeq; WriteSnapshot: the snapshot's seq
 	epoch uint64
 	name  string // for errors
+	// empty, if set, is the refusal for a room with no live META (none, or expired), for a write
+	// that needs one: a snapshot above head 0, a Compact.
+	empty error
+	// check, if set, runs on the stored META of a live room once the writer is known not to be
+	// fenced and the room not broken: the write's own refusals (a snapshot above the head, a
+	// Compact without cover). It may also change what try does next (a snapshot's raise).
+	check func(m meta) error
 	// try issues one attempt under p. It returns the old META item and failed=true when META's
 	// condition failed, failed=false when the write landed, or an error.
 	try func(ctx context.Context, p plan, now uint64) (old map[string]types.AttributeValue, failed bool, err error)
@@ -493,7 +517,7 @@ func (s *Store) write(ctx context.Context, w writeReq) error {
 
 // replan decides, from the stored META m, whether w is refused (and with which error) or how to
 // try it again. It first runs the refresh chunks a due room needs, within the write's quota, and
-// reports whether that leaves a pass under way (halfDone). A Fence runs none.
+// reports whether that leaves a pass under way (halfDone). A Fence or a Compact runs none.
 func (s *Store) replan(
 	ctx context.Context, w writeReq, m meta, now uint64, quota *int,
 ) (p plan, halfDone bool, err error) {
@@ -516,9 +540,15 @@ func (s *Store) replanOnce(w writeReq, m meta, now uint64, quota int) (p plan, c
 		if w.op == opAppend && w.seq != 1 {
 			return plan{}, false, fmt.Errorf("dynamolog: %s: head 0: %w", w.name, logstore.ErrConflict)
 		}
+		if w.empty != nil {
+			return plan{}, false, w.empty
+		}
 		return s.optimistic(now), false, nil
 	}
 	if m.gone(now) {
+		if w.empty != nil {
+			return plan{}, false, w.empty
+		}
 		switch {
 		case w.op == opFence, w.op == opAppend && w.seq == 1, w.op == opSnapshot && w.seq == 0:
 			return s.resetPlan(now), false, nil
@@ -526,8 +556,8 @@ func (s *Store) replanOnce(w writeReq, m meta, now uint64, quota int) (p plan, c
 			return plan{}, false, fmt.Errorf("dynamolog: %s: the room expired, head 0: %w", w.name, logstore.ErrConflict)
 		default:
 			// A snapshot above the head (0) of the room's new lifetime: the writer holds state
-			// of a lifetime that is over. TODO(#123): ErrInvalidArgument once it exists.
-			return plan{}, false, fmt.Errorf("dynamolog: %s: the room expired, head 0: %w", w.name, logstore.ErrInvalidEvent)
+			// of a lifetime that is over. (WriteSnapshot sets empty to this.)
+			return plan{}, false, fmt.Errorf("dynamolog: %s: the room expired, head 0: %w", w.name, logstore.ErrInvalidArgument)
 		}
 	}
 	if m.epoch > w.epoch {
@@ -536,14 +566,19 @@ func (s *Store) replanOnce(w writeReq, m meta, now uint64, quota int) (p plan, c
 	if w.op == opAppend && ((w.seq == 1 && m.hasHead) || (w.seq > 1 && m.head != w.seq-1)) {
 		return plan{}, false, fmt.Errorf("dynamolog: %s: head %d: %w", w.name, m.head, logstore.ErrConflict)
 	}
-	if !m.stamped {
-		return plan{kind: kindPerm}, false, nil
-	}
-	if s.broken(m, now) {
+	if s.broken(m, now) { // only a stamped room can be
 		return plan{}, false, fmt.Errorf("dynamolog: %s: the room's oldest events expired (oldest expiry %d, now %d): %w",
 			w.name, m.live, now, logstore.ErrTooOld)
 	}
-	if w.op != opFence && s.due(m, now) && quota > 0 {
+	if w.check != nil {
+		if err := w.check(m); err != nil {
+			return plan{}, false, err
+		}
+	}
+	if !m.stamped {
+		return plan{kind: kindPerm}, false, nil
+	}
+	if !w.op.keepsExpiry() && s.due(m, now) && quota > 0 {
 		return plan{}, true, nil
 	}
 	return s.stampedPlan(m, now), false, nil
@@ -575,6 +610,24 @@ func (s *Store) refreshChunkOnce(ctx context.Context, room string, m meta, now u
 	lo := uint64(1)
 	if hi > uint64(s.refreshChunk) {
 		lo = hi - uint64(s.refreshChunk) + 1
+	}
+	var keys []map[string]types.AttributeValue
+	if lo == 1 {
+		// The last chunk also stamps the newest live snapshot, its manifest and every part it
+		// names, all within one transaction's maxTransactItems: META, the events, the snapshot.
+		var err error
+		if keys, err = s.snapshotRefresh(ctx, room, safe); err != nil {
+			return m, err
+		}
+		fit := maxTransactItems - 1 - len(keys)
+		if fit < 1 {
+			// TODO(retention): stamp a snapshot of more than 98 parts (≈ 37 MiB) in transactions
+			// of its own. A class's snapshot is ≈ 4 KB.
+			return m, fmt.Errorf("dynamolog: %s: the newest snapshot has %d items, too many to refresh", op, len(keys))
+		}
+		if hi > uint64(fit) {
+			lo, keys = hi-uint64(fit)+1, nil // the snapshot goes with the next chunk
+		}
 	}
 	done := lo == 1
 	switch {
@@ -612,14 +665,8 @@ func (s *Store) refreshChunkOnce(ctx context.Context, room string, m meta, now u
 	for seq := hi; seq >= lo; seq-- {
 		items = append(items, stampExisting(s.tables.Log, key(room, attrSeq, seq)))
 	}
-	if done {
-		keys, err := s.snapshotRefresh(ctx, room, safe)
-		if err != nil {
-			return m, err
-		}
-		for _, k := range keys {
-			items = append(items, stampExisting(s.tables.Snapshots, k))
-		}
+	for _, k := range keys {
+		items = append(items, stampExisting(s.tables.Snapshots, k))
 	}
 	reasons, err := s.tx(ctx, op, items)
 	if err != nil {
@@ -646,57 +693,19 @@ func (s *Store) refreshChunkOnce(ctx context.Context, room string, m meta, now u
 }
 
 // snapshotRefresh returns the keys of the snapshot items a refresh pass keeps alive with the
-// events: the newest live snapshot. (A dead one may belong to an expired lifetime and must not be
-// revived.) Chunked snapshots (#123) extend this with the manifest and every part.
+// events: the newest live manifest and every part it names (snapshots.go). A dead one may belong
+// to an expired lifetime and must not be revived.
 func (s *Store) snapshotRefresh(ctx context.Context, room string, cut uint64) ([]map[string]types.AttributeValue, error) {
-	item, err := s.newestSnapshot(ctx, room, cut, true)
-	if err != nil || item == nil {
+	ms, err := s.manifests(ctx, room, math.MaxUint64, 1, cut)
+	if err != nil || len(ms) == 0 {
 		return nil, err
 	}
-	seq, err := uintAttr(item, attrSnapSeq)
-	if err != nil {
-		return nil, fmt.Errorf("dynamolog: snapshot of %q: %w", room, err)
+	m := ms[0]
+	keys := []map[string]types.AttributeValue{key(room, attrSnapSeq, m.seq)}
+	for i := range m.parts {
+		keys = append(keys, map[string]types.AttributeValue{attrRoom: str(room), attrSnapSeq: partKey(m.wid, i)})
 	}
-	return []map[string]types.AttributeValue{key(room, attrSnapSeq, seq)}, nil
-}
-
-// newestSnapshot returns the live snapshot item with the highest snap_seq, or nil. Dead items
-// (expired, or of an expired lifetime) are skipped, one item per page. keysOnly projects away the
-// blob (the read is billed by item size either way).
-func (s *Store) newestSnapshot(ctx context.Context, room string, cut uint64, keysOnly bool) (map[string]types.AttributeValue, error) {
-	in := &dynamodb.QueryInput{
-		TableName:                 &s.tables.Snapshots,
-		KeyConditionExpression:    aws.String("#r = :r"),
-		ExpressionAttributeNames:  map[string]string{"#r": attrRoom},
-		ExpressionAttributeValues: map[string]types.AttributeValue{":r": str(room)},
-		ScanIndexForward:          aws.Bool(false), // highest snap_seq first
-		Limit:                     aws.Int32(1),
-		ConsistentRead:            aws.Bool(true),
-	}
-	if keysOnly {
-		in.ProjectionExpression = aws.String("#r, #ss, #x")
-		in.ExpressionAttributeNames["#ss"] = attrSnapSeq
-		in.ExpressionAttributeNames["#x"] = attrExp
-	}
-	for {
-		out, err := s.db.Query(ctx, in)
-		if err != nil {
-			return nil, fail(ctx, "read snapshot "+room, err)
-		}
-		for _, item := range out.Items {
-			d, err := dead(item, cut)
-			if err != nil {
-				return nil, fmt.Errorf("dynamolog: read snapshot %q: %w", room, err)
-			}
-			if !d {
-				return item, nil
-			}
-		}
-		if len(out.LastEvaluatedKey) == 0 {
-			return nil, nil
-		}
-		in.ExclusiveStartKey = out.LastEvaluatedKey
-	}
+	return keys, nil
 }
 
 // finishLater has the store finish roomID's refresh pass in the background once nobody has asked for

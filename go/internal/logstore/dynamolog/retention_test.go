@@ -542,8 +542,8 @@ func TestRetentionRoomIDReuse(t *testing.T) {
 	if err := s.Append(bg(t), room, 51, 7, ev(room, 51)); !errors.Is(err, logstore.ErrConflict) {
 		t.Fatalf("Append(head+1) to an expired room = %v, want ErrConflict (head 0)", err)
 	}
-	if err := s.WriteSnapshot(bg(t), room, 50, 7, []byte("stale")); !errors.Is(err, logstore.ErrInvalidEvent) {
-		t.Fatalf("WriteSnapshot(50) to an expired room = %v, want ErrInvalidEvent (above head 0)", err)
+	if err := s.WriteSnapshot(bg(t), room, 50, 7, []byte("stale")); !errors.Is(err, logstore.ErrInvalidArgument) {
+		t.Fatalf("WriteSnapshot(50) to an expired room = %v, want ErrInvalidArgument (above head 0)", err)
 	}
 	// A new owner with a LOWER epoch than the expired one is not wedged.
 	if err := s.Fence(bg(t), room, 2); err != nil {
