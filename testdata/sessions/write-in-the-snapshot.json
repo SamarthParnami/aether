@@ -1,0 +1,34 @@
+{
+  "why": "A write got in, and its event comes before the snapshot that we come back to. The server says how far our writes are.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"3","snapshot":{"roomSeq":"3","state":{}}}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":2}}},
+    {"drops":1006},
+    {"wait":200},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"300","snapshot":{"roomSeq":"300","state":{"slide":{"deckId":"d","slideIndex":1}}},"lastClientSeq":"1"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"301","originClientId":"me","originClientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [76,{"dials":"t1"}],
+    [76,{"sends":{"join":{"roomId":"a","fromSeq":"3","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [200,{"sends":{"commit":{"roomId":"a","clientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,"waiting"],
+      [200,"live"],
+      [200,"reset"],
+      [200,"w1 is in"],
+      [200,{"slide":{"seq":301,"own":true,"deckId":"d","slideIndex":2}}],
+      [200,"w2 is in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":2},"muted":[],"raisedHands":[],"removed":[]}}
+}

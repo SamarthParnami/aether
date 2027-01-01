@@ -1,0 +1,35 @@
+{
+  "why": "The connection is dead and nobody says so. A write finds out sooner.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"server":"deaf"},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"wait":15500},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1"}}},
+    {"server":"up"},
+    {"says":{"event":{"roomId":"a","roomSeq":"2","originClientId":"me","originClientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}},
+    {"wait":1000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [5000,{"sends":{"ping":{"id":"1"}}}],
+    [15000,"hangs up"],
+    [15076,{"dials":"t1"}],
+    [15076,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [15500,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [15000,"waiting"],
+      [15500,"live"],
+      [15500,{"slide":{"seq":2,"own":true,"deckId":"d","slideIndex":1}}],
+      [15500,"w1 is in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":1},"muted":[],"raisedHands":[],"removed":[]}}
+}

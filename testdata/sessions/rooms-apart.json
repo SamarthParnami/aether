@@ -1,0 +1,69 @@
+{
+  "why": "What goes wrong in one room stays in that room.",
+  "do": [
+    {"join":"a"},
+    {"join":"b"},
+    {"join":"c"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"says":{"error":{"code":"UNAVAILABLE","message":"why","roomId":"a"}}},
+    {"wait":100},
+    {"says":{"error":{"code":"UNAVAILABLE","message":"why","roomId":"a"}}},
+    {"wait":200},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"4","snapshot":{"roomSeq":"4","state":{}}}}},
+    {"says":{"error":{"code":"PERMISSION_DENIED","message":"why","roomId":"c"}}},
+    {"says":{"error":{"code":"UNAVAILABLE","message":"why","roomId":"b","reason":"ERROR_REASON_JOIN_AGAIN"}}},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{"slide":{"deckId":"new"}}}}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"says":{"error":{"code":"PERMISSION_DENIED","message":"why","roomId":"a","reason":"ERROR_REASON_REMOVED"}}},
+    {"join":"d"},
+    {"says":{"error":{"code":"INVALID","message":"why","roomId":"d"}}},
+    {"join":"e"},
+    {"says":{"error":{"code":"PERMISSION_DENIED","message":"why","roomId":"e","reason":"ERROR_REASON_REMOVED"}}},
+    {"says":{"error":{"code":"UNKNOWN","message":"why","roomId":"b"}}},
+    {"says":{"error":{"code":"INVALID","message":"malformed"}}},
+    {"says":{"event":{"roomId":"b","roomSeq":"2","originClientId":"ola","body":{"handRaise":{"participantId":"sam","raised":true}}}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"c","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"leave":{"roomId":"a"}}}],
+    [75,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [100,{"sends":{"leave":{"roomId":"a"}}}],
+    [250,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [300,{"sends":{"leave":{"roomId":"c"}}}],
+    [375,{"sends":{"join":{"roomId":"b","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [400,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [400,{"sends":{"join":{"roomId":"d","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [400,{"sends":{"leave":{"roomId":"d"}}}],
+    [400,{"sends":{"join":{"roomId":"e","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [400,{"sends":{"leave":{"roomId":"e"}}}]
+  ],
+  "rooms": {
+    "b": [
+      [0,"in"],
+      [300,"waiting"],
+      [400,"live"],
+      [400,"reset"],
+      [400,{"hand":{"seq":2,"own":false,"participantId":"sam","raised":true}}]
+    ],
+    "a": [
+      [300,"in"],
+      [400,{"closed":"NOT_ALLOWED"}],
+      [400,{"w1 is not in":"NOT_ALLOWED"}]
+    ],
+    "c": [
+      [300,{"not in":"NOT_ALLOWED"}]
+    ],
+    "d": [
+      [400,{"not in":"INVALID_REQUEST"}]
+    ],
+    "e": [
+      [400,{"not in":"NOT_ALLOWED"}]
+    ]
+  },
+  "end": {"b":{"status":"live","slide":{"deckId":"new","slideIndex":0},"muted":[],"raisedHands":["sam"],"removed":[]},"a":{"status":"closed","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

@@ -14,7 +14,11 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Typing :: Typed",
 ]
-dependencies = ["httpx>=0.28,<1", "typing-extensions>=4.12; python_version < '3.12'"]
+dependencies = [
+    "httpx>=0.28,<1",
+    "typing-extensions>=4.12; python_version < '3.12'",
+    "websockets>=15,<19", # live rooms
+]
 
 [project.urls]
 Homepage = "https://github.com/SamarthParnami/aether/tree/main/packages/python#readme"
@@ -39,7 +43,8 @@ dev = [
     "pytest>=8.4",
     "pytest-asyncio>=1.2",
     "ruff>=0.14",
-    "websockets>=15", # to knock at the door that apps use
+    "types-protobuf>=6",
+    "protobuf>=6", # to hold our own reader and writer against
 ]
 
 [tool.pytest.ini_options]
@@ -61,3 +66,4 @@ ignore = ["D105", "D107"] # what a class and its dunders do is said at the class
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["D1"]
+"src/aether_rt/_wire.py" = ["RUF009"] # each of them returns a field()
