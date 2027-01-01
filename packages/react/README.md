@@ -1,7 +1,7 @@
 # @aether-rt/react
 
 React hooks over the Aether SDK. A room recovers by itself after any failure, so an app built on
-these never needs to ask for a page reload. New here? [Start with this page](../../docs/sdk.md).
+these never needs to ask for a page reload. New here? [Start with this page](https://github.com/SamarthParnami/aether/blob/main/docs/sdk.md).
 
 ```tsx
 import { createClient } from '@aether-rt/client';
@@ -110,7 +110,7 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
 | **30 s** (default) | 1 message a second, 30 deliveries | about $366 | listed for up to 105 s (measured: 85 to 99) |
 | 60 s | half of that | about $183 | listed for up to 195 s (measured: 159 to 180) |
 
-- The money is the ephemeral line of [the cost model](../../docs/09-cost.md): about $366 a month for
+- The money is the ephemeral line of [the cost model](https://github.com/SamarthParnami/aether/blob/main/docs/09-cost.md): about $366 a month for
   one ephemeral message per class-second. It is a model, not a bill.
 - Someone who leaves properly, or closes the tab in Chromium or Safari, is gone at once with either.
   Only a crash, a dead network or a closed tab in Firefox takes the time above: three missed
@@ -128,7 +128,7 @@ place, `platform.ts` in the client: an id, a clock, opening a WebSocket (and whe
 to the background, came back or is closing. Each has a default that uses what is there; replace any of
 them with `createClient({ platform: { … } })`, or for one room with `options={{ platform: { … } }}`.
 
-- **On a phone, use [@aether-rt/react-native](../react-native/README.md).** It has these same hooks, and
+- **On a phone, use [@aether-rt/react-native](https://github.com/SamarthParnami/aether/blob/main/packages/react-native/README.md).** It has these same hooks, and
   a client that closes the connection in the background and checks it on return. Without a page and
   without that package, nothing says that the app came back, and a dead connection is noticed only by
   the next keepalive.

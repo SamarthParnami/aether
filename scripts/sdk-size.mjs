@@ -25,7 +25,10 @@ export async function gzipKB(...packages) {
     input: 'entry',
     plugins: [entry],
     external: [/^react(-native)?(\/|$)/],
-    logLevel: 'silent', // it warns about every 'use client'
+    onLog(_, { code, message }) {
+      if (code === 'UNRESOLVED_IMPORT') throw new Error(message); // it would count as nothing
+      // The rest is a warning about every 'use client'.
+    },
   });
   const { output } = await bundle.generate({ format: 'es', minify: true });
   await bundle.close();
