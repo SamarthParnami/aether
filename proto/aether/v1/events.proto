@@ -21,6 +21,7 @@ message EventBody {
     MuteSet mute_set = 3;
     HandRaise hand_raise = 4;
     AdminOverride admin_override = 5;
+    RemovalSet removal_set = 6;
   }
 }
 
@@ -56,6 +57,14 @@ message MuteSet {
 message HandRaise {
   string participant_id = 1; // empty = no-op
   bool raised = 2;
+}
+
+// RemovalSet removes one participant from the room, or lets a removed one back in. The room's owner
+// refuses a removed participant from that event on, whatever token they come with, and every gateway
+// closes the connections they have in it. It holds for as long as the room has its log.
+message RemovalSet {
+  string participant_id = 1; // empty = no-op
+  bool removed = 2;
 }
 
 // AdminOverride forces a value on top of the ordinary state, or releases a forced value.
@@ -127,6 +136,7 @@ message RoomState {
   map<string, bool> mutes = 3; // by participant_id; an unmute is stored as an explicit false
   repeated string raised_hands = 4; // participant_ids, in the order the hands went up
   Overrides overrides = 5; // ABSENT when nothing is pinned, never present-but-empty
+  repeated string removed = 6; // participant_ids that may not be here, in the order they were removed
 }
 
 // Overrides holds the values an admin has pinned.

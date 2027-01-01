@@ -169,6 +169,7 @@ var commitRules = rules{
 	"mute_set":       decideMute,
 	"hand_raise":     decideHand,
 	"admin_override": decideOverride,
+	"removal_set":    decideRemoval,
 }
 
 // broadcastRules is the ephemeral column of the decision table in the package doc.
@@ -209,6 +210,22 @@ func decideHand(c caller, kind proto.Message) Decision {
 		return deny("a tutor may lower another's hand, not raise it")
 	}
 	return deny("a student may raise or lower only their own hand")
+}
+
+// servicePrefix starts the id of a backend (gateway.ServicePrefix).
+const servicePrefix = "service:"
+
+func decideRemoval(c caller, kind proto.Message) Decision {
+	rm, _ := kind.(*aetherv1.RemovalSet)
+	switch pid := rm.GetParticipantId(); {
+	case c.role != roleAdmin:
+		return deny("removal_set is admin only")
+	case pid == "":
+		return deny("removal_set names no participant")
+	case len(pid) >= len(servicePrefix) && pid[:len(servicePrefix)] == servicePrefix:
+		return deny("a backend cannot be removed")
+	}
+	return allow("an admin may remove anybody, or let them back in")
 }
 
 // decideOverride is admin only. It also denies the overrides that fold to nothing (no action, a

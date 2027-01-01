@@ -260,6 +260,7 @@ func newConn(s *Server, principal Principal, ft frameConn) *conn {
 // One worker preserves per-connection arrival order (a client's commits stay client_seq ordered).
 type conn struct {
 	srv       *Server
+	away      atomic.Bool               // removed from a room, and about to be closed (sendAway)
 	principal atomic.Pointer[Principal] // who(); the ops worker replaces it on a Refresh, for the same ID
 	renewed   chan struct{}             // tells closeWithCredential that principal was replaced
 	clientID  string                    // derived at Join (HMAC of principal+nonce); the dedup identity for commits
@@ -452,6 +453,9 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 		c.expire() // read before expiry, but queued past the grace: not served (authz.go: expire)
 		return
 	}
+	if c.away.Load() {
+		return // see sendAway
+	}
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ClientMessage_Join:
 		c.handleJoin(ctx, live, b.Join)
@@ -529,7 +533,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	// tells the client which of its commits are durable, so it may only ever be the caller's own.
 	fromSeq := join.GetFromSeq()
 	checked := true // that the client can go on from fromSeq
-	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: clientID, FromSeq: fromSeq}
+	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: clientID, FromSeq: fromSeq, ParticipantId: c.who().ID}
 	var snap *aetherv1.GetSnapshotResponse // nil: resume
 	if fromSeq == 0 {
 		// The snapshot fetch is what claims an unowned room: it goes to the placed node, whose
@@ -542,6 +546,10 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			}
 			return err
 		}); err != nil {
+			if isRemoved(err) {
+				c.send(removedFrame())
+				return
+			}
 			msg := "could not fetch room snapshot"
 			if isResolveError(err) {
 				msg = "room has no reachable owner"
@@ -563,6 +571,10 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			}
 			return err
 		})
+		if isRemoved(err) {
+			c.send(removedFrame())
+			return
+		}
 		if isResolveError(err) {
 			c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
 			return
@@ -645,17 +657,25 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 			continue
 		}
 
-		confirmed := false
+		confirmed, removed := false, false
 		if !checked {
-			resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: roomID, FromSeq: cursor}))
-			checked = err == nil
+			resp, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{
+				RoomId: roomID, FromSeq: cursor, ParticipantId: c.who().ID,
+			}))
+			checked, removed = err == nil, isRemoved(err)
 			startedOver = checked && hasStartedOver(resp.Msg, cursor)
 		}
 		if checked && !startedOver {
-			cursor, confirmed, startedOver = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+			var why error
+			cursor, confirmed, why = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+			startedOver, removed = outOfRange(why), isRemoved(why)
 		}
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
+		}
+		if removed {
+			c.sendAway()
+			return
 		}
 		if startedOver {
 			c.freeze(ctx, roomID, &frozen) // what the client shows is no longer live
@@ -682,8 +702,8 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 // streamRoom subscribes to one owner's event stream and the paired ephemeral stream, forwarding both
 // to the client until the event stream ends or ctx is cancelled. It returns the highest room_seq
 // delivered, so the supervisor can re-subscribe without a gap, and whether the owner CONFIRMED the
-// subscription, so the supervisor resets its backoff only after a node actually served the room.
-// startedOver says that the cursor means nothing in the room's log any more (OUT_OF_RANGE).
+// subscription, so the supervisor resets its backoff only after a node actually served the room. why is
+// what the owner ended the stream with: see outOfRange and isRemoved for the two that end the relay.
 //
 // LIVE waits for that confirmation — the owner's ready marker (requested with want_ready) or, from
 // an owner too old to send one, the first Event — and never for Subscribe merely returning. A Connect
@@ -697,7 +717,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 // commit. Starting it first lets ephemerals flow immediately on join.
 func (c *conn) streamRoom(
 	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64, frozen *bool,
-) (reached uint64, confirmed, startedOver bool) {
+) (reached uint64, confirmed bool, why error) {
 	// Pair the ephemeral relay to this attempt: re-subscribed with the event stream, torn down with it.
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
 	defer attemptCancel()
@@ -710,10 +730,10 @@ func (c *conn) streamRoom(
 	go func() { defer c.wg.Done(); c.ephemeralRelay(attemptCtx, roomID, owner, jitter, attemptCancel) }()
 
 	stream, err := owner.Subscribe(attemptCtx, connect.NewRequest(&aetherv1.SubscribeRequest{
-		RoomId: roomID, FromSeq: cursor, WantReady: true,
+		RoomId: roomID, FromSeq: cursor, WantReady: true, ParticipantId: c.who().ID,
 	}))
 	if err != nil {
-		return cursor, false, outOfRange(err)
+		return cursor, false, err
 	}
 	defer func() { _ = stream.Close() }()
 
@@ -730,12 +750,18 @@ func (c *conn) streamRoom(
 		if ev == nil {
 			continue // the ready marker: a confirmation, not an event — forward nothing, keep the cursor
 		}
+		if c.removes(ev) {
+			// Not passed on before the owner has answered. If it cannot, the cursor stays before the event.
+			if _, err := owner.GetSnapshot(ctx, c.admission(roomID, ev)); err != nil {
+				return cursor, confirmed, err
+			}
+		}
 		if !c.sendEvent(ctx, &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Event{Event: ev}}) {
 			break // not queued: the relay is ending or the connection was cut; the cursor stays before it
 		}
 		cursor = ev.GetRoomSeq()
 	}
-	return cursor, confirmed, outOfRange(stream.Err())
+	return cursor, confirmed, stream.Err()
 }
 
 // hasStartedOver reads the owner's answer to a client that wants to go on from cursor: the room started
@@ -757,8 +783,10 @@ func outOfRange(err error) bool {
 func (c *conn) snapshotReady(
 	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64,
 ) bool {
-	_, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{RoomId: roomID, FromSeq: cursor}))
-	return err == nil
+	_, err := owner.GetSnapshot(ctx, connect.NewRequest(&aetherv1.GetSnapshotRequest{
+		RoomId: roomID, FromSeq: cursor, ParticipantId: c.who().ID,
+	}))
+	return err == nil || isRemoved(err) // the Join says so
 }
 
 // sendBackToJoin drops the connection because a room on it started over: what the client holds of that
@@ -944,10 +972,11 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	var resp *connect.Response[aetherv1.CommitResponse]
 	if err := c.srv.withOwner(ctx, room, failFast, func(owner aetherv1connect.RoomServiceClient) (err error) {
 		resp, err = owner.Commit(ctx, connect.NewRequest(&aetherv1.CommitRequest{
-			RoomId:    room,
-			ClientId:  c.clientID,
-			ClientSeq: commit.GetClientSeq(),
-			Body:      commit.GetBody(),
+			RoomId:        room,
+			ClientId:      c.clientID,
+			ClientSeq:     commit.GetClientSeq(),
+			Body:          commit.GetBody(),
+			ParticipantId: c.who().ID,
 		}))
 		return err
 	}); err != nil {

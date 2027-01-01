@@ -31,6 +31,27 @@ func foldHand(state *aetherv1.RoomState, h *aetherv1.HandRaise) {
 	}
 }
 
+// foldRemoval keeps the removed in the order they were removed. Their hand goes down with them.
+func foldRemoval(state *aetherv1.RoomState, rm *aetherv1.RemovalSet) {
+	id := rm.GetParticipantId()
+	if id == "" {
+		return
+	}
+	if !rm.GetRemoved() {
+		state.Removed = slices.DeleteFunc(state.Removed, func(out string) bool { return out == id })
+		return
+	}
+	if !slices.Contains(state.Removed, id) {
+		state.Removed = append(state.Removed, id)
+	}
+	foldHand(state, &aetherv1.HandRaise{ParticipantId: id})
+}
+
+// Removed reports whether the participant was removed from the room and not let back in.
+func (r *Room) Removed(participantID string) bool {
+	return slices.Contains(r.state.GetRemoved(), participantID)
+}
+
 // foldOverride pins or releases a value in the overlay. It never touches the base (slide, mutes),
 // which keeps folding underneath, so a release brings back the latest base value.
 func foldOverride(state *aetherv1.RoomState, o *aetherv1.AdminOverride) {

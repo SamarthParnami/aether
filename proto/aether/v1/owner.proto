@@ -62,6 +62,10 @@ message CommitRequest {
   string client_id = 2; // dedup key together with client_seq
   uint64 client_seq = 3; // per-client monotonic
   EventBody body = 4;
+  // participant_id is who the commit is from: the signed-in principal, never a value from the client's
+  // frames. One who was removed from the room (RemovalSet) gets Nack PERMISSION_DENIED. Empty (an older
+  // gateway) is not checked.
+  string participant_id = 5;
 }
 
 // CommitResponse reports the durable outcome of a commit — mirroring Runtime.Commit's THREE
@@ -85,7 +89,7 @@ message GetSnapshotRequest {
   string room_id = 1;
   // client_id is the joining connection's gateway-derived (HMAC) id, never a value taken from the
   // client's frames. When set, the response carries that client's dedup mark (last_client_seq).
-  // Fields 2 and 3 are taken: the may_place flag planned in 07-design-placement.md must use 4 or later.
+  // Fields 2 to 4 are taken: the may_place flag planned in 07-design-placement.md must use 5 or later.
   string client_id = 2;
   // from_seq is the cursor of a client that is resuming, 0 for a fresh join. If the client can go on
   // from it, the response carries room_seq alone. If the room started over since (its log is shorter,
@@ -93,6 +97,9 @@ message GetSnapshotRequest {
   // started_over set. An owner that does not know the field always sends the snapshot, without the
   // mark: then the client has to start over only if room_seq is below from_seq.
   uint64 from_seq = 3;
+  // participant_id is who wants to join: see CommitRequest. For one who was removed from the room, the
+  // answer is the Connect error PERMISSION_DENIED, which stands for nothing else here.
+  string participant_id = 4;
 }
 
 message GetSnapshotResponse {
@@ -116,6 +123,9 @@ message SubscribeRequest {
   // would forward a nil Event and reset its cursor). An owner too old to know the field ignores it
   // and sends no marker, so the caller must also accept the first Event as the confirmation.
   bool want_ready = 3;
+  // participant_id is who the stream is for: see GetSnapshotRequest. It is checked once, when the stream
+  // starts. A removal after that is an event in the stream, and the gateway's to act on.
+  string participant_id = 4;
 }
 
 // SubscribeResponse wraps a single streamed Event (named per the RPC for buf lint) — or, once, a

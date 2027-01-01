@@ -41,17 +41,21 @@ func NewHandler(rt *roomruntime.Runtime, opts ...connect.HandlerOption) (string,
 		append([]connect.HandlerOption{connect.WithReadMaxBytes(maxRequestBytes)}, opts...)...)
 }
 
-// refusedCommit maps an owner-side refusal that no retry can fix onto Nack{INVALID} for that exact
-// commit, and returns nil for any other error (including nil).
+// refusedCommit maps an owner-side refusal that no retry can fix onto a Nack for that exact commit
+// (INVALID, or PERMISSION_DENIED for a participant who was removed), and returns nil for any other error (including nil).
 //
 // A Nack in the response, not an RPC error, on purpose: the gateway turns every RPC error into
 // Nack{UNAVAILABLE}, which the SDK resubmits on LIVE, and here that would be forever, for a commit
 // that can never fit. Neither FAILED_PRECONDITION (re-resolve and retry) nor UNAVAILABLE applies.
 func refusedCommit(err error, m *aetherv1.CommitRequest) *connect.Response[aetherv1.CommitResponse] {
-	if !errors.Is(err, roomruntime.ErrEventBodyTooLarge) {
+	reason := aetherv1.NackReason_NACK_REASON_INVALID
+	switch {
+	case errors.Is(err, roomruntime.ErrRemoved):
+		reason = aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED
+	case !errors.Is(err, roomruntime.ErrEventBodyTooLarge):
 		return nil
 	}
 	return connect.NewResponse(&aetherv1.CommitResponse{Outcome: &aetherv1.CommitResponse_Nack{Nack: &aetherv1.Nack{
-		RoomId: m.GetRoomId(), ClientSeq: m.GetClientSeq(), Reason: aetherv1.NackReason_NACK_REASON_INVALID,
+		RoomId: m.GetRoomId(), ClientSeq: m.GetClientSeq(), Reason: reason,
 	}}})
 }

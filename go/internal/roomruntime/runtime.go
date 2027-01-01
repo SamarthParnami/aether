@@ -379,7 +379,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 // with the commit), then the definite refusal of the commit itself (ErrEventBodyTooLarge), then the
 // ownership guards — ErrNotOwner from the lease, then the log's ErrFenced before ErrConflict.
 func (r *Runtime) Commit(
-	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody,
+	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody, opts ...CommitOption,
 ) (*aetherv1.Event, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
@@ -387,12 +387,17 @@ func (r *Runtime) Commit(
 	if err := checkEventBody(body); err != nil {
 		return nil, false, err
 	}
-	ev, applied, err := r.persist(ctx, roomID, clientID, clientSeq, body)
+	var co commitOptions
+	for _, opt := range opts {
+		opt(&co)
+	}
+	ev, applied, err := r.persist(ctx, roomID, clientID, clientSeq, body, co)
 	if applied {
 		// Fan-out is the ack — published OUTSIDE the room's lock on purpose. Subscriber handlers run
 		// synchronously, so publishing under it would let a slow subscriber stall the room, and would
 		// deadlock a subscriber that calls back into Commit/Join (the lock is non-reentrant).
 		r.fanout.Publish(roomID, ev)
+		r.leaveForRemoved(roomID, body)
 	}
 	return ev, applied, err
 }
@@ -400,7 +405,7 @@ func (r *Runtime) Commit(
 // persist runs the durable critical section under the room's lock and returns the committed event
 // without publishing it (the caller publishes after unlocking).
 func (r *Runtime) persist(
-	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody,
+	ctx context.Context, roomID, clientID string, clientSeq uint64, body *aetherv1.EventBody, co commitOptions,
 ) (*aetherv1.Event, bool, error) {
 	unlock, err := r.lockRequest(ctx, roomID)
 	if err != nil {
@@ -417,6 +422,9 @@ func (r *Runtime) persist(
 		return nil, false, err
 	}
 
+	if err := admitted(room, roomID, co.participantID); err != nil {
+		return nil, false, err
+	}
 	ev, ok := room.Apply(clientID, clientSeq, body)
 	if !ok {
 		return nil, false, nil // duplicate — already applied
@@ -485,6 +493,9 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 	if err != nil {
 		return nil, err
 	}
+	if err := admitted(room, roomID, jo.participantID); err != nil {
+		return nil, err
+	}
 	// Snapshot() returns a CLONE — never hand out the room's live, mutable state, or a later
 	// Commit's fold would race (fatal concurrent map read/write) a caller still reading it, and
 	// the snapshot wouldn't actually be pinned at CurrentSeq.
@@ -506,9 +517,10 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 type JoinOption func(*joinOptions)
 
 type joinOptions struct {
-	clientID  string
-	checkCopy bool
-	head      uint64 // with checkCopy
+	clientID      string
+	participantID string
+	checkCopy     bool
+	head          uint64 // with checkCopy
 }
 
 // ForClient makes Join report clientID's dedup high-water mark as of the snapshot. The caller must

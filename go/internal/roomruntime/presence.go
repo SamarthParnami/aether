@@ -143,7 +143,12 @@ func (r *Runtime) firePresence(roomID string, gen uint64) {
 	r.armPresenceLocked(roomID, rp, now)
 	r.mu.Unlock()
 
-	// Outside the lock, like Broadcast: the bus runs subscriber handlers synchronously.
+	r.publishLeaves(roomID, gone)
+}
+
+// publishLeaves broadcasts a leave for each connection. The caller must not hold r.mu, as for Broadcast:
+// the bus runs subscriber handlers synchronously.
+func (r *Runtime) publishLeaves(roomID string, gone []presence.Gone) {
 	for _, g := range gone {
 		r.efanout.Publish(roomID, &aetherv1.Ephemeral{
 			RoomId: roomID,

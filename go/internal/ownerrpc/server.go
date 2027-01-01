@@ -56,6 +56,10 @@ func routingError(err error) *connect.Error {
 		// The reader's cursor belongs to a log that is gone (a Subscribe; the room's ephemeral streams end
 		// with it).
 		return connect.NewError(connect.CodeOutOfRange, err)
+	case errors.Is(err, roomruntime.ErrRemoved):
+		// Whoever joins or reads was removed from the room. No other error may use this code: the gateway
+		// closes the connection for good on it.
+		return connect.NewError(connect.CodePermissionDenied, err)
 	case errors.Is(err, context.Canceled):
 		// The caller gave up. Checked AFTER the unavailability cases on purpose: an adapter's own
 		// timeout is wrapped as unavailability and must stay UNAVAILABLE.
@@ -72,7 +76,8 @@ func (s *Server) Commit(
 	ctx context.Context, req *connect.Request[aetherv1.CommitRequest],
 ) (*connect.Response[aetherv1.CommitResponse], error) {
 	m := req.Msg
-	ev, applied, err := s.rt.Commit(ctx, m.GetRoomId(), m.GetClientId(), m.GetClientSeq(), m.GetBody())
+	ev, applied, err := s.rt.Commit(ctx, m.GetRoomId(), m.GetClientId(), m.GetClientSeq(), m.GetBody(),
+		roomruntime.FromParticipant(m.GetParticipantId()))
 	if nack := refusedCommit(err, m); nack != nil {
 		return nack, nil // a definite refusal (see limits.go)
 	}
@@ -114,7 +119,8 @@ func (s *Server) Commit(
 func (s *Server) GetSnapshot(
 	ctx context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
 ) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
-	opts := []roomruntime.JoinOption{roomruntime.ForClient(req.Msg.GetClientId())}
+	who := req.Msg.GetParticipantId()
+	opts := []roomruntime.JoinOption{roomruntime.ForClient(req.Msg.GetClientId()), roomruntime.ForParticipant(who)}
 	if from := req.Msg.GetFromSeq(); from > 0 {
 		head, ok, err := s.rt.Reaches(ctx, req.Msg.GetRoomId(), from)
 		if ce := routingError(err); ce != nil {
@@ -122,6 +128,14 @@ func (s *Server) GetSnapshot(
 		}
 		if err != nil {
 			return nil, connect.NewError(connect.CodeInternal, err)
+		}
+		if ok && who != "" {
+			if err := s.rt.Admits(ctx, req.Msg.GetRoomId(), who); err != nil {
+				if ce := routingError(err); ce != nil {
+					return nil, ce
+				}
+				return nil, connect.NewError(connect.CodeInternal, err)
+			}
 		}
 		if ok {
 			return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: head}), nil // resume from it
@@ -157,15 +171,21 @@ func (s *Server) Subscribe(
 	stream *connect.ServerStream[aetherv1.SubscribeResponse],
 ) error {
 	m := req.Msg
-	var opts []roomruntime.TailOption
-	if m.GetWantReady() {
-		opts = append(opts, roomruntime.WithTailReady(func() error {
-			return stream.Send(&aetherv1.SubscribeResponse{Ready: true})
-		}))
-	}
 	err := s.rt.Tail(ctx, m.GetRoomId(), m.GetFromSeq(), func(ev *aetherv1.Event) error {
 		return stream.Send(&aetherv1.SubscribeResponse{Event: ev})
-	}, opts...)
+	}, roomruntime.WithTailReady(func() error {
+		// After the first read, not before Tail: a removal that this does not see yet is then an event that
+		// the stream will carry, whatever cursor the client claims.
+		if who := m.GetParticipantId(); who != "" {
+			if err := s.rt.Admits(ctx, m.GetRoomId(), who); err != nil {
+				return err
+			}
+		}
+		if !m.GetWantReady() {
+			return nil
+		}
+		return stream.Send(&aetherv1.SubscribeResponse{Ready: true})
+	}))
 
 	// A cancelled context means the client (or the server) is gone — a clean end, regardless of
 	// whether the cancel surfaced from Tail's own select or as a stream.Send failure mid-disconnect.
