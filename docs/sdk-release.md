@@ -1,7 +1,7 @@
 # Releasing the SDK
 
-The SDK's packages (`protocol`, `client`, `react`, `react-native` and `server` on npm, and `aether-rt` on
-PyPI) have one version number, and go out together. `packages/media` is not published. Aether's own server is not part of this.
+The SDK's packages (`protocol`, `client`, `react`, `react-native` and `server`) have one version number, and
+go out together. `packages/media` is not published. Aether's own server is not part of this.
 
 **Nothing is published yet, and nothing can be:** the release workflow does nothing until the repository
 variable `SDK_RELEASES` is `on`, and npm does not know it yet.
@@ -11,8 +11,10 @@ variable `SDK_RELEASES` is `on`, and npm does not know it yet.
 1. Pull request titles say what a change is (`feat(client): …`, `fix(react): …`). From them, release-please
    keeps **one pull request open** with the next version and its changelog
    (`packages/CHANGELOG.md`). Only changes to something in `packages/` count.
-2. **You merge it. That is the decision to release.** The version is tagged, `sdk-v0.1.0`.
-3. Every check runs again on that commit. Then the packages go to npm and PyPI, without a stored
+2. **You merge it. That is the decision to release.** A workflow wrote it, so its checks wait until you press
+   "Approve workflows to run". Once it is merged, the version is tagged, `sdk-v0.1.0`, and the workflow
+   starts once more on that tag.
+3. Every check runs again on the tagged commit. Then the packages go to npm and PyPI, without a stored
    password: both know the workflow itself.
 4. At last the new version is installed into empty projects, for the web, Node, a phone and Python, and
    joins a room with each.
@@ -20,7 +22,11 @@ variable `SDK_RELEASES` is `on`, and npm does not know it yet.
 Before 1.0, a change that breaks something raises the middle number (0.1 to 0.2), and everything else the
 last one or, for something new, the middle one as well.
 
-If step 3 breaks off, start the `release` workflow by hand with the tag. What is out already is passed over.
+If step 3 breaks off, start it again on the tag. What is out already is passed over.
+
+```bash
+gh workflow run release.yml --ref sdk-v0.1.0
+```
 
 **A bad version is never deleted.** Mark it, and release the next one:
 
@@ -32,27 +38,31 @@ On PyPI that is "Yank", in the project's settings: pip then only installs it for
 
 ## What has to be set up once, by the owner
 
-1. An organization `aether-rt` on npm, with two-factor sign-in.
-2. The first upload, by hand, because npm can only trust a workflow for a package that exists. Merge the
-   release pull request while `SDK_RELEASES` is not `on`, and then on that commit:
+In this order, and the last two steps within two days of each other:
+
+1. An organization `aether-rt` on npm and an account on PyPI, both with two-factor sign-in.
+2. In this repository, under Settings:
+   - Environments: `npm` and `pypi`. Under "Deployment branches and tags" each takes only the tags `sdk-v*`.
+   - Actions, General: "Allow GitHub Actions to create and approve pull requests".
+3. An upload by hand, because npm lets you trust a workflow only for a package that is there. On main, where
+   the version is still 0.0.0:
    ```bash
    yarn install --immutable && buf generate && yarn build
-   node scripts/publish-npm.mjs --pack ./first
-   npm login
-   for name in protocol client react react-native server; do npm publish ./first/aether-rt-$name-*.tgz --access public; done
+   npm login && node scripts/publish-npm.mjs
    ```
-3. For each of the five packages, in its settings on npmjs.com under "Trusted publishing": GitHub Actions, this repository, workflow
-   `release.yml`, environment `npm`. Then, under "Publishing access", disallow tokens.
-4. An account on PyPI with two-factor sign-in, and there, under "Publishing", a **pending publisher**:
-   project `aether-rt`, this repository, workflow `release.yml`, environment `pypi`. PyPI needs no first
-   upload by hand. It does not hold the name until then, though.
-5. In this repository: two environments called `npm` and `pypi` (Settings, Environments); "Allow GitHub Actions to create
-   and approve pull requests" (Settings, Actions, General); and the variable:
+4. On PyPI, under "Publishing", a **pending publisher**: project `aether-rt`, this repository, workflow
+   `release.yml`, environment `pypi`. PyPI needs no first upload by hand. It does not hold the name until
+   then, though.
+5. On npmjs.com, in the settings of each of the five packages, under "Trusted publishing": GitHub Actions, this
+   repository, workflow `release.yml`, environment `npm`, and allow `npm publish`. Under "Publishing access",
+   disallow tokens. **npm forgets a trusted publisher that has published nothing within two days,** so do
+   the next step right after this one.
+6. Switch it on, and release 0.1.0:
    ```bash
    gh variable set SDK_RELEASES --body on
+   gh workflow run release.yml
    ```
-   With it on, the workflow tags the release that you merged in step 2, runs the checks, finds the version on
-   npm already, sends the Python package to PyPI, and tries both out.
+   Then look at the release pull request, and merge it.
 
 ## What is checked on every change
 
