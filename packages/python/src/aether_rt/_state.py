@@ -26,9 +26,9 @@ class State:
         return self.pinned_slide.slide if self.pinned_slide else self.slide
 
     def muted(self) -> list[str]:
-        """Return who is muted now: a pin counts more than what was set."""
+        """Return who is muted now, by id: a pin counts more than what was set."""
         pinned = {who: pin.muted for who, pin in self.pinned_mutes.items()}
-        return [who for who, muted in (self.mutes | pinned).items() if muted]
+        return sorted(who for who, muted in (self.mutes | pinned).items() if muted)
 
     def fold(self, body: _wire.EventBody) -> None:
         """Add an event. One of a kind that this version does not know changes nothing."""

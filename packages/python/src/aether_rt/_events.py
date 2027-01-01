@@ -22,7 +22,7 @@ class RoomState:
     slide: Slide | None
     """The slide that everybody sees."""
     muted: tuple[str, ...]
-    """Who is muted."""
+    """Who is muted, in the order of their ids."""
     raised_hands: tuple[str, ...]
     """Whose hand is up, the first one first."""
     removed: tuple[str, ...]

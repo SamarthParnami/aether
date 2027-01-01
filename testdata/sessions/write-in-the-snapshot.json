@@ -8,7 +8,18 @@
     {"drops":1006},
     {"wait":200},
     {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"300","snapshot":{"roomSeq":"300","state":{"slide":{"deckId":"d","slideIndex":1}}},"lastClientSeq":"1"}}},
-    {"says":{"event":{"roomId":"a","roomSeq":"301","originClientId":"me","originClientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"2","snapshot":{"roomSeq":"2","state":{}},"lastClientSeq":"2"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"301","originClientId":"me","originClientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}},
+    {"drops":1006},
+    {"write":"a","event":{"handRaise":{"participantId":"sam","raised":true}}},
+    {"wait":200},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"500","snapshot":{"roomSeq":"500","state":{}},"lastClientSeq":"9"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"501","originClientId":"me","originClientSeq":"3","body":{"handRaise":{"participantId":"sam","raised":true}}}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":4}}},
+    {"drops":1006},
+    {"wait":200},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"900","snapshot":{"roomSeq":"900","state":{}},"lastClientSeq":"3"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"901","originClientId":"me","originClientSeq":"4","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}}
   ],
   "wire": [
     [0,"asks for a token"],
@@ -17,7 +28,14 @@
     [0,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
     [76,{"dials":"t1"}],
     [76,{"sends":{"join":{"roomId":"a","fromSeq":"3","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
-    [200,{"sends":{"commit":{"roomId":"a","clientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}]
+    [200,{"sends":{"commit":{"roomId":"a","clientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}],
+    [276,{"dials":"t1"}],
+    [276,{"sends":{"join":{"roomId":"a","fromSeq":"301","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [400,{"sends":{"commit":{"roomId":"a","clientSeq":"3","body":{"handRaise":{"participantId":"sam","raised":true}}}}}],
+    [400,{"sends":{"commit":{"roomId":"a","clientSeq":"4","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}}],
+    [476,{"dials":"t1"}],
+    [476,{"sends":{"join":{"roomId":"a","fromSeq":"501","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [600,{"sends":{"commit":{"roomId":"a","clientSeq":"4","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}}]
   ],
   "rooms": {
     "a": [
@@ -27,8 +45,18 @@
       [200,"reset"],
       [200,"w1 is in"],
       [200,{"slide":{"seq":301,"own":true,"deckId":"d","slideIndex":2}}],
-      [200,"w2 is in"]
+      [200,"w2 is in"],
+      [200,"waiting"],
+      [400,"live"],
+      [400,"reset"],
+      [400,{"hand":{"seq":501,"own":true,"participantId":"sam","raised":true}}],
+      [400,"w3 is in"],
+      [400,"waiting"],
+      [600,"live"],
+      [600,"reset"],
+      [600,{"slide":{"seq":901,"own":true,"deckId":"d","slideIndex":4}}],
+      [600,"w4 is in"]
     ]
   },
-  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":2},"muted":[],"raisedHands":[],"removed":[]}}
+  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":4},"muted":[],"raisedHands":[],"removed":[]}}
 }

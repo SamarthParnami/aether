@@ -72,6 +72,7 @@ class FakeWorld:
         self.tokens: int | str = 300
         self.socket: FakeSocket | None = None
         self._asked = 0
+        self._held: list[Callable[[NewToken | AetherError], None]] = []
         self._timers: list[tuple[float, int, Later]] = []
         self._order = count()
         self._in_timer = 0
@@ -140,6 +141,18 @@ class FakeWorld:
 
     def ask(self, then: Callable[[NewToken | AetherError], None]) -> None:
         self.sees("asks for a token")
+        if self.tokens == "later":
+            self._held.append(then)
+        else:
+            self._answer(then)
+
+    def set_tokens(self, tokens: int | str) -> None:
+        self.tokens = tokens
+        held, self._held = self._held, []
+        for then in held:
+            self._answer(then)
+
+    def _answer(self, then: Callable[[NewToken | AetherError], None]) -> None:
         if isinstance(self.tokens, str):
             err = AetherError(self.tokens, "no token", retryable=self.tokens == "UNAVAILABLE")
             self.soon(lambda: then(err))
@@ -213,7 +226,7 @@ def play(steps: list[dict[str, Any]]) -> tuple[list[Any], dict[str, list[Any]], 
             case {"server": str(server)}:
                 world.server = server
             case {"tokens": tokens}:
-                world.tokens = tokens
+                world.set_tokens(tokens)
             case {"join": room_id, **more}:
                 join(room_id, signals=bool(more.get("signals")))
             case {"leave": room_id}:

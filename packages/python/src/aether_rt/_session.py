@@ -261,7 +261,6 @@ class Link:
     def closed(self, code: int, why: str | None = None) -> None:
         """The WebSocket was closed, or could not be opened."""
         if not self._up:
-            self._offer = None  # a refused token looks like no network
             self.trouble = why
             self._dial_failed(None)
             return
@@ -287,7 +286,7 @@ class Link:
     def _hang_up(self) -> None:
         socket, self._socket = self._socket, None
         if socket and not self._up:
-            self._offer = None  # it got nobody in
+            self._offer = None  # it got nobody in, and a refused token looks like no network
         self._busy = self._up = self._refreshing = False
         self._dial += 1
         self._refresh.stop()

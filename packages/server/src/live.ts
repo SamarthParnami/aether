@@ -91,7 +91,7 @@ export type RoomSignal = {
 export interface RoomState {
   /** The slide that everybody sees. */
   slide: Slide | undefined;
-  /** Who is muted. */
+  /** Who is muted, in the order of their ids. */
   muted: string[];
   /** Whose hand is up, the first one first. */
   raisedHands: string[];
@@ -258,7 +258,7 @@ function liveRoom(id: string, room: Room): LiveRoom {
       ]);
       return {
         slide: slide && { deckId: slide.deckId, slideIndex: slide.slideIndex },
-        muted: [...known].filter((who) => isMuted(classroom, who)),
+        muted: [...known].filter((who) => isMuted(classroom, who)).sort(),
         raisedHands: [...classroom.raisedHands],
         removed: [...classroom.removed],
       };

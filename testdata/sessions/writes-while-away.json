@@ -15,6 +15,9 @@
     {"write":"a","event":{"muteSet":{"participantId":"sam","muted":true}}},
     {"write":"a","event":{"muteSet":{"participantId":"ola","muted":true}}},
     {"write":"a","event":{"muteSet":{"participantId":"sam","muted":false}}},
+    {"write":"a","event":{"removalSet":{"participantId":"kim","removed":true}}},
+    {"write":"a","event":{"removalSet":{"participantId":"lee","removed":true}}},
+    {"write":"a","event":{"removalSet":{"participantId":"kim"}}},
     {"wait":1000},
     {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"5"}}},
     {"says":{"event":{"roomId":"a","roomSeq":"4","originClientId":"ola","body":{"handRaise":{"participantId":"ola","raised":true}}}}},
@@ -23,7 +26,9 @@
     {"says":{"event":{"roomId":"a","roomSeq":"7","originClientId":"me","originClientSeq":"7","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}},
     {"says":{"event":{"roomId":"a","roomSeq":"8","originClientId":"me","originClientSeq":"8","body":{"kvSet":{"key":"k","value":"Aw=="}}}}},
     {"says":{"event":{"roomId":"a","roomSeq":"9","originClientId":"me","originClientSeq":"10","body":{"muteSet":{"participantId":"ola","muted":true}}}}},
-    {"says":{"event":{"roomId":"a","roomSeq":"10","originClientId":"me","originClientSeq":"11","body":{"muteSet":{"participantId":"sam","muted":false}}}}}
+    {"says":{"event":{"roomId":"a","roomSeq":"10","originClientId":"me","originClientSeq":"11","body":{"muteSet":{"participantId":"sam","muted":false}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"11","originClientId":"me","originClientSeq":"13","body":{"removalSet":{"participantId":"lee","removed":true}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"12","originClientId":"me","originClientSeq":"14","body":{"removalSet":{"participantId":"kim"}}}}}
   ],
   "wire": [
     [0,"asks for a token"],
@@ -37,7 +42,9 @@
     [1000,{"sends":{"commit":{"roomId":"a","clientSeq":"7","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}}],
     [1000,{"sends":{"commit":{"roomId":"a","clientSeq":"8","body":{"kvSet":{"key":"k","value":"Aw=="}}}}}],
     [1000,{"sends":{"commit":{"roomId":"a","clientSeq":"10","body":{"muteSet":{"participantId":"ola","muted":true}}}}}],
-    [1000,{"sends":{"commit":{"roomId":"a","clientSeq":"11","body":{"muteSet":{"participantId":"sam"}}}}}]
+    [1000,{"sends":{"commit":{"roomId":"a","clientSeq":"11","body":{"muteSet":{"participantId":"sam"}}}}}],
+    [1000,{"sends":{"commit":{"roomId":"a","clientSeq":"13","body":{"removalSet":{"participantId":"lee","removed":true}}}}}],
+    [1000,{"sends":{"commit":{"roomId":"a","clientSeq":"14","body":{"removalSet":{"participantId":"kim"}}}}}]
   ],
   "rooms": {
     "a": [
@@ -61,8 +68,13 @@
       [1000,"w10 is in"],
       [1000,{"muted":{"seq":10,"own":true,"participantId":"sam","muted":false}}],
       [1000,"w9 is in"],
-      [1000,"w11 is in"]
+      [1000,"w11 is in"],
+      [1000,{"removed":{"seq":11,"own":true,"participantId":"lee","removed":true}}],
+      [1000,"w13 is in"],
+      [1000,{"removed":{"seq":12,"own":true,"participantId":"kim","removed":false}}],
+      [1000,"w12 is in"],
+      [1000,"w14 is in"]
     ]
   },
-  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":4},"muted":["ola"],"raisedHands":["ola"],"removed":[]}}
+  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":4},"muted":["ola"],"raisedHands":["ola"],"removed":["lee"]}}
 }

@@ -52,5 +52,5 @@
       [0,{"slideUnpinned":{"seq":3,"own":false,"reason":"r"}}]
     ]
   },
-  "end": {"a":{"status":"live","slide":{"deckId":"alarm","slideIndex":0},"muted":["sam","ola","kim"],"raisedHands":[],"removed":[]},"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+  "end": {"a":{"status":"live","slide":{"deckId":"alarm","slideIndex":0},"muted":["kim","ola","sam"],"raisedHands":[],"removed":[]},"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
 }

@@ -18,12 +18,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AetherError } from './error.js';
 import { type LiveRoom, LiveRooms } from './live.js';
+import type { SignInToken } from './tokens.js';
 
 /** One thing that happens. */
 type Step =
   /** `up` takes each dial, and answers each Ping. `deaf` takes each dial and says nothing by itself. */
   | { server: 'up' | 'deaf' | 'down' | 'hangs' }
-  /** What the next questions for a token are answered with: how many seconds it lasts, or an error. */
+  /**
+   * What the next questions for a token are answered with: how many seconds it lasts, or an error. Those asked
+   * while it is `later` are answered with what comes after that.
+   */
   | { tokens: number | string }
   | { join: string; signals?: boolean }
   | { leave: string }
@@ -73,6 +77,7 @@ async function play(steps: Step[]): Promise<Omit<Recorded, 'why' | 'do'>> {
   let server: 'up' | 'deaf' | 'down' | 'hangs' = 'up';
   let tokens: number | string = 300;
   let asked = 0;
+  const held: ((_: unknown) => void)[] = [];
   let socket: FakeSocket | undefined;
 
   class FakeSocket {
@@ -94,7 +99,8 @@ async function play(steps: Step[]): Promise<Omit<Recorded, 'why' | 'do'>> {
     send(data: Uint8Array): void {
       const message = fromBinary(ClientMessageSchema, data);
       sees({ sends: toJson(ClientMessageSchema, message) });
-      if (message.body.case === 'ping' && server === 'up') says({ pong: { id: message.body.value.id } });
+      if (message.body.case === 'ping' && server === 'up')
+        says({ pong: { id: message.body.value.id } });
     }
     close(): void {
       if (this.open) sees('hangs up');
@@ -114,12 +120,16 @@ async function play(steps: Step[]): Promise<Omit<Recorded, 'why' | 'do'>> {
 
   const live = new LiveRooms('http://aether.test', () => {
     sees('asks for a token');
+    if (tokens === 'later') return new Promise((answer) => held.push(answer)).then(token);
+    return token();
+  });
+  const token = (): Promise<SignInToken> => {
     if (typeof tokens === 'string')
       return Promise.reject(
         new AetherError(tokens, 'no token', { retryable: tokens === 'UNAVAILABLE' }),
       );
     return Promise.resolve({ token: `t${++asked}`, expiresInSeconds: tokens });
-  });
+  };
   const inside = new Map<string, LiveRoom>();
   let writes = 0;
 
@@ -131,9 +141,7 @@ async function play(steps: Step[]): Promise<Omit<Recorded, 'why' | 'do'>> {
       room.on('event', ({ type, ...event }) => hears(id, { [type]: plain(event) }));
       room.on('signal', ({ type, ...signal }) => hears(id, { signal: type, ...plain(signal) }));
       room.on('reset', () => hears(id, 'reset'));
-      room.on('status', (status, error) =>
-        hears(id, error ? { [status]: error.code } : status),
-      );
+      room.on('status', (status, error) => hears(id, error ? { [status]: error.code } : status));
     } catch (err) {
       hears(id, { 'not in': (err as AetherError).code });
     }
@@ -141,8 +149,10 @@ async function play(steps: Step[]): Promise<Omit<Recorded, 'why' | 'do'>> {
 
   for (const step of steps) {
     if ('server' in step) server = step.server;
-    else if ('tokens' in step) tokens = step.tokens;
-    else if ('join' in step) void join(step.join, step.signals ?? false);
+    else if ('tokens' in step) {
+      tokens = step.tokens;
+      for (const answer of held.splice(0)) answer(undefined);
+    } else if ('join' in step) void join(step.join, step.signals ?? false);
     else if ('leave' in step) inside.get(step.leave)!.leave();
     else if ('says' in step) says(step.says);
     else if ('drops' in step) {
