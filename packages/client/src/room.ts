@@ -56,8 +56,6 @@ import {
   type MaterializedState,
   type Nack,
   NackReason,
-  type Refreshed,
-  RefreshRefusal,
   type RoomStatus,
   RoomStatus_Status,
   type ServerMessage,
@@ -68,6 +66,7 @@ import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import type { Client } from './client.js';
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
 import { mistakeCode, type Platform, platformWith, timeSince } from './platform.js';
+import { TokenRefresh } from './refresh.js';
 import {
   CLOSE_REMOVED,
   type CloseInfo,
@@ -286,9 +285,6 @@ export const backoff =
 const MAX_RESPONSE_MS = 60_000;
 /** Deadline for the probe behind {@link Room.checkConnection}: someone is looking at the screen. */
 const WAKE_PROBE_MS = 3000;
-/** A new token is asked for at a random point between these two of a token's life. */
-const REFRESH_FROM = 0.7;
-const REFRESH_TO = 0.85;
 /** checkConnection() may cut a backoff short, but only to this long after the last drop. */
 const MIN_REDIAL_MS = 1000;
 
@@ -300,8 +296,7 @@ type TimerName =
   | 'retryTimer'
   | 'handshakeTimer'
   | 'keepAliveTimer'
-  | 'probeTimer'
-  | 'refreshTimer';
+  | 'probeTimer';
 
 export class Room {
   /** What this Room and the hooks on it use of the browser, Node or React Native. */
@@ -358,9 +353,7 @@ export class Room {
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   private keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
   private probeTimer: ReturnType<typeof setTimeout> | undefined;
-  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  private tokenLife = 0; // ms that the token which counts now lasts in all
-  private refreshPlan = 0; // counts the tokens that came into force
+  private readonly refresh: TokenRefresh;
 
   private detach: (() => void) | undefined; // tells the client that this Room is done
   private connecting: Promise<void> | undefined; // the one connect() promise; makes connect() idempotent
@@ -391,6 +384,14 @@ export class Room {
     this.commitMaxAttempts = opts.commitMaxAttempts ?? 10;
     this.keepAliveMs = delayOrOff(opts.keepAliveMs ?? 30_000);
     this.responseTimeoutMs = delayOrOff(opts.responseTimeoutMs ?? 10_000);
+    this.refresh = new TokenRefresh({
+      send: (token) => this.send({ case: 'refresh', value: { token } }),
+      refuse: (err) => this.refuse(err),
+      failed: (err) => this.reportMistake(err),
+      notTaken: (why) =>
+        this.reportError('token_refused', `the server did not take the new token: ${why}`),
+      leastPauseMs: this.responseTimeoutMs,
+    });
   }
 
   /**
@@ -756,7 +757,7 @@ export class Room {
     this.clearTimer('handshakeTimer');
     this.clearTimer('keepAliveTimer');
     this.clearTimer('probeTimer');
-    this.clearTimer('refreshTimer');
+    this.refresh.stop();
   }
 
   private scheduleReconnect(): void {
@@ -814,60 +815,6 @@ export class Room {
     }, deadlineMs);
   }
 
-  // ===== a new token on the open connection =====
-
-  /**
-   * Ask for the next token in time: a whole class that signed in together must not ask, or reconnect, in
-   * the same minute. The server says how long this one still counts, because a phone's clock can be wrong.
-   * It says 0 if there is nothing to refresh, or if it is too old to take a new token.
-   */
-  private planRefresh(secondsLeft: number): void {
-    this.clearTimer('refreshTimer');
-    this.refreshPlan++;
-    const tokens = this.transport?.tokens;
-    if (!tokens || secondsLeft === 0) return;
-    const spent = tokens.age();
-    const left = secondsLeft * 1000;
-    this.tokenLife = spent + left;
-    // A token that is used again after a reconnect may be past that point. Then it is soon, but still spread.
-    const from = Math.max(0, this.tokenLife * REFRESH_FROM - spent);
-    const to = Math.max(left / 2, this.tokenLife * REFRESH_TO - spent);
-    this.armRefresh(from + Math.random() * (to - from));
-  }
-
-  private armRefresh(ms: number): void {
-    this.clearTimer('refreshTimer');
-    this.refreshTimer = setTimeout(() => void this.refresh(), Math.min(ms, 0x7fffffff));
-  }
-
-  private async refresh(): Promise<void> {
-    const t = this.transport;
-    if (!t?.tokens) return;
-    // Plan the next try before this one. Only a Refreshed that says yes calls it off, so it does not matter
-    // how this one goes wrong. The old token stays good meanwhile, and there is time for two or three.
-    const pause = this.tokenLife * (0.05 + Math.random() * 0.05);
-    this.armRefresh(Math.max(pause, this.responseTimeoutMs));
-    const plan = this.refreshPlan;
-    try {
-      const token = await t.tokens.next();
-      if (this.transport === t && plan === this.refreshPlan)
-        this.send({ case: 'refresh', value: { token } });
-    } catch (err) {
-      // The next dial asks for itself, and a newer token than this answer may be in force by now.
-      if (this.transport !== t || plan !== this.refreshPlan) return;
-      if (isSignInRefused(err)) return this.refuse(err);
-      this.reportMistake(err);
-    }
-  }
-
-  private onRefreshed({ refusal, tokenExpiresInSeconds }: Refreshed): void {
-    if (refusal === RefreshRefusal.UNSPECIFIED) return this.planRefresh(tokenExpiresInSeconds);
-    this.transport?.tokens?.refused();
-    if (refusal === RefreshRefusal.UNAVAILABLE) return; // nobody's mistake
-    const why = RefreshRefusal[refusal] ?? String(refusal);
-    this.reportError('token_refused', `the server did not take the new token: ${why}`);
-  }
-
   // ===== message handling =====
 
   private receive(data: Uint8Array): void {
@@ -910,7 +857,7 @@ export class Room {
         break;
       }
       case 'refreshed':
-        this.onRefreshed(m.body.value);
+        this.refresh.answered(m.body.value);
         break;
       case 'error':
         this.reportError(m.body.value.code, m.body.value.message);
@@ -968,7 +915,7 @@ export class Room {
     this.joined = true;
     this.clearTimer('handshakeTimer');
     this.armKeepAlive();
-    this.planRefresh(j.tokenExpiresInSeconds);
+    this.refresh.plan(this.transport?.tokens, j.tokenExpiresInSeconds);
     // A successful join resets backoff, unless each join only leads to another gap.
     this.reconnectAttempt = this.gapStreak;
     this.slowDials = this.hurried = 0;
