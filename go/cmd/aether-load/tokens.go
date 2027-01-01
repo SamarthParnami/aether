@@ -21,9 +21,13 @@ import (
 // minute, and a phone on screen up to 60 times: 1,000 phones are 1,000 tokens a second.
 type tokenLoad struct {
 	URL, SecretFile string
-	PerSec          float64
-	Duration        time.Duration
-	MaxP95          time.Duration
+	// BaselineURL is an address that answers at once, such as the node's /healthz. It is asked first, at
+	// the same rate: on a slow or busy machine its answers are late too, and then the limit says nothing
+	// about the tokens.
+	BaselineURL string `json:",omitempty"`
+	PerSec      float64
+	Duration    time.Duration
+	MaxP95      time.Duration
 }
 
 type tokenReport struct {
@@ -32,6 +36,7 @@ type tokenReport struct {
 	Answers    map[string]int // by status, or "no answer"
 	FirstError string         `json:",omitempty"`
 	Latency    summary
+	Baseline   *summary `json:",omitempty"`
 	Breaches   []string
 }
 
@@ -45,6 +50,21 @@ func (l tokenLoad) run(ctx context.Context) (*tokenReport, error) {
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{MaxIdleConnsPerHost: 1024, MaxIdleConns: 1024},
 	}
+	r := &tokenReport{Load: l, Answers: map[string]int{}, Breaches: []string{}}
+	if l.BaselineURL != "" {
+		b := l.pace(ctx, func(int) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.BaselineURL, nil)
+			if err != nil {
+				return
+			}
+			if resp, err := client.Do(req); err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+		})
+		r.Baseline = &b
+	}
+
 	ask := func(i int) (string, error) {
 		body := fmt.Sprintf(`{"participantId":"load-%d","name":"Load %d","role":"student","rooms":["load-%d"]}`, i, i, i/31)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.URL, strings.NewReader(body))
@@ -65,36 +85,20 @@ func (l tokenLoad) run(ctx context.Context) (*tokenReport, error) {
 		}
 		return fmt.Sprint(resp.StatusCode), err
 	}
-
-	r := &tokenReport{Load: l, Answers: map[string]int{}, Breaches: []string{}}
 	var mu sync.Mutex
-	var took []int64
-	var wg sync.WaitGroup
-	n := int(l.PerSec * l.Duration.Seconds())
-	start := time.Now().Add(100 * time.Millisecond)
-	for i := range n {
-		due := start.Add(time.Duration(float64(i) / l.PerSec * float64(time.Second)))
-		sleepUntil(ctx, due)
-		if ctx.Err() != nil {
-			break
+	start := time.Now()
+	r.Latency = l.pace(ctx, func(i int) {
+		status, err := ask(i)
+		mu.Lock()
+		defer mu.Unlock()
+		r.Answers[status]++
+		if err != nil && r.FirstError == "" {
+			r.FirstError = err.Error()
 		}
-		wg.Go(func() {
-			status, err := ask(i)
-			d := time.Since(due)
-			mu.Lock()
-			defer mu.Unlock()
-			r.Answers[status]++
-			took = append(took, d.Nanoseconds())
-			if err != nil && r.FirstError == "" {
-				r.FirstError = err.Error()
-			}
-		})
-	}
-	wg.Wait()
-	r.PerSec = float64(r.Answers["200"]) / time.Since(start).Seconds()
-	r.Latency = summarize(took)
-	if r.Answers["200"] != n {
-		r.Breaches = append(r.Breaches, fmt.Sprintf("%d of %d requests got no token", n-r.Answers["200"], n))
+	})
+	r.PerSec = float64(r.Answers["200"]) / (time.Since(start) - paceLead).Seconds()
+	if r.Answers["200"] != l.count() {
+		r.Breaches = append(r.Breaches, fmt.Sprintf("%d of %d requests got no token", l.count()-r.Answers["200"], l.count()))
 	}
 	if limit := float64(l.MaxP95) / 1e6; r.Latency.P95 > limit {
 		r.Breaches = append(r.Breaches, fmt.Sprintf("p95 %.1f ms > %v", r.Latency.P95, l.MaxP95))
@@ -102,10 +106,42 @@ func (l tokenLoad) run(ctx context.Context) (*tokenReport, error) {
 	return r, nil
 }
 
+func (l tokenLoad) count() int { return int(l.PerSec * l.Duration.Seconds()) }
+
+// paceLead is how long before the first request the schedule is set.
+const paceLead = 100 * time.Millisecond
+
+// pace calls do for each request of the schedule, and returns how long after its place in it each was done.
+func (l tokenLoad) pace(ctx context.Context, do func(i int)) summary {
+	took := make([]int64, l.count())
+	var wg sync.WaitGroup
+	start := time.Now().Add(paceLead)
+	for i := range took {
+		due := start.Add(time.Duration(float64(i) / l.PerSec * float64(time.Second)))
+		sleepUntil(ctx, due)
+		if ctx.Err() != nil {
+			took = took[:i]
+			break
+		}
+		wg.Go(func() {
+			do(i)
+			took[i] = time.Since(due).Nanoseconds()
+		})
+	}
+	wg.Wait()
+	return summarize(took)
+}
+
 func (r *tokenReport) String() string {
 	w := &strings.Builder{}
 	fmt.Fprintf(w, "aether-load: %g tokens/s asked for, %.0f/s received, for %v\n", r.Load.PerSec, r.PerSec, r.Load.Duration)
-	fmt.Fprintf(w, "latency ms: p50 %.1f, p95 %.1f, p99 %.1f, max %.1f\n", r.Latency.P50, r.Latency.P95, r.Latency.P99, r.Latency.Max)
+	row := func(what string, s summary) {
+		fmt.Fprintf(w, "%-22s p50 %.1f, p95 %.1f, p99 %.1f, max %.1f ms\n", what, s.P50, s.P95, s.P99, s.Max)
+	}
+	if r.Baseline != nil {
+		row("an empty answer:", *r.Baseline)
+	}
+	row("a token:", r.Latency)
 	fmt.Fprintf(w, "answers: %v\n", r.Answers)
 	if r.FirstError != "" {
 		fmt.Fprintf(w, "first error: %s\n", r.FirstError)
