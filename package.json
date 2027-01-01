@@ -18,6 +18,7 @@
     "e2e": "node scripts/demo.mjs e2e",
     "phone": "node scripts/phone.mjs",
     "check:size": "node scripts/check-bundle-size.mjs",
+    "check:sdk-size": "node scripts/sdk-size.mjs",
     "baseline": "yarn build && node --expose-gc scripts/sdk-baseline.mjs",
     "verify:dual-build": "yarn build && node scripts/check-dual-build.mjs",
     "test": "vitest run",

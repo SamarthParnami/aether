@@ -1,35 +1,13 @@
 // `yarn baseline` prints the numbers of docs/sdk-baseline.md: how big the SDK is, how long it takes
 // over one message, and how much memory each reconnect leaves behind. It measures the built packages
 // in Node, with a WebSocket that is only an object, so no network and no server is in the numbers.
-import { gzipSync } from 'node:zlib';
-
 import { CLOSE_TOKEN_ENDED, Room, webSocketTransport } from '@aether-rt/client';
 import { ClientMessageSchema, ServerMessageSchema } from '@aether-rt/protocol';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
-import { rolldown } from 'rolldown';
+
+import { gzipKB } from './sdk-size.mjs';
 
 if (!globalThis.gc) throw new Error('run it with node --expose-gc');
-
-// ===== size =====
-
-/** Everything these packages export, minified and compressed, in kB. React is left out. */
-async function gzipKB(...packages) {
-  const code = packages.map((p) => `export * from '${p}';`).join('\n');
-  const entry = {
-    name: 'entry',
-    resolveId: (id) => (id === 'entry' ? id : null),
-    load: (id) => (id === 'entry' ? code : null),
-  };
-  const bundle = await rolldown({
-    input: 'entry',
-    plugins: [entry],
-    external: [/^react(\/|$)/],
-    logLevel: 'silent', // it warns about every 'use client'
-  });
-  const { output } = await bundle.generate({ format: 'es', minify: true });
-  await bundle.close();
-  return gzipSync(output.map((chunk) => chunk.code).join('')).length / 1000;
-}
 
 // ===== a server that is a function call away =====
 

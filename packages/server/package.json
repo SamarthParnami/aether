@@ -1,7 +1,22 @@
 {
   "name": "@aether-rt/server",
   "version": "0.0.0",
-  "private": true,
+  "description": "Aether for your backend: sign your users in to live rooms.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SamarthParnami/aether.git",
+    "directory": "packages/server"
+  },
+  "homepage": "https://github.com/SamarthParnami/aether/tree/main/packages/server#readme",
+  "bugs": "https://github.com/SamarthParnami/aether/issues",
+  "keywords": [
+    "aether",
+    "server",
+    "realtime",
+    "classroom",
+    "authentication"
+  ],
   "type": "module",
   "engines": {
     "node": ">=22"
@@ -23,7 +38,8 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/.tsbuildinfo"
   ],
   "sideEffects": false,
   "scripts": {
@@ -33,5 +49,8 @@
   },
   "devDependencies": {
     "@aether-rt/client": "workspace:*"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }
