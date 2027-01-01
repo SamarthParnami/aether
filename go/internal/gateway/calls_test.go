@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,6 +264,9 @@ func TestCallsThatAreRefused(t *testing.T) {
 	if got := slides(t, log, "room"); len(got) != 0 {
 		t.Errorf("something got into the log: %v", got)
 	}
+	if a := callWith(t, srv, strings.Repeat(" ", 200<<10)+good, lessons...); !strings.Contains(a.Message, "over 131072 bytes") {
+		t.Errorf("200 KiB are read: %+v", a)
+	}
 	// What was refused has not used the key up.
 	wantWritten(t, callWith(t, srv, good, "bearer  lessons"), 1)
 	// A server that cannot check tokens takes no calls.
@@ -275,7 +279,7 @@ func TestCallsThatAreRefused(t *testing.T) {
 // rooms decides by the room's name.
 type rooms struct{}
 
-func (rooms) Authorize(_ context.Context, p gateway.Principal, room string, action gateway.Action, body proto.Message) error {
+func (rooms) Authorize(ctx context.Context, p gateway.Principal, room string, action gateway.Action, body proto.Message) error {
 	switch {
 	case action != gateway.ActionCommit || p.ID != "service:lessons" || body.(*aetherv1.EventBody).GetSlideSet() == nil:
 		return errors.New("asked about something else")
@@ -283,6 +287,9 @@ func (rooms) Authorize(_ context.Context, p gateway.Principal, room string, acti
 		return gateway.ErrForbidden
 	case room == "unsure":
 		return errors.New("no answer")
+	case room == "hangs":
+		<-ctx.Done()
+		return ctx.Err()
 	}
 	return nil
 }
@@ -293,14 +300,39 @@ func TestTheAuthorizerDecidesCalls(t *testing.T) {
 	if _, err := owner.Join(t.Context(), "fine"); err != nil {
 		t.Fatal(err)
 	}
-	srv := gateway.NewServer(someBackends, gateway.NewOwnerLocator(co), gateway.WithAuthorizer(rooms{}))
+	srv := gateway.NewServer(someBackends, gateway.NewOwnerLocator(co, gateway.WithOwnerCallTimeout(200*time.Millisecond)),
+		gateway.WithAuthorizer(rooms{}))
 	wantWritten(t, setSlide(t, srv, "lessons", "fine", "k", 1), 1)
 	if a := setSlide(t, srv, "lessons", "denied", "k", 1); a.status != 403 || a.Code != "NOT_ALLOWED" {
 		t.Errorf("denied: %+v", a)
 	}
-	if a := setSlide(t, srv, "lessons", "unsure", "k", 1); a.status != 503 || a.Code != "UNAVAILABLE" {
-		t.Errorf("no decision: %+v", a)
+	for _, room := range []string{"unsure", "hangs"} {
+		if a := setSlide(t, srv, "lessons", room, "k", 1); a.status != 503 || a.Code != "UNAVAILABLE" {
+			t.Errorf("no decision (%s): %+v", room, a)
+		}
 	}
+}
+
+// betweenOwners is a directory in which the room has no owner when it is first asked.
+type betweenOwners struct {
+	coord.Coordinator
+	asked atomic.Int32
+}
+
+func (b *betweenOwners) Current(ctx context.Context, room string, now time.Time) (coord.Lease, bool, error) {
+	if b.asked.Add(1) == 1 {
+		return coord.Lease{}, false, nil
+	}
+	return b.Coordinator.Current(ctx, room, now)
+}
+
+func TestACallWaitsAMomentForTheNextOwner(t *testing.T) {
+	co := &betweenOwners{Coordinator: coord.NewMemory()}
+	owner, _ := startOwner(t, co.Coordinator, "owner")
+	if _, err := owner.Join(t.Context(), "room"); err != nil {
+		t.Fatal(err)
+	}
+	wantWritten(t, setSlide(t, gateway.NewServer(someBackends, gateway.NewOwnerLocator(co)), "lessons", "room", "k", 1), 1)
 }
 
 // Nobody is in the room, and no server has it.
