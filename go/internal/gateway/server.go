@@ -510,16 +510,11 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	room := join.GetRoomId()
 	if live.Err() != nil {
 		// The client is gone and this Join is being drained: nobody will read the Joined or the
-		// relay's events, so do no owner work (no snapshot read, no stream). Register the room all
-		// the same, so a Commit or Broadcast queued behind this Join is still served.
+		// relay's events, so do no owner work (no snapshot read, no stream, no placement). Register
+		// the room all the same, so a Commit or Broadcast queued behind this Join is still served.
 		if _, ok := c.rooms[room]; !ok {
 			c.rooms[room] = func() {}
 		}
-		return
-	}
-	owner, _, err := c.srv.locator.Owner(ctx, room)
-	if err != nil {
-		c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
 		return
 	}
 
@@ -534,22 +529,42 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: clientID, FromSeq: fromSeq}
 	var snap *aetherv1.GetSnapshotResponse // nil: resume
 	if fromSeq == 0 {
-		resp, err := owner.GetSnapshot(ctx, connect.NewRequest(ask))
-		if err != nil {
-			c.send(errorFrame("UNAVAILABLE", "could not fetch room snapshot"))
+		// The snapshot fetch is what claims an unowned room: it goes to the placed node, whose
+		// acquire takes the lease (withOwner re-resolves onto the winner if another gateway's
+		// placement got there first).
+		if err := c.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
+			resp, err := owner.GetSnapshot(ctx, connect.NewRequest(ask))
+			if err == nil {
+				snap = resp.Msg
+			}
+			return err
+		}); err != nil {
+			msg := "could not fetch room snapshot"
+			if isResolveError(err) {
+				msg = "room has no reachable owner"
+			}
+			c.send(errorFrame("UNAVAILABLE", msg))
 			return
 		}
-		snap = resp.Msg
 	} else {
 		// An owner that does not answer in time must not hold up the Joined, nor the connection's other
 		// rooms: the client keeps what it has for now, and the relay asks again before it streams anything.
-		cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
-		resp, err := owner.GetSnapshot(cctx, connect.NewRequest(ask))
-		cancel()
-		checked = err == nil
-		if checked && hasStartedOver(resp.Msg, fromSeq) {
-			snap = resp.Msg
+		// Only a Join that has nowhere to go is refused, so that the client tries again instead of sitting on
+		// a relay that cannot start. Like the snapshot above, the question claims an unowned room.
+		err := c.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
+			cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
+			defer cancel()
+			resp, err := owner.GetSnapshot(cctx, connect.NewRequest(ask))
+			if err == nil && hasStartedOver(resp.Msg, fromSeq) {
+				snap = resp.Msg
+			}
+			return err
+		})
+		if isResolveError(err) {
+			c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
+			return
 		}
+		checked = err == nil
 	}
 	joined := &aetherv1.Joined{
 		RoomId:                  room,
@@ -613,9 +628,11 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 		if ctx.Err() != nil {
 			return
 		}
-		owner, addr, err := c.srv.locator.Owner(ctx, roomID)
+		owner, addr, err := c.srv.locator.OwnerOrPlace(ctx, roomID)
 		if err != nil {
-			// No reachable owner right now (lease lapsed / mid re-home) — freeze and retry.
+			// Nowhere to go right now — the directory is unreadable, or the room is unowned with no
+			// node to place it on (an unowned room WITH a usable fleet view resolves to the placed
+			// node, whose Subscribe claims it). Freeze and retry.
 			c.freeze(ctx, roomID, &frozen)
 			if !c.waitRetry(ctx, backoff) {
 				return
@@ -902,20 +919,16 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	// UNAVAILABLE reason — not an uncorrelated Error — so the SDK can tell a re-home blip apart from a
 	// permanent rejection and buffer + resubmit this commit when the room's relay signals LIVE again.
 	// The write-side mirror of the relay's read-side FROZEN/LIVE recovery.
-	owner, addr, err := c.srv.locator.Owner(ctx, room)
-	if err != nil {
-		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_UNAVAILABLE))
-		return
-	}
-
-	resp, err := owner.Commit(ctx, connect.NewRequest(&aetherv1.CommitRequest{
-		RoomId:    room,
-		ClientId:  c.clientID,
-		ClientSeq: commit.GetClientSeq(),
-		Body:      commit.GetBody(),
-	}))
-	if err != nil {
-		c.srv.locator.Invalidate(addr) // stale/dead owner — re-resolve on the next attempt
+	var resp *connect.Response[aetherv1.CommitResponse]
+	if err := c.withOwner(ctx, room, failFast, func(owner aetherv1connect.RoomServiceClient) (err error) {
+		resp, err = owner.Commit(ctx, connect.NewRequest(&aetherv1.CommitRequest{
+			RoomId:    room,
+			ClientId:  c.clientID,
+			ClientSeq: commit.GetClientSeq(),
+			Body:      commit.GetBody(),
+		}))
+		return err
+	}); err != nil {
 		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_UNAVAILABLE))
 		return
 	}
@@ -954,11 +967,14 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	}
 
 	// Shorter than the owner-call bound, and applied even when that bound is disabled: see
-	// broadcastCallTimeout. The earlier of the two deadlines wins.
+	// broadcastCallTimeout. The earlier of the two deadlines wins. It covers the resolve below too.
 	ctx, cancel := context.WithTimeout(ctx, broadcastCallTimeout)
 	defer cancel()
-	// Lookup only: an ephemeral must never place an unowned room (07-design-placement §2 — the lossy
-	// tier never drives durable-tier work).
+	// Owner, never OwnerOrPlace: the lossy tier must not drive durable-tier work (invariant 6), and
+	// the cheapest frame in the protocol to send must not be the one that creates rooms and writes to
+	// coord (07-design-placement §3.2). A broadcast to an unowned room is dropped, as before; the
+	// sender's relay is what places the room. Lookup only, too: a directory that itself places on a
+	// miss (aether-node's localPlacement, until the node adopts WithPlacement) must not either.
 	owner, addr, err := c.srv.locator.Owner(withLookupOnly(ctx), room)
 	if err != nil {
 		return // no reachable owner — drop the ephemeral (best-effort)

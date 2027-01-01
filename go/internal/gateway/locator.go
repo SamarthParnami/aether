@@ -26,12 +26,10 @@ var ErrNoOwner = errors.New("gateway: no reachable owner for room")
 // ErrNoOwner: ErrNoOwner is a definite answer ("no live lease"), this one is the absence of an
 // answer ("we do not know").
 //
-// Nothing branches on the difference yet — both callers freeze identically today, which is why
-// this PR is a no-op at runtime. It exists because the placement work is about to make the
-// difference load-bearing: a resolve that cannot read the directory must NOT fall through to
-// choosing a node by hash, or a coord brownout becomes a fleet-wide claim storm aimed at the store
-// that is already failing. Ambiguity freezes; only a definite ErrNoOwner may ever authorize
-// placement.
+// The difference is load-bearing for placement (OwnerOrPlace): a resolve that cannot read the
+// directory must NOT fall through to choosing a node by hash, or a coord brownout becomes a
+// fleet-wide claim storm aimed at the store that is already failing. Ambiguity freezes; only a
+// definite "no live lease" may ever authorize placement.
 var ErrDirectoryUnavailable = errors.New("gateway: room directory unavailable")
 
 // DefaultOwnerCallTimeout bounds every unary gateway→owner RPC (Commit, GetSnapshot, Broadcast)
@@ -48,6 +46,7 @@ type OwnerLocator struct {
 	coord      coord.Coordinator
 	now        func() time.Time
 	httpClient connect.HTTPClient
+	placement  *placement // nil unless WithPlacement: unowned rooms then resolve to ErrNoOwner
 
 	// callTimeout is the deadline every pooled client puts on a unary owner RPC (see
 	// WithOwnerCallTimeout); 0 means unbounded.
@@ -120,14 +119,26 @@ func NewOwnerLocator(co coord.Coordinator, opts ...LocatorOption) *OwnerLocator 
 func (l *OwnerLocator) Owner(
 	ctx context.Context, roomID string,
 ) (aetherv1connect.RoomServiceClient, string, error) {
-	lease, ok, err := l.coord.Current(ctx, roomID, l.now())
+	addr, owned, err := l.lookup(ctx, roomID, l.now())
 	if err != nil {
-		return nil, "", fmt.Errorf("%w: %w", ErrDirectoryUnavailable, err)
+		return nil, "", err
 	}
-	if !ok || lease.Addr == "" {
+	if !owned || addr == "" {
 		return nil, "", ErrNoOwner
 	}
-	return l.clientFor(lease.Addr), lease.Addr, nil
+	return l.clientFor(addr), addr, nil
+}
+
+// lookup reads roomID's live lease from the directory: the owner's Addr (possibly empty — a
+// non-routable owner) and whether a live lease exists at all. An unreadable directory is
+// ErrDirectoryUnavailable wrapping the store's error, and then owned is meaningless — the one fact
+// OwnerOrPlace must never mistake for "unowned".
+func (l *OwnerLocator) lookup(ctx context.Context, roomID string, now time.Time) (string, bool, error) {
+	lease, ok, err := l.coord.Current(ctx, roomID, now)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: %w", ErrDirectoryUnavailable, err)
+	}
+	return lease.Addr, ok, nil
 }
 
 type lookupOnlyKey struct{}
@@ -139,7 +150,9 @@ func withLookupOnly(ctx context.Context) context.Context {
 // LookupOnly reports whether an owner lookup's ctx forbids placing an unowned room. The gateway
 // sets it for the ephemeral Broadcast path (07-design-placement §2, §3.3: Join, the relay and Commit
 // may place; Broadcast may not). A directory that claims a room on a miss — the node binary's
-// local placement, until OwnerOrPlace lands — must check it and answer "no owner" instead.
+// local placement, until aether-node adopts WithPlacement — must check it and answer "no owner"
+// instead. The gateway's own placement needs no such flag: Broadcast resolves with Owner, never
+// OwnerOrPlace.
 func LookupOnly(ctx context.Context) bool {
 	v, _ := ctx.Value(lookupOnlyKey{}).(bool)
 	return v
