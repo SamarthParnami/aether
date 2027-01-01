@@ -143,7 +143,8 @@ export class FaultProxy {
       if (seen.handshake && !to.readableEnded && !to.destroyed)
         seen.handshake.droppedAt ??= Date.now();
     };
-    if (answers) for (const end of ['end', 'close']) from.once(end, dropped); // a reset has no `end`
+    // A reset has no `end`. By its `close` the client is gone too, through the `catch` below.
+    if (answers) for (const end of ['end', 'error']) from.once(end, dropped);
     try {
       for await (const chunk of from as AsyncIterable<Buffer>) {
         // Not only in the first bytes: a phone may use the connection of an earlier request again.
