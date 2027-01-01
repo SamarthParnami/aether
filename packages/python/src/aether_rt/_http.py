@@ -5,6 +5,7 @@ import random
 import re
 from collections.abc import Generator, Mapping
 from http import HTTPStatus
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
 
 import httpx
@@ -12,16 +13,59 @@ import httpx
 from ._errors import AetherError
 from ._secret import Secret, without_secrets
 
-# One try may take this long. An answer takes a few milliseconds, so by then it is not coming.
-_TIMEOUT = httpx.Timeout(2.0)
-# The second try waits this long, at random, in seconds.
+# One try may take this long, in seconds. An answer takes a few milliseconds, so by then it is not
+# coming. httpx counts each of its steps by itself, so the clients look at the whole.
+TRY = 2.0
+# The second try waits this long, at random.
 _PAUSE = (0.05, 0.5)
 # As many connections as there are calls: whoever waits here is a user who waits to get in.
+_LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=100)
 # What Aether's own codes look like. Something in between may have a "code" too.
 _CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}", re.ASCII)
-_LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=100)
 
 Answer = dict[str, Any]
+
+
+class _Transport(httpx.HTTPTransport):
+    """Like the default one, with two differences.
+
+    httpx logs the words beside a status, and they may repeat our header. And since this is not its
+    own transport, it does not look for a proxy in the environment, which would get the secret.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(limits=_LIMITS)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        return _without_words(super().handle_request(request))
+
+
+class _AsyncTransport(httpx.AsyncHTTPTransport):
+    """The same for asyncio."""
+
+    def __init__(self) -> None:
+        super().__init__(limits=_LIMITS)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return _without_words(await super().handle_async_request(request))
+
+
+def _without_words(response: httpx.Response) -> httpx.Response:
+    response.extensions.pop("reason_phrase", None)
+    return response
+
+
+def http() -> httpx.Client:
+    return httpx.Client(timeout=TRY, transport=_Transport(), cookies=_no_cookies())
+
+
+def async_http() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=TRY, transport=_AsyncTransport(), cookies=_no_cookies())
+
+
+def _no_cookies() -> CookieJar:
+    # That of a load balancer would tie every call to one server.
+    return CookieJar(DefaultCookiePolicy(allowed_domains=[]))
 
 
 class _Tries:
@@ -92,14 +136,16 @@ class _Calls:
             raise err
         return random.uniform(*_PAUSE)
 
-    def _unreachable(self, err: httpx.RequestError) -> AetherError:
+    def _unreachable(self, err: httpx.RequestError | TimeoutError) -> AetherError:
         # Only its text, and cleaned: it can quote what came back, and has the whole request.
         why = without_secrets(f"{type(err).__name__}: {err}".removesuffix(": "))
         return AetherError("UNAVAILABLE", f"could not reach Aether: {why}", retryable=True)
 
     def _read(self, response: httpx.Response) -> Answer:
         # Whatever answered was sent the secret, so make sure that it is not in what it says.
-        status, answer = response.status_code, _json_object(without_secrets(response.text))
+        # JSON is UTF-8, whatever the answer says of itself.
+        text = without_secrets(response.content.decode("utf-8", "replace"))
+        status, answer = response.status_code, _json_object(text)
         if status == HTTPStatus.OK and answer is not None:
             self._tries.answered()
             return answer
@@ -122,6 +168,6 @@ def _message(answer: Answer | None, otherwise: str) -> str:
 def _json_object(text: str) -> Answer | None:
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None

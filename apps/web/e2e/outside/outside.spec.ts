@@ -1,6 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { createServer, request } from 'node:http';
 import { join } from 'node:path';
 
@@ -24,6 +24,12 @@ test.beforeAll(async () => {
   examples = await project.addExamples();
 });
 test.afterAll(() => project.remove());
+
+/** What a test started. It is stopped, last one first, however the test ends. */
+const running: (() => Promise<void>)[] = [];
+test.afterEach(async () => {
+  while (running.length > 0) await running.pop()?.();
+});
 
 const tsconfig = (options: object, include: string[]): string =>
   JSON.stringify({
@@ -72,6 +78,10 @@ test('import and require find each package and its types, as Node resolves them'
   const options = { module: 'nodenext', moduleResolution: 'nodenext', noEmit: false };
   await project.write('modules/tsconfig.json', tsconfig(options, ['.']));
   await project.run('npx', 'tsc', '-p', 'modules');
+  // This one also refuses types of the wrong kind, such as those of `import` for a `require`.
+  const strict = { module: 'node16', moduleResolution: 'node16' };
+  await project.write('modules/tsconfig.json', tsconfig(strict, ['use.mts', 'use.cts']));
+  await project.run('npx', 'tsc', '-p', 'modules');
   for (const file of ['modules/use.mjs', 'modules/use.cjs'])
     expect(await project.run('node', file)).toBe('idle 1 function INVALID_OPTIONS\n');
 });
@@ -94,6 +104,9 @@ test('every example in the docs compiles', async () => {
 test('the first page of the docs works as it says', async ({ browser }) => {
   test.setTimeout(120_000);
   const node = await AetherNode.start();
+  let nodeIsGone: Promise<void> | undefined;
+  const removeNode = (): Promise<void> => (nodeIsGone ??= node.remove());
+  running.push(removeNode);
   const example = (name: string): string => {
     const found = examples.find((e) => e.runs === name);
     if (!found) throw new Error(`no page has an example with "runs: ${name}"`);
@@ -116,7 +129,9 @@ test('the first page of the docs works as it says', async ({ browser }) => {
   await project.write('web/main.tsx', example('main.tsx'));
   await project.run('npx', 'vite', 'build', 'web', '--logLevel', 'error');
   const backend = await Backend.start(project, node.tokenPort, secret);
+  running.push(() => backend.stop());
   const site = await serve(join(project.dir, 'web/dist'), backend.port);
+  running.push(() => site.stop());
 
   const tara = await open(browser, site.url, 'Tara');
   const sam = await open(browser, site.url, 'Sam');
@@ -137,25 +152,25 @@ test('the first page of the docs works as it says', async ({ browser }) => {
     BACKEND: `http://127.0.0.1:${backend.port}`,
     USER: 'Nina',
   });
+  running.push(() => Promise.resolve(void app.kill()));
   let said = '';
   app.stdout?.on('data', (chunk) => (said += String(chunk)));
   await expect.poll(() => said).toMatch(/^live$/m);
   await expect.poll(() => said).toMatch(/now .*slideIndex: 2/);
-  app.kill();
 
   // Somebody who is not in the class gets no token, and the page stops asking for one.
   const mallory = await open(browser, site.url, 'Mallory');
   await expect(mallory.getByText('You are not in this class.')).toBeVisible();
+  let asked = 0;
+  mallory.on('request', (r) => void (r.url().endsWith('/aether-token') && asked++));
 
   // Aether is gone: the page asks again and again, and the backend stays up and says "not now".
-  await node.remove();
+  await removeNode();
   const answer = await tara.waitForResponse((r) => r.url().endsWith('/aether-token'));
   expect(answer.status()).toBe(503);
   await tara.waitForResponse((r) => r.url().endsWith('/aether-token'));
   await expect(tara.getByText('Connecting…')).toBeVisible();
-
-  await site.stop();
-  await backend.stop();
+  expect(asked, 'Mallory’s page asked no more').toBe(0);
 });
 
 /** Runs an example in a process of its own, after the world.mjs that lies beside it. */
@@ -206,6 +221,11 @@ class Backend {
 
 /** Serves the built page, and hands /aether-token on to the backend, as a web server in front would. */
 async function serve(dir: string, backendPort: number) {
+  const files = new Map<string, Buffer>();
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    const path = join(entry.parentPath, entry.name);
+    if (entry.isFile()) files.set(path.slice(dir.length), await readFile(path));
+  }
   const server = createServer((req, res) => {
     const { url = '/', method, headers } = req;
     if (url === '/aether-token')
@@ -213,18 +233,12 @@ async function serve(dir: string, backendPort: number) {
         request({ host: '127.0.0.1', port: backendPort, path: url, method, headers }, (answer) => {
           res.writeHead(answer.statusCode ?? 500, answer.headers);
           answer.pipe(res);
-        }),
+        }).on('error', () => res.destroy()), // the backend stops at the end, whoever asks
       );
-    const file = url === '/' ? 'index.html' : url;
-    readFile(join(dir, file)).then(
-      (data) =>
-        res
-          .writeHead(200, {
-            'Content-Type': file.endsWith('.js') ? 'text/javascript' : 'text/html',
-          })
-          .end(data),
-      () => res.writeHead(404).end(),
-    );
+    const file = files.get(url === '/' ? '/index.html' : url);
+    if (!file) return void res.writeHead(404).end();
+    const type = url.endsWith('.js') ? 'text/javascript' : 'text/html';
+    res.writeHead(200, { 'Content-Type': type }).end(file);
   });
   await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
   const { port } = server.address() as { port: number };

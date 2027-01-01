@@ -41,6 +41,7 @@ export class Phone {
   /** How often Sam said goodbye: only the SDK does that, when it hangs up itself. */
   goodbyes = 0;
   private maestro: ChildProcess | undefined;
+  private stopped = false;
 
   private constructor(
     readonly net: FaultProxy,
@@ -113,8 +114,14 @@ export class Phone {
     let broken: unknown;
     const todo = new Map(Object.entries(steps));
     const called = new Set<string>();
+    let begun = false;
     const control = createServer((req, res) => {
       const name = (req.url ?? '').slice(1);
+      if (name === 'begun') {
+        begun = true;
+        res.end('{}');
+        return;
+      }
       const step = todo.get(name);
       called.add(name);
       void (
@@ -141,24 +148,33 @@ export class Phone {
       new URL(`../../../../examples/phone/results/${flow}`, import.meta.url),
     );
     const args = ['test', '--debug-output', results, '--flatten-debug-output', ...env];
-    if (driverIsThere && OS === 'ios') args.push('--no-reinstall-driver');
-    const maestro = (this.maestro = spawn(
-      process.env.MAESTRO ?? 'maestro',
-      [...args, `${FLOWS}${flow}.yaml`],
-      {
-        stdio: ['ignore', 'inherit', 'inherit'],
-        env: {
-          ...process.env,
-          MAESTRO_CLI_NO_ANALYTICS: '1',
-          MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
-          MAESTRO_DRIVER_STARTUP_TIMEOUT: '900000',
+    const start = async (): Promise<number> => {
+      const again = driverIsThere && OS === 'ios' ? ['--no-reinstall-driver'] : [];
+      const maestro = (this.maestro = spawn(
+        process.env.MAESTRO ?? 'maestro',
+        [...args, ...again, `${FLOWS}${flow}.yaml`],
+        {
+          stdio: ['ignore', 'inherit', 'inherit'],
+          env: {
+            ...process.env,
+            MAESTRO_CLI_NO_ANALYTICS: '1',
+            MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
+            MAESTRO_DRIVER_STARTUP_TIMEOUT: '900000',
+          },
         },
-      },
-    ));
-    const [code] = (await once(maestro, 'exit')) as [number];
+      ));
+      const [exit] = (await once(maestro, 'exit')) as [number];
+      driverIsThere = exit === 0;
+      return exit;
+    };
+    let code = await start();
+    // On a busy machine Maestro's own driver can crash before the flow begins. Then nothing was tested yet.
+    for (let n = 0; n < 2 && code !== 0 && !begun && !this.stopped; n++) {
+      note('Maestro broke off before the phone did anything: once more');
+      code = await start();
+    }
     control.closeAllConnections();
     control.close();
-    driverIsThere = code === 0;
     if (broken) throw broken as Error;
     expect(code, `the flow ${flow} got to its end`).toBe(0);
     expect([...called].sort(), 'and called every step').toEqual([...todo.keys()].sort());
@@ -189,6 +205,7 @@ export class Phone {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     this.maestro?.kill(); // still there if the test ran out of time
     await this.net.stop();
   }
