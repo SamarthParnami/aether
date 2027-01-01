@@ -12,8 +12,14 @@ checked by the tests.
 | a phone app with React Native 0.88 or newer | [`@aether-rt/react-native`](../packages/react-native/README.md) |
 | something else in a browser or Node | [`@aether-rt/client`](../packages/client/README.md) |
 
-You need three things from whoever runs Aether ([their guide](sign-in.md)): a **secret** for your backend, the
-address that your **backend** asks for tokens, and the address that your **apps** connect to.
+You need four things from whoever runs Aether ([their guide](sign-in.md)):
+
+- a **secret** for your backend,
+- the address that your **backend** asks for tokens,
+- the address that your **apps** connect to,
+- and the address of your web app has to be on
+  [their list](sign-in.md#let-your-web-app-in). Without that, a browser stays at "Connecting…", and does
+  not say why.
 
 ## 1. Your backend signs people in
 
@@ -21,7 +27,7 @@ Aether does not know your users. Your backend does, so it says who may enter whi
 short-lived token for them. The secret never leaves it.
 
 ```bash
-npm install @aether-rt/server
+npm install @aether-rt/server express
 ```
 
 <!-- runs: backend.ts -->
@@ -34,8 +40,8 @@ const aether = new Aether({ url: process.env.AETHER_URL, secret: process.env.AET
 const app = express();
 
 app.post('/aether-token', express.json(), async (req, res) => {
-  const { roomId } = req.body as { roomId: string };
   try {
+    const { roomId } = req.body as { roomId: string };
     const user = await currentUser(req); // yours: who is signed in, and
     if (!user || !(await isMember(user, roomId))) {
       res.sendStatus(403); // may they be in this class?
@@ -63,7 +69,7 @@ In Python it looks the same: see [its README](../packages/python/README.md).
 ## 2. Your app joins
 
 ```bash
-npm install @aether-rt/client @aether-rt/react
+npm install @aether-rt/client @aether-rt/react react react-dom
 ```
 
 <!-- runs: main.tsx -->

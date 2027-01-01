@@ -30,10 +30,18 @@ function pack() {
   });
 }
 
+function released(version) {
+  const specs = PACKAGES.map((name) => `@aether-rt/${name}@${version}`);
+  // npm takes a moment to show a new version to everybody.
+  const isThere = (spec) => spawnSync('npm', ['view', spec, 'version']).stdout.length > 0;
+  for (let tries = 0; tries < 20 && !specs.every(isThere); tries++) spawnSync('sleep', ['10']);
+  return specs;
+}
+
 /** Packed as they would be published, not linked: so this also proves that they install. */
 function install() {
   const version = process.env.AETHER_SDK_VERSION;
-  const packages = version ? PACKAGES.map((name) => `@aether-rt/${name}@${version}`) : pack();
+  const packages = version ? released(version) : pack();
   run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: app });
   // Not into the lockfile: they change with every commit.
   const quietly = ['--no-save', '--no-package-lock', '--no-audit', '--no-fund'];
