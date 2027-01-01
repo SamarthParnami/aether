@@ -227,12 +227,18 @@ func TestSecretsAndKeysChangeWhileTheNodeRuns(t *testing.T) {
 	goesOn("after the old secret was removed")
 	signInToClass(ctx, t, ws, token, "alice-again") // the old secret's token is still good
 
+	changed := time.Now()
 	f.setKeys(oldKey, nextKey)
 	var signedByNext string
 	eventually(t, 5*time.Second, "the next key to sign", func() bool {
 		_, signedByNext = askToken(t, tokens, nextSecret, "bob")
 		return tokenKid(t, signedByNext) == nextKey.ID
 	})
+	// The key is due already, but other nodes may not have read the file yet.
+	const least = 100 * time.Millisecond // five refreshes
+	if after := time.Since(changed); after < least {
+		t.Errorf("the next key signed after %v, want it to wait for %v", after, least)
+	}
 	goesOn("after the key changed")
 	signInToClass(ctx, t, ws, token, "alice-once-more")
 	f.setKeys(nextKey)

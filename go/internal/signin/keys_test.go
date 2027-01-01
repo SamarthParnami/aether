@@ -108,12 +108,49 @@ func TestALateKeyWaitsUntilEveryServerKnowsIt(t *testing.T) {
 	signs("a key that came in time", time.Hour-time.Second, late)
 	signs("on its moment", time.Hour, soon)
 
-	// The moment is moved by hand: that counts.
-	sooner := soon
-	sooner.SignFrom = start.Add(30 * time.Minute)
+	// The moment is moved by hand: that counts, but does not end a wait.
+	sooner, soonest := soon, late
+	sooner.SignFrom, soonest.SignFrom = start.Add(30*time.Minute), start.Add(-30*time.Second)
 	c.t = start.Add(10 * time.Minute)
 	loadKeys(t, k, old, late, sooner)
 	signs("moved", 30*time.Minute, sooner)
+	c.t = start
+	moved := NewKeys(c.now, 5*time.Minute)
+	loadKeys(t, moved, old)
+	loadKeys(t, moved, old, late)
+	loadKeys(t, moved, old, soonest)
+	if got, _ := moved.signer(); got.id != old.ID {
+		t.Errorf("moved while it waits: %s signs, want %s", got.id, old.ID)
+	}
+
+	// The old key was deleted too early, and is put back. It checks its tokens again, and never signs.
+	loadKeys(t, k, sooner)
+	loadKeys(t, k, old, sooner)
+	signs("put back", 40*time.Minute, sooner)
+	signs("put back, after the wait", 50*time.Minute, sooner)
+
+	// Another key under a name that it knows is a new key all the same.
+	sameName := newKey(late.SignFrom)
+	sameName.ID = late.ID
+	c.t = start.Add(50 * time.Minute)
+	loadKeys(t, k, old, late)
+	c.t = start.Add(55 * time.Minute)
+	loadKeys(t, k, old, sameName)
+	signs("another key under the same name", 59*time.Minute, old)
+	signs("and after its wait", 60*time.Minute, sameName)
+
+	// Two at once, both late: the newer one signs, wherever it is in the file.
+	a, b := newKey(start.Add(31*time.Minute)), newKey(start.Add(32*time.Minute))
+	for _, order := range [][]Key{{old, sooner, a, b}, {b, a, sooner, old}} {
+		c.t = start.Add(50 * time.Minute)
+		two := NewKeys(c.now, 5*time.Minute)
+		loadKeys(t, two, old, sooner)
+		loadKeys(t, two, order...)
+		c.t = start.Add(time.Hour)
+		if got, _ := two.signer(); got.id != b.ID {
+			t.Errorf("two at once: %s signs, want %s", got.id, b.ID)
+		}
+	}
 
 	// A key leaked, and another one is in its place: it is the only one, and signs at once.
 	instead := newKey(start.Add(99 * time.Hour))

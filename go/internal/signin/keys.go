@@ -1,7 +1,6 @@
 package signin
 
 import (
-	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -48,8 +47,8 @@ func NewKey(now time.Time) Key {
 type signingKey struct {
 	id       string
 	private  ed25519.PrivateKey
-	signFrom time.Time // as the file says
-	from     time.Time // when this server signs with it: not before it has known it for a while
+	signFrom time.Time
+	heldTill time.Time // this server does not sign with it before; zero for a key it had at its start
 }
 
 // Keys are Aether's signing keys as this server last read them. Any of them checks a token. The one
@@ -62,7 +61,7 @@ type Keys struct {
 	hold time.Duration
 
 	mu   sync.RWMutex
-	keys []signingKey // by from
+	keys []signingKey // by signFrom
 }
 
 // NewKeys returns an empty set on the given clock. Load fills it. hold is how long a server waits
@@ -85,6 +84,10 @@ func (k *Keys) Load(data []byte) error {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	var heldTill time.Time
+	if len(k.keys) > 0 {
+		heldTill = k.now().Add(k.hold)
+	}
 	var errs []error
 	keys := make([]signingKey, 0, len(f.Keys))
 	for i, e := range f.Keys {
@@ -100,13 +103,11 @@ func (k *Keys) Load(data []byte) error {
 		if e.SignFrom.IsZero() {
 			bad("signFrom is missing")
 		}
-		next := signingKey{id: e.ID, private: ed25519.NewKeyFromSeed(seed), signFrom: e.SignFrom, from: e.SignFrom}
-		if i := slices.IndexFunc(k.keys, func(o signingKey) bool { return o.id == e.ID }); i >= 0 {
-			if k.keys[i].signFrom.Equal(e.SignFrom) {
-				next.from = k.keys[i].from
+		next := signingKey{id: e.ID, private: ed25519.NewKeyFromSeed(seed), signFrom: e.SignFrom, heldTill: heldTill}
+		for _, o := range k.keys {
+			if o.id == next.id && o.private.Equal(next.private) {
+				next.heldTill = o.heldTill // it knows this one already
 			}
-		} else if ready := k.now().Add(k.hold); len(k.keys) > 0 && ready.After(next.from) {
-			next.from = ready
 		}
 		for _, o := range keys {
 			if o.id == next.id {
@@ -124,9 +125,7 @@ func (k *Keys) Load(data []byte) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	slices.SortFunc(keys, func(a, b signingKey) int {
-		return cmp.Or(a.from.Compare(b.from), a.signFrom.Compare(b.signFrom))
-	})
+	slices.SortFunc(keys, func(a, b signingKey) int { return a.signFrom.Compare(b.signFrom) })
 	k.keys = keys
 	return nil
 }
@@ -141,7 +140,7 @@ func (k *Keys) signer() (signingKey, bool) {
 		return signingKey{}, false
 	}
 	for _, key := range slices.Backward(k.keys) {
-		if !key.from.After(now) {
+		if !key.signFrom.After(now) && !key.heldTill.After(now) {
 			return key, true
 		}
 	}
