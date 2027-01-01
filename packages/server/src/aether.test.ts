@@ -299,7 +299,12 @@ describe('new Aether', () => {
       expect(invalid(() => new Aether({ url: bad, secret })).message).toBe(
         'url must be the http(s) address where Aether answers backends',
       );
-    for (const bad of ['https://me:pw@rt.example.com', 'https://rt.example.com/?a=1', `${url}/#x`])
+    for (const bad of [
+      'https://me@rt.example.com',
+      'https://:pw@rt.example.com',
+      'https://rt.example.com/?a=1',
+      `${url}/#x`,
+    ])
       invalid(() => new Aether({ url: bad, secret }));
   });
 
