@@ -9,8 +9,18 @@ import { event, expect, note, OS, type Phone, slideSet, test } from './fixtures.
 // A simulator on GitHub's Macs is slow, above all in its first minutes.
 test.beforeEach(() => test.setTimeout(OS === 'ios' ? 1_200_000 : 300_000));
 
-/** Everyone's first step: the phone is in, and this is how it got there. */
+/**
+ * Everyone's first step: the phone is in, and this is how it got there. With one dial, unless that took too long:
+ * after 10 seconds, the token included, the SDK tries again, and on a busy machine it has had to.
+ */
 const joined = (phone: Phone) => async (): Promise<void> => {
+  const { handshakes, firstAt = 0 } = phone.net;
+  phone.entered = handshakes.length;
+  const again = handshakes.slice(1).map(({ openedAt }) => openedAt - firstAt);
+  if (again.length > 0) note(`it dialled again, ${again.join(' and ')} ms after it had begun`);
+  expect(again.length, 'the dials after the first').toBeLessThanOrEqual(2);
+  // The proxy may see the beginning late, so not quite 10 seconds.
+  for (const ms of again) expect(ms, 'the first dial got its time').toBeGreaterThan(5000);
   const { headers } = phone.connection(); // `run` checks those of every connection at the end
   note(`Origin: ${headers.origin ?? 'none'}, Host: ${headers.host}`);
   await expect.poll(() => phone.here).toBe(true);
@@ -50,7 +60,7 @@ test('a class: join, slides, a raised hand, who is here, and leaving', async ({ 
       await expect.poll(() => phone.connection().closedAt).toBeDefined();
     },
   });
-  expect(phone.net.handshakes).toHaveLength(1);
+  expect(phone.net.handshakes, 'and never another one').toHaveLength(phone.entered);
 });
 
 /**
@@ -116,7 +126,7 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       back.ask();
     },
     returned: back.returned,
-    'same-connection': () => backOnConnection(phone, 1, { back, stays: false }),
+    'same-connection': () => backOnConnection(phone, phone.entered, { back, stays: false }),
     away: async () => {
       const since = Date.now();
       before = phone.net.handshakes.length;
@@ -173,7 +183,7 @@ test('the background, told to stay, as an app does while class audio plays', asy
       back.ask();
     },
     returned: back.returned,
-    'same-connection': () => backOnConnection(phone, 1, { back, stays: true }),
+    'same-connection': () => backOnConnection(phone, phone.entered, { back, stays: true }),
     'look-at-the-log': lookAtTheLog(phone, 50),
   });
 });
@@ -221,8 +231,8 @@ test('the network: cut, refused, silent', async ({ phone }) => {
       return { position: log.length + 1 };
     },
   });
-  // Joined, cut twice, refused, silent.
-  expect(phone.net.handshakes.length).toBeGreaterThanOrEqual(5);
+  // Cut twice, refused, silent.
+  expect(phone.net.handshakes.length).toBeGreaterThanOrEqual(phone.entered + 4);
 });
 
 test('the token is replaced in mid-class', async ({ phone }) => {
@@ -236,11 +246,11 @@ test('the token is replaced in mid-class', async ({ phone }) => {
         note(`on one connection for ${Math.round(since / 1000)} seconds, with tokens of 15`);
         expect(since, 'longer than its first token lasted').toBeGreaterThan(16_000);
         expect(phone.connection().closedAt).toBeUndefined();
-        expect(phone.net.handshakes, 'and never another one').toHaveLength(1);
+        expect(phone.net.handshakes, 'and never another one').toHaveLength(phone.entered);
       },
       'look-at-the-log': lookAtTheLog(phone, 200),
     },
     15,
   );
-  expect(phone.net.handshakes).toHaveLength(1);
+  expect(phone.net.handshakes, 'and never another one').toHaveLength(phone.entered);
 });

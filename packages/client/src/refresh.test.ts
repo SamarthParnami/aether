@@ -256,6 +256,23 @@ describe('when the new token does not come', () => {
     room.close();
   });
 
+  it('because nobody answers in time: what the old question brings no longer matters', async () => {
+    const { server, room, answer, mint } = await setup();
+    for (const [handed, late] of [
+      [1, () => null], // signed out, it said, before the user signed in again
+      [2, mint], // nor may an old token take the place of a newer one
+    ] as const) {
+      let say: (answer: TokenAnswer) => void = () => undefined;
+      answer.mockReturnValueOnce(new Promise((resolve) => (say = resolve)));
+      while (server.handed.length < handed) await settle(MIN);
+      say(late());
+      await settle(1000);
+      expect(room.status()).toBe('live');
+      expect(server.handed).toHaveLength(handed);
+    }
+    room.close();
+  });
+
   it('because the user is signed out: the room closes at once', async () => {
     const { room, answer } = await setup();
     answer.mockResolvedValue(null);

@@ -45,6 +45,8 @@ import {
   emptyState,
   type EphemeralBody,
   EphemeralBodySchema,
+  type Error as ServerError,
+  ErrorReason,
   type Event,
   type EventBody,
   EventBodySchema,
@@ -66,7 +68,13 @@ import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import type { Client } from './client.js';
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
 import { mistakeCode, type Platform, platformWith, timeSince } from './platform.js';
-import { type CloseInfo, type Dialer, isSignInRefused, type Transport } from './transport.js';
+import {
+  CLOSE_REMOVED,
+  type CloseInfo,
+  type Dialer,
+  isSignInRefused,
+  type Transport,
+} from './transport.js';
 
 /** The `body` oneof init accepted by `create(ClientMessageSchema, { body })` (a concrete case). */
 type ClientBody = NonNullable<MessageInitShape<typeof ClientMessageSchema>['body']>;
@@ -88,7 +96,7 @@ export interface RoomOptions {
   onError?: (code: string, message: string) => void;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
   onEphemeral?: (originClientId: string, body: EphemeralBody) => void;
-  /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing). */
+  /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing, or refused for good). */
   onStatus?: (live: boolean) => void;
   /**
    * Backoff before reconnect attempt `n` (0-based), in ms. Default: exponential 100ms→5s cap, with
@@ -227,11 +235,23 @@ function target({ kind }: EventBody): string | undefined {
       return kind.case;
     case 'muteSet':
     case 'handRaise':
+    case 'removalSet':
       return `${kind.case} ${kind.value.participantId}`;
     case 'kvSet':
       return `${kind.case} ${kind.value.key}`;
     default:
       return undefined;
+  }
+}
+
+/**
+ * Somebody removed this person from the room. It is final for this Room, whatever token the next one
+ * brings: the server refuses them for as long as the room exists, or until they are let back in.
+ */
+export class RemovedError extends Error {
+  constructor() {
+    super('removed from the room');
+    this.name = 'RemovedError';
   }
 }
 
@@ -340,6 +360,7 @@ export class Room {
   private probeTimer: ReturnType<typeof setTimeout> | undefined;
   private refreshTimer: ReturnType<typeof setTimeout> | undefined;
   private tokenLife = 0; // ms that the token which counts now lasts in all
+  private refreshPlan = 0; // counts the tokens that came into force
 
   private detach: (() => void) | undefined; // tells the client that this Room is done
   private connecting: Promise<void> | undefined; // the one connect() promise; makes connect() idempotent
@@ -612,8 +633,12 @@ export class Room {
 
   /** The server or the sign-in said no for good. */
   private refuse(err: Error): void {
+    const wasLive = this.liveValue;
     this.closeErrorValue = err;
     this.shutDown(err);
+    if (!wasLive) return;
+    this.liveValue = false;
+    callApp(() => this.onStatus?.(false));
   }
 
   /** The one way to `closed`. */
@@ -710,6 +735,7 @@ export class Room {
     // A dial that failed or hung keeps it (see lastClose()). Once a Join is on its way, the server has
     // let the new connection in, so what ended the one before no longer matters.
     if (close || this.joined || this.joinPending) this.lastCloseValue = close;
+    if (close?.code === CLOSE_REMOVED) return this.refuse(new RemovedError());
     // Pings are transient RTT probes — fail them. Outstanding commits SURVIVE for the resend on
     // reconnect (the whole point of recovery). A user close() is handled in close(), not here.
     this.dropTransport();
@@ -801,6 +827,7 @@ export class Room {
    */
   private planRefresh(secondsLeft: number): void {
     this.clearTimer('refreshTimer');
+    this.refreshPlan++;
     const tokens = this.transport?.tokens;
     if (!tokens || secondsLeft === 0) return;
     const spent = tokens.age();
@@ -824,11 +851,14 @@ export class Room {
     // how this one goes wrong. The old token stays good meanwhile, and there is time for two or three.
     const pause = this.tokenLife * (0.05 + Math.random() * 0.05);
     this.armRefresh(Math.max(pause, this.responseTimeoutMs));
+    const plan = this.refreshPlan;
     try {
       const token = await t.tokens.next();
-      if (this.transport === t) this.send({ case: 'refresh', value: { token } });
+      if (this.transport === t && plan === this.refreshPlan)
+        this.send({ case: 'refresh', value: { token } });
     } catch (err) {
-      if (this.transport !== t) return; // the next dial asks for itself
+      // The next dial asks for itself, and a newer token than this answer may be in force by now.
+      if (this.transport !== t || plan !== this.refreshPlan) return;
       if (isSignInRefused(err)) return this.refuse(err);
       this.reportMistake(err);
     }
@@ -888,7 +918,7 @@ export class Room {
         break;
       case 'error':
         this.reportError(m.body.value.code, m.body.value.message);
-        this.onServerError(m.body.value.code, m.body.value.message);
+        this.onServerError(m.body.value);
         break;
       default:
         break;
@@ -907,16 +937,18 @@ export class Room {
    *                 and let the reconnect backoff ride out the re-home.
    *   INVALID     — malformed frame, missing or mismatched session_nonce: retrying cannot help, so
    *                 fail `connect()` and stop.
-   *   PERMISSION_DENIED — this principal may not enter this room: terminal for the same reason.
+   *   PERMISSION_DENIED — this principal may not enter this room: terminal for the same reason, and
+   *                 a RemovedError if the server says that they were removed.
    * An unknown code is treated as transient: retrying is recoverable, giving up is not.
    */
-  private onServerError(code: string, message: string): void {
+  private onServerError({ code, message, reason }: ServerError): void {
     if (!this.joinPending || this.closedByUser) return;
     this.joinPending = false;
 
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       // Terminal: this session can never join.
-      this.refuse(new Error(`join rejected: ${code}: ${message}`));
+      const removed = reason === ErrorReason.REMOVED;
+      this.refuse(removed ? new RemovedError() : new Error(`join rejected: ${code}: ${message}`));
       return;
     }
 

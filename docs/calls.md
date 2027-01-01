@@ -66,6 +66,25 @@ answer is then `{ "repeated": true }`, and nothing was written. Without a key ev
 - It is remembered for as long as the room has its log, and the servers the same `AETHER_CLIENT_ID_SECRET_FILE`.
 - It may not be empty: leave the field out if you have none.
 
+## Remove somebody
+
+```json
+{ "roomId": "maths-7b", "event": { "removalSet": { "participantId": "user-42", "removed": true } } }
+```
+
+It is an event like any other, so it is in the room's log, and every server learns it from there. Each closes that
+person's connections in the room as the event arrives (WebSocket close code 4403). From then on the room refuses
+them, whatever token they bring, also after all servers were started again. Everything that they wrote stays.
+
+- `"removed": false` lets them back in.
+- It is for this room, and for as long as the room has its log. Stop making tokens for them as well, or they can
+  still enter other rooms.
+- A backend cannot be removed.
+- Who was removed is part of the room's state, as the mutes are, so every app in the room can read those ids.
+- During an update, servers that do not know the event yet do not act on it. Update all of them first.
+
+## Refusals
+
 | status | `code` | |
 |---|---|---|
 | 400 | `INVALID_REQUEST` | This can never work: a field that Aether does not know, a wrong room id, an event over 64 KiB. |

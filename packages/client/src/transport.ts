@@ -13,16 +13,19 @@ import { defaultPlatform, newSocket, type Platform, type SocketHeaders } from '.
 /** How the other side, or the network, ended a WebSocket. */
 export interface CloseInfo {
   /**
-   * The WebSocket close code: {@link CLOSE_TOKEN_ENDED} from Aether, 1006 when the connection was
-   * lost without a goodbye. Treat one you do not know like 1006.
+   * The WebSocket close code: {@link CLOSE_TOKEN_ENDED} or {@link CLOSE_REMOVED} from Aether, 1006
+   * when the connection was lost without a goodbye. Treat one you do not know like 1006.
    */
   code: number;
   /** For logs only; may be empty. */
   reason: string;
 }
 
-/** The server's one close code of its own: the token's time is up. The next dial needs a new one. */
+/** From the server: the token's time is up. The next dial needs a new one. */
 export const CLOSE_TOKEN_ENDED = 4401;
+
+/** From the server: somebody removed this person from the room. They may not come back. */
+export const CLOSE_REMOVED = 4403;
 
 /** Callbacks the SDK registers when it opens a transport. */
 export interface TransportHandlers {

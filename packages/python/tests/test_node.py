@@ -240,7 +240,7 @@ def test_the_room_example_of_the_readme(
     monkeypatch.setenv("AETHER_SECRET", node.secrets["admin"])
     before = next_seq(node, "maths-7b")
     run_example("room.py", lesson_id=secrets.token_hex(4))
-    assert next_seq(node, "maths-7b") == before + 5
+    assert next_seq(node, "maths-7b") == before + 6
 
 
 def test_one_plain_client_for_many_threads(node: Node) -> None:

@@ -85,11 +85,15 @@ async def test_writes_each_kind_of_event_as_aether_reads_it(
     room = enter(fake.url, secret)("maths-7b")
     await room.set_muted("user-42", True)
     await room.set_hand("user-42", False)
+    await room.remove_participant("user-42")
+    await room.readmit_participant("user-42")
     await room.set_value("title", "Brüche")
     await room.set_value("bytes", memoryview(b"\x00-\xff-")[::2])
     assert [call.body["event"] for call in fake.calls[1:]] == [
         {"muteSet": {"participantId": "user-42", "muted": True}},
         {"handRaise": {"participantId": "user-42", "raised": False}},
+        {"removalSet": {"participantId": "user-42", "removed": True}},
+        {"removalSet": {"participantId": "user-42", "removed": False}},
         {"kvSet": {"key": "title", "value": base64.b64encode("Brüche".encode()).decode()}},
         {"kvSet": {"key": "bytes", "value": "AP8="}},
     ]
@@ -279,6 +283,8 @@ async def test_knows_an_answer_that_is_not_aethers_or_from_a_server_that_is_too_
         ("set_muted", ["", True], {}),
         ("set_muted", ["u", None], {}),
         ("set_hand", [None, True], {}),
+        ("remove_participant", [""], {}),
+        ("readmit_participant", [None], {}),
         ("set_value", ["", "x"], {}),
         ("set_value", ["k", 7], {}),
         ("set_value", ["k", "\ud800"], {}),

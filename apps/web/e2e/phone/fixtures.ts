@@ -42,6 +42,8 @@ export class Phone {
   here = false;
   /** How often Sam said goodbye: only the SDK does that, when it hangs up itself. */
   goodbyes = 0;
+  /** How many connections it had asked for by the time it was in. */
+  entered = 1;
   private maestro: ChildProcess | undefined;
   private stopped = false;
 

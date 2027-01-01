@@ -99,6 +99,7 @@ with Aether(os.environ["AETHER_URL"], secret=os.environ["AETHER_SECRET"]) as aet
     room.set_muted("user-42", True)
     room.set_hand("user-42", False)
     room.set_value("title", "Fractions")
+    room.remove_participant("user-42")
 ```
 
 With `AsyncAether` it is the same, and you `await` each. Each is one request. When it is done the room has it for
@@ -111,6 +112,9 @@ good: everybody in it sees it, and whoever joins later too. Nobody has to be the
   does nothing. Without a key every call counts.
 - **After an error that is `retryable`** the call may have got through all the same. With a key you can simply make it
   again. The package's own second try never counts twice, with a key or without.
+- **`remove_participant`** closes their connections at once, on every device, and the room refuses them from then on,
+  whatever token they have, for as long as it exists. Their app gets a `RemovedError` and does not come back.
+  `readmit_participant` lets them in again. Stop making tokens for them too, or they can still enter other rooms.
 - Calls that are under way at the same time may arrive in either order. With `AsyncAether` start as many as you like:
   20 go out at a time, and one that is still waiting after 10 seconds fails as `UNAVAILABLE`.
 - The package gets a token of its own for this, for 5 minutes, and uses it for every call.

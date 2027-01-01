@@ -29,6 +29,14 @@ export interface RoomCalls {
   setMuted(participantId: string, muted: boolean, options?: CallOptions): Promise<void>;
   /** Raises somebody's hand, or lowers it. */
   setHand(participantId: string, raised: boolean, options?: CallOptions): Promise<void>;
+  /**
+   * Takes somebody out of the room: their connections are closed, and the room refuses them from then
+   * on, whatever token they have. Their app gets a `RemovedError`. Stop making tokens for them as well,
+   * or they can still enter other rooms.
+   */
+  removeParticipant(participantId: string, options?: CallOptions): Promise<void>;
+  /** Lets somebody back in who was removed. Their app has to open the room again. */
+  readmitParticipant(participantId: string, options?: CallOptions): Promise<void>;
   /** Sets a value of your own, which everybody in the room can read. A text is stored as UTF-8. */
   setValue(key: string, value: string | Uint8Array, options?: CallOptions): Promise<void>;
 }
@@ -103,6 +111,14 @@ export class Calls {
       setHand: async (participantId, raised, options) => {
         about(participantId, raised);
         await commit({ handRaise: { participantId, raised } }, options);
+      },
+      removeParticipant: async (participantId, options) => {
+        about(participantId, true);
+        await commit({ removalSet: { participantId, removed: true } }, options);
+      },
+      readmitParticipant: async (participantId, options) => {
+        about(participantId, false);
+        await commit({ removalSet: { participantId, removed: false } }, options);
       },
       setValue: async (key, value, options) => {
         if (typeof key !== 'string' || key === '') throw invalid('key must be a text');
