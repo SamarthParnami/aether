@@ -4,6 +4,8 @@
  * Each Room works as it does alone: it joins, reconnects, resends and keeps its state by itself. What it
  * takes for its connection is a line of this one. So whatever goes wrong in one room stays in that room,
  * and a connection that is lost comes back once for all of them.
+ *
+ * It is an entry of its own, `@aether-rt/client/shared`, so that no app carries it along.
  */
 import {
   ClientMessageSchema,

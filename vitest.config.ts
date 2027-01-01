@@ -2,8 +2,8 @@ import { fileURLToPath } from 'node:url';
 
 import { defineConfig } from 'vitest/config';
 
-const src = (pkg: string) =>
-  fileURLToPath(new URL(`./packages/${pkg}/src/index.ts`, import.meta.url));
+const src = (pkg: string, entry = 'index') =>
+  fileURLToPath(new URL(`./packages/${pkg}/src/${entry}.ts`, import.meta.url));
 
 // Single root project for now. The unit / integration / chaos `test.projects`
 // split lands when integration tests arrive (Testcontainers, later PRs).
@@ -14,6 +14,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@aether-rt/protocol': src('protocol'),
+      '@aether-rt/client/shared': src('client', 'shared'), // before the next one, which would match too
       '@aether-rt/client': src('client'),
       '@aether-rt/react': src('react'),
       '@aether-rt/react-native': src('react-native'),

@@ -32,7 +32,24 @@
         "default": "./dist/cjs/index.js"
       }
     },
+    "./shared": {
+      "import": {
+        "types": "./dist/esm/shared.d.ts",
+        "default": "./dist/esm/shared.js"
+      },
+      "require": {
+        "types": "./dist/cjs/shared.d.ts",
+        "default": "./dist/cjs/shared.js"
+      }
+    },
     "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "shared": [
+        "./dist/cjs/shared.d.ts"
+      ]
+    }
   },
   "files": [
     "dist",
