@@ -5,6 +5,8 @@
 # version is tagged, and this workflow runs once more on the tag. That run tests the tagged commit, sends the
 # packages out, and installs them from the registry to join a room with them.
 #
+# Its actions are pinned to a commit, because some of its jobs may write here or publish.
+#
 # No password is stored. npm knows this workflow by its name ("trusted publishing"), so do not rename it.
 name: release
 
@@ -34,7 +36,7 @@ jobs:
       actions: write # to start the release
     steps:
       # The checks of a pull request that a workflow opens wait until somebody presses "Approve workflows to run".
-      - uses: googleapis/release-please-action@v4
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: release
       # Not in this run: it has the code of whatever was pushed last, and main's cache.
       - name: Start the release, on its tag
@@ -71,28 +73,49 @@ jobs:
     with:
       repeat: '1'
 
+  # Builds and packs, with everything that takes. It may not publish.
+  pack:
+    needs: [ci, e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - run: buf generate
+      - run: yarn install --immutable
+      - run: yarn build
+      - run: node scripts/publish-npm.mjs --pack packed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm
+          path: packed
+          if-no-files-found: error
+
+  # May publish, so it builds and installs nothing: whatever runs in here could do it too.
   npm:
     name: npm
-    needs: [ci, e2e]
+    needs: pack
     runs-on: ubuntu-latest
     environment: npm
     permissions:
       contents: read
       id-token: write # who this is, for npm
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24 # its npm is new enough for trusted publishing (11.5.1)
           registry-url: https://registry.npmjs.org
-      - run: corepack enable
-      - uses: bufbuild/buf-setup-action@v1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-      - run: buf generate
-      - run: yarn install --immutable
-      - run: yarn build
-      - run: node scripts/publish-npm.mjs
+          name: npm
+          path: packed
+      - run: node scripts/publish-npm.mjs --packed packed
 
   # What is out now, in projects that have never seen this repo.
   try-it:

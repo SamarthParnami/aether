@@ -39,7 +39,8 @@ export class OutsideProject {
     const others = ['react@19', 'react-dom@19', 'express@5', 'typescript@5', 'vite@8'];
     const types = ['@types/react@19', '@types/react-dom@19', '@types/express@5', '@types/node@22'];
     // react-native itself is a peer that only a phone needs; the phone tests have the real one.
-    const flags = ['--no-audit', '--no-fund', '--legacy-peer-deps'];
+    // Linked: each package finds only what it names itself, not what some other one happens to bring.
+    const flags = ['--no-audit', '--no-fund', '--legacy-peer-deps', '--install-strategy=linked'];
     await project.run('npm', 'install', ...flags, ...(await project.sdk()), ...others, ...types);
     return project;
   }

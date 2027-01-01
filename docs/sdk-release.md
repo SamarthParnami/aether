@@ -41,9 +41,11 @@ In this order, and the last two steps within two days of each other:
 1. An organization `aether-rt` on npm, with two-factor sign-in.
 2. In this repository, under Settings:
    - Environments: one called `npm`. Under "Deployment branches and tags" it takes only the tags `sdk-v*`.
+     Make yourself a required reviewer, and each upload waits until you press a button. Otherwise whoever can
+     push a tag can publish.
    - Actions, General: "Allow GitHub Actions to create and approve pull requests".
-3. An upload by hand, because npm lets you trust a workflow only for a package that is there. On main, where
-   the version is still 0.0.0:
+3. An upload by hand, because npm lets you trust a workflow only for a package that is there. In a fresh clone
+   of main, where the version is still 0.0.0 and no old files lie around that would be packed too:
    ```bash
    yarn install --immutable && buf generate && yarn build
    npm login && node scripts/publish-npm.mjs
