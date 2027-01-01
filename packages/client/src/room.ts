@@ -96,7 +96,7 @@ export interface RoomOptions {
   onError?: (code: string, message: string) => void;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
   onEphemeral?: (originClientId: string, body: EphemeralBody) => void;
-  /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing). */
+  /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing, or refused for good). */
   onStatus?: (live: boolean) => void;
   /**
    * Backoff before reconnect attempt `n` (0-based), in ms. Default: exponential 100ms→5s cap, with
@@ -633,8 +633,12 @@ export class Room {
 
   /** The server or the sign-in said no for good. */
   private refuse(err: Error): void {
+    const wasLive = this.liveValue;
     this.closeErrorValue = err;
     this.shutDown(err);
+    if (!wasLive) return;
+    this.liveValue = false;
+    callApp(() => this.onStatus?.(false));
   }
 
   /** The one way to `closed`. */

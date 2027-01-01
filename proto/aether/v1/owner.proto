@@ -148,6 +148,9 @@ message BroadcastRequest {
   string room_id = 1;
   string origin_client_id = 2;
   EphemeralBody body = 3;
+  // participant_id is who it is from: see GetSnapshotRequest. A gateway that does not know this field
+  // leaves it empty, and then nobody is refused.
+  string participant_id = 4;
 }
 
 message BroadcastResponse {}

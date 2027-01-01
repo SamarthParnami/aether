@@ -482,8 +482,8 @@ const resumeCheckTimeout = time.Second
 //   - from_seq  > 0 (resume): the client already holds state up to its cursor, so SKIP the snapshot
 //     and relay only the gap (events > from_seq) then live — the cheap reconnect path. The owner's
 //     Subscribe replays the gap from the log, so it's correct even across a gateway change or
-//     re-home. The owner is asked first whether the client can go on from its cursor (one RPC, one
-//     small read): if not, the room started over, and the client gets a snapshot like a fresh join.
+//     re-home. The owner is asked first whether the client can go on from its cursor and may be here (one
+//     RPC, and one small read if the owner has the room open): if not, the room started over, and the client gets a snapshot like a fresh join.
 //     (Once compaction exists, also for a from_seq below the log floor.)
 //
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
@@ -562,8 +562,8 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		// An owner that does not answer in time must not hold up the Joined, nor the connection's other
 		// rooms: the client keeps what it has for now, and the relay asks again before it streams anything.
 		// Only a Join that has nowhere to go is refused, so that the client tries again instead of sitting on
-		// a relay that cannot start. The question is answered from the log and claims nothing, unless the room
-		// started over: it is the relay's Subscribe that claims an unowned room.
+		// a relay that cannot start. The answer needs the room's state, so an owner that does not have
+		// it yet takes the room here and reads its log. If that takes too long the relay asks again.
 		err := c.srv.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
 			cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
 			defer cancel()
@@ -1042,7 +1042,10 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 		RoomId:         room,
 		OriginClientId: c.clientID,
 		Body:           b.GetBody(),
-	})); err != nil {
+		ParticipantId:  c.who().ID,
+	})); isRemoved(err) {
+		c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED)) // the relay closes the connection
+	} else if err != nil {
 		c.srv.locator.Invalidate(addr) // stale owner — drop the ephemeral, re-resolve next time
 	}
 }

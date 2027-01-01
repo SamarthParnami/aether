@@ -60,3 +60,57 @@ func TestNothingIsServedWhileARemovedParticipantIsClosed(t *testing.T) {
 		close(pipe.answer)
 	})
 }
+
+// A client of their own making can hang up right after it has sent its frames. What it sent is served all the
+// same, without an answer to wait for. Nothing of somebody who was removed may reach the class that way.
+func TestARemovedParticipantIsNotHeardByHangingUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, gws := newDSTCluster(1, 1, 1)
+		defer c.stopAll()
+		owner := c.owners[0]
+		if _, _, err := owner.Commit(t.Context(), "room", "admin", 1, &aetherv1.EventBody{Kind: &aetherv1.EventBody_RemovalSet{
+			RemovalSet: &aetherv1.RemovalSet{ParticipantId: "sam", Removed: true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		heard := make(chan string, 100)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = owner.TailEphemeral(ctx, "room", func(e *aetherv1.Ephemeral) error {
+				heard <- e.GetBody().GetPresence().GetParticipantId()
+				return nil
+			})
+		}()
+		defer func() { cancel(); <-done }()
+		for _, who := range []string{"sam", "asha"} {
+			for range 20 {
+				client, server := newFramePipe()
+				gone := make(chan struct{})
+				go func() {
+					defer close(gone)
+					newConn(gws[0], Principal{ID: who, Rooms: []string{AllRooms}}, server).run(ctx)
+				}()
+				for range 3 {
+					joinRoom(ctx, t, client, "room", "n")
+				}
+				writePipe(ctx, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
+					RoomId: "room", Body: &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{
+						Presence: &aetherv1.Presence{ParticipantId: who, DisplayName: "any text I like"},
+					}},
+				}}})
+				_ = client.Close()
+				<-gone
+			}
+		}
+		synctest.Wait()
+		counts := map[string]int{}
+		for len(heard) > 0 {
+			counts[<-heard]++
+		}
+		if counts["sam"] != 0 || counts["asha"] == 0 { // asha shows that the frames are served
+			t.Errorf("the class heard %v, want nothing of sam", counts)
+		}
+	})
+}

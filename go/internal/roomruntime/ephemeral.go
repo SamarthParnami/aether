@@ -4,6 +4,7 @@ import (
 	"context"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/presence"
 )
 
 // ephemeralTailBuffer bounds the per-subscriber backlog TailEphemeral holds between the broadcaster
@@ -43,19 +44,37 @@ const ephemeralTailBuffer = 64
 //
 // The price: while the log store is down, a room that changes hands carries no ephemerals until
 // the log answers.
+//
+// Somebody who was removed is refused (FromParticipant), from memory too. Only the first broadcast that says who
+// it is from may find no copy of the room, and then has the log read, as the next Join would.
 func (r *Runtime) Broadcast(
-	ctx context.Context, roomID, originClientID string, body *aetherv1.EphemeralBody,
+	ctx context.Context, roomID, originClientID string, body *aetherv1.EphemeralBody, opts ...CommitOption,
 ) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var from commitOptions
+	for _, opt := range opts {
+		opt(&from)
+	}
 
-	if err := r.confirm(ctx, roomID, func() {
-		if p := body.GetPresence(); p != nil {
-			r.observePresenceLocked(roomID, originClientID, p, r.now()) // the owner works out who has left (presence.go)
+	for removed, known := false, false; !known; {
+		if err := r.confirm(ctx, roomID, func() {
+			removed, known = r.removedLocked(roomID, from.participantID)
+			if p := body.GetPresence(); p != nil && known && !removed {
+				r.observePresenceLocked(roomID, originClientID, p, r.now()) // the owner works out who has left (presence.go)
+			}
+		}); err != nil {
+			return err
 		}
-	}); err != nil {
-		return err
+		if removed {
+			return errRemovedFrom(roomID)
+		}
+		if !known {
+			if err := r.Admits(ctx, roomID, from.participantID); err != nil { // it leaves a copy behind
+				return err
+			}
+		}
 	}
 
 	r.efanout.Publish(roomID, &aetherv1.Ephemeral{
@@ -63,6 +82,15 @@ func (r *Runtime) Broadcast(
 		OriginClientId: originClientID,
 		Body:           body,
 	})
+	if p := body.GetPresence(); p != nil && !p.GetLeaving() {
+		// They may have been removed since, and then the others have had the leave before this beat.
+		r.mu.Lock()
+		removed, _ := r.removedLocked(roomID, from.participantID)
+		r.mu.Unlock()
+		if removed {
+			r.publishLeaves(roomID, []presence.Gone{{ClientID: originClientID, ParticipantID: p.GetParticipantId()}})
+		}
+	}
 	return nil
 }
 
