@@ -19,8 +19,8 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
-	"github.com/SamarthParnami/aether/go/internal/roomcore"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
 // One-off calls: a backend writes one event to a room that it never joins (POST /v1/commit).

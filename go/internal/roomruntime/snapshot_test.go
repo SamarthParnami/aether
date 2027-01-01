@@ -75,7 +75,7 @@ type snapLog struct {
 	// step has landed and only the answer is lost.
 	before, after func(ctx context.Context, step string, seq uint64) error
 	// read, if set, may spoil a snapshot on its way back.
-	read func(blob []byte, seq uint64) []byte
+	read   func(blob []byte, seq uint64) []byte
 	most   int // events in the longest Read
 	floors int // questions for the floor
 }
