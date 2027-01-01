@@ -111,7 +111,8 @@ good: everybody in it sees it, and whoever joins later too. Nobody has to be the
   does nothing. Without a key every call counts.
 - **After an error that is `retryable`** the call may have got through all the same. With a key you can simply make it
   again. The package's own second try never counts twice, with a key or without.
-- Calls that are under way at the same time may arrive in either order.
+- Calls that are under way at the same time may arrive in either order. With `AsyncAether` start as many as you like:
+  20 go out at a time, and one that is still waiting after 10 seconds fails as `UNAVAILABLE`.
 - The package gets a token of its own for this, for 5 minutes, and uses it for every call.
 
 ## When it fails
@@ -127,7 +128,8 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 | `INVALID_OPTIONS` | no | The client got something it cannot use. |
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
 
-Each call takes 4.5 seconds at most, with a second try. After `close()` a client raises a `RuntimeError`.
+`tokens.create` takes 4.5 seconds at most, with a second try. A call into a room can take longer, if it needs a new
+token of its own first. After `close()` a client raises a `RuntimeError`.
 
 **Answer your app with an error too**, such as the 503 above, and let its `getToken` throw. The app then goes on trying
 by itself. Only for somebody who may not come in answer 403, and let `getToken` return `null`: the room then

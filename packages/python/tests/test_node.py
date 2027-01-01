@@ -3,6 +3,7 @@
 It needs the binary: ``AETHER_NODE_BIN``. Without it these tests are skipped, except in CI.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -20,7 +21,7 @@ import httpx
 import pytest
 from websockets.sync.client import connect as open_socket
 
-from aether_rt import Aether, AetherError
+from aether_rt import Aether, AetherError, AsyncAether
 
 from .conftest import Connect, Enter, new_secret
 from .test_tokens import CASES, asked
@@ -205,6 +206,14 @@ async def test_acts_in_a_room_and_a_repeat_counts_once(node: Node, enter: Enter)
     await room.set_value("title", "Brüche")
     await room.set_value("title", "Brüche")
     assert next_seq(node, room_id) == 6
+
+
+async def test_mutes_a_whole_school_at_once(node: Node) -> None:
+    room_id = f"school-{secrets.token_hex(4)}"
+    async with AsyncAether(node.url, secret=node.secrets["admin"]) as aether:
+        room = aether.room(room_id)
+        await asyncio.gather(*(room.set_muted(f"user-{n}", True) for n in range(300)))
+    assert next_seq(node, room_id) == 301
 
 
 @pytest.mark.parametrize(
