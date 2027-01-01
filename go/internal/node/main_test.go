@@ -47,7 +47,7 @@ func TestMain(m *testing.M) {
 		}
 	}
 	if os.Getenv(execEnv) == "1" {
-		os.Exit(Main(os.Args[1:], os.LookupEnv, os.Stderr))
+		os.Exit(Main(os.Args[1:], os.LookupEnv, os.Stdout, os.Stderr))
 	}
 	os.Exit(m.Run())
 }

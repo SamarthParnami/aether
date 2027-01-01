@@ -123,6 +123,10 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   Memory only.
 - **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
   broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
+- **`signin`** — which backend asks for a sign-in token, and the most it may get: the secrets
+  (`aether_sk_…`, made by `aether-node new-secret`), the list of their hashes and limits, read again
+  while the server runs, and the `Adapter` slot. A leaked secret closes its connections through
+  `gateway.Principal.Revoked`. See [docs/sign-in.md](docs/sign-in.md).
 - **`protocol`** — helpers over the wire types, and the size caps in `limits.go`: encoded event body
   64 KiB, ephemeral body 16 KiB, client WS frame 128 KiB (over it the gateway closes 1009). Over a body
   cap the answer is a definite `INVALID`, never a retryable code; the owner re-checks the event cap

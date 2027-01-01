@@ -46,6 +46,11 @@ type Principal struct {
 	// ExpiresAt is when this authentication stops being valid (the token's exp plus the verifier's
 	// clock-skew leeway). Zero means it never expires (DevAuthenticator).
 	ExpiresAt time.Time
+
+	// Revoked is closed when this authentication is taken back before ExpiresAt, such as when the
+	// secret that the token was made with has leaked. The connection is then closed as if the token had
+	// ended, at a random moment within the revoke spread. Nil means that it never is.
+	Revoked <-chan struct{}
 }
 
 // ParseRole validates a role claim. An absent role ("") defaults to RoleStudent — the least

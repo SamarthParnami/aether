@@ -15,8 +15,12 @@ import (
 )
 
 // Main is the whole of cmd/aether-node: parse, start, serve until signalled, drain. It returns the
-// process exit code (2 for a usage or configuration error, otherwise Run's).
-func Main(args []string, getenv Getenv, stderr io.Writer) int {
+// process exit code (2 for a usage or configuration error, otherwise Run's). With NewSecretCommand as
+// the first argument it makes a secret for a backend instead, which is all that goes to stdout.
+func Main(args []string, getenv Getenv, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == NewSecretCommand {
+		return newSecret(args[1:], stdout, stderr)
+	}
 	flags, err := ParseFlags(args, stderr)
 	if errors.Is(err, ErrHelp) {
 		return 0

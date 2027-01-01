@@ -80,6 +80,8 @@ type Server struct {
 	// presence is the beat interval policy: the default advertised in Joined, and the range a
 	// Presence broadcast may state (see presence.Intervals).
 	presence presence.Intervals
+	// revokeSpread is the time over which the connections of a revoked credential are closed.
+	revokeSpread time.Duration
 	// drainBoundReached, if set, runs in finishOps when the drain bound fires, before the ops
 	// worker's calls are cancelled. Tests only, to make the cancel land last at that instant.
 	drainBoundReached func()
@@ -126,6 +128,10 @@ func WithAuthorizer(a Authorizer) ServerOption { return func(s *Server) { s.auth
 // real clock). Tests inject a fake one.
 func WithExpiryClock(c ExpiryClock) ServerOption { return func(s *Server) { s.clock = c } }
 
+// WithRevokeSpread sets the time over which the connections of a revoked credential are closed
+// (default DefaultRevokeSpread; 0 closes them at once).
+func WithRevokeSpread(d time.Duration) ServerOption { return func(s *Server) { s.revokeSpread = d } }
+
 // WithOriginPatterns allows browser pages served from other origins (e.g. "localhost:5173",
 // "https://class.example.com") to open the WebSocket. Same-origin is always allowed; the patterns
 // use coder/websocket's AcceptOptions.OriginPatterns syntax.
@@ -151,7 +157,7 @@ func WithPresenceIntervals(iv presence.Intervals) ServerOption {
 // NewServer returns a gateway WebSocket server: it authenticates handshakes with auth and routes
 // room traffic to owners via locator.
 func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) *Server {
-	s := &Server{auth: auth, locator: locator}
+	s := &Server{auth: auth, locator: locator, revokeSpread: DefaultRevokeSpread}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -249,7 +255,7 @@ type conn struct {
 	rooms map[string]context.CancelFunc // joined room -> its relay's cancel (ops-worker goroutine only)
 
 	slowOnce   sync.Once // reports a slow-client disconnect to the observer once, not per dropped frame
-	expireOnce sync.Once // the credential-expiry close runs once (authz.go: expire)
+	expireOnce sync.Once // the close for a credential that ended runs once (authz.go: endCredential)
 
 	// drainUntil is when the drain after a hang-up ends (see finishOps). run writes it before it
 	// closes readDone, and the ops worker reads it only after it has seen readDone closed.
@@ -273,9 +279,9 @@ func (c *conn) run(parent context.Context) {
 	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer close(opsDone); c.opsLoop(opsCtx, ctx, readDone) }()
-	if !c.principal.ExpiresAt.IsZero() {
+	if !c.principal.ExpiresAt.IsZero() || c.principal.Revoked != nil {
 		c.wg.Add(1)
-		go func() { defer c.wg.Done(); c.closeAtExpiry(ctx) }()
+		go func() { defer c.wg.Done(); c.closeWithCredential(ctx) }()
 	}
 
 	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled

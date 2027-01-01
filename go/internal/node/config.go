@@ -207,7 +207,8 @@ func ParseFlags(args []string, out io.Writer) (Flags, error) {
 	fs.BoolVar(&f.CreateTables, "create-tables", false,
 		"create the DynamoDB tables in DynamoDB Local (needs AETHER_STORE=dynamodb and AETHER_DYNAMODB_ENDPOINT) and exit")
 	fs.Usage = func() {
-		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version] [-create-tables]\n\n"+
+		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version] [-create-tables]\n"+
+			"       aether-node "+NewSecretCommand+" -backend <name> [-roles …] [-rooms …] [-max-ttl …]\n\n"+
 			"aether-node is configured from the environment; see NODE-CONTRACT.md for every AETHER_* variable.\n\n")
 		fs.PrintDefaults()
 	}
