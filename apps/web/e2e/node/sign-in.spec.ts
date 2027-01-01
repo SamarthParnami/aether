@@ -2,11 +2,12 @@ import { readFileSync } from 'node:fs';
 
 import { CLOSE_TOKEN_ENDED, createClient, Room } from '@aether-rt/client';
 import { Aether, AetherError, type TokenRequest } from '@aether-rt/server';
+import { expect, test as base } from '@playwright/test';
 
 import { FaultProxy, sleep } from '../faultProxy.js';
 import { AetherNode, type Limits } from './aetherNode.js';
 import { Backend } from './backend.js';
-import { expect, Lesson, type Person, test as base } from './fixtures.js';
+import { Lesson, type Person } from './fixtures.js';
 
 // Sign-in with secrets, end to end: the real aether-node, a small backend with @aether-rt/server, and the
 // SDK in the apps of its users.
