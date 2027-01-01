@@ -589,6 +589,7 @@ describe('a write', () => {
 
   it.each([
     [NackReason.PERMISSION_DENIED, 'NOT_ALLOWED', false],
+    [NackReason.OVERRIDDEN, 'NOT_ALLOWED', false],
     [NackReason.INVALID, 'INVALID_REQUEST', false],
     [NackReason.RATE_LIMITED, 'UNAVAILABLE', true],
   ])('that Aether answers with Nack %i fails with %s', async (nack, code, retryable) => {

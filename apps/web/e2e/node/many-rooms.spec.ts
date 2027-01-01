@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { Room } from '@aether-rt/client';
 import { createSharedClient } from '@aether-rt/client/shared';
 import { EventBodySchema } from '@aether-rt/protocol';
-import { Aether, type LiveRoom, type RoomEvent } from '@aether-rt/server';
+import { Aether, AetherError, type LiveRoom, type RoomEvent } from '@aether-rt/server';
 import { create } from '@bufbuild/protobuf';
 import { expect, test as base } from '@playwright/test';
 
@@ -50,6 +50,17 @@ const test = base.extend<{ school: (maxTtlSeconds: number) => Promise<School> }>
 });
 
 const ids = (n: number): string[] => upTo(n).map((k) => `class-${k}`);
+
+/** Makes a call until it is done, as a job queue does: a busy machine may not answer in time. It needs a key. */
+async function sure(call: () => Promise<void>): Promise<void> {
+  for (;;) {
+    try {
+      return await call();
+    } catch (err) {
+      if (!(err instanceof AetherError && err.retryable)) throw err;
+    }
+  }
+}
 
 /** Joins them all at once, and keeps what each hears. */
 async function joinAll(aether: Aether, rooms: string[]): Promise<[LiveRoom, RoomEvent[]][]> {
@@ -125,7 +136,8 @@ test('a connection that is cut again and again: every room hears each event once
       }),
       ...upTo(WRITES).map(async (n) => {
         await sleep(Math.random() * 4_000);
-        await outside.room(room.id).setValue(`out/${n}`, '', { idempotencyKey: `${n}` });
+        const call = outside.room(room.id);
+        await sure(() => call.setValue(`out/${n}`, '', { idempotencyKey: `${n}` }));
       }),
     ]),
   );
