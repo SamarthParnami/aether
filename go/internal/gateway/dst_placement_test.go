@@ -275,7 +275,9 @@ func newPlacedCluster(ctx context.Context, t *testing.T, seed uint64, cfg placed
 		id := fmt.Sprintf("owner-%d", i)
 		rt := roomruntime.New(&writerLog{LogStore: c.log, node: id, rec: c.appends}, fanout.NewMemory(),
 			roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(c.claims))
-		o := &placedOwner{id: id, rt: rt, stop: c.net.serve(id, rt)}
+		rt.Start() // the renewal loop, as on a real node
+		unserve := c.net.serve(id, rt)
+		o := &placedOwner{id: id, rt: rt, stop: func() { rt.Stop(); unserve() }}
 		epoch, err := c.reg.Register(ctx, membership.Node{ID: id, Addr: id}, time.Now(), placedRegTTL)
 		if err != nil {
 			t.Fatal(err)
@@ -804,7 +806,7 @@ func (r *placedRun) killGateway(g int) {
 }
 
 // drain runs the preStop sequence on the room's owner (NODE-CONTRACT): stop heartbeating →
-// Deregister → wait 2× view refresh → SetDraining → release every room → keep answering for a grace
+// Deregister → wait 4× view refresh → SetDraining → release every room → keep answering for a grace
 // period → exit. It returns the drained node and the instant its rooms were released.
 func (r *placedRun) drain(grace time.Duration) (string, time.Time) {
 	id := r.c.ownerOf(r.room)
@@ -814,7 +816,7 @@ func (r *placedRun) drain(grace time.Duration) (string, time.Time) {
 	if err := r.c.reg.Deregister(r.ctx, id, o.epoch, time.Now()); err != nil {
 		r.t.Fatal(err)
 	}
-	r.idle(2 * placedRefresh)
+	r.idle(ViewMaxAge(placedRefresh) + placedRefresh)
 	o.rt.SetDraining(true)
 	if err := o.rt.Shutdown(r.ctx); err != nil {
 		r.t.Fatalf("Shutdown %s: %v", id, err)

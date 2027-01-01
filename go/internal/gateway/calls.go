@@ -101,12 +101,15 @@ func (s *Server) commitOnce(w http.ResponseWriter, r *http.Request) (Principal, 
 	if no != nil {
 		return who, commitAnswer{}, no
 	}
-	ctx := r.Context()
-	if d := s.locator.callTimeout; d > 0 { // for all of it, as the caller asks again by itself
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, d)
-		defer cancel()
+	// For all of it, as the caller asks again by itself. And to its end, like a write on a connection, even if
+	// the caller has gone: a write that is cut off on its way to the store may have got there or not, and the
+	// owner then has to read the room again to know.
+	limit := s.locator.callTimeout
+	if limit <= 0 {
+		limit = DefaultOwnerCallTimeout
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), limit)
+	defer cancel()
 	switch err := s.authz.Authorize(ctx, who, call.room, ActionCommit, call.event); {
 	case errors.Is(err, ErrForbidden):
 		return who, commitAnswer{}, notForYou("this backend may not write that into the room %.40q, or there is nothing in it", call.room)
@@ -122,7 +125,7 @@ func (s *Server) commitOnce(w http.ResponseWriter, r *http.Request) (Principal, 
 		return err
 	})
 	if err != nil {
-		return who, commitAnswer{}, notNow("the room cannot take it just now")
+		return who, commitAnswer{}, notNow("the room did not confirm it: it may be in there all the same. With an idempotencyKey it is safe to send again")
 	}
 	switch o := resp.Msg.GetOutcome().(type) {
 	case *aetherv1.CommitResponse_Committed:
@@ -197,6 +200,8 @@ func readCall(w http.ResponseWriter, r *http.Request) (commitCall, *callRefusal)
 		return commitCall{}, never("roomId is missing, or is not a room id")
 	case call.event.GetKind() == nil:
 		return commitCall{}, never(`event needs one of the kinds of events in it, such as {"slideSet": {"deckId": "a", "slideIndex": 0}}`)
+	case k == "" && fields["idempotencyKey"] != nil: // whoever sent it thinks that a repeat is safe
+		return commitCall{}, never("idempotencyKey is there, and empty: give it a value, or leave it out")
 	case len(k) > maxKeyBytes || strings.ContainsRune(k, utf8.RuneError): // two broken keys would become the same one
 		return commitCall{}, never("idempotencyKey is over %d bytes, or broken text", maxKeyBytes)
 	}
