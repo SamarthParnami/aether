@@ -74,6 +74,7 @@ func main() {
 	flag.Float64Var(&c.MaxMemMiB, "max-mem-mib", 2048, "limit: node peak RSS + swap")
 	var tokens tokenLoad
 	flag.StringVar(&tokens.URL, "token-url", "", "ask this token address for tokens instead, e.g. http://127.0.0.1:9092/v1/token")
+	flag.BoolVar(&tokens.Calls, "calls", false, "write one-off events instead: -token-url is then the node's /v1/service-token, and its secret may ask for an admin")
 	flag.StringVar(&tokens.SecretFile, "token-secret-file", "", "file with a secret that may sign in students for an hour, in any room")
 	flag.StringVar(&tokens.BaselineURL, "baseline-url", "", "ask this address first, at the same rate, to see what the machine itself adds, e.g. the node's /healthz")
 	flag.Float64Var(&tokens.PerSec, "tokens-per-sec", 2000, "tokens to ask for per second")

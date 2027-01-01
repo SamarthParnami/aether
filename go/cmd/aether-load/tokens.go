@@ -20,8 +20,12 @@ import (
 //
 // While Aether cannot be reached, every browser asks its backend for a new token about 16 times a
 // minute, and a phone on screen up to 60 times: 1,000 phones are 1,000 tokens a second.
+//
+// With Calls it writes one-off events instead: URL is then where a backend gets its own token
+// (/v1/service-token), and the calls go to /v1/commit beside it, into 500 rooms in turn.
 type tokenLoad struct {
 	URL, SecretFile string
+	Calls           bool `json:",omitempty"`
 	// BaselineURL is an address that answers at once, such as the node's /healthz. It is asked first, at
 	// the same rate: on a slow or busy machine its answers are late too, and then the limit says nothing
 	// about the tokens.
@@ -77,25 +81,24 @@ func (l tokenLoad) run(ctx context.Context) (*tokenReport, error) {
 		r.Baseline = &b
 	}
 
+	url, bearer := l.URL, strings.TrimSpace(string(secret))
+	if l.Calls {
+		a, _, err := post(ctx, client, url, bearer, "")
+		if err != nil {
+			return nil, fmt.Errorf("the backend's own token: %w", err)
+		}
+		url, bearer = strings.TrimSuffix(url, "service-token")+"commit", a.Token
+	}
 	ask := func(i int) (string, error) {
 		body := fmt.Sprintf(`{"participantId":"load-%d","name":"Load %d","role":"student","rooms":["load-%d"]}`, i, i, i/31)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.URL, strings.NewReader(body))
-		if err != nil {
-			return "", err
+		if l.Calls {
+			body = fmt.Sprintf(`{"roomId":"load-%d","event":{"slideSet":{"deckId":"load","slideIndex":%d}},"idempotencyKey":"load-%d"}`, i%500, i, i)
 		}
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(secret)))
-		resp, err := client.Do(req)
-		if err != nil {
-			return "no answer", err
-		}
-		defer func() { _ = resp.Body.Close() }()
-		var a struct{ Token, Code, Message string }
-		err = json.NewDecoder(resp.Body).Decode(&a)
-		_, _ = io.Copy(io.Discard, resp.Body)
-		if err == nil && a.Token == "" {
+		a, status, err := post(ctx, client, url, bearer, body)
+		if err == nil && a.Token == "" && a.RoomSeq == 0 {
 			err = fmt.Errorf("%s: %s", a.Code, a.Message)
 		}
-		return fmt.Sprint(resp.StatusCode), err
+		return status, err
 	}
 	var mu sync.Mutex
 	start := time.Now()
@@ -110,12 +113,34 @@ func (l tokenLoad) run(ctx context.Context) (*tokenReport, error) {
 	})
 	r.PerSec = float64(r.Answers["200"]) / (time.Since(start) - paceLead).Seconds()
 	if r.Answers["200"] != l.count() {
-		r.Breaches = append(r.Breaches, fmt.Sprintf("%d of %d requests got no token", l.count()-r.Answers["200"], l.count()))
+		r.Breaches = append(r.Breaches, fmt.Sprintf("%d of %d requests were refused or got no answer", l.count()-r.Answers["200"], l.count()))
 	}
 	if limit := float64(l.MaxP95) / 1e6; r.Latency.P95 > limit {
 		r.Breaches = append(r.Breaches, fmt.Sprintf("p95 %.1f ms > %v", r.Latency.P95, l.MaxP95))
 	}
 	return r, nil
+}
+
+type answer struct {
+	Token, Code, Message string
+	RoomSeq              uint64
+}
+
+// post returns the answer and its status, or "no answer".
+func post(ctx context.Context, client *http.Client, url, bearer, body string) (a answer, status string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		return a, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := client.Do(req)
+	if err != nil {
+		return a, "no answer", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	err = json.NewDecoder(resp.Body).Decode(&a)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return a, fmt.Sprint(resp.StatusCode), err
 }
 
 func (l tokenLoad) count() int { return int(l.PerSec * l.Duration.Seconds()) }
@@ -146,14 +171,18 @@ func (l tokenLoad) pace(ctx context.Context, do func(i int)) summary {
 
 func (r *tokenReport) String() string {
 	w := &strings.Builder{}
-	fmt.Fprintf(w, "aether-load: %g tokens/s asked for, %.0f/s received, for %v\n", r.Load.PerSec, r.PerSec, r.Load.Duration)
-	row := func(what string, s summary) {
-		fmt.Fprintf(w, "%-22s p50 %.1f, p95 %.1f, p99 %.1f, max %.1f ms\n", what, s.P50, s.P95, s.P99, s.Max)
+	what := "token"
+	if r.Load.Calls {
+		what = "call"
+	}
+	fmt.Fprintf(w, "aether-load: %g %ss/s asked for, %.0f/s received, for %v\n", r.Load.PerSec, what, r.PerSec, r.Load.Duration)
+	row := func(name string, s summary) {
+		fmt.Fprintf(w, "%-22s p50 %.1f, p95 %.1f, p99 %.1f, max %.1f ms\n", name, s.P50, s.P95, s.P99, s.Max)
 	}
 	if r.Baseline != nil {
 		row("an empty answer:", *r.Baseline)
 	}
-	row("a token:", r.Latency)
+	row("a "+what+":", r.Latency)
 	fmt.Fprintf(w, "answers: %v\n", r.Answers)
 	if r.FirstError != "" {
 		fmt.Fprintf(w, "first error: %s\n", r.FirstError)
