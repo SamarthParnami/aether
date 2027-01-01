@@ -3,8 +3,8 @@
 An app connects to Aether with a short-lived token. The app's own backend gets that token: it checks the
 user its own way, then asks Aether, and proves itself with a **secret**. The secret stays on the backend.
 
-This page is for whoever runs Aether's servers, and for a backend that talks to them without one of the
-server SDKs.
+This page is for whoever runs Aether's servers, and for a backend that talks to them without
+[the server SDK](../packages/server/README.md).
 
 ## Turn it on
 

@@ -124,6 +124,7 @@ func TestALateKeyWaitsUntilEveryServerKnowsIt(t *testing.T) {
 	}
 
 	// The old key was deleted too early, and is put back. It checks its tokens again, and never signs.
+	c.t = start.Add(39 * time.Minute) // so that its wait ends long after the newer key began to sign
 	loadKeys(t, k, sooner)
 	loadKeys(t, k, old, sooner)
 	signs("put back", 40*time.Minute, sooner)

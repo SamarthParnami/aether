@@ -14,7 +14,7 @@ export interface TokenRequest {
   name?: string | undefined;
   role: Role;
   /** The ids of the rooms it opens, up to 50. An admin can have `['*']`, every room. */
-  rooms: string[];
+  rooms: readonly string[];
   /**
    * How long it lasts: 10 seconds or more, up to what your secret allows. An hour if you leave it out,
    * or less if your secret allows less. Aether ends each token up to a tenth early, at random.
