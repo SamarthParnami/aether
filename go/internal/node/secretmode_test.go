@@ -397,7 +397,7 @@ func TestTokenAddressOutlivesTheSockets(t *testing.T) {
 	if status != http.StatusOK {
 		t.Errorf("while the sockets close: %d, want 200", status)
 	}
-	if _, err := http.Get("http://" + tokens); err == nil {
-		t.Error("the listener is still open after the drain")
+	if got := httpStatus(t, "http://"+tokens); got != 0 { // 0: nobody answers
+		t.Errorf("the token address still answers after the drain: %d", got)
 	}
 }
