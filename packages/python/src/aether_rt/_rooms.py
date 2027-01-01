@@ -16,6 +16,15 @@ from ._tokens import service_token
 # with the old one if that fails. With less left than LEAST it could end on the way.
 AHEAD = 60.0
 LEAST = 5.0
+# With asyncio, hundreds of calls can start at the same moment, as in muting a whole school. More at
+# once do not get done sooner: httpx needs its time for each, and they would only run out of theirs.
+# So this many go out, and the rest wait for their turn: up to TURN seconds, because nothing waits
+# for ever.
+AT_ONCE = 20
+TURN = 10.0
+# What an event may have, in bytes. Aether hangs up on a request that is far bigger, and that would
+# look as if it were down.
+MAX_VALUE = 64 * 1024
 
 Event = dict[str, object]
 
@@ -43,6 +52,17 @@ class _OwnToken:
         self._token: Token | None = None
         self._ends = 0.0
         self._ahead = 0.0
+        self._failed: tuple[float, AetherError] | None = None
+
+    def failed(self, err: AetherError) -> None:
+        """Nobody gets a new one just now: whoever waited for this try need not make their own."""
+        self._failed = monotonic(), _copy(err)  # not itself: it holds on to where it was raised
+
+    def failed_since(self, began: float) -> AetherError | None:
+        """Return why the last try failed, if it did after this moment."""
+        if not self._failed or self._failed[0] < began:
+            return None
+        return _copy(self._failed[1])
 
     def usable(self) -> Token | None:
         """Return the token, if it lasts long enough for a call."""
@@ -65,6 +85,10 @@ class _OwnToken:
         """Aether did not take it. Another call may have got a new one since."""
         if token is self._token:
             self._ends = 0.0
+
+
+def _copy(err: AetherError) -> AetherError:
+    return AetherError(err.code, str(err), retryable=err.retryable)
 
 
 _SERVICE_TOKEN = "/v1/service-token"
@@ -94,19 +118,23 @@ class Calls:
         if token := self._own.fresh():
             return token
         # One asks. The others go on with the old one while they can, or else wait for it.
-        usable = self._own.usable()
+        usable, began = self._own.usable(), monotonic()
         if not self._asking.acquire(blocking=usable is None):
             assert usable
             return usable
         try:
             if token := self._own.fresh():
                 return token
+            if err := self._own.failed_since(began):
+                raise err
             asked = monotonic()
-            return self._own.take(self._post(_SERVICE_TOKEN, {}), asked)
-        except AetherError:
-            if token := self._own.usable():
-                return token
-            raise
+            try:
+                return self._own.take(self._post(_SERVICE_TOKEN, {}), asked)
+            except AetherError as err:
+                self._own.failed(err)
+                if token := self._own.usable():
+                    return token
+                raise
         finally:
             self._asking.release()
 
@@ -118,11 +146,24 @@ class AsyncCalls:
         self._post = post
         self._own = _OwnToken()
         self._asking = asyncio.Lock()
+        self._turns = asyncio.Semaphore(AT_ONCE)
 
     async def commit(self, room_id: str, event: Event, key: str | None) -> None:
-        call = _call(room_id, event, key)
+        call, began = _call(room_id, event, key), monotonic()
+        try:
+            async with asyncio.timeout(TURN):
+                await self._turns.acquire()
+        except TimeoutError:
+            message = f"waited {TURN:.0f} seconds behind other calls that Aether did not answer"
+            raise AetherError("UNAVAILABLE", message, retryable=True) from None
+        try:
+            await self._commit(call, began)
+        finally:
+            self._turns.release()
+
+    async def _commit(self, call: dict[str, object], began: float) -> None:
         for last in (False, True):
-            token = await self._token()
+            token = await self._token(began)
             try:
                 return _written(await self._post(_COMMIT, call, token))
             except AetherError as err:
@@ -130,7 +171,7 @@ class AsyncCalls:
             self._own.refused(token)
         raise AssertionError  # the second try returned or raised
 
-    async def _token(self) -> Token:
+    async def _token(self, began: float) -> Token:
         if token := self._own.fresh():
             return token
         # One asks. The others go on with the old one while they can, or else wait for it.
@@ -139,17 +180,20 @@ class AsyncCalls:
         async with self._asking:
             if token := self._own.fresh():
                 return token
+            if err := self._own.failed_since(began):
+                raise err
             asked = monotonic()
             try:
                 return self._own.take(await self._post(_SERVICE_TOKEN, {}), asked)
-            except AetherError:
+            except AetherError as err:
+                self._own.failed(err)
                 if token := self._own.usable():
                     return token
                 raise
 
 
 def _call(room_id: str, event: Event, key: str | None) -> dict[str, object]:
-    if key is not None and (not isinstance(key, str) or not key):  # Aether takes "" for none
+    if key is not None and (not isinstance(key, str) or not key):
         raise _invalid("idempotency_key must be a text, or left out")
     return {"roomId": room_id, "event": event, "idempotencyKey": key or str(uuid.uuid4())}
 
@@ -310,9 +354,11 @@ def _value(key: str, value: str | bytes) -> Event:
     if not isinstance(key, str) or not key:
         raise _invalid("key must be a text")
     try:
-        data = value.encode() if isinstance(value, str) else memoryview(value)
+        data = value.encode() if isinstance(value, str) else memoryview(value).tobytes()
     except (TypeError, UnicodeEncodeError):
         raise _invalid("value must be a text or bytes") from None
+    if len(data) > MAX_VALUE:
+        raise _invalid(f"value has {len(data)} bytes, and {MAX_VALUE} is the limit")
     return {"kvSet": {"key": key, "value": base64.b64encode(data).decode()}}
 
 
