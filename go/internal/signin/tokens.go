@@ -29,8 +29,10 @@ const (
 	issuer      = "aether" // who signs, and for whom: Aether itself, both times
 	secretClaim = "secret" // the id of the secret that asked for the token
 
-	// DefaultTTL is how long a token lasts if the backend does not say, unless its secret allows less.
-	DefaultTTL = time.Hour
+	// DefaultTTL is how long a token lasts if the backend does not say, unless its secret allows less. The
+	// SDKs get the next one without a reconnect, so a short one costs little. Somebody whom a backend stops
+	// signing in is out when theirs ends.
+	DefaultTTL = 15 * time.Minute
 
 	maxIDBytes   = 256 // what gateway.JWTAuthenticator accepts
 	maxRooms     = 50

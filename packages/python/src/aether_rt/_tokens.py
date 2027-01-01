@@ -52,9 +52,9 @@ class Tokens:
         :param role: ``student``, ``tutor`` or ``admin``.
         :param rooms: the ids of the rooms it opens, up to 50. An admin can have ``["*"]``, all.
         :param name: what others in the room see.
-        :param ttl: how long it lasts: 10 seconds or more, up to what your secret allows. An hour if
-            you leave it out, or less if your secret allows less. Aether ends each token up to a
-            tenth early, at random.
+        :param ttl: how long it lasts: 10 seconds or more, up to what your secret allows. A quarter
+            of an hour if you leave it out, or less if your secret allows less. Aether ends each
+            token up to a tenth early, at random.
         """
         return _token(self._post(_PATH, _request(participant_id, name, role, rooms, ttl)))
 

@@ -402,9 +402,15 @@ async def test_a_call_that_is_cancelled_does_not_carry_the_secret(
             for _ in range(turns):
                 await asyncio.sleep(0)
             call.cancel()
-            [err] = await asyncio.gather(call, return_exceptions=True)
-            if isinstance(err, asyncio.CancelledError):
-                found = traceback.TracebackException.from_exception(err, capture_locals=True)
+            cancelled = None
+            try:
+                await call
+            except asyncio.CancelledError as err:
+                cancelled = err
+            if cancelled and cancelled.__traceback__:
+                # Without the first frame, which is this test with the secret in it.
+                frames = cancelled.with_traceback(cancelled.__traceback__.tb_next)
+                found = traceback.TracebackException.from_exception(frames, capture_locals=True)
                 assert secret[10:30] not in "\n".join(found.format()), turns
 
 

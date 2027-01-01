@@ -53,7 +53,6 @@ app.post('/aether-token', express.json(), async (req, res) => {
         name: user.name,
         role: user.teaches ? 'tutor' : 'student',
         rooms: [roomId],
-        ttl: '1h',
       }),
     );
   } catch (err) {
@@ -134,6 +133,8 @@ up by itself.
 ## Good to know
 
 - **Ask Aether for a token each time your app asks you.** Do not keep them: a token says who may enter now.
+  It lasts a quarter of an hour, and the app gets the next one in time, on the connection that it has. So
+  somebody whom your backend stops signing in is out within that time, and nobody else notices anything.
 - **When your backend has no token to give, answer with an error**, such as the 503 above. The
   app goes on trying by itself. Only for somebody who may not come in let `getToken` return `null`: the
   room then closes for good.

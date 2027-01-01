@@ -42,6 +42,16 @@ export interface TransportHandlers {
   sendsHeaders?: Platform['sendsHeaders'];
 }
 
+/** Where an open connection gets its next token from, so that it can go on when the one it has ends. */
+export interface TokenSource {
+  /** How long ago the token that was offered last was asked for, in ms. */
+  age(): number;
+  /** A new token. Rejects like a dial: with a {@link SignInRefusedError} if there will be none. */
+  next(): Promise<string>;
+  /** The server did not take the last one: do not offer it again. */
+  refused(): void;
+}
+
 /** A single-use duplex byte-frame channel to the gateway. */
 export interface Transport {
   /** Open the channel and register handlers. Resolves when ready to {@link send}; rejects on connect failure. */
@@ -50,6 +60,8 @@ export interface Transport {
   send(data: Uint8Array): void;
   /** Close locally. Idempotent; does NOT fire the local `onClose` (the SDK initiated it). */
   close(): void;
+  /** Without it, the connection ends with its token (4401), and the Room dials again. */
+  tokens?: TokenSource | undefined;
 }
 
 /**

@@ -41,6 +41,7 @@ export class Phone {
   /** How often Sam said goodbye: only the SDK does that, when it hangs up itself. */
   goodbyes = 0;
   private maestro: ChildProcess | undefined;
+  private stopped = false;
 
   private constructor(
     readonly net: FaultProxy,
@@ -108,31 +109,19 @@ export class Phone {
     }
   }
 
-  /** From now on, for each new connection: how many of the phone's writes the log held then. */
-  watchDials(): () => number[] {
-    const seen: number[] = [];
-    let known = this.net.handshakes.length;
-    let over = false;
-    void (async () => {
-      for (; !over; await sleep(50))
-        if (this.net.handshakes.length > known) {
-          known = this.net.handshakes.length;
-          seen.push(await this.logged());
-        }
-    })();
-    return () => {
-      over = true;
-      return seen;
-    };
-  }
-
   /** Run a flow on the phone. It calls `steps` as it gets to them, and has to call each one. */
   async run(flow: string, steps: Steps, ttl = 3600): Promise<void> {
     let broken: unknown;
     const todo = new Map(Object.entries(steps));
     const called = new Set<string>();
+    let begun = false;
     const control = createServer((req, res) => {
       const name = (req.url ?? '').slice(1);
+      if (name === 'begun') {
+        begun = true;
+        res.end('{}');
+        return;
+      }
       const step = todo.get(name);
       called.add(name);
       void (
@@ -180,7 +169,7 @@ export class Phone {
     };
     let code = await start();
     // On a busy machine Maestro's own driver can crash before the flow begins. Then nothing was tested yet.
-    for (let n = 0; n < 2 && code !== 0 && called.size + this.net.accepted === 0; n++) {
+    for (let n = 0; n < 2 && code !== 0 && !begun && !this.stopped; n++) {
       note('Maestro broke off before the phone did anything: once more');
       code = await start();
     }
@@ -216,6 +205,7 @@ export class Phone {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
     this.maestro?.kill(); // still there if the test ran out of time
     await this.net.stop();
   }

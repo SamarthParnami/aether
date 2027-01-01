@@ -53,13 +53,13 @@ alert on that, because until it is fixed a secret that you marked as leaked may 
 POST /v1/token
 Authorization: Bearer aether_sk_...
 
-{ "participantId": "user-42", "name": "Asha", "role": "student", "rooms": ["maths-7b"], "ttlSeconds": 3600 }
+{ "participantId": "user-42", "name": "Asha", "role": "student", "rooms": ["maths-7b"], "ttlSeconds": 900 }
 ```
 
 ```http
 200 OK
 
-{ "token": "eyJ...", "expiresInSeconds": 3512 }
+{ "token": "eyJ...", "expiresInSeconds": 871 }
 ```
 
 | field | |
@@ -68,9 +68,9 @@ Authorization: Bearer aether_sk_...
 | `name` | Optional. What others see. |
 | `role` | `student`, `tutor` or `admin`. |
 | `rooms` | The ids of the rooms it opens, up to 50, or fewer if they are long. An admin can have `["*"]`, every room. |
-| `ttlSeconds` | Optional: how long it lasts, a whole number from 10 up (`3600`, not `3600.0`). An hour if you leave it out, or less if the secret allows less. |
+| `ttlSeconds` | Optional: how long it lasts, a whole number from 10 up (`900`, not `900.0`). A quarter of an hour if you leave it out, or less if the secret allows less. |
 
-A token ends up to a tenth early, at random, so that a class that signed in together does not reconnect
+A token ends up to a tenth early, at random, so that a class that signed in together does not come back
 together. `expiresInSeconds` is what is left of it.
 
 **An app that stays gets a new token before the old one ends**, and hands it over on the connection it has, so

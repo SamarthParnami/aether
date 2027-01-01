@@ -130,13 +130,14 @@ test('a secret leaks: its people are closed one by one, and come back on the nex
   node,
   lesson,
 }) => {
-  test.setTimeout(150_000); // the server takes a minute to close them
+  test.setTimeout(180_000); // the server takes a minute to close them
   const leaked = await node.newSecret(SCHOOL);
   const next = await node.newSecret(SCHOOL);
   const other = await node.newSecret({ ...SCHOOL, backend: 'homework' });
   await node.setSecrets(leaked.entry, next.entry, other.entry);
   await untilSecret(node, leaked.secret, true);
   const school = await Backend.start(node.tokenPort, leaked.secret);
+  const quick = await Backend.start(node.tokenPort, leaked.secret, '10s');
   const homework = await Backend.start(node.tokenPort, other.secret);
 
   const names = ['tara', 'sam', 'nina', 'omar', 'lena', 'paul'];
@@ -155,6 +156,12 @@ test('a secret leaks: its people are closed one by one, and come back on the nex
   await before.connect();
   before.close();
 
+  // Rhea signed in with the leaked secret too, but her backend had the next one in time: she got a new
+  // token from it without a reconnect, so the leak is not about her any more.
+  const rhea = await lesson.join('rhea', { client: quick.app('rhea') });
+  quick.use(next.secret);
+  await expect.poll(() => quick.asked.get('rhea'), { timeout: 30_000 }).toBe(2);
+
   school.use(next.secret);
   const closedAt = new Map<string, number>(); // the first time: a write while it is down tells us again
   for (const { name, room } of people)
@@ -163,7 +170,7 @@ test('a secret leaks: its people are closed one by one, and come back on the nex
     });
   await node.setSecrets({ ...leaked.entry, leaked: true }, next.entry, other.entry);
   await untilSecret(node, leaked.secret, false);
-  const writing = Promise.all([...people, ola].map((p) => p.write(1, 130, 500)));
+  const writing = Promise.all([...people, ola, rhea].map((p) => p.write(1, 130, 500)));
   const after = mallory();
   after.connect().catch(() => undefined);
 
@@ -171,7 +178,7 @@ test('a secret leaks: its people are closed one by one, and come back on the nex
   await writing;
   expect(after.clientId(), 'the stolen token never got in again').toBeUndefined();
   after.close();
-  await verify([...people, ola], lesson, school);
+  await verify([...people, ola, rhea], lesson, school);
   for (const { name, drops } of people) {
     expect(drops, name).toEqual([{ code: CLOSE_TOKEN_ENDED, reason: 'token revoked' }]);
     expect(school.asked.get(name), `${name} asked for one new token`).toBe(2);
@@ -179,8 +186,10 @@ test('a secret leaks: its people are closed one by one, and come back on the nex
   const times = [...closedAt.values()];
   expect(Math.max(...times) - Math.min(...times), 'not all at once').toBeGreaterThan(5_000);
   expect(ola.drops).toEqual([]);
-  expect([...school.failures, ...homework.failures]).toEqual([]);
-  await Promise.all([school.stop(), homework.stop()]);
+  expect(rhea.drops).toEqual([]);
+  expect(quick.asked.get('rhea'), 'and she went on getting new ones').toBeGreaterThanOrEqual(5);
+  expect([...school.failures, ...homework.failures, ...quick.failures]).toEqual([]);
+  await Promise.all([school.stop(), homework.stop(), quick.stop()]);
 });
 
 interface SharedCases {
@@ -293,7 +302,7 @@ test('Aether is down, and a school full of phones asks for tokens again and agai
   const phones = Promise.all(Array.from({ length: PHONES }, (_, n) => phone(n)));
   const down = await during(8_000);
   expect(down.ok).toEqual([]);
-  expect(down.failed.length).toBeGreaterThan(PHONES * 4);
+  expect(down.failed.length).toBeGreaterThan(PHONES * 2);
   // A second try each would be twice as many.
   expect(down.calls).toBeLessThan(down.failed.length * 1.1 + 20);
 

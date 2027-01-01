@@ -31,6 +31,7 @@ await room.connect();
   pointer.
 - **`getToken`** may answer a token, `{ token, expiresInSeconds }`, or `null` for somebody who may not come in,
   such as when your backend answers 403: the room then closes for good. If it throws, the room keeps trying.
+  It is called again before a token ends, and the new one takes over on the open connection.
 - **`room.close()`** leaves, and loses what was not sent yet.
 
 Both `import` and `require` work, and the types are included.

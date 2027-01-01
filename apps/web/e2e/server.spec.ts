@@ -23,17 +23,21 @@ test('the server is killed during writes, again and again', async ({ lesson }) =
   await expect(tara.page.getByTestId('hands')).toContainText('Sam');
 });
 
-test('the access token expires in mid-class, several times', async ({ lesson }) => {
-  const tara = await lesson.join('Tara', 'tutor', { ttl: 4 });
+test('the token is replaced in mid-class, several times, on the same connection', async ({
+  lesson,
+}) => {
+  const tara = await lesson.join('Tara', 'tutor', { ttl: 12 });
   const sam = await lesson.join('Sam', 'student');
   await lesson.verify();
   let sockets = 0;
+  let tokens = 0;
   tara.page.on('websocket', () => sockets++);
+  tara.page.on('request', (r) => void (r.url().endsWith('/v1/dev/mint') && tokens++));
   await tara.write(1, 160, 100);
-  await sleep(16_000);
-  expect(sockets, 'it was signed out at least three times').toBeGreaterThan(2);
-  // Its token keeps expiring, so ask only for the end state of the log and of Sam's screen.
-  await expect.poll(() => tara.results()).toEqual(upTo(160).map(() => 'ok'));
+  await sleep(38_000); // three lives of a token, and the writes go on through the first
+  expect(tokens, 'each new one comes before the old one ends').toBeGreaterThanOrEqual(3);
+  expect(sockets, 'nobody was dropped').toBe(0);
+  expect(await tara.results()).toEqual(upTo(160).map(() => 'ok'));
   const log = await lesson.verify();
   expect(numbers(log, await tara.clientId())).toEqual(upTo(160));
   expect(await sam.status()).toBe('live');
