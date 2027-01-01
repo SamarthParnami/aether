@@ -10,13 +10,17 @@ import { event, expect, note, OS, type Phone, slideSet, test } from './fixtures.
 test.beforeEach(() => test.setTimeout(OS === 'ios' ? 1_200_000 : 300_000));
 
 /**
- * Everyone's first step: the phone is in, and this is how it got there. With one dial, except on a machine that
- * was seen to stand still: there a dial has taken longer than the 10 seconds that the SDK waits for it.
+ * Everyone's first step: the phone is in, and this is how it got there. With one dial, unless that took too long:
+ * after 10 seconds, the token included, the SDK tries again, and on a busy machine it has had to.
  */
 const joined = (phone: Phone) => async (): Promise<void> => {
-  phone.entered = phone.net.handshakes.length;
-  if (phone.entered > 1) note(`it took ${phone.entered} dials to get in`);
-  expect(phone.entered, 'the dials to get in').toBeLessThanOrEqual(phone.machineWasBusy ? 3 : 1);
+  const { handshakes, firstAt = 0 } = phone.net;
+  phone.entered = handshakes.length;
+  const again = handshakes.slice(1).map(({ openedAt }) => openedAt - firstAt);
+  if (again.length > 0) note(`it dialled again, ${again.join(' and ')} ms after it had begun`);
+  expect(again.length, 'the dials after the first').toBeLessThanOrEqual(2);
+  // The proxy may see the beginning late, so not quite 10 seconds.
+  for (const ms of again) expect(ms, 'the first dial got its time').toBeGreaterThan(5000);
   const { headers } = phone.connection(); // `run` checks those of every connection at the end
   note(`Origin: ${headers.origin ?? 'none'}, Host: ${headers.host}`);
   await expect.poll(() => phone.here).toBe(true);
@@ -227,8 +231,8 @@ test('the network: cut, refused, silent', async ({ phone }) => {
       return { position: log.length + 1 };
     },
   });
-  // Joined, cut twice, refused, silent.
-  expect(phone.net.handshakes.length).toBeGreaterThanOrEqual(5);
+  // Cut twice, refused, silent.
+  expect(phone.net.handshakes.length).toBeGreaterThanOrEqual(phone.entered + 4);
 });
 
 test('the token is replaced in mid-class', async ({ phone }) => {

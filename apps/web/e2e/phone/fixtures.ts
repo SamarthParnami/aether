@@ -42,8 +42,6 @@ export class Phone {
   here = false;
   /** How often Sam said goodbye: only the SDK does that, when it hangs up itself. */
   goodbyes = 0;
-  /** The machine, or the server on it, was seen to stand still since the flow began. */
-  machineWasBusy = false;
   /** How many connections it had asked for by the time it was in. */
   entered = 1;
   private maestro: ChildProcess | undefined;
@@ -123,8 +121,7 @@ export class Phone {
     if (retry > 0 && !existsSync(ended)) throw new Error('only run again if iOS ended the app');
     rmSync(ended, { force: true });
     rmSync(results, { recursive: true, force: true });
-    this.machineWasBusy = false;
-    const unwatch = watchMachine(this.lesson.server.port, () => (this.machineWasBusy = true));
+    const unwatch = watchMachine(this.lesson.server.port);
     try {
       await this.play(flow, results, steps, ttl);
     } catch (e) {
@@ -263,7 +260,7 @@ function iosEndedTheApp(results: string): boolean {
 }
 
 /** Says in the log when this process, or the server, stands still for seconds: then so does the phone. */
-function watchMachine(port: number, onBusy: () => void): () => void {
+function watchMachine(port: number): () => void {
   let watching = true;
   void (async () => {
     while (watching) {
@@ -274,11 +271,10 @@ function watchMachine(port: number, onBusy: () => void): () => void {
       const signal = AbortSignal.timeout(10_000);
       await fetch(`http://127.0.0.1:${port}/healthz`, { signal }).catch(() => undefined);
       const answer = Date.now() - asked;
-      if (late <= 1500 && answer <= 1500) continue;
-      onBusy();
-      console.log(
-        `[${OS}] ${new Date().toISOString()} a busy machine: the test stood still for ${late} ms, and the server answered after ${answer} ms`,
-      );
+      if (late > 1500 || answer > 1500)
+        console.log(
+          `[${OS}] ${new Date().toISOString()} a busy machine: the test stood still for ${late} ms, and the server answered after ${answer} ms`,
+        );
     }
   })();
   return () => (watching = false);
