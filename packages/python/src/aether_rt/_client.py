@@ -14,7 +14,8 @@ import httpx
 
 from ._errors import AetherError
 from ._http import TRY, Answer, _Calls, async_http, http
-from ._secret import Secret
+from ._rooms import AsyncCalls, AsyncRoom, Calls, Room
+from ._secret import Secret, Token
 from ._tokens import AsyncTokens, Tokens
 
 
@@ -39,19 +40,31 @@ class AsyncAether(_Calls):
         super().__init__(*options)
         self._http = async_http()
         self.tokens = AsyncTokens(self._post)
+        self._rooms = AsyncCalls(self._post)
 
-    async def _post(self, path: str, body: Mapping[str, object]) -> Answer:
+    def room(self, room_id: str) -> AsyncRoom:
+        """Return a room to act in without joining it. This asks nobody yet.
+
+        Your secret must allow the role ``admin``.
+
+        >>> await aether.room("maths-7b").set_slide(deck_id="algebra-1", slide_index=0)
+        """
+        return AsyncRoom(room_id, self._rooms.commit)
+
+    async def _post(
+        self, path: str, body: Mapping[str, object], token: Token | None = None, /
+    ) -> Answer:
         second = False
         while True:
             try:
-                return await self._once(path, body)
+                return await self._once(path, body, token)
             except AetherError as err:
                 pause = self._pause(err, second=second)
             second = True
             await asyncio.sleep(pause)
 
-    async def _once(self, path: str, body: Mapping[str, object]) -> Answer:
-        request = self._request(path, body)
+    async def _once(self, path: str, body: Mapping[str, object], token: Token | None) -> Answer:
+        request = self._request(path, body, token)
         try:
             async with asyncio.timeout(TRY):
                 response = await self._http.post(**request)
@@ -94,19 +107,29 @@ class Aether(_Calls):
         super().__init__(*options)
         self._http = http()
         self.tokens = Tokens(self._post)
+        self._rooms = Calls(self._post)
 
-    def _post(self, path: str, body: Mapping[str, object]) -> Answer:
+    def room(self, room_id: str) -> Room:
+        """Return a room to act in without joining it. This asks nobody yet.
+
+        Your secret must allow the role ``admin``.
+
+        >>> aether.room("maths-7b").set_slide(deck_id="algebra-1", slide_index=0)
+        """
+        return Room(room_id, self._rooms.commit)
+
+    def _post(self, path: str, body: Mapping[str, object], token: Token | None = None, /) -> Answer:
         second = False
         while True:
             try:
-                return self._once(path, body)
+                return self._once(path, body, token)
             except AetherError as err:
                 pause = self._pause(err, second=second)
             second = True
             time.sleep(pause)
 
-    def _once(self, path: str, body: Mapping[str, object]) -> Answer:
-        request = self._request(path, body)
+    def _once(self, path: str, body: Mapping[str, object], token: Token | None) -> Answer:
+        request = self._request(path, body, token)
         try:
             response = _within(TRY, lambda: self._http.post(**request))
         except (httpx.RequestError, TimeoutError) as err:

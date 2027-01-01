@@ -3,6 +3,7 @@
 It needs the binary: ``AETHER_NODE_BIN``. Without it these tests are skipped, except in CI.
 """
 
+import asyncio
 import json
 import os
 import re
@@ -20,9 +21,9 @@ import httpx
 import pytest
 from websockets.sync.client import connect as open_socket
 
-from aether_rt import Aether, AetherError
+from aether_rt import Aether, AetherError, AsyncAether
 
-from .conftest import Connect, new_secret
+from .conftest import Connect, Enter, new_secret
 from .test_tokens import CASES, asked
 
 BINARY = os.environ.get("AETHER_NODE_BIN")
@@ -182,6 +183,64 @@ def test_the_plain_example_of_the_readme(
 ) -> None:
     run_example("plain.py")
     assert 809 <= int(capsys.readouterr().out) <= 900
+
+
+def next_seq(node: Node, room_id: str) -> int:
+    """Write one more event into the room, and say which one it is in the room's log."""
+    url, secret = node.url, node.secrets["admin"]
+    own = httpx.post(f"{url}/v1/service-token", headers={"Authorization": f"Bearer {secret}"})
+    call = {"roomId": room_id, "event": {"kvSet": {"key": "probe"}}}
+    headers = {"Authorization": f"Bearer {own.json()['token']}"}
+    seq: int = httpx.post(f"{url}/v1/commit", json=call, headers=headers).json()["roomSeq"]
+    return seq
+
+
+async def test_acts_in_a_room_and_a_repeat_counts_once(node: Node, enter: Enter) -> None:
+    room_id = f"calls-{secrets.token_hex(4)}"  # one for each kind of client
+    for _ in range(2):  # two copies of the backend
+        room = enter(node.url, node.secrets["admin"])(room_id)
+        for _ in range(3):
+            await room.set_slide(deck_id="algebra-1", slide_index=1, idempotency_key="start")
+    await room.set_muted("user-42", True)
+    await room.set_hand("user-42", True)
+    await room.set_value("title", "Brüche")
+    await room.set_value("title", "Brüche")
+    assert next_seq(node, room_id) == 6
+
+
+async def test_mutes_a_whole_school_at_once(node: Node) -> None:
+    room_id = f"school-{secrets.token_hex(4)}"
+    async with AsyncAether(node.url, secret=node.secrets["admin"]) as aether:
+        room = aether.room(room_id)
+        await asyncio.gather(*(room.set_muted(f"user-{n}", True) for n in range(300)))
+    assert next_seq(node, room_id) == 301
+
+
+@pytest.mark.parametrize(
+    ("secret", "room_id", "code"),
+    [
+        ("good", "maths-7b", "NOT_ALLOWED"),  # for students and tutors
+        ("one-room-admin", "physics-101", "NOT_ALLOWED"),
+        ("admin", "not a room", "INVALID_REQUEST"),
+        ("removed", "maths-7b", "SECRET_REFUSED"),
+        ("leaked", "maths-7b", "SECRET_REFUSED"),
+    ],
+)
+async def test_calls_that_are_refused(
+    node: Node, enter: Enter, secret: str, room_id: str, code: str
+) -> None:
+    with pytest.raises(AetherError) as caught:
+        await enter(node.url, node.secrets[secret])(room_id).set_hand("user-42", False)
+    assert (caught.value.code, caught.value.retryable) == (code, False)
+
+
+def test_the_room_example_of_the_readme(
+    node: Node, run_example: Callable[..., dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AETHER_SECRET", node.secrets["admin"])
+    before = next_seq(node, "maths-7b")
+    run_example("room.py", lesson_id=secrets.token_hex(4))
+    assert next_seq(node, "maths-7b") == before + 5
 
 
 def test_one_plain_client_for_many_threads(node: Node) -> None:

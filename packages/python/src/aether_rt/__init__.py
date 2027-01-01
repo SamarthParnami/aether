@@ -2,6 +2,7 @@
 
 from ._client import Aether, AsyncAether
 from ._errors import AetherError, AetherErrorCode
+from ._rooms import AsyncRoom, Room
 from ._tokens import AsyncTokens, Role, SignInToken, Tokens
 
 __all__ = [
@@ -9,8 +10,10 @@ __all__ = [
     "AetherError",
     "AetherErrorCode",
     "AsyncAether",
+    "AsyncRoom",
     "AsyncTokens",
     "Role",
+    "Room",
     "SignInToken",
     "Tokens",
 ]

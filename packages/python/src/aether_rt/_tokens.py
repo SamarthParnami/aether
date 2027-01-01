@@ -6,6 +6,7 @@ from datetime import timedelta
 from typing import Any, Literal, TypeAlias
 
 from ._errors import AetherError
+from ._secret import Token
 
 if sys.version_info >= (3, 12):
     from typing import TypedDict
@@ -110,6 +111,11 @@ def _seconds(ttl: timedelta) -> int:
 def _token(answer: dict[str, Any]) -> SignInToken:
     token, seconds = answer.get("token"), answer.get("expiresInSeconds")
     if not isinstance(token, str) or not token or type(seconds) is not int:
-        message = "the answer has no token in it: check that url is Aether's token address"
+        message = "the answer has no token in it: check that url is Aether's address for backends"
         raise AetherError("UNEXPECTED_ANSWER", message)
     return {"token": token, "expiresInSeconds": seconds}
+
+
+def service_token(answer: dict[str, Any]) -> tuple[Token, int]:
+    """Return the backend's own token, and how many seconds it lasts."""
+    return Token(_token(answer)["token"]), _token(answer)["expiresInSeconds"]
