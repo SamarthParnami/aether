@@ -31,13 +31,15 @@ export class Aether {
     refuseOutsideAServer();
     // The secret goes in there and is no property of anything, so that printing this object, or an
     // error with it, does not show it.
-    const http = new Http(address(options.url), checkedSecret(options.secret));
+    const url = address(options.url);
+    const http = new Http(url, checkedSecret(options.secret));
     this.tokens = { create: (request) => createToken(http, request) };
-    this.#calls = new Calls(http);
+    this.#calls = new Calls(url, http);
   }
 
   /**
-   * A room to act in without joining it. This asks nobody yet. Your secret must allow the role `admin`.
+   * A room to act in, without joining it or after you `join()`. This asks nobody yet. Your secret must allow
+   * the role `admin`.
    *
    * ```ts
    * await aether.room('maths-7b').setSlide({ deckId: 'algebra-1', slideIndex: 0 });

@@ -47,8 +47,10 @@
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run"
   },
-  "devDependencies": {
-    "@aether-rt/client": "workspace:*"
+  "dependencies": {
+    "@aether-rt/client": "workspace:*",
+    "@aether-rt/protocol": "workspace:*",
+    "@bufbuild/protobuf": "^2.12.1"
   },
   "publishConfig": {
     "access": "public"
