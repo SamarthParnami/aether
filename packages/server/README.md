@@ -1,7 +1,7 @@
 # @aether-rt/server
 
 Aether for your backend, on Node 22 or newer. It gets the tokens that sign your users in, and it can act in a
-room without joining it. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
+room, without joining it or while it stays there. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
 
 ```ts
 import { Aether } from '@aether-rt/server';
@@ -84,6 +84,38 @@ later too. Nobody has to be there.
 - Calls that are under way at the same time may arrive in either order: `await` the first if it matters.
 - The package gets a token of its own for this, for 5 minutes, and uses it for every call.
 
+## Stay in rooms
+
+For a backend that wants to know what happens in a room, such as an assistant.
+
+```ts
+const live = await aether.room('maths-7b').join();
+
+console.log(live.state().slide); // how the room is now
+live.on('event', (event) => {
+  if (event.type === 'hand' && event.raised) console.log(event.participantId, 'has a question');
+});
+live.on('status', (status, error) => {
+  if (status === 'closed') console.error('we are out of the room', error);
+});
+
+await live.setValue('assistant', 'listening');
+live.leave();
+```
+
+- **You get each event once, in order,** also those of a moment in which the connection was gone. `seq` counts
+  them, and `own` says that it was you. A few may be missing after a long time away: `on('reset', …)` tells you, and
+  `state()` is right again.
+- **It reconnects by itself,** and gets its next token in time. Meanwhile `status()` is `waiting`, and what you write
+  waits.
+- **All rooms of one `Aether` share one connection,** up to 1,000 of them. So make one `Aether`, and join as many rooms
+  as you need.
+- **Writes are those from above,** in the order of your calls. Each counts once, so there is no `idempotencyKey`.
+- **Signals are left out:** where people point, and who is there. They are most of what happens in a room.
+  If you need them, `join({ signals: true })` and `on('signal', …)`.
+- **Nobody sees you** among the people in the room.
+- `join()` tries for half a minute and then fails with `UNAVAILABLE`. Call it again if you still want in.
+
 ## When it fails
 
 Every error is an `AetherError` with a `code` that stays the same, and `retryable`.
@@ -92,7 +124,7 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 |---|---|---|
 | `UNAVAILABLE` | yes | Aether cannot be reached, or cannot answer now. |
 | `SECRET_REFUSED` | no | Aether does not know this secret, or no longer. Put the current one in the settings. |
-| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length, or not act in that room. |
+| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length, or not be or act in that room. |
 | `INVALID_REQUEST` | no | This can never work, such as an empty user id. The message says why. |
 | `INVALID_OPTIONS` | no | `new Aether()` got something it cannot use. |
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |

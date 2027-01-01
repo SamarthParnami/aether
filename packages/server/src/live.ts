@@ -112,7 +112,10 @@ export interface LiveRoomListeners {
   event: (event: RoomEvent) => void;
   /** Only if you joined with `signals: true`. */
   signal: (signal: RoomSignal) => void;
-  /** You were away for so long that some events will not come. The state is right: read it again. */
+  /**
+   * Some events will not come: you were away for very long, or nothing at all had happened in the room before
+   * you lost the connection. The state is right: read it again.
+   */
   reset: () => void;
   /** With `closed` comes why, unless it was you who left. */
   status: (status: LiveStatus, error?: AetherError) => void;

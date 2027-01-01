@@ -1,7 +1,7 @@
 import {
   type ClientMessage,
   ClientMessageSchema,
-  type ErrorReason,
+  ErrorReason,
   type EventBodySchema,
   NackReason,
   Role,
@@ -253,6 +253,15 @@ describe('join', () => {
     await join(); // it holds nothing against the room
   });
 
+  it('fails at once for somebody who was removed', async () => {
+    const reason = ErrorReason.REMOVED;
+    fake.joinError = { code: 'PERMISSION_DENIED', message: 'removed', reason };
+    expect(await failure(join())).toMatchObject({
+      code: 'NOT_ALLOWED',
+      message: 'removed from the room',
+    });
+  });
+
   it('fails at once if Aether has no use for the request', async () => {
     fake.joinError = { code: 'INVALID', message: 'as many rooms as it can' };
     expect(await failure(join())).toMatchObject({ code: 'INVALID_REQUEST', retryable: false });
@@ -287,6 +296,13 @@ describe('join', () => {
 
     it('no connection, though there are tokens', async () => {
       fake.down = true;
+      expect((await late()).message).toContain('WebSockets');
+    });
+
+    it('no connection, once there are tokens again', async () => {
+      fake.down = true;
+      fake.refusal = { status: 503, code: 'UNAVAILABLE', message: 'no key to sign with' };
+      setTimeout(() => (fake.refusal = undefined), 10_000);
       expect((await late()).message).toContain('WebSockets');
     });
 
@@ -430,6 +446,14 @@ describe('what happens in the room', () => {
     expect(room.state().slide).toEqual({ deckId: 'd', slideIndex: 9 });
   });
 
+  it('brings a value that does not hold on to the whole message', async () => {
+    const { events } = heard(await join());
+    fake.write({ case: 'kvSet', value: { key: 'k', value } });
+    await settle();
+    const [event] = events;
+    expect(event?.type === 'value' && event.value.buffer.byteLength).toBe(value.length);
+  });
+
   it('is no longer told to who has stopped listening', async () => {
     const room = await join();
     const seen: number[] = [];
@@ -545,6 +569,7 @@ describe('a write', () => {
     ];
     for (const call of wrong)
       expect(await failure(call)).toMatchObject({ code: 'INVALID_REQUEST', retryable: false });
+    expect((await failure(room.setValue('big', 'x'.repeat(65 * 1024)))).message).toContain('limit');
     expect(fake.of('commit')).toEqual([]);
   });
 
@@ -568,6 +593,19 @@ describe('a write', () => {
     fake.down = false;
     await within(6_000, write);
     expect(fake.log).toHaveLength(1);
+  });
+
+  it('is refused if too many wait already, and may be tried again', async () => {
+    const room = await join();
+    fake.down = true;
+    fake.drop();
+    const waiting = Array.from({ length: 500 }, (_, n) => room.setValue(`k${n}`, ''));
+    for (const write of waiting) write.catch(() => undefined);
+    await settle();
+    expect(await failure(room.setValue('one more', ''))).toMatchObject({
+      code: 'UNAVAILABLE',
+      retryable: true,
+    });
   });
 
   it('that never gets an answer fails, and may be tried again', async () => {

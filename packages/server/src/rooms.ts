@@ -1,5 +1,3 @@
-import { randomUUID } from 'node:crypto';
-
 import { AetherError, invalid } from './error.js';
 import type { Http } from './http.js';
 import { type JoinOptions, type LiveRoom, LiveRooms } from './live.js';
@@ -101,10 +99,9 @@ export class Calls {
   }
 
   async #commit(roomId: string, event: object, key?: string): Promise<void> {
-    // Aether takes an empty one for none.
     if (key !== undefined && (typeof key !== 'string' || key === ''))
       throw invalid('idempotencyKey must be a text, or left out');
-    const call = { roomId, event, idempotencyKey: key ?? randomUUID() };
+    const call = { roomId, event, idempotencyKey: key ?? crypto.randomUUID() };
     for (let second = false; ; second = true) {
       const token = await this.#own.get();
       try {

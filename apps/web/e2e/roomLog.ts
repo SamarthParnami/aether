@@ -71,16 +71,16 @@ export function writtenBy(events: Event[], clientId: string): (EventBody | undef
   return events.filter((e) => e.originClientId === clientId).map((e) => e.body);
 }
 
-/** A token that lets `sub` into the room as an admin, for `ttlSeconds`. */
+/** A token that lets `sub` into the room, or several, as an admin, for `ttlSeconds`. */
 export async function mint(
   port: number,
-  roomId: string,
+  rooms: string | string[],
   sub: string,
   ttlSeconds?: number,
 ): Promise<string> {
   const res = await fetch(`http://127.0.0.1:${port}/v1/dev/mint`, {
     method: 'POST',
-    body: JSON.stringify({ sub, role: 'admin', rooms: [roomId], ttl_seconds: ttlSeconds }),
+    body: JSON.stringify({ sub, role: 'admin', rooms: [rooms].flat(), ttl_seconds: ttlSeconds }),
   });
   return ((await res.json()) as { token: string }).token;
 }

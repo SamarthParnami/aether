@@ -27,11 +27,11 @@ export function writes<Options extends unknown[]>(
   write: (event: JsonObject, ...options: Options) => Promise<void>,
 ): RoomWrites<Options> {
   return {
-    setSlide: async ({ deckId, slideIndex }, ...options) => {
+    setSlide: async (slide, ...options) => {
+      const { deckId, slideIndex } = slide ?? {};
       // Aether takes a field that is not there for its zero value: the wrong slide, and no error.
       if (typeof deckId !== 'string') throw invalid('deckId must be a string');
-      if (!Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex > 0xffff_ffff)
-        throw invalid('slideIndex must be a whole number from 0 up');
+      if (!isCount(slideIndex)) throw invalid('slideIndex must be a whole number from 0 up');
       await write({ slideSet: { deckId, slideIndex } }, ...options);
     },
     setMuted: async (participantId, muted, ...options) => {
@@ -58,6 +58,9 @@ export function writes<Options extends unknown[]>(
     },
   };
 }
+
+const isCount = (n: unknown): n is number =>
+  Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 0xffff_ffff;
 
 function about(participantId: string, value: boolean): void {
   if (typeof participantId !== 'string' || participantId === '')

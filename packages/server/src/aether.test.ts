@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { format, inspect } from 'node:util';
@@ -350,7 +350,8 @@ describe('aether.room', () => {
 
   // Each of these would do something else than what was asked, and Aether could not tell.
   it.each<[string, (r: RoomCalls) => Promise<void>]>([
-    ['no slide', (r) => r.setSlide({ deckId: 'a' } as typeof SLIDE)],
+    ['no slide', (r) => r.setSlide(undefined as unknown as typeof SLIDE)],
+    ['no index', (r) => r.setSlide({ deckId: 'a' } as typeof SLIDE)],
     ['NaN as a slide', (r) => r.setSlide({ deckId: 'a', slideIndex: NaN })],
     ['half a slide', (r) => r.setSlide({ deckId: 'a', slideIndex: 1.5 })],
     ['a slide before the first', (r) => r.setSlide({ deckId: 'a', slideIndex: -1 })],
@@ -618,6 +619,16 @@ describe('new Aether', () => {
       vi.unstubAllGlobals();
     }
     expect(message).toMatch(/needs a server with Node 22/);
+  });
+
+  it('can be built into an app, which then hears why that is wrong', () => {
+    // An import of Node's own would stop the build, with no word about the secret.
+    const files = readdirSync(new URL('.', import.meta.url)).filter((f) => !f.includes('.test.'));
+    expect(files).toContain('index.ts');
+    for (const file of files)
+      expect(readFileSync(new URL(file, import.meta.url), 'utf8'), file).not.toMatch(
+        /(from|import) '(node:|\w+')/,
+      );
   });
 });
 
