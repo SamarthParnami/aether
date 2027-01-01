@@ -1,4 +1,5 @@
 import {
+  classroomFromRoomState,
   type ClassroomState,
   ClientMessageSchema,
   emptyClassroom,
@@ -7,6 +8,7 @@ import {
   EventBodySchema,
   EventSchema,
   foldClassroom,
+  RoomStateSchema,
   ServerMessageSchema,
 } from '@aether-rt/protocol';
 import { create, fromBinary, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
@@ -47,6 +49,27 @@ export async function readLog(port: number, room: string): Promise<Event[]> {
     if (roomSeq !== BigInt(i + 1)) throw new Error(`event ${i + 1} of the log is ${roomSeq}`);
   });
   return events.slice(1);
+}
+
+/** What the server gives to someone who comes now. `readLog` goes past the room, so this is what asks it. */
+export async function askRoom(
+  port: number,
+  room: string,
+): Promise<{ seq: bigint; entries: Record<string, string>; classroom: ClassroomState }> {
+  let seq = 0n;
+  let state = create(RoomStateSchema);
+  await session(port, room, (_, m) => {
+    if (m.case !== 'joined') return false;
+    seq = m.value.snapshot?.roomSeq ?? 0n;
+    state = m.value.snapshot?.state ?? state;
+    return true;
+  });
+  const entries = Object.entries(state.entries).map(([k, v]) => [k, new TextDecoder().decode(v)]);
+  return {
+    seq,
+    entries: Object.fromEntries(entries) as Record<string, string>,
+    classroom: classroomFromRoomState(state),
+  };
 }
 
 /** The key/value state after these events, and `openLog`'s before them. */
