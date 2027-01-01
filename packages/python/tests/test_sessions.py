@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from aether_rt import AetherError, LiveRoom, _wire
+from aether_rt import AetherError, HandChanged, LiveRoom, _wire
 from aether_rt._live import Inside, LiveRooms
 from aether_rt._secret import Token
 from aether_rt._session import Link, NewToken, Timer
@@ -270,6 +270,29 @@ def test_does_what_typescript_did(path: Path) -> None:
     for room_id, heard in rooms.items():
         assert_same(heard, session["rooms"][room_id])
     assert end == session["end"]
+
+
+async def test_a_loop_ends_with_the_reason_if_we_may_not_stay() -> None:
+    world, inside = FakeWorld(), list[Any]()
+    LiveRooms(world).join("a", signals=True, done=inside.append)
+    world.wait(0)
+    world.settle()
+    joined = {"roomId": "a", "clientId": "me", "currentSeq": "0", "snapshot": {"roomSeq": "0"}}
+    world.says({"joined": joined})
+    world.settle()
+    live = LiveRoom(inside[0])
+    events, signals = live.events(), live.signals()
+    hand = {"handRaise": {"participantId": "sam", "raised": True}}
+    world.says({"event": {"roomId": "a", "roomSeq": "1", "originClientId": "ola", "body": hand}})
+    gone = {"code": "PERMISSION_DENIED", "reason": "ERROR_REASON_REMOVED", "roomId": "a"}
+    world.says({"error": gone})
+    world.settle()
+    assert await anext(events) == HandChanged(seq=1, own=False, participant_id="sam", raised=True)
+    for ends in (events, signals, live.events()):
+        with pytest.raises(AetherError) as caught:
+            await anext(ends)
+        assert (caught.value.code, caught.value.retryable) == ("NOT_ALLOWED", False)
+        assert [event async for event in ends] == []  # told once
 
 
 def test_there_are_some() -> None:
