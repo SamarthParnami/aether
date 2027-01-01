@@ -717,6 +717,6 @@ function listenerCount(room: Room): number {
   const sets = Object.values(room)
     .map((v: unknown) => (v as { entries?: unknown } | undefined)?.entries)
     .filter((v): v is Set<unknown> => v instanceof Set);
-  expect(sets).toHaveLength(4); // state, connection, ephemeral, refusals
+  expect(sets).toHaveLength(6); // state, connection, ephemeral, refusals, events, resets
   return sets.reduce((n, s) => n + s.size, 0);
 }
