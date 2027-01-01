@@ -241,8 +241,10 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 			SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
 		}),
 		gateway.WithExpiryClock(expiryClock{now: now}),
-		gateway.WithRevokeSpread(cmp.Or(o.revokeSpread, gateway.DefaultRevokeSpread)),
 		gateway.WithPresenceIntervals(cfg.PresenceIntervals()),
+	}
+	if o.revokeSpread > 0 {
+		gwOpts = append(gwOpts, gateway.WithRevokeSpread(o.revokeSpread))
 	}
 	if len(cfg.AllowedOrigins) > 0 {
 		gwOpts = append(gwOpts, gateway.WithOriginPatterns(cfg.AllowedOrigins...))

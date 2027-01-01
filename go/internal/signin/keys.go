@@ -1,6 +1,7 @@
 package signin
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,8 +17,8 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 )
 
-// KeyLead is how long before its first use a new signing key is made. By then every server has read it
-// (the files are read again within 5 minutes), so none meets a token it cannot check.
+// KeyLead is how long before its first use a new signing key is made: time to bring it to every server.
+// Bringing it late does no harm (see Keys).
 const KeyLead = 15 * time.Minute
 
 // Key is one of Aether's own signing keys in the file.
@@ -44,28 +46,35 @@ func NewKey(now time.Time) Key {
 }
 
 type signingKey struct {
-	id      string
-	private ed25519.PrivateKey
-	from    time.Time
+	id       string
+	private  ed25519.PrivateKey
+	signFrom time.Time // as the file says
+	from     time.Time // when this server signs with it: not before it has known it for a while
 }
 
 // Keys are Aether's signing keys as this server last read them. Any of them checks a token. The one
 // that signs is the newest whose time has come, so that every server changes over by itself.
+//
+// A token is refused by a server that does not know its key yet. So a server holds back with a key that
+// it learns while it runs, until the others have had the time to read it as well.
 type Keys struct {
-	now func() time.Time
+	now  func() time.Time
+	hold time.Duration
 
 	mu   sync.RWMutex
-	keys []signingKey
+	keys []signingKey // by from
 }
 
-// NewKeys returns an empty set on the given clock. Load fills it.
-func NewKeys(now func() time.Time) *Keys { return &Keys{now: now} }
+// NewKeys returns an empty set on the given clock. Load fills it. hold is how long a server waits
+// before it signs with a key that it did not have at its start: longer than any server takes to read
+// the file again.
+func NewKeys(now func() time.Time, hold time.Duration) *Keys { return &Keys{now: now, hold: hold} }
 
 // Load replaces the keys with the ones in data. If data is not good, nothing changes.
 func (k *Keys) Load(data []byte) error {
 	var f keyFile
 	// No error here repeats anything from the file: what is in the wrong place may be a key.
-	if err := strictJSON(data, &f); err != nil {
+	if err := strictJSON(data, &f, "keys", "kid", "privateKey", "signFrom"); err != nil {
 		if syntax := new(json.SyntaxError); errors.As(err, &syntax) {
 			return fmt.Errorf("not a list of signing keys: no JSON from byte %d on", syntax.Offset)
 		}
@@ -74,6 +83,8 @@ func (k *Keys) Load(data []byte) error {
 	if len(f.Keys) == 0 {
 		return errors.New("there is no signing key in it")
 	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
 	var errs []error
 	keys := make([]signingKey, 0, len(f.Keys))
 	for i, e := range f.Keys {
@@ -89,7 +100,14 @@ func (k *Keys) Load(data []byte) error {
 		if e.SignFrom.IsZero() {
 			bad("signFrom is missing")
 		}
-		next := signingKey{id: e.ID, private: ed25519.NewKeyFromSeed(seed), from: e.SignFrom}
+		next := signingKey{id: e.ID, private: ed25519.NewKeyFromSeed(seed), signFrom: e.SignFrom, from: e.SignFrom}
+		if i := slices.IndexFunc(k.keys, func(o signingKey) bool { return o.id == e.ID }); i >= 0 {
+			if k.keys[i].signFrom.Equal(e.SignFrom) {
+				next.from = k.keys[i].from
+			}
+		} else if ready := k.now().Add(k.hold); len(k.keys) > 0 && ready.After(next.from) {
+			next.from = ready
+		}
 		for _, o := range keys {
 			if o.id == next.id {
 				bad("its kid is there twice")
@@ -97,7 +115,7 @@ func (k *Keys) Load(data []byte) error {
 			if o.private.Equal(next.private) {
 				bad("its privateKey is there twice")
 			}
-			if o.from.Equal(next.from) {
+			if o.signFrom.Equal(next.signFrom) {
 				bad("another key has the same signFrom: which one signs?")
 			}
 		}
@@ -106,26 +124,28 @@ func (k *Keys) Load(data []byte) error {
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	k.mu.Lock()
+	slices.SortFunc(keys, func(a, b signingKey) int {
+		return cmp.Or(a.from.Compare(b.from), a.signFrom.Compare(b.signFrom))
+	})
 	k.keys = keys
-	k.mu.Unlock()
 	return nil
 }
 
-// signer is the newest key whose time has come. Before any has, it is the first that will: a first key
+// signer is the newest key whose time has come. Before any has, it is the first that will: an only key
 // is good at once.
 func (k *Keys) signer() (signingKey, bool) {
 	now := k.now()
 	k.mu.RLock()
 	defer k.mu.RUnlock()
-	var best signingKey
-	for _, key := range k.keys {
-		due, bestDue := !key.from.After(now), !best.from.After(now)
-		if best.private == nil || (due && !bestDue) || (due == bestDue && key.from.After(best.from) == due) {
-			best = key
+	if len(k.keys) == 0 {
+		return signingKey{}, false
+	}
+	for _, key := range slices.Backward(k.keys) {
+		if !key.from.After(now) {
+			return key, true
 		}
 	}
-	return best, best.private != nil
+	return k.keys[0], true
 }
 
 // Algorithms implements gateway.KeySource.

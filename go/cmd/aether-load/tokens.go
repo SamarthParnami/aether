@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,16 +53,27 @@ func (l tokenLoad) run(ctx context.Context) (*tokenReport, error) {
 	}
 	r := &tokenReport{Load: l, Answers: map[string]int{}, Breaches: []string{}}
 	if l.BaselineURL != "" {
+		var failed atomic.Int64
 		b := l.pace(ctx, func(int) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.BaselineURL, nil)
 			if err != nil {
+				failed.Add(1)
 				return
 			}
-			if resp, err := client.Do(req); err == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
+			resp, err := client.Do(req)
+			if err != nil {
+				failed.Add(1)
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				failed.Add(1)
 			}
 		})
+		if n := failed.Load(); n > 0 {
+			return nil, fmt.Errorf("%d of %d requests to -baseline-url failed", n, l.count())
+		}
 		r.Baseline = &b
 	}
 

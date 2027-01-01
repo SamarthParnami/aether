@@ -89,7 +89,7 @@ func buildAuth(cfg Config, now func() time.Time, m *metrics) (signIn, error) {
 			return signIn{}, fmt.Errorf("AETHER_JWT_*: %w", err)
 		}
 	case AuthSecret:
-		secrets, keys := signin.NewSecrets(), signin.NewKeys(now)
+		secrets, keys := signin.NewSecrets(), signin.NewKeys(now, keyHoldRefreshes*cfg.SignIn.Refresh)
 		secretsFile, err := signin.Watch(cfg.SignIn.SecretsFile, secrets.Load)
 		if err != nil {
 			return signIn{}, fmt.Errorf("AETHER_SECRETS_FILE: %s: %w", cfg.SignIn.SecretsFile, err)

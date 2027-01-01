@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -399,5 +400,74 @@ func TestTokenAddressOutlivesTheSockets(t *testing.T) {
 	}
 	if got := httpStatus(t, "http://"+tokens); got != 0 { // 0: nobody answers
 		t.Errorf("the token address still answers after the drain: %d", got)
+	}
+}
+
+// Whatever a start opened is closed again when it fails, and when the node stops.
+func TestTheTokenListenerAndTheWatchersStopWithTheNode(t *testing.T) {
+	f := newSignInFiles(t)
+	_, e := newTestSecret(t, "lesson-service")
+	f.setSecrets(e)
+	f.setKeys(signin.NewKey(time.Now()))
+
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = taken.Close() }()
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := free.Addr().String()
+	_ = free.Close()
+	// The admin listener opens after the token listener.
+	cfg := testConfig(t, "no-start", f.env(map[string]string{"AETHER_TOKEN_ADDR": addr, "AETHER_ADMIN_ADDR": taken.Addr().String()}))
+	if n, err := Start(t.Context(), cfg, WithLogger(testLogger(t))); err == nil {
+		n.Close()
+		t.Fatal("it started on a port that is taken")
+	}
+
+	for name, stop := range map[string]func(*Node){
+		"Close": (*Node).Close,
+		"Drain": func(n *Node) { _ = n.Drain(t.Context()) },
+	} {
+		f.setSecrets(e)
+		// On the very port of the start that failed: it must be free again.
+		n := startNode(t, testConfig(t, "stops", f.env(map[string]string{"AETHER_TOKEN_ADDR": addr})))
+		stop(n)
+		if got := httpStatus(t, "http://"+addr); got != 0 {
+			t.Errorf("after %s the token address still answers: %d", name, got)
+		}
+		if err := os.Remove(f.secrets); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond) // five refreshes
+		if err := n.m.signInFiles["secrets"].Err(); err != nil {
+			t.Errorf("after %s the list is still read: %v", name, err)
+		}
+	}
+}
+
+// Tokens are made and checked by the node's clock, like every other deadline of it.
+func TestTokensGoByTheNodesClock(t *testing.T) {
+	f := newSignInFiles(t)
+	secret, e := newTestSecret(t, "lesson-service")
+	f.setSecrets(e)
+	f.setKeys(signin.NewKey(time.Now()))
+	n := startNode(t, testConfig(t, "ahead", f.env(nil)), WithClock(func() time.Time { return time.Now().Add(time.Hour) }))
+	_, token := askToken(t, n.TokenAddr().String(), secret, "alice") // for 10 minutes
+	signInToClass(t.Context(), t, n.HTTPAddr().String(), token, "alice")
+
+	raw, err := base64.RawURLEncoding.DecodeString(strings.Split(token, ".")[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims struct{ Exp int64 }
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if left := time.Until(time.Unix(claims.Exp, 0)); left < time.Hour || left > time.Hour+10*time.Minute {
+		t.Errorf("the token ends in %v by the real clock, want an hour more than it lasts", left)
 	}
 }

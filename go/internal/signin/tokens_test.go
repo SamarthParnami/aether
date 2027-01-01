@@ -28,7 +28,7 @@ type server struct {
 
 func newServer(t *testing.T, c *clock, keys []Key, entries ...Entry) *server {
 	t.Helper()
-	s := &server{secrets: NewSecrets(), keys: NewKeys(c.now), clock: c}
+	s := &server{secrets: NewSecrets(), keys: NewKeys(c.now, 0), clock: c}
 	load(t, s.secrets, entries...)
 	loadKeys(t, s.keys, keys...)
 	tokens, err := NewTokens(s.secrets, s.keys, c.now, func(c Caller, code string) {
@@ -186,7 +186,10 @@ func TestBodiesThatAreNotARequest(t *testing.T) {
 		"a longer id":               strings.Replace(good, "user-42", long, 1),
 		"too many rooms":            strings.Replace(good, `"maths-7b"`, strings.Repeat(`"a",`, 50)+`"a"`, 1),
 		"a token that gets too big": strings.Replace(good, `"role"`, `"name":"`+strings.Repeat("x", 9000)+`","role"`, 1),
-		"a huge body":               strings.Replace(good, `"role"`, `"name":"`+strings.Repeat("x", 40000)+`","role"`, 1),
+		"a huge body":               good + strings.Repeat(" ", 32<<10),
+		"a field in capitals":       strings.Replace(good, `"role"`, `"ROLE"`, 1),
+		"an id with a hidden part":  strings.Replace(good, "user-42", `user\u200b-42`, 1),
+		"an id that turns around":   strings.Replace(good, "user-42", `user\u202e-42`, 1),
 	} {
 		if a := srv.post(t, secret, body); a.status != 400 || a.Code != CodeInvalidRequest || a.Token != "" {
 			t.Errorf("%s: %d %s %s, want 400", name, a.status, a.Code, a.Message)
