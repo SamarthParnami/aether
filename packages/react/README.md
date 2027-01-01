@@ -1,7 +1,7 @@
 # @aether-rt/react
 
 React hooks over the Aether SDK. A room recovers by itself after any failure, so an app built on
-these never needs to ask for a page reload.
+these never needs to ask for a page reload. New here? [Start with this page](../../docs/sdk.md).
 
 ```tsx
 import { createClient } from '@aether-rt/client';
@@ -14,16 +14,24 @@ const client = createClient({
   getToken: async ({ roomId }) => (await fetchToken(roomId)) ?? null,
 });
 
-<AetherProvider client={client}>
-  <RoomProvider roomId="maths-7b">
-    <Lesson />
-  </RoomProvider>
-</AetherProvider>;
+export const App = () => (
+  <AetherProvider client={client}>
+    <RoomProvider roomId="maths-7b">
+      <Lesson />
+    </RoomProvider>
+  </AetherProvider>
+);
 
 function Lesson() {
   const [topic, setTopic, { pending, error }] = useRoomState<string>('topic');
   const { status, pendingCommits } = useConnection();
-  …
+  return (
+    <label>
+      Topic <input value={topic ?? ''} onChange={(e) => void setTopic(e.target.value)} />
+      {pending && 'saving…'} {error?.message}
+      {status !== 'live' && `${status}, ${pendingCommits} waiting`}
+    </label>
+  );
 }
 ```
 

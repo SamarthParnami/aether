@@ -2,7 +2,9 @@ import { defineConfig, devices } from '@playwright/test';
 
 const NODE = '**/node/*.spec.ts'; // the SDK alone, in Node: no browser needed
 const PHONE = '**/phone/*.spec.ts'; // the sample app: needs an emulator, see examples/phone
-const NO_PAGE = [NODE, PHONE];
+// The packed packages and the docs, in a project of their own; needs npm's registry.
+const OUTSIDE = '**/outside/*.spec.ts';
+const NO_PAGE = [NODE, PHONE, OUTSIDE];
 const CHROMIUM_ONLY = ['**/hidden.spec.ts', '**/leak.spec.ts'];
 
 export default defineConfig({
@@ -18,6 +20,7 @@ export default defineConfig({
   use: { trace: 'off' },
   projects: [
     { name: 'node', testMatch: NODE },
+    { name: 'outside', use: devices['Desktop Chrome'], testMatch: OUTSIDE },
     { name: 'chromium', use: devices['Desktop Chrome'], testIgnore: NO_PAGE },
     {
       name: 'firefox',
