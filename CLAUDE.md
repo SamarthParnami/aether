@@ -54,13 +54,15 @@ cd go && go test -race ./internal/roomruntime/...  # one package
 cd go && go test -run TestDST_FailoverConvergence ./internal/roomruntime/  # the chaos sweep
 yarn install --immutable && yarn test              # TS (needs `buf generate` first)
 yarn lint && yarn typecheck && yarn format:check   # TS checks (mirror CI)
+yarn demo                                          # the demo classroom on a real local server
+yarn e2e                                           # its browser tests (see apps/web/README.md)
 yarn verify:dual-build                             # build both formats + load each via require()/import()
 ```
 
 ### TS packages ship ESM **and** CommonJS
 
 Each package builds twice — `dist/esm` (the `import` condition) and `dist/cjs` (the `require`
-condition) — so Node tooling can `require('@aether/client')`. Three pieces make it work, and all
+condition) — so Node tooling can `require('@aether-rt/client')`. Three pieces make it work, and all
 three are load-bearing:
 
 - **`tsconfig.esm.json` / `tsconfig.cjs.json`** per package do the emitting; the package's plain
@@ -111,10 +113,26 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`ownerrpc`** — Connect `RoomService` server over a `Runtime`; maps `ErrNotOwner`/`ErrConflict`/`ErrFenced` →
   `FAILED_PRECONDITION`.
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
-  supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`.
+  supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`, and a new
+  token on the open connection (`refresh.go`: same person, still allowed in every joined room).
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
+- **`presence`** — pure: the beat-interval settings (`Intervals`: default 30 s, accepted 20–120 s, 20 s
+  hard floor) and the owner's per-room leave table (`Tracker`: per connection, keyed by the beat's
+  origin client id as clients key peers; gone after 3 × interval + 10 s). The gateway range-checks
+  beats and advertises the default in `Joined`; `roomruntime` runs one timer per room on the injected
+  clock and broadcasts the owner's `Presence{leaving}` with the silent connection's id as its origin.
+  Memory only.
 - **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
   broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
+- **`signin`** — sign-in with secrets (`AETHER_AUTH_MODE=secret`): which backend asks for a token and the
+  most it may get (the `Adapter` slot; `Secrets` is the first), the tokens themselves (`POST /v1/token`, on a
+  listener of its own) and the keys that sign them. Both files are read again while the node runs. A
+  leaked secret closes its connections through `gateway.Principal.Revoked`. What the address answers is
+  pinned by `testdata/signin/cases.json`, which the server SDKs share. See [docs/sign-in.md](docs/sign-in.md).
+- **`protocol`** — helpers over the wire types, and the size caps in `limits.go`: encoded event body
+  64 KiB, ephemeral body 16 KiB, client WS frame 128 KiB (over it the gateway closes 1009). Over a body
+  cap the answer is a definite `INVALID`, never a retryable code; the owner re-checks the event cap
+  itself, and owners mount `ownerrpc.NewHandler` (512 KiB request limit). The TS SDK's cap must match.
 
 ## Load-bearing invariants (do not break these)
 
@@ -161,9 +179,10 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   unset. Production must inject a shared cluster secret (every gateway must share it).
 - **`ErrNotOwner` is expected**, not exceptional — the gateway re-resolves the owner and retries; the
   owner-side single-threaded DST can't reach it, but the gateway path can.
-- **`Runtime` uses one global mutex** across all rooms and holds it across the append — a Phase-1
-  simplification. Fan-out happens *outside* the lock on purpose (a slow subscriber must not stall
-  commits or deadlock a re-entrant call).
+- **`Runtime` has one lock per room, held across that room's store calls, plus `r.mu`, which guards the
+  maps and is NEVER held across a store call.** Order: room lock, then `r.mu`. State read under `r.mu`
+  may be stale once a store call has answered; check again (`servesLocked`). Fan-out happens *outside*
+  both on purpose (a slow subscriber must not stall commits or deadlock a re-entrant call).
 - **The status in `01-design-backbone.md` header ("pre-build") is stale** — Phase 1 is well underway.
   Trust the code and [REPO-INDEX.md](REPO-INDEX.md) for current state.
 

@@ -1,5 +1,6 @@
 'use client';
 
+import type { Platform } from '@aether-rt/client';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { type EphemeralInit, useBroadcast, useEphemeral } from './ephemeral.js';
@@ -29,10 +30,11 @@ export function useCursorSender(
   participantId: string,
   minIntervalMs = DEFAULT_INTERVAL_MS,
 ): { move: (x: number, y: number, slideIndex: number) => void; hide: () => void } {
+  const { platform } = useRoom();
   const broadcast = useBroadcast(minIntervalMs);
   const sender = useMemo(
-    () => new PointerSender(broadcast, participantId),
-    [broadcast, participantId],
+    () => new PointerSender(broadcast, participantId, platform),
+    [broadcast, participantId, platform],
   );
   useEffect(() => sender.start(), [sender]);
   return sender;
@@ -46,23 +48,21 @@ class PointerSender {
   constructor(
     private readonly broadcast: (signal: EphemeralInit) => void,
     private readonly participantId: string,
+    private readonly platform: Platform,
   ) {}
 
   start(): () => void {
     this.running = true;
-    const onVisibility = (): void => {
-      if (document.visibilityState === 'hidden') this.hide();
-    };
-    document.addEventListener('visibilitychange', onVisibility);
+    const stop = this.platform.onBackground(() => this.hide());
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
+      stop();
       this.hide();
       this.running = false;
     };
   }
 
   readonly move = (x: number, y: number, slideIndex: number): void => {
-    if (!this.running || document.visibilityState === 'hidden') return;
+    if (!this.running || this.platform.inBackground()) return;
     const { participantId } = this;
     const report = (): void =>
       this.broadcast({ kind: { case: 'cursor', value: { participantId, x, y, slideIndex } } });

@@ -47,7 +47,7 @@ func (m *Memory) Claim(
 	switch {
 	case !held:
 		// Free (unowned or expired): take it as a fresh ownership and bump the token, so a
-		// previous owner's stale writes can be fenced out once the token is the log's epoch.
+		// previous owner's stale writes are fenced out (the token is the log's epoch).
 		l := Lease{Owner: owner, Addr: addr, Expiry: now.Add(ttl), Token: cur.Token + 1}
 		m.leases[roomID] = l
 		return l, true, nil

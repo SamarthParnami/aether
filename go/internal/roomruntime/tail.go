@@ -2,9 +2,10 @@ package roomruntime
 
 import (
 	"context"
-	"time"
+	"errors"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
 
 // Tail streams a room's committed events to send in strict room_seq order, gap-free, starting just
@@ -19,7 +20,10 @@ import (
 // is simpler than forwarding fan-out events and repairing their order, with the same guarantee.
 //
 // Ownership is confirmed once at the start: a non-owner returns ErrNotOwner so the caller (gateway)
-// prefers the real owner, which has the live fan-out for low-latency delivery. The stream then runs
+// prefers the real owner, which has the live fan-out for low-latency delivery. The open stream is
+// then registered with the node, and that registration is what keeps the room's lease renewed by
+// the background loop (RenewOwned) for as long as anyone is reading — the stream itself never
+// touches the coordinator again. The stream then runs
 // without holding the room lock, and tolerates a mid-stream re-home: because the log is shared, a
 // poll tick (tailPoll) re-reads it every interval even when no fan-out wake arrives — so if the room
 // moves to another node (whose commits fire ITS fan-out, not ours), this reader still picks up the
@@ -29,8 +33,9 @@ import (
 // fan-out will later deliver cross-node wakes directly, but the poll stays the floor beneath it —
 // re-reading the bus-independent log is what keeps reads correct even if Redis itself is down.
 //
-// (A fromSeq below the log floor — once compaction exists — will return a "too old" signal so the
-// caller can fall back to a snapshot. No floor exists yet, so every fromSeq is replayable today.)
+// If the room's log starts over (it expired while it was open), Tail returns logstore.ErrCursorAhead, at
+// the start or later on: the cursor is of a log that is gone, and the caller has to start from a snapshot.
+// (Once compaction exists, a fromSeq below the log floor will need its own signal for the same.)
 func (r *Runtime) Tail(
 	ctx context.Context, roomID string, fromSeq uint64, send func(*aetherv1.Event) error, opts ...TailOption,
 ) error {
@@ -39,12 +44,11 @@ func (r *Runtime) Tail(
 		o(&cfg)
 	}
 
-	r.mu.Lock()
-	err := r.acquire(ctx, roomID)
-	r.mu.Unlock()
+	set, err := r.openStream(ctx, roomID)
 	if err != nil {
 		return err
 	}
+	defer r.closeStream(roomID, set)
 
 	// Subscribe BEFORE the first read so no commit slips through the replay→live seam. The handler
 	// only signals "something changed" into a coalescing one-slot channel; the events are read from
@@ -59,41 +63,38 @@ func (r *Runtime) Tail(
 	defer sub.Cancel()
 
 	// A poll tick re-reads the log even with no wake, bounding read staleness if this node isn't
-	// the one being woken (a re-home moved commits to another node's fan-out). It also RENEWS the
-	// lease (see the tick branch below).
-	//
-	// NOT SIM-DRIVABLE, and this is the one timer in the package that isn't. WithClock injects
-	// r.now, which time.NewTicker does not consult, so the DST harness cannot drive this loop —
-	// which now matters more than it used to, because the renewal below decides whether a room held
-	// only by readers keeps its lease. Every test of that has to sleep through real intervals, and
-	// sleep-based timing tests go intermittent on a loaded box, where the natural response is to
-	// raise the sleep rather than to notice the seam is missing.
-	//
-	// Deliberately not fixed here: the queued per-room renewal loop moves renewal OFF this tick
-	// entirely, so the timer that needs to be injectable is that loop's, not this one. Doing it now
-	// would build the seam around a caller about to move.
-	//
-	// When it does land, the seam must NOT be func(time.Duration) *time.Ticker. A fake has to
-	// construct &time.Ticker{C: ch}, i.e. outside NewTicker, and on go1.26 that accepts Stop but
-	// PANICS on Reset ("time: Reset called on uninitialized Ticker") — which this loop calls on
-	// every fan-out wake, just below. So such a fake survives construction and teardown and then
-	// dies on the first commit into the room, which is worse than having no seam. Pass a channel
-	// plus a stop func instead.
-	//
-	// Note how narrow the failing case is, because it is what makes it hard to attribute: the wake
-	// comes from THIS node's fan-out, so the panic needs a room committed to HERE. A room being read
-	// here while it is written on another node never wakes, never calls Reset, and never fails — so
-	// a re-homed room would survive such a fake entirely, and it would only surface once writes came
-	// home.
-	ticker := time.NewTicker(r.tailPoll)
+	// the one being woken (a re-home moved commits to another node's fan-out). It runs on the
+	// injectable Ticker (WithTicker), so a test can fire it by hand.
+	ticker := r.newTicker(r.tailPoll)
 	defer ticker.Stop()
 
 	next := fromSeq + 1 // the next room_seq we owe the caller
 	ready := cfg.ready  // fired once, then nil
+	read := false       // whether the log has been read from this stream's cursor once
 	for {
 		events, err := r.log.Read(ctx, roomID, next-1) // events with room_seq > next-1
 		if err != nil {
+			if errors.Is(err, logstore.ErrCursorAhead) && read {
+				// The log had this cursor when this stream last read. (In a first read it is only what
+				// some client says, and proves nothing about the room.) If the stream's set is no longer
+				// the room's, it has been ended already, and the streams there now are of the new log.
+				r.mu.Lock()
+				if r.active[roomID] == set {
+					r.noteStartedOverLocked(roomID, next-1, 0)
+				}
+				r.mu.Unlock()
+			}
 			return err
+		}
+		// From here a log shorter than this ends the stream (ensureRoom), so it comes before ready.
+		set.gave(next - 1 + uint64(len(events))) // a Read has no gaps
+		read = true
+		select {
+		case <-set.ended:
+			// Before anything read is passed on: if the room started over, this read may be of the new
+			// log, and the cursor is of the old one.
+			return set.why
+		default:
 		}
 		// Held, subscribed, and read from fromSeq: from here this stream can serve every event, so
 		// this — not the subscribe above — is the moment it is real. After the first SUCCESSFUL
@@ -116,66 +117,33 @@ func (r *Runtime) Tail(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-set.ended:
+			// This node's ownership of the room ended (lost, refused by the log, released, or
+			// shutting down): hand the reader back so its gateway re-subscribes at the new owner.
+			return set.why
 		case <-wake:
 			// A commit on this node fired its fan-out — read everything new, and push the poll out:
 			// the backstop should only fire after tailPoll of actual silence, so a healthy
 			// (wake-fed) stream does ~zero empty log reads. Only this goroutine touches the ticker.
 			ticker.Reset(r.tailPoll)
-		case <-ticker.C:
-			// Poll fallback — pick up another node's writes (after a re-home) or any missed wake —
-			// and RENEW, because reading is serving too.
+		case <-ticker.C():
+			// Poll fallback — pick up another node's writes (after a re-home) or any missed wake.
 			//
-			// Ownership is claim-on-serve and only the write paths were serving, so a room with
-			// readers and no writers — a class where everyone is subscribed and nobody is
-			// committing — lost its lease after one TTL while this node went on streaming it.
-			// Lease liveness and "is this node serving the room" had drifted apart, which is what
-			// made WithMaxRooms under-count: rooms held and streamed, but invisible to a gate that
-			// counts live leases.
+			// It deliberately does NOT renew or re-acquire the lease. It used to, and three things
+			// were wrong with that: acquire CLAIMS, so a reader undid a graceful Release within one
+			// interval and a node whose lease had lapsed re-took the room just for having a reader;
+			// the renewal ran once per SUBSCRIBER, so a 30-student class meant 30 conditional writes
+			// per interval to one lease row; and each held a lock across a coord round-trip. Renewal is now one coord.Renew per held room per pass, off this path entirely
+			// (RenewOwned), driven by the stream registration above.
 			//
-			// This is why tailPoll must stay comfortably under the lease TTL — the renewal interval
-			// IS the poll interval, so a poll longer than the TTL lets an actively-read room lapse
-			// between ticks and be re-admitted through the capacity gate.
-			//
-			// The renewal is BEST-EFFORT and never fatal to the stream. Every failure mode is a
-			// reason to keep serving, not to stop:
-			//
-			//   - ErrNotOwner: a placement loser's watchers keep reading CORRECTLY, because Tail
-			//     reads events from the shared log and never from fan-out, so the loser converges
-			//     on the winner's commits within one poll tick. TestTailPollSurvivesReHome pins
-			//     exactly that. (There is an argument for the opposite — a per-tick ownership check
-			//     that stops a loser serving a lagging read path — but it would reverse a tested
-			//     guarantee, so it wants deciding on its own, not as a side effect of a capacity
-			//     fix. See Runtime.Shutdown, where the same tension is recorded.)
-			//   - ErrCoordUnavailable: not knowing whether we still hold the lease is not evidence
-			//     that we do not, exactly as acquire itself refuses to render an unanswered claim as
-			//     ErrNotOwner. Returning here would let a store blip shorter than one poll interval
-			//     disconnect every reader on the node at once — ambiguity must freeze, not drop.
-			//   - ErrDraining / ErrAtCapacity: these gate ADMISSION. Letting them reach an
-			//     established stream is precisely the "cut every live session the instant preStop
-			//     fired" that gating admission-only exists to prevent.
-			//
-			// So the tick renews when it can and is silent when it cannot. Reads stay correct
-			// regardless, because they come from the shared log rather than from ownership.
-			//
-			// TODO(observability): a renewal that never succeeds — coord down, or the room
-			// permanently refused — silently returns this node to under-counting its own capacity,
-			// which is the defect this renewal was added to fix, with no signal. The package has no
-			// logger or metrics yet, so there is nowhere to put it; when observability lands this
-			// wants a counter. Membership had the same shape of problem — a View that could not
-			// tell "no rows" from "rows, all expired" — and now returns ErrFleetExpired for the
-			// second; this wants the equivalent signal, since its only symptom is otherwise a
-			// graph that stopped moving.
-			//
-			// RENEW, never TAKE. acquire claims, and a claim takes any room that is free or whose
-			// lease lapsed — so an unguarded tick would let this node's own reader undo a Release
-			// within one poll (the survivor that was promised the room loses it again), and let a
-			// node whose lease lapsed seize the room back from whoever re-homed it, merely because
-			// it still had a reader. Only a room this node still holds is renewed.
-			r.mu.Lock()
-			if r.holdsLocked(roomID, r.now()) {
-				_ = r.acquire(ctx, roomID)
-			}
-			r.mu.Unlock()
+			// So nothing on this path calls the coordinator, and a drain or a full node cannot cut an
+			// established reader here. What ends a stream is the renewal pass, through set.ended
+			// above, once this node's ownership has ended: the lease lost or refused by the log, or
+			// a confirmed lease that ran out during a coord brownout
+			// (TestRenewErrorKeepsServingUntilTheConfirmedLeaseRunsOut).
+			// Until then a placement loser's watchers keep reading CORRECTLY, because events come
+			// from the shared log and never from fan-out, so the loser converges on the winner's
+			// commits within one poll tick (TestTailPollSurvivesReHome).
 		}
 	}
 }

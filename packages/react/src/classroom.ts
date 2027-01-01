@@ -1,6 +1,6 @@
 'use client';
 
-import type { Room } from '@aether/client';
+import type { Room } from '@aether-rt/client';
 import {
   type ClassroomOverrides,
   type ClassroomState,
@@ -9,7 +9,7 @@ import {
   type MutePin,
   type SlidePin,
   type SlidePosition,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { useCallback } from 'react';
 
 import { type CommitState, useCommit, useCommitScope } from './commit.js';
