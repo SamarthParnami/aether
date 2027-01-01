@@ -223,7 +223,7 @@ async function serve(dir: string, backendPort: number) {
         request({ host: '127.0.0.1', port: backendPort, path: url, method, headers }, (answer) => {
           res.writeHead(answer.statusCode ?? 500, answer.headers);
           answer.pipe(res);
-        }),
+        }).on('error', () => res.destroy()), // the backend stops at the end, whoever asks
       );
     const file = files.get(url === '/' ? '/index.html' : url);
     if (!file) return void res.writeHead(404).end();
