@@ -144,34 +144,40 @@ test('a secret leaks: its people are closed one by one, and come back on the nex
     names.map((name) => lesson.join(name, { client: school.app(name) })),
   );
   const ola = await lesson.join('ola', { client: homework.app('ola') });
+  // Somebody took a token along. It works, until the leak is known.
   const stolen = await school.signIn({ user: 'mallory', role: 'tutor', roomId: lesson.room });
+  const mallory = (): Room =>
+    new Room({
+      roomId: lesson.room,
+      client: createClient({ url: `ws://127.0.0.1:${node.port}/v1/ws`, getToken: () => stolen }),
+    });
+  const before = mallory();
+  await before.connect();
+  before.close();
 
   school.use(next.secret);
-  const closedAt: number[] = [];
-  for (const { room } of people)
+  const closedAt = new Map<string, number>(); // the first time: a write while it is down tells us again
+  for (const { name, room } of people)
     room.subscribeConnection(() => {
-      if (room.status() === 'reconnecting') closedAt.push(Date.now());
+      if (room.status() === 'reconnecting' && !closedAt.has(name)) closedAt.set(name, Date.now());
     });
   await node.setSecrets({ ...leaked.entry, leaked: true }, next.entry, other.entry);
   await untilSecret(node, leaked.secret, false);
   const writing = Promise.all([...people, ola].map((p) => p.write(1, 130, 500)));
-  // Whoever took a token along cannot use it either.
-  const thief = new Room({
-    roomId: lesson.room,
-    client: createClient({ url: `ws://127.0.0.1:${node.port}/v1/ws`, getToken: () => stolen }),
-  });
-  thief.connect().catch(() => undefined);
+  const after = mallory();
+  after.connect().catch(() => undefined);
 
-  await expect.poll(() => closedAt.length, { timeout: 75_000 }).toBe(people.length);
+  await expect.poll(() => closedAt.size, { timeout: 75_000 }).toBe(people.length);
   await writing;
-  expect(thief.status()).not.toBe('live');
-  thief.close();
+  expect(after.clientId(), 'the stolen token never got in again').toBeUndefined();
+  after.close();
   await verify([...people, ola], lesson, school);
   for (const { name, drops } of people) {
     expect(drops, name).toEqual([{ code: CLOSE_TOKEN_ENDED, reason: 'token revoked' }]);
     expect(school.asked.get(name), `${name} asked for one new token`).toBe(2);
   }
-  expect(Math.max(...closedAt) - Math.min(...closedAt), 'not all at once').toBeGreaterThan(5_000);
+  const times = [...closedAt.values()];
+  expect(Math.max(...times) - Math.min(...times), 'not all at once').toBeGreaterThan(5_000);
   expect(ola.drops).toEqual([]);
   expect([...school.failures, ...homework.failures]).toEqual([]);
   await Promise.all([school.stop(), homework.stop()]);
@@ -270,7 +276,7 @@ test('Aether is down, and a school full of phones asks for tokens again and agai
     await sleep(ms);
     return { ok: tookMs.ok, failed: tookMs.failed, calls: way.accepted - before };
   };
-  const p95 = (v: number[]): number => v.sort((a, b) => a - b)[Math.floor(v.length * 0.95)] ?? 0;
+  const p95 = (v: number[]): number => v.sort((a, b) => a - b)[Math.floor(v.length * 0.95)] ?? NaN;
 
   way.set('refuse');
   const phones = Promise.all(Array.from({ length: PHONES }, (_, n) => phone(n)));
@@ -289,6 +295,8 @@ test('Aether is down, and a school full of phones asks for tokens again and agai
   // Worse than down: everything is taken, and nothing is answered.
   way.set('blackhole');
   const silent = await during(6_000);
+  expect(silent.ok).toEqual([]);
+  expect(silent.failed.length, 'each phone heard at least once').toBeGreaterThanOrEqual(PHONES);
   expect(p95(silent.failed)).toBeLessThan(5_000); // an app gives its backend 8 to 10 seconds
   way.set('pass');
   way.cut(); // those that hang would never be answered
