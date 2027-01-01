@@ -9,7 +9,9 @@ on:
       - 'packages/client/**'
       - 'packages/protocol/**'
       - 'packages/react/**'
+      - 'packages/react-native/**'
       - 'packages/server/**'
+      - 'docs/sdk.md'
       - 'proto/**'
       - 'go/**'
       - 'testdata/signin/**'
@@ -42,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [node, chromium, firefox, webkit]
+        project: [node, outside, chromium, firefox, webkit]
     env:
       REPEAT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeat || '5' }}
     steps:
@@ -61,6 +63,6 @@ jobs:
       - name: Generate protobuf code
         run: buf generate
       - run: yarn install --immutable
-      - run: yarn workspace @aether/web playwright install --with-deps ${{ matrix.project }}
+      - run: yarn workspace @aether/web playwright install --with-deps ${{ matrix.project == 'outside' && 'chromium' || matrix.project }}
         if: matrix.project != 'node'
       - run: yarn e2e --project=${{ matrix.project }} --repeat-each="$REPEAT"

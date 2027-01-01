@@ -67,6 +67,7 @@ export class AetherNode {
       env: {
         PATH: process.env.PATH,
         AETHER_NODE_ID: 'e2e',
+        AETHER_ALLOWED_ORIGINS: 'http://127.0.0.1:*',
         AETHER_HTTP_ADDR: `127.0.0.1:${this.port}`,
         AETHER_TOKEN_ADDR: `127.0.0.1:${this.tokenPort}`,
         AETHER_RPC_ADDR: '127.0.0.1:0',

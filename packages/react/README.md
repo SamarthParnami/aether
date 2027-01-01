@@ -1,7 +1,7 @@
 # @aether-rt/react
 
 React hooks over the Aether SDK. A room recovers by itself after any failure, so an app built on
-these never needs to ask for a page reload.
+these never needs to ask for a page reload. New here? [Start with this page](../../docs/sdk.md).
 
 ```tsx
 import { createClient } from '@aether-rt/client';
@@ -14,16 +14,24 @@ const client = createClient({
   getToken: async ({ roomId }) => (await fetchToken(roomId)) ?? null,
 });
 
-<AetherProvider client={client}>
-  <RoomProvider roomId="maths-7b">
-    <Lesson />
-  </RoomProvider>
-</AetherProvider>;
+export const App = () => (
+  <AetherProvider client={client}>
+    <RoomProvider roomId="maths-7b">
+      <Lesson />
+    </RoomProvider>
+  </AetherProvider>
+);
 
 function Lesson() {
-  const [topic, setTopic, { pending, error }] = useRoomState<string>('topic');
+  const [open, setOpen, { pending, error }] = useRoomState<boolean>('poll-open');
   const { status, pendingCommits } = useConnection();
-  …
+  return (
+    <p>
+      <button onClick={() => void setOpen(!open)}>{open ? 'Close' : 'Open'} the poll</button>
+      {pending && 'saving…'} {error?.message}
+      {status !== 'live' && `${status}, ${pendingCommits} waiting`}
+    </p>
+  );
 }
 ```
 
@@ -45,6 +53,9 @@ function Lesson() {
 - **A value changes once the room confirms it**, so every screen shows the same thing. Use `pending`
   to show that a write is on its way. Updater functions see the same hook's own
   unconfirmed write, but not one made by another component.
+- **Text that somebody types** belongs in a `useState` of its own. Set the room's value when they are done, such
+  as on blur or submit. At each key, letters would get lost while the room confirms, and each would be
+  stored for good.
 - **Setters return a promise you may ignore.** A failure shows up in `error` and is never an
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
 - **While the room is not `live`, only the newest unsent write for the same thing is kept**: the slide,
@@ -134,7 +145,8 @@ them with `createClient({ platform: { … } })`, or for one room with `options={
 - `useRoom()` returns the SDK `Room`: `status()`, `currentSeq()` and `pendingCommits()` say where it
   stands. Two clients with the same `currentSeq()` have the same state.
 - Stuck on `connecting`: the dial or the token is failing. A browser hides why a WebSocket handshake
-  was refused, so look at the server's log.
+  was refused, so look at the server's log. Often Aether does not know the address of your page yet:
+  `AETHER_ALLOWED_ORIGINS` in [their guide](../../docs/sign-in.md#let-your-web-app-in).
 - `frozen`: connected, but the room is moving to another server. A quiet room can stay `frozen` until
   the next event, which may be the user's own write, so never disable writing because of it.
 

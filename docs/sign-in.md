@@ -29,6 +29,20 @@ the others until then.
 apart from the one that apps connect to. It speaks plain HTTP, and the secret travels in a header: put
 TLS in front of it wherever the network between the two is not your own.
 
+### Let your web app in
+
+A browser says which page a connection comes from, and a node only takes it from a page on its own address.
+Name every other one in `AETHER_ALLOWED_ORIGINS`, separated by commas:
+
+```bash
+AETHER_ALLOWED_ORIGINS=https://class.example.com,localhost:*
+```
+
+Without it the page stays at "Connecting…", and the browser does not say why. Phone apps and backends are
+not asked.
+
+### The two files
+
 At start, a file that is missing or has a mistake stops the node. Later it changes nothing: the node
 goes on with what it read last, writes an error to its log, and `aether_sign_in_file_ok` drops to 0. Put an
 alert on that, because until it is fixed a secret that you marked as leaked may still be in use.
