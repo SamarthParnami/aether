@@ -5,6 +5,7 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
+	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
 // The roles a Subject may hold. They match the gateway's role claim values.
@@ -103,7 +104,7 @@ func decideKind(c caller, m protoreflect.Message, table rules) Decision {
 	// they came, so an unknown member next to a known one ("own hand" + a smuggled member 6) would be
 	// decided as the hand but logged with both; once member 6 exists, every reader that knows it
 	// folds the student's bytes as that event. Fail closed instead: deploy the gateway before clients.
-	if hasUnknown(m) {
+	if roomcore.HasUnknown(m) {
 		return deny("body carries fields this binary does not know")
 	}
 	fd := m.WhichOneof(m.Descriptor().Oneofs().ByName(kindOneof))
@@ -119,41 +120,6 @@ func decideKind(c caller, m protoreflect.Message, table rules) Decision {
 		return deny("no policy for event type " + string(fd.Name()))
 	}
 	return decideFn(c, kind.Interface())
-}
-
-// hasUnknown reports whether m, or any message nested in it, carries unknown fields (a field number
-// the schema lacks, or a known number with the wrong wire type).
-func hasUnknown(m protoreflect.Message) bool {
-	if !m.IsValid() {
-		return false
-	}
-	if len(m.GetUnknown()) > 0 {
-		return true
-	}
-	found := false
-	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		switch {
-		case fd.IsMap():
-			if fd.MapValue().Message() != nil {
-				v.Map().Range(func(_ protoreflect.MapKey, e protoreflect.Value) bool {
-					found = hasUnknown(e.Message())
-					return !found
-				})
-			}
-		case fd.IsList():
-			if fd.Message() != nil {
-				for i := range v.List().Len() {
-					if found = hasUnknown(v.List().Get(i).Message()); found {
-						break
-					}
-				}
-			}
-		case fd.Message() != nil:
-			found = hasUnknown(v.Message())
-		}
-		return !found
-	})
-	return found
 }
 
 // rule decides one oneof member. kind is that member's message, e.g. *aetherv1.HandRaise.

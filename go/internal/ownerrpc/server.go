@@ -196,8 +196,10 @@ func (s *Server) Subscribe(
 	if ce := routingError(err); ce != nil {
 		return ce
 	}
-	// TODO(compaction): when Tail gains a log-floor check, map its "from_seq too old" sentinel to
-	// connect.CodeOutOfRange too: the gateway then has the client start over from a snapshot.
+	if errors.Is(err, logstore.ErrTooOld) {
+		// The events after the cursor are no longer kept: the gateway has the client take a snapshot.
+		return connect.NewError(connect.CodeOutOfRange, err)
+	}
 	return err // a real mid-stream Send/read failure (or nil)
 }
 

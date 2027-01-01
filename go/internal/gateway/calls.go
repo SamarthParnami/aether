@@ -17,6 +17,7 @@ import (
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
+	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
 // PathCommit is where a backend writes one event to a room without joining it.
@@ -49,8 +50,8 @@ const (
 type commitCall struct {
 	room  string
 	event *aetherv1.EventBody // in the body as protobuf writes it in JSON
-	// key makes a repeat count once: for the same backend and room, whichever server takes it, for as long
-	// as the room has its log. Without one, every call counts.
+	// key makes a repeat count once: for the same backend and room, whichever server takes it, until the room
+	// has seen another thousand calls (roomcore.MaxCalls). Without one, every call counts.
 	key string
 }
 
@@ -117,7 +118,7 @@ func (s *Server) commitOnce(w http.ResponseWriter, r *http.Request) (Principal, 
 		return who, commitAnswer{}, notNow("cannot check what this backend may do")
 	}
 	commit := &aetherv1.CommitRequest{
-		RoomId: call.room, ClientId: deriveClientID(s.secret, who.ID, callSession+cmp.Or(call.key, rand.Text())), ClientSeq: 1, Body: call.event,
+		RoomId: call.room, ClientId: callClientID(s.secret, who.ID, cmp.Or(call.key, rand.Text())), ClientSeq: 1, Body: call.event,
 	}
 	var resp *connect.Response[aetherv1.CommitResponse]
 	err := s.withOwner(ctx, call.room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) (err error) {
@@ -142,6 +143,11 @@ func (s *Server) commitOnce(w http.ResponseWriter, r *http.Request) (Principal, 
 			return who, commitAnswer{}, notNow("the room does not take it just now")
 		}
 	}
+}
+
+// callClientID is the client id of one call. The owner knows a call by its prefix (roomcore.MaxCalls).
+func callClientID(secret []byte, backend, key string) string {
+	return roomcore.CallPrefix + deriveClientID(secret, backend, callSession+key)
 }
 
 // backendOf returns the backend behind the token in the Authorization header. Unlike a browser's handshake,

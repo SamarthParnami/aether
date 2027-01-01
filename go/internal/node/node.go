@@ -230,6 +230,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	// running, and aether_lease_renewal_loop_running says so.
 	n.rt.Start()
 	n.m.renewal = func() (bool, roomruntime.RenewCounters) { return n.rt.RenewalRunning(), n.rt.RenewCounters() }
+	n.m.snapshots = n.rt.SnapshotCounters
 
 	// The gateway. It resolves owners through the lease directory and places a room nobody owns on
 	// the room's rendezvous primary in the live fleet (07-design-placement; gateway.WithPlacement):

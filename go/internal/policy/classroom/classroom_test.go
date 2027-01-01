@@ -627,12 +627,14 @@ func TestDecideIsDeterministic(t *testing.T) {
 }
 
 // TestPackageIsPure keeps this package free of I/O, clocks and randomness: its non-test files may
-// import only protobuf and the generated aether types.
+// import only protobuf, the generated aether types, and roomcore, which is as pure.
 func TestPackageIsPure(t *testing.T) {
 	allowed := map[string]bool{
 		"google.golang.org/protobuf/proto":                  true,
 		"google.golang.org/protobuf/reflect/protoreflect":   true,
 		"github.com/SamarthParnami/aether/go/gen/aether/v1": true,
+
+		"github.com/SamarthParnami/aether/go/internal/roomcore": true,
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {

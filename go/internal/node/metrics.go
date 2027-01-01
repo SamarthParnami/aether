@@ -76,7 +76,8 @@ type metrics struct {
 
 	// renewal reads the runtime's renewal loop: running, and its counters. Set once at Start; nil in
 	// tests that build metrics without a runtime.
-	renewal func() (running bool, c roomruntime.RenewCounters)
+	renewal   func() (running bool, c roomruntime.RenewCounters)
+	snapshots func() roomruntime.SnapshotCounters // as well
 
 	rpcActiveStreams atomic.Int64
 
@@ -282,6 +283,16 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 			"aether_lease_renewals_total{outcome=\"expired\"} %d\n"+
 			"aether_lease_renewals_total{outcome=\"ended\"} %d\n",
 			rc.Renewed, rc.Lost, rc.Unknown, rc.Expired, rc.Ended)
+	}
+	if m.snapshots != nil {
+		sc := m.snapshots()
+		fmt.Fprintf(&b, "# HELP aether_room_snapshots_total Snapshots of rooms that were due. A failed one is tried again after more events; "+
+			"a withheld one is of a room with something in it that this version does not know.\n"+
+			"# TYPE aether_room_snapshots_total counter\n"+
+			"aether_room_snapshots_total{outcome=\"written\"} %d\n"+
+			"aether_room_snapshots_total{outcome=\"failed\"} %d\n"+
+			"aether_room_snapshots_total{outcome=\"withheld\"} %d\n",
+			sc.Written, sc.Failed, sc.Withheld)
 	}
 	counter("aether_lease_release_errors_total", "Lease releases that failed (the lease lapses on its TTL instead).",
 		m.releaseErrors.Load())

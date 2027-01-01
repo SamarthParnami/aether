@@ -325,8 +325,8 @@ func (l slowLog) Fence(ctx context.Context, room string, epoch uint64) error {
 func TestOneRoomIsStillOneWriterAtATime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const clients, perClient = 8, 40
-		mem := logstore.NewMemory()
-		rt := roomruntime.New(slowLog{mem, time.Millisecond}, fanout.NewMemory(),
+		log := newTape(slowLog{logstore.NewMemory(), time.Millisecond})
+		rt := roomruntime.New(log, fanout.NewMemory(),
 			roomruntime.WithLeaseTTL(testTTL), roomruntime.WithManualRenewal())
 		_, closeStream, err := rt.OpenStream(bg, "room")
 		if err != nil {
@@ -372,10 +372,7 @@ func TestOneRoomIsStillOneWriterAtATime(t *testing.T) {
 		close(stop)
 		side.Wait()
 
-		events, err := mem.Read(bg, "room", 0)
-		if err != nil {
-			t.Fatal(err)
-		}
+		events := log.all("room")
 		if len(events) != clients*perClient {
 			t.Fatalf("%d events in the log, want %d", len(events), clients*perClient)
 		}

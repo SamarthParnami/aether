@@ -12,7 +12,7 @@ import { preview } from 'vite';
 
 import { AetherServer, freePort } from './aetherServer.js';
 import { FaultProxy } from './faultProxy.js';
-import { foldEntries, foldLog, openLog, readLog, writtenBy } from './roomLog.js';
+import { askRoom, foldEntries, foldLog, openLog, readLog, writtenBy } from './roomLog.js';
 
 type Role = 'student' | 'tutor' | 'admin';
 
@@ -192,6 +192,11 @@ export class Class {
     const state = foldLog(log);
     const entries = foldEntries(log);
     const seq = String(log.length + 1);
+    expect(await askRoom(this.server.port, this.room), 'what a newcomer gets').toEqual({
+      seq: BigInt(seq),
+      entries,
+      classroom: state,
+    });
     for (const c of this.clients) {
       await expect(c.root(), `${c.name} is at the end of the log`).toHaveAttribute(
         'data-seq',

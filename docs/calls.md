@@ -63,7 +63,8 @@ answer is then `{ "repeated": true }`, and nothing was written. Without a key ev
 
 - A key belongs to the backend and the room. Two backends, or two rooms, may use the same one.
 - It goes by the key alone: the same key with another event is a repeat too.
-- It is remembered for as long as the room has its log, and the servers the same `AETHER_CLIENT_ID_SECRET_FILE`.
+- The room remembers its last 1,000 calls, for as long as the servers have the same `AETHER_CLIENT_ID_SECRET_FILE`. So a
+  repeat is safe for as long as anybody would wait for an answer, but a key cannot stand for "once and never again".
 - It may not be empty: leave the field out if you have none.
 
 ## Remove somebody

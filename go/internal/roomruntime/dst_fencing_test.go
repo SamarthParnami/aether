@@ -5,13 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/roomcore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 	"github.com/SamarthParnami/aether/go/internal/sim"
 )
@@ -41,7 +45,12 @@ import (
 //     counter, a bump past the fencer on ErrFenced) shares an epoch with another node's term;
 //   - after the run (everyone woken, every write retried to completion): the log's room_seqs are
 //     contiguous, every acknowledged write is in it exactly once, nothing unacknowledged is, and
-//     the epochs along it never decrease.
+//     the epochs along it never decrease;
+//   - every state that a Join hands out is what the log up to there makes, and so is what a node that
+//     comes last restores.
+//
+// With snapshots, every owner writes one after a few events, late: a term may be over by the time its snapshot
+// reaches the store. The log is then compacted all the time, so what was written is taken down separately.
 //
 // AETHER_DST_SEEDS overrides the seed count.
 
@@ -66,6 +75,8 @@ type fzTeeth struct {
 	takeoverDuringFreeze int // a room changed hands while its writer was frozen mid-commit
 	doubleBelief         int // two nodes believed they owned one room at once
 	retries              int
+	snapshots            int // that the store took
+	lateSnapshots        int // that it refused, because their term was over
 }
 
 func (a *fzTeeth) add(b fzTeeth) {
@@ -77,13 +88,21 @@ func (a *fzTeeth) add(b fzTeeth) {
 	a.takeoverDuringFreeze += b.takeoverDuringFreeze
 	a.doubleBelief += b.doubleBelief
 	a.retries += b.retries
+	a.snapshots += b.snapshots
+	a.lateSnapshots += b.lateSnapshots
 }
 
 func TestDST_FrozenWriterIsFenced(t *testing.T) {
+	for _, snapshots := range []bool{false, true} {
+		t.Run(fmt.Sprint("snapshots: ", snapshots), func(t *testing.T) { testFrozenWriterIsFenced(t, snapshots) })
+	}
+}
+
+func testFrozenWriterIsFenced(t *testing.T, snapshots bool) {
 	var total fzTeeth
 	seeds := dstSeeds(t, 200)
 	for seed := int64(1); seed <= int64(seeds); seed++ {
-		teeth, _ := runFencingScenario(t, seed)
+		teeth, _ := runFencingScenario(t, seed, snapshots)
 		total.add(teeth)
 	}
 	t.Logf("teeth over %d seeds: %+v", seeds, total)
@@ -100,12 +119,15 @@ func TestDST_FrozenWriterIsFenced(t *testing.T) {
 	if total.commits == 0 || total.joins == 0 || total.retries == 0 {
 		t.Errorf("no traffic: %+v", total)
 	}
+	if snapshots != (total.snapshots > 0) || snapshots != (total.lateSnapshots > 0) {
+		t.Errorf("snapshots %v, and yet %+v", snapshots, total)
+	}
 }
 
 func TestDST_FrozenWriterIsFencedIsDeterministic(t *testing.T) {
 	for _, seed := range []int64{1, 7, 42} {
-		_, a := runFencingScenario(t, seed)
-		_, b := runFencingScenario(t, seed)
+		_, a := runFencingScenario(t, seed, true)
+		_, b := runFencingScenario(t, seed, true)
 		if a != b {
 			t.Fatalf("seed %d: two runs produced different traces (%x vs %x)", seed, a, b)
 		}
@@ -119,7 +141,7 @@ type fzLog struct {
 	park   bool
 	parked chan struct{}
 	wake   chan struct{}
-	landed func(room string, seq, epoch uint64)
+	landed func(room string, epoch uint64, ev *aetherv1.Event)
 }
 
 func (l *fzLog) Append(ctx context.Context, roomID string, seq, epoch uint64, ev *aetherv1.Event) error {
@@ -130,7 +152,7 @@ func (l *fzLog) Append(ctx context.Context, roomID string, seq, epoch uint64, ev
 	}
 	err := l.LogStore.Append(ctx, roomID, seq, epoch, ev)
 	if err == nil {
-		l.landed(roomID, seq, epoch)
+		l.landed(roomID, epoch, ev)
 	}
 	return err
 }
@@ -167,7 +189,7 @@ type fzOp struct {
 	landed bool
 }
 
-func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
+func runFencingScenario(t *testing.T, seed int64, snapshots bool) (fzTeeth, uint64) {
 	t.Helper()
 	ctx := context.Background()
 	var teeth fzTeeth
@@ -189,6 +211,14 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 	writerAt := map[string]map[uint64]string{} // room -> epoch -> the node whose Append landed at it
 	byClient := map[string]*fzOp{}             // what each write's client knows
 	landedBy := map[string]uint64{}            // client -> room_seq it landed at
+	written := map[string][]logstore.EpochEvent{}
+	stateAt := func(room string, seq uint64) *aetherv1.RoomState {
+		made := roomcore.New()
+		for _, w := range written[room][:seq] {
+			made.Apply(w.Event.GetOriginClientId(), w.Event.GetOriginClientSeq(), w.Event.GetBody())
+		}
+		return made.State()
+	}
 
 	nodes := make([]*fzNode, fzNodes)
 	for i := range nodes {
@@ -207,7 +237,9 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 		// This can run on a frozen commit's own goroutine, where t.Fatal would only end that
 		// goroutine (and leave the simulator waiting on it forever); so it records the violation and
 		// the simulator's goroutine reports it after the event.
-		n.log.landed = func(room string, seq, epoch uint64) {
+		n.log.landed = func(room string, epoch uint64, ev *aetherv1.Event) {
+			seq := ev.GetRoomSeq()
+			written[room] = append(written[room], logstore.EpochEvent{Epoch: epoch, Event: proto.CloneOf(ev)})
 			if epoch < served[room] && violation == "" {
 				violation = fmt.Sprintf("seed %d at %v: %s landed %s seq %d at epoch %d, but a node was "+
 					"already acknowledged under epoch %d — a deposed term wrote after its successor served",
@@ -225,13 +257,29 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 		}
 		grants[n.id] = map[string]uint64{}
 		co := &fzGrantCoord{Coordinator: truth, granted: func(room string, token uint64) { grants[n.id][room] = token }}
-		n.rt = roomruntime.New(n.log, fanout.NewMemory(),
+		opts := []roomruntime.Option{
 			roomruntime.WithNodeID(n.id),
-			roomruntime.WithAddr(n.id+":7001"),
+			roomruntime.WithAddr(n.id + ":7001"),
 			roomruntime.WithCoordinator(co),
 			roomruntime.WithClock(func() time.Time { return s.Now().Add(n.skew) }),
 			roomruntime.WithLeaseTTL(fzTTL),
-		)
+			roomruntime.WithSnapshotEvery(0),
+		}
+		if snapshots {
+			opts = append(opts, roomruntime.WithSnapshotEvery(4), roomruntime.WithSnapshotKeep(2),
+				roomruntime.WithLogger(slog.New(slog.DiscardHandler)),
+				roomruntime.WithSnapshotRunner(func(write func()) {
+					s.Schedule(time.Duration(rng.Int63n(int64(3*time.Second))), func() {
+						before := n.rt.SnapshotCounters()
+						write()
+						after := n.rt.SnapshotCounters()
+						teeth.snapshots += int(after.Written - before.Written)
+						teeth.lateSnapshots += int(after.Failed - before.Failed)
+						note("snapshot %s %+v", n.id, after)
+					})
+				}))
+		}
+		n.rt = roomruntime.New(n.log, fanout.NewMemory(), opts...)
 		nodes[i] = n
 	}
 
@@ -431,6 +479,10 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 				t.Fatalf("seed %d: %s join %s: %v", seed, n.id, room, err)
 			default:
 				teeth.joins++
+				if got := joined.GetSnapshot(); !proto.Equal(got.GetState(), stateAt(room, got.GetRoomSeq())) {
+					t.Fatalf("seed %d: %s served %s at %d as %v, and its log makes it %v",
+						seed, n.id, room, got.GetRoomSeq(), got.GetState(), stateAt(room, got.GetRoomSeq()))
+				}
 				markServed(n, room)
 				note("joined %s %s %d", n.id, room, joined.GetCurrentSeq())
 			}
@@ -446,9 +498,28 @@ func runFencingScenario(t *testing.T, seed int64) (fzTeeth, uint64) {
 
 	// Every write was retried to completion; now the log must be exactly the acknowledged writes.
 	for _, room := range rooms {
-		stored, err := mem.ReadWithEpochs(ctx, room, 0)
+		floor, err := mem.Floor(ctx, room)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept, err := mem.ReadWithEpochs(ctx, room, floor)
 		if err != nil {
 			t.Fatalf("seed %d: read %s: %v", seed, room, err)
+		}
+		stored := written[room]
+		if uint64(len(stored)) != floor+uint64(len(kept)) {
+			t.Fatalf("seed %d: %s took %d events, and keeps %d above %d", seed, room, len(stored), len(kept), floor)
+		}
+		for i, se := range kept {
+			if was := stored[floor+uint64(i)]; was.Epoch != se.Epoch || !proto.Equal(was.Event, se.Event) {
+				t.Fatalf("seed %d: %s holds %v, and took %v", seed, room, se, was)
+			}
+		}
+		last := roomruntime.New(mem, fanout.NewMemory(), roomruntime.WithNodeID("last"), roomruntime.WithCoordinator(truth),
+			roomruntime.WithClock(func() time.Time { return s.Now().Add(time.Hour) }))
+		if joined, err := last.Join(ctx, room); err != nil || joined.GetCurrentSeq() != uint64(len(stored)) ||
+			!proto.Equal(joined.GetSnapshot().GetState(), stateAt(room, uint64(len(stored)))) {
+			t.Fatalf("seed %d: a last node restores %s as %v, %v", seed, room, joined, err)
 		}
 		var prevEpoch uint64
 		for i, se := range stored {
