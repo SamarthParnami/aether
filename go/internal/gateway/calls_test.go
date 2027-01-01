@@ -72,8 +72,12 @@ func callWith(t *testing.T, srv *gateway.Server, body string, auth ...string) ca
 // setSlide puts room on this slide, as a backend.
 func setSlide(t *testing.T, srv *gateway.Server, backend, room, key string, slide int) callAnswer {
 	t.Helper()
+	with := ""
+	if key != "" {
+		with = fmt.Sprintf(`,"idempotencyKey":%q`, key)
+	}
 	return callWith(t, srv, fmt.Sprintf(
-		`{"roomId":%q,"event":{"slideSet":{"deckId":"deck","slideIndex":%d}},"idempotencyKey":%q}`, room, slide, key), "Bearer "+backend)
+		`{"roomId":%q,"event":{"slideSet":{"deckId":"deck","slideIndex":%d}}%s}`, room, slide, with), "Bearer "+backend)
 }
 
 func wantWritten(t *testing.T, a callAnswer, seq uint64) {
