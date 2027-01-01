@@ -1,0 +1,31 @@
+{
+  "why": "The server refuses a new token only after it was sent the next one, and takes that one. The time of the one after goes by when the second was asked for.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}},"tokenExpiresInSeconds":60}}},
+    {"wait":46500},
+    {"wait":10000},
+    {"says":{"refreshed":{"refusal":"REFRESH_REFUSAL_UNAVAILABLE"}}},
+    {"wait":3000},
+    {"says":{"refreshed":{"tokenExpiresInSeconds":60}}},
+    {"wait":50000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [46500,"asks for a token"],
+    [46500,{"sends":{"refresh":{"token":"t2"}}}],
+    [56500,"asks for a token"],
+    [56500,{"sends":{"refresh":{"token":"t3"}}}],
+    [90000,{"sends":{"ping":{"id":"1"}}}],
+    [105325,"asks for a token"],
+    [105325,{"sends":{"refresh":{"token":"t4"}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

@@ -1,0 +1,32 @@
+{
+  "why": "A room comes back with a snapshot from a server that does not say which of our writes are in it. Then an event that we have already still says that the write got in.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":2}}},
+    {"drops":1006},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"5","snapshot":{"roomSeq":"5","state":{}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"2","originClientId":"me","originClientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}},
+    {"wait":1000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}],
+    [76,{"dials":"t1"}],
+    [76,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [100,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,"waiting"],
+      [100,"live"],
+      [100,"reset"],
+      [100,"w1 is in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}
