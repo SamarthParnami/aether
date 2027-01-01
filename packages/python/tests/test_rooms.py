@@ -190,6 +190,19 @@ def test_a_late_refusal_of_the_old_token_leaves_the_new_one_alone() -> None:
     assert token.fresh() is None
 
 
+async def test_live_rooms_get_a_new_token_each_time_and_the_calls_use_it_too(
+    fake: FakeAether, secret: str
+) -> None:
+    fake.by_path = {TOKEN_PATH: own(1), COMMIT_PATH: WRITTEN}
+    async with AsyncAether(fake.url, secret=secret) as aether:
+        await aether.room("maths-7b").set_slide(**SLIDE)
+        fake.by_path[TOKEN_PATH] = own(2, lasts=200)
+        token, lasts = await aether._rooms.new_token()
+        assert (token.reveal(), lasts) == (own(2)["token"], 200)
+        await aether.room("maths-7b").set_slide(**SLIDE)
+    assert sent(fake) == [TOKEN_PATH, "sig1", TOKEN_PATH, "sig2"]
+
+
 async def test_calls_that_wait_for_a_token_together_fail_together(
     fake: FakeAether, enter: Enter, secret: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

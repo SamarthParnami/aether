@@ -431,8 +431,20 @@ async def test_what_is_cancelled_leaves_nothing_behind(bot: AsyncAether, net: Ne
     writing = asyncio.create_task(live.set_hand("sam", True))
     await asyncio.sleep(0)
     writing.cancel()
-    await live.set_hand("ola", True)  # it got in all the same, or not: the next one does
+    async with asyncio.timeout(4):  # and the connection is still the same
+        await live.set_hand("ola", True)  # the one before got in all the same, or not
     assert "ola" in live.state().raised_hands
+
+
+async def test_a_dial_that_nobody_waits_for_any_more_is_given_up(
+    bot: AsyncAether, net: Network
+) -> None:
+    live = await bot.room(name()).join()  # so that there is a token
+    net.deaf = True
+    net.cut()
+    await until(lambda: net.sockets == 2)  # asked for, and not answered
+    await live.leave()
+    assert not [task for task in asyncio.all_tasks() if task.get_name() == "aether-rt"]
 
 
 async def test_a_join_gives_up_after_a_while_and_says_why(monkeypatch: pytest.MonkeyPatch) -> None:
