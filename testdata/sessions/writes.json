@@ -1,0 +1,72 @@
+{
+  "why": "One write on the wire at a time in each room, and one count for all rooms. Each is done when its event comes back.",
+  "do": [
+    {"join":"a"},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":2}}},
+    {"write":"b","event":{"handRaise":{"participantId":"sam","raised":true}}},
+    {"write":"a","event":{"kvSet":{"key":"k","value":"AQI="}}},
+    {"write":"a","event":{"muteSet":{"participantId":"sam","muted":true}}},
+    {"write":"a","event":{"removalSet":{"participantId":"sam","removed":true}}},
+    {"write":"a","event":{"removalSet":{"participantId":"sam"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"1","originClientId":"ola","body":{"handRaise":{"participantId":"ola","raised":true}}}}},
+    {"says":{"event":{"roomId":"b","roomSeq":"1","originClientId":"me","originClientSeq":"3","body":{"handRaise":{"participantId":"sam","raised":true}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"2","originClientId":"me","originClientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"3","originClientId":"me","originClientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"4","originClientId":"me","originClientSeq":"4","body":{"kvSet":{"key":"k","value":"AQI="}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"5","originClientId":"me","originClientSeq":"5","body":{"muteSet":{"participantId":"sam","muted":true}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"6","originClientId":"me","originClientSeq":"6","body":{"removalSet":{"participantId":"sam","removed":true}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"7","originClientId":"me","originClientSeq":"7","body":{"removalSet":{"participantId":"sam"}}}}},
+    {"write":"b","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"says":{"event":{"roomId":"b","roomSeq":"2","originClientId":"me","originClientSeq":"8","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}},
+    {"leave":"a"},
+    {"leave":"b"}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [0,{"sends":{"commit":{"roomId":"b","clientSeq":"3","body":{"handRaise":{"participantId":"sam","raised":true}}}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"4","body":{"kvSet":{"key":"k","value":"AQI="}}}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"5","body":{"muteSet":{"participantId":"sam","muted":true}}}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"6","body":{"removalSet":{"participantId":"sam","removed":true}}}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"7","body":{"removalSet":{"participantId":"sam"}}}}}],
+    [0,{"sends":{"commit":{"roomId":"b","clientSeq":"8","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [0,{"sends":{"leave":{"roomId":"a"}}}],
+    [0,"hangs up"]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,{"hand":{"seq":1,"own":false,"participantId":"ola","raised":true}}],
+      [0,{"slide":{"seq":2,"own":true,"deckId":"d","slideIndex":1}}],
+      [0,"w1 is in"],
+      [0,{"slide":{"seq":3,"own":true,"deckId":"d","slideIndex":2}}],
+      [0,"w2 is in"],
+      [0,{"value":{"seq":4,"own":true,"key":"k","value":"AQI="}}],
+      [0,"w4 is in"],
+      [0,{"muted":{"seq":5,"own":true,"participantId":"sam","muted":true}}],
+      [0,"w5 is in"],
+      [0,{"removed":{"seq":6,"own":true,"participantId":"sam","removed":true}}],
+      [0,"w6 is in"],
+      [0,{"removed":{"seq":7,"own":true,"participantId":"sam","removed":false}}],
+      [0,"w7 is in"],
+      [0,"closed"]
+    ],
+    "b": [
+      [0,"in"],
+      [0,{"hand":{"seq":1,"own":true,"participantId":"sam","raised":true}}],
+      [0,"w3 is in"],
+      [0,{"slide":{"seq":2,"own":true,"deckId":"d","slideIndex":1}}],
+      [0,"w8 is in"],
+      [0,"closed"]
+    ]
+  },
+  "end": {"a":{"status":"closed","slide":{"deckId":"d","slideIndex":2},"muted":["sam"],"raisedHands":["ola"],"removed":[]},"b":{"status":"closed","slide":{"deckId":"d","slideIndex":1},"muted":[],"raisedHands":["sam"],"removed":[]}}
+}

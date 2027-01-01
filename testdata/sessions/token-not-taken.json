@@ -1,0 +1,34 @@
+{
+  "why": "The server does not take the new token, and the connection is lost after that: the next dial needs another one.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}},"tokenExpiresInSeconds":300}}},
+    {"wait":232500},
+    {"says":{"refreshed":{"tokenExpiresInSeconds":67,"refusal":"REFRESH_REFUSAL_INVALID_TOKEN"}}},
+    {"drops":1006},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","tokenExpiresInSeconds":300}}},
+    {"wait":1000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [60000,{"sends":{"ping":{"id":"1"}}}],
+    [120000,{"sends":{"ping":{"id":"2"}}}],
+    [180000,{"sends":{"ping":{"id":"3"}}}],
+    [232500,"asks for a token"],
+    [232500,{"sends":{"refresh":{"token":"t2"}}}],
+    [232576,"asks for a token"],
+    [232576,{"dials":"t3"}],
+    [232576,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [232500,"waiting"],
+      [232600,"live"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}
