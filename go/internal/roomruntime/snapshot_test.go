@@ -76,8 +76,9 @@ type snapLog struct {
 	before, after func(ctx context.Context, step string, seq uint64) error
 	// read, if set, may spoil a snapshot on its way back.
 	read   func(blob []byte, seq uint64) []byte
-	most   int // events in the longest Read
-	floors int // questions for the floor
+	torn   uint64 // if set, every snapshot from this room_seq on misses a part
+	most   int    // events in the longest Read
+	floors int    // questions for the floor
 }
 
 func (l *snapLog) step(ctx context.Context, step string, seq uint64, do func() error) error {
@@ -110,6 +111,9 @@ func (l *snapLog) Compact(ctx context.Context, room string, floor, epoch uint64)
 
 func (l *snapLog) ReadSnapshotBefore(ctx context.Context, room string, before uint64) ([]byte, uint64, bool, error) {
 	blob, seq, ok, err := l.LogStore.ReadSnapshotBefore(ctx, room, before)
+	if ok && l.torn != 0 && seq >= l.torn {
+		return nil, seq, false, logstore.ErrBrokenSnapshot
+	}
 	if ok && l.read != nil {
 		blob = l.read(blob, seq)
 	}
@@ -279,25 +283,30 @@ func TestARoomIsRestoredPastASnapshotThatCannotBeRead(t *testing.T) {
 		name   string
 		events int
 		read   func([]byte, uint64) []byte
+		torn   uint64
 		want   error
 	}{
-		{"the newest", 450, rot(400), nil},
-		{"all but the oldest", 450, rot(300), nil},
-		{"all, and the log is whole", 250, rot(0), nil},
-		{"all, and the log is not", 450, rot(0), roomruntime.ErrRoomUnrecoverable},
+		{"the newest", 450, rot(400), 0, nil},
+		{"all but the oldest", 450, rot(300), 0, nil},
+		{"all, and the log is whole", 250, rot(0), 0, nil},
+		{"all, and the log is not", 450, rot(0), 0, roomruntime.ErrRoomUnrecoverable},
 		{"one is empty", 450, func(_ []byte, seq uint64) []byte {
 			if seq == 400 {
 				return nil
 			}
 			return rot(1000)(nil, seq)
-		}, roomruntime.ErrRoomUnrecoverable},
+		}, 0, roomruntime.ErrRoomUnrecoverable},
+		{"the newest misses a part", 450, nil, 400, nil},
+		{"the newest misses a part, and the one before has rotted", 450, rot(300), 400, nil},
+		{"all miss a part, and the log is whole", 250, nil, 1, nil},
+		{"all miss a part, and the log is not", 450, nil, 1, roomruntime.ErrRoomUnrecoverable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSnapRig()
 			a := s.node("A")
 			commits(t, a, "room", 1, tc.events, 1)
 			handOver(t, a, "room")
-			s.log.read = tc.read
+			s.log.read, s.log.torn = tc.read, tc.torn
 			b := s.node("B")
 			if tc.want == nil {
 				s.tape.wantWhole(t, b, "room")
@@ -423,6 +432,35 @@ func TestAFailedSnapshotIsTriedAgainLater(t *testing.T) {
 		t.Fatalf("counted %+v, want %+v", got, want)
 	}
 	s.tape.wantWhole(t, rt, "room")
+}
+
+// A node that may not delete in the store still writes its snapshots, and its metrics say that the logs do not get
+// shorter.
+func TestASnapshotAfterWhichTheLogStaysLongIsCounted(t *testing.T) {
+	for _, refused := range []string{"prune", "compact"} {
+		t.Run(refused, func(t *testing.T) {
+			s := newSnapRig()
+			rt := s.node("A", roomruntime.WithSnapshotEvery(10), roomruntime.WithSnapshotKeep(1))
+			s.log.before = func(_ context.Context, step string, _ uint64) error {
+				if step == refused {
+					return errors.New("access denied")
+				}
+				return nil
+			}
+			commits(t, rt, "room", 1, 30, 1)
+			if got, want := rt.SnapshotCounters(), (roomruntime.SnapshotCounters{Written: 3, Untidied: 3}); got != want {
+				t.Fatalf("counted %+v, want %+v", got, want)
+			}
+			s.log.before = nil
+			commits(t, rt, "room", 1, 10, 31)
+			if got, want := rt.SnapshotCounters(), (roomruntime.SnapshotCounters{Written: 4, Untidied: 3}); got != want {
+				t.Fatalf("counted %+v once it may, want %+v", got, want)
+			}
+			if got := fmt.Sprint(s.kept(t, "room"), s.floor(t, "room")); got != "[40] 40" {
+				t.Fatalf("snapshots and floor %s, want the next one to have tidied up", got)
+			}
+		})
+	}
 }
 
 // An event whose Append has no answer is not in a snapshot: nobody knows yet whether it is in the log.
@@ -635,7 +673,10 @@ func TestASnapshotOfAnEarlierTermDoesNotCount(t *testing.T) {
 		commits(t, a, "room", 1, 15, 21)
 		synctest.Wait()
 		if gate.most != 2 { // the one of the earlier term, and one of this
-			t.Fatalf("%d on their way at once: the end of the old one was taken for the end of the new one", gate.most)
+			t.Fatalf("%d on their way at once: the new term waited for the old one", gate.most)
+		}
+		if got := a.SnapshotCounters(); got.Written != 0 {
+			t.Fatalf("counted %+v: the end of the old one was taken for the end of the new one", got)
 		}
 		gate.hold["write 20"] <- nil
 		synctest.Wait()
@@ -645,6 +686,30 @@ func TestASnapshotOfAnEarlierTermDoesNotCount(t *testing.T) {
 			t.Fatalf("snapshots %s, want one at 36", got)
 		}
 		s.tape.wantWhole(t, a, "room")
+	})
+}
+
+// The same when nobody else had the room in between: its lease lapses while a snapshot is on its way, and the node
+// takes it again.
+func TestASnapshotOfALapsedTermDoesNotHoldUpTheNext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSnapRig()
+		gate := &stepGate{hold: map[string]chan error{"write 10": make(chan error)}}
+		s.log.before = gate.before
+		rt := roomruntime.New(s.tape, fanout.NewMemory(), roomruntime.WithManualRenewal(), roomruntime.WithCoordinator(s.coord),
+			roomruntime.WithNodeID("A"), roomruntime.WithSnapshotEvery(10), roomruntime.WithSnapshotKeep(1))
+		commits(t, rt, "room", 1, 10, 1)
+		synctest.Wait()
+		time.Sleep(time.Minute) // longer than any lease
+		commits(t, rt, "room", 1, 1, 11)
+		gate.hold["write 10"] <- nil // too late: the store refuses it
+		synctest.Wait()
+		commits(t, rt, "room", 1, 9, 12)
+		synctest.Wait()
+		if got := rt.SnapshotCounters(); got.Written == 0 {
+			t.Fatalf("counted %+v: the new term writes no snapshots", got)
+		}
+		s.tape.wantWhole(t, rt, "room")
 	})
 }
 

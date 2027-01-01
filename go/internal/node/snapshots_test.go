@@ -20,7 +20,7 @@ func TestTheNodeCountsSnapshots(t *testing.T) {
 	eventually(t, 5*time.Second, "the snapshot to be written", func() bool {
 		return scrape(t, n)[`aether_room_snapshots_total{outcome="written"}`] == 1
 	})
-	for _, outcome := range []string{"failed", "withheld"} {
+	for _, outcome := range []string{"failed", "withheld", "untidied"} {
 		if got, ok := scrape(t, n)[`aether_room_snapshots_total{outcome="`+outcome+`"}`]; !ok || got != 0 {
 			t.Errorf("%s = %v, %v; want 0", outcome, got, ok)
 		}

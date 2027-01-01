@@ -1015,6 +1015,8 @@ func (r *Runtime) claimed(
 		}
 		delete(r.rooms, roomID)
 		r.dropPresenceLocked(roomID)
+		// A snapshot of the old term may still be on its way. It is none of this one's (writeSnapshot).
+		rec.snap = snapRecord{}
 	}
 	rec.token, rec.held, rec.releasing = lease.Token, lease.Expiry, false
 	if !rec.ceil.IsZero() && rec.ceil.Before(rec.held) {

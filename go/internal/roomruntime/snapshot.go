@@ -86,6 +86,9 @@ type SnapshotCounters struct {
 	// Withheld: it was due, and the room has something in it that this version does not know (roomcore
 	// Room.Partial). Its log grows until a newer version owns it.
 	Withheld uint64
+	// Untidied: one that was written, but the log could not be shortened after it, or the older ones not deleted.
+	// The next one does that too. If this goes up with every one written, the node may not delete in the store.
+	Untidied uint64
 }
 
 func (r *Runtime) initSnapshots() {
@@ -172,7 +175,7 @@ func (r *Runtime) writeSnapshot(snap *snapshot) {
 	r.snaps.run(func() {
 		defer r.snaps.out.Done()
 		defer func() { <-r.snaps.slots }()
-		err := r.storeSnapshot(r.snaps.ctx, snap)
+		tidy, err := r.storeSnapshot(r.snaps.ctx, snap)
 		if err != nil && r.snaps.ctx.Err() != nil {
 			return // Shutdown
 		}
@@ -184,6 +187,9 @@ func (r *Runtime) writeSnapshot(snap *snapshot) {
 			r.logger.Warn("a snapshot of the room was not written", "room", snap.roomID, "room_seq", seq, "err", err)
 		} else {
 			r.snaps.totals.Written++
+			if !tidy {
+				r.snaps.totals.Untidied++
+			}
 		}
 		rec := r.owned[snap.roomID]
 		if rec == nil || rec.token != snap.token {
@@ -201,14 +207,14 @@ func (r *Runtime) writeSnapshot(snap *snapshot) {
 
 // storeSnapshot makes the snapshot durable, and only then drops what it stands for. Each step is fenced with
 // the token of the term, like an Append, so that a deposed owner drops nothing. An error is about the snapshot:
-// if only the tidying up after it fails, the next one does that too.
-func (r *Runtime) storeSnapshot(ctx context.Context, snap *snapshot) error {
+// if only the tidying up after it fails, it says so, and the next one does that too.
+func (r *Runtime) storeSnapshot(ctx context.Context, snap *snapshot) (tidy bool, err error) {
 	blob, err := encodeSnapshot(snap.state)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := r.log.WriteSnapshot(ctx, snap.roomID, snap.state.RoomSeq, snap.token, blob); err != nil {
-		return err
+		return false, err
 	}
 	kept, err := r.log.PruneSnapshots(ctx, snap.roomID, r.snaps.keep, snap.token)
 	if err == nil && len(kept) == r.snaps.keep { // newest first. With fewer, the room is young and keeps its log
@@ -217,10 +223,10 @@ func (r *Runtime) storeSnapshot(ctx context.Context, snap *snapshot) error {
 	if err != nil && ctx.Err() == nil {
 		r.logger.Warn("the room's log was not shortened", "room", snap.roomID, "room_seq", snap.state.RoomSeq, "err", err)
 	}
-	return nil
+	return err == nil, nil
 }
 
-// restore rebuilds a room from its newest snapshot and the log after it. A snapshot that cannot be read is
+// restore rebuilds a room from its newest snapshot and the log after it. A snapshot that is broken is
 // passed over for the one before it, and in the end for the whole log, if that is still there. It returns
 // what it restored from, with the bytes of the events after it.
 //
@@ -229,16 +235,17 @@ func (r *Runtime) restore(ctx context.Context, roomID string) (*roomcore.Room, s
 	var broken error
 	for before := uint64(math.MaxUint64); ; {
 		blob, seq, ok, err := r.log.ReadSnapshotBefore(ctx, roomID, before)
-		if err != nil {
+		if err != nil && !errors.Is(err, logstore.ErrBrokenSnapshot) {
 			return nil, snapRecord{}, err
 		}
 		var from roomcore.Snapshot
 		if ok {
-			if from, err = decodeSnapshot(blob, seq); err != nil {
-				r.logger.Error("a snapshot of the room cannot be read", "room", roomID, "room_seq", seq, "err", err)
-				broken, before = err, seq
-				continue
-			}
+			from, err = decodeSnapshot(blob, seq)
+		}
+		if err != nil {
+			r.logger.Error("a snapshot of the room is broken", "room", roomID, "room_seq", seq, "err", err)
+			broken, before = err, seq
+			continue
 		}
 		events, err := r.log.Read(ctx, roomID, from.RoomSeq)
 		if errors.Is(err, logstore.ErrTooOld) && broken != nil {

@@ -28,6 +28,11 @@ var ErrNotCovered = errors.New("logstore: compaction floor not covered by a snap
 // head. Definite, never a lost-ownership error, and it changes nothing.
 var ErrInvalidArgument = errors.New("logstore: invalid argument")
 
+// ErrBrokenSnapshot is returned by ReadSnapshotBefore, with the snapshot's room_seq, when the snapshot is there
+// but not all of it: a store that keeps a big one in parts (see Compaction, "Snapshots") misses one. Definite. The
+// reader goes on to the snapshot before it, as with one whose bytes make no sense.
+var ErrBrokenSnapshot = errors.New("logstore: a part of the snapshot is missing")
+
 // Compaction is the part of LogStore that keeps a room's storage bounded: several snapshots per
 // room, a log floor, compaction below it, and retention. It is declared apart only to keep its contract in one
 // place; LogStore embeds it, so every store implements it. It cannot be a separate store: the
@@ -168,7 +173,8 @@ type Compaction interface {
 	// ReadSnapshotBefore returns the newest snapshot with room_seq strictly below beforeSeq, and
 	// that room_seq; ok is false if there is none. ReadSnapshot is ReadSnapshotBefore past every
 	// seq; walking ReadSnapshotBefore(previous seq) visits the snapshots newest-first. A snapshot of
-	// an expired lifetime of the room is never returned.
+	// an expired lifetime of the room is never returned. One that is not all there is ErrBrokenSnapshot, with its
+	// room_seq, so that the walk can go on below it.
 	ReadSnapshotBefore(ctx context.Context, roomID string, beforeSeq uint64) (data []byte, seq uint64, ok bool, err error)
 
 	// PruneSnapshots deletes every snapshot of the room but the keep newest (by room_seq), on
