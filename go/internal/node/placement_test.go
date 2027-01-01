@@ -286,3 +286,20 @@ func TestTheDrainWaitsOutEveryGatewaysFleetView(t *testing.T) {
 		t.Fatalf("the drain plan waits %v for the view, want %v", got, want)
 	}
 }
+
+// Every node crashed, and the first one comes back when all their registrations have lapsed. The membership
+// table answers that the fleet has expired. That is an answer: the node has to start, or none ever would.
+func TestTheStoreProbeTakesALapsedFleetForAnAnswer(t *testing.T) {
+	b := MemoryBackends()
+	long := time.Now().Add(-time.Minute)
+	if _, err := b.Members.Register(t.Context(), membership.Node{ID: "crashed", Addr: "10.0.0.1:7001"}, long, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Members.View(t.Context(), time.Now()); !errors.Is(err, membership.ErrFleetExpired) {
+		t.Fatalf("the view = %v, so this tests nothing", err)
+	}
+	start := time.Now()
+	if err := probeStore(t.Context(), b, Config{}); err != nil || time.Since(start) > time.Second {
+		t.Fatalf("the probe = %v after %v", err, time.Since(start))
+	}
+}
