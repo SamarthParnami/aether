@@ -133,15 +133,19 @@ test('the first page of the docs works as it says', async ({ browser }) => {
   await expect(sam.getByText(/PERMISSION_DENIED/)).toBeVisible();
   await expect(tara.getByRole('heading')).toHaveText('Slide 3');
 
-  // Somebody who is not in the class gets no token, and never gets in.
+  // Somebody who is not in the class gets no token, and the page stops asking for one.
   const mallory = await open(browser, site.url, 'Mallory');
-  await mallory.waitForResponse((r) => r.url().endsWith('/aether-token') && r.status() === 403);
-  await expect(mallory.getByText('Connecting…')).toBeVisible();
-  await expect(mallory.getByRole('heading')).toHaveText('Slide 1');
+  await expect(mallory.getByText('You are not in this class.')).toBeVisible();
+
+  // Aether is gone: the page asks again and again, and the backend stays up and says "not now".
+  await node.remove();
+  const answer = await tara.waitForResponse((r) => r.url().endsWith('/aether-token'));
+  expect(answer.status()).toBe(503);
+  await tara.waitForResponse((r) => r.url().endsWith('/aether-token'));
+  await expect(tara.getByText('Connecting…')).toBeVisible();
 
   await site.stop();
   await backend.stop();
-  await node.remove();
 });
 
 /** The backend of the docs, as a process of its own. */
@@ -168,7 +172,6 @@ class Backend {
         env: {
           PATH: process.env.PATH,
           PORT: String(port),
-          NODE_ENV: 'test', // express prints every refusal otherwise
           AETHER_URL: `http://127.0.0.1:${tokenPort}`,
           AETHER_SECRET: secret,
         },

@@ -1,5 +1,5 @@
 /**
- * What the examples of the docs leave to the reader, such as `requireUser`: for the compiler here, and
+ * What the examples of the docs leave to the reader, such as `currentUser`: for the compiler here, and
  * for the one backend that a test runs, in `WORLD_JS`.
  */
 export const WORLD_TYPES = `
@@ -12,8 +12,8 @@ interface User { id: string; name: string; teaches: boolean }
 declare global {
   // a backend's
   const app: Express;
-  const requireUser: (req: Request) => Promise<User>;
-  const requireMember: (user: User, roomId: string) => Promise<void>;
+  const currentUser: (req: Request) => Promise<User | undefined>;
+  const isMember: (user: User, roomId: string) => Promise<boolean>;
   // an app's
   const api: { post: (path: string, body: object) => Promise<{ token: string; expiresInSeconds: number }> };
   const fetchToken: (roomId: string) => Promise<string | undefined>;
@@ -37,12 +37,9 @@ declare module 'react-native' {
 
 /** Who is signed in is in a cookie, and everybody is in every class except for Mallory. */
 export const WORLD_JS = `
-globalThis.requireUser = async (req) => {
+globalThis.currentUser = async (req) => {
   const name = /user=(\\w+)/.exec(req.headers.cookie ?? '')?.[1];
-  if (!name) throw Object.assign(new Error('signed out'), { status: 401 });
-  return { id: 'id-' + name, name, teaches: name === 'Tara' };
+  return name && { id: 'id-' + name, name, teaches: name === 'Tara' };
 };
-globalThis.requireMember = async (user) => {
-  if (user.name === 'Mallory') throw Object.assign(new Error('not in this class'), { status: 403 });
-};
+globalThis.isMember = async (user) => user.name !== 'Mallory';
 `;
