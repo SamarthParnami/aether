@@ -9,18 +9,22 @@ import { Aether } from '@aether-rt/server';
 // Once, when your server starts.
 const aether = new Aether({ url: process.env.AETHER_URL, secret: process.env.AETHER_SECRET });
 
-app.post('/aether-token', async (req, res) => {
-  const user = await requireUser(req); // your own checks: who is it, and
-  await requireMember(user, req.body.roomId); // may they be in this class?
-  res.json(
-    await aether.tokens.create({
-      participantId: user.id,
-      name: user.name,
-      role: 'student',
-      rooms: [req.body.roomId],
-      ttl: '1h',
-    }),
-  );
+app.post('/aether-token', async (req, res, next) => {
+  try {
+    const user = await requireUser(req); // your own checks: who is it, and
+    await requireMember(user, req.body.roomId); // may they be in this class?
+    res.json(
+      await aether.tokens.create({
+        participantId: user.id,
+        name: user.name,
+        role: 'student',
+        rooms: [req.body.roomId],
+        ttl: '1h',
+      }),
+    );
+  } catch (err) {
+    next(err); // Express 4 does not do this by itself: your server would stop when Aether is down
+  }
 });
 ```
 

@@ -213,18 +213,18 @@ describe('when Aether does not answer as it should', () => {
     const started = performance.now();
     const err = await failure(aether.tokens.create(ASHA));
     expect(err).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
-    expect(err.cause).toMatchObject({ name: 'TimeoutError' });
+    expect(err.message).toMatch(/^could not reach Aether: .*timeout/);
     // An app gives its getToken ten seconds.
     expect(performance.now() - started).toBeLessThan(6_000);
   }, 10_000);
 
-  it('says so when nothing listens, with the cause', async () => {
+  it('says so when nothing listens, and why', async () => {
     const gone = new FakeAether();
     const nowhere = await gone.listen();
     await gone.close();
     const err = await failure(new Aether({ url: nowhere, secret }).tokens.create(ASHA));
     expect(err).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
-    expect(inspect(err.cause)).toContain('ECONNREFUSED');
+    expect(err.message).toMatch(/^could not reach Aether: fetch failed: .*ECONNREFUSED/);
   });
 
   it.each([
@@ -345,12 +345,21 @@ describe('the secret', () => {
     fake.answers = [];
     fake.says(502, `<pre>Authorization: Bearer ${secret}</pre>`);
     const proxied = await failure(aether.tokens.create(ASHA));
+    fake.answers = [];
+    fake.says(400, { code: `NO_${secret}`, message: `cut short: ${secret.slice(0, 40)}` });
+    const inTheCode = await failure(aether.tokens.create(ASHA));
+    // Not HTTP at all. Node then keeps the whole answer on its own error.
+    fake.answers = [
+      (res) => res.socket?.end(`HTTP/1.1 200 OK\r\nYou sent: Bearer ${secret}\r\n\x00\r\n`),
+    ];
+    const notHttp = await failure(aether.tokens.create(ASHA));
+    expect(notHttp).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
     await fake.close();
     const gone = await failure(aether.tokens.create(ASHA));
     fake = new FakeAether(); // for afterEach
     await fake.listen();
 
-    for (const thing of [aether, aether.tokens, echoed, proxied, gone]) {
+    for (const thing of [aether, aether.tokens, echoed, proxied, inTheCode, notHttp, gone]) {
       const printed = [
         inspect(thing, { depth: 20, showHidden: true }),
         JSON.stringify(thing),
