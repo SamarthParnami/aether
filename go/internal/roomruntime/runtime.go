@@ -592,7 +592,7 @@ func (r *Runtime) noteStartedOverLocked(roomID string, had, has uint64) {
 // The preStop ORDER is load-bearing and silently wrong if reversed:
 //
 //	cancel and wait for any in-flight Register → stop the heartbeat loop → Deregister →
-//	  wait 2× view refresh → SetDraining(true) → Release each room → exit
+//	  wait 4× view refresh → SetDraining(true) → Release each room → exit
 //
 // A heartbeat can no longer undo the drain: membership.Registry.Heartbeat only extends a live,
 // undrained epoch, so one that lands after Deregister — and one is in flight by construction,

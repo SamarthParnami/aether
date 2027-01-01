@@ -193,7 +193,7 @@ func (l *OwnerLocator) lookup(ctx context.Context, roomID string, now time.Time)
 //
 // A lookup-only read (LookupOnly: a Broadcast's) is never shared with a placing one (a Join's, the
 // relay's, a Commit's): the key holds both. The shared read runs on its first caller's ctx values, and
-// a directory that places on a miss (aether-node's localPlacement) reads LookupOnly from them, so a
+// a directory that places on a miss reads LookupOnly from them, so a
 // shared read would either let a Broadcast place a room by riding a Join's read, or hand a Join a
 // lookup-only "unowned" and freeze it for nothing.
 //
