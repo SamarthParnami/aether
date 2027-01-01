@@ -4,7 +4,6 @@
   "initial-version": "0.1.0",
   "bump-minor-pre-major": true,
   "pull-request-header": "**Merging this releases the SDK:** every check runs again, and then the packages go out. docs/sdk-release.md says how.",
-  "pull-request-title-pattern": "chore${scope}: release ${component} ${version}",
   "packages": {
     "packages": {
       "release-type": "simple",
