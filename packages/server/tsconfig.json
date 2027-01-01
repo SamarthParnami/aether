@@ -1,0 +1,17 @@
+// Typecheck + editor/ESLint project: covers everything under src, tests included, and emits
+// nothing. The shipped output is built by tsconfig.esm.json / tsconfig.cjs.json.
+//
+// The tests take a type from the client, to hold the two together. The package itself does not.
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "composite": false,
+    "declaration": false,
+    "paths": {
+      "@aether-rt/protocol": ["../protocol/src/index.ts"],
+      "@aether-rt/client": ["../client/src/index.ts"]
+    }
+  },
+  "include": ["src"]
+}

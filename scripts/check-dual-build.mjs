@@ -23,6 +23,7 @@ const PACKAGES = [
   '@aether-rt/client',
   '@aether-rt/react',
   '@aether-rt/react-native',
+  '@aether-rt/server',
   '@aether-rt/media',
 ];
 
