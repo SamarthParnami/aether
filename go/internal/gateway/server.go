@@ -130,7 +130,9 @@ func WithExpiryClock(c ExpiryClock) ServerOption { return func(s *Server) { s.cl
 
 // WithRevokeSpread sets the time over which the connections of a revoked credential are closed
 // (default DefaultRevokeSpread; 0 closes them at once).
-func WithRevokeSpread(d time.Duration) ServerOption { return func(s *Server) { s.revokeSpread = max(0, d) } }
+func WithRevokeSpread(d time.Duration) ServerOption {
+	return func(s *Server) { s.revokeSpread = max(0, d) }
+}
 
 // WithOriginPatterns allows browser pages served from other origins (e.g. "localhost:5173",
 // "https://class.example.com") to open the WebSocket. Same-origin is always allowed; the patterns
