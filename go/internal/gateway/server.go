@@ -562,7 +562,8 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		// An owner that does not answer in time must not hold up the Joined, nor the connection's other
 		// rooms: the client keeps what it has for now, and the relay asks again before it streams anything.
 		// Only a Join that has nowhere to go is refused, so that the client tries again instead of sitting on
-		// a relay that cannot start. Like the snapshot above, the question claims an unowned room.
+		// a relay that cannot start. The question is answered from the log and claims nothing, unless the room
+		// started over: it is the relay's Subscribe that claims an unowned room.
 		err := c.srv.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
 			cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
 			defer cancel()
