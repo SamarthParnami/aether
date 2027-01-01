@@ -232,9 +232,10 @@ async def test_the_token_is_in_nothing_that_can_be_printed(
     echoed = await failure(room.set_slide(**SLIDE))
     assert str(echoed) == "you sent Bearer eyJ…"
     fake.answers.clear()
-    fake.says_raw(f"You sent: Bearer {token}\r\n".encode())
+    fake.says_raw(f"You sent: Bearer {token}\r\n\r\n".encode())
     not_http = await failure(room.set_slide(**SLIDE))
     assert (not_http.code, not_http.retryable) == ("UNAVAILABLE", True)
+    assert "eyJ…" in str(not_http)  # it quotes what came back
     for err in (echoed, not_http):
         assert err.__traceback__
         err.__traceback__ = err.__traceback__.tb_next  # the first frame is this test
