@@ -263,7 +263,8 @@ function watchMachine(port: number): () => void {
       await sleep(1000);
       const late = Date.now() - start - 1000;
       const asked = Date.now();
-      await fetch(`http://127.0.0.1:${port}/healthz`).catch(() => undefined);
+      const signal = AbortSignal.timeout(10_000);
+      await fetch(`http://127.0.0.1:${port}/healthz`, { signal }).catch(() => undefined);
       const answer = Date.now() - asked;
       if (late > 1500 || answer > 1500)
         console.log(

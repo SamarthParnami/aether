@@ -127,7 +127,7 @@ jobs:
             [ "$load" -lt "$(sysctl -n hw.ncpu)" ] && break
             sleep 10
           done
-          top -l 1 -n 10 -o cpu -stats command,cpu,mem | tail -11
+          top -l 2 -n 10 -o cpu -stats command,cpu,mem | tail -11 # the first sample says 0% for all
       - name: Test
         run: yarn phone test ios
       - uses: actions/upload-artifact@v4
