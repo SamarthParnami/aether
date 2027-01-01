@@ -13,6 +13,7 @@ import (
 
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/policy/classroom"
+	"github.com/SamarthParnami/aether/go/internal/signin"
 )
 
 // Dev-auth handshake inputs. Browsers cannot set headers on a WebSocket handshake, so the local
@@ -51,45 +52,70 @@ func (d devAuthenticator) Authenticate(ctx context.Context, r *http.Request) (ga
 	return gateway.Principal{}, gateway.ErrUnauthenticated
 }
 
-// buildAuth returns the handshake authenticator and the client_id HMAC secret (nil = the gateway's
-// dev secret, which it warns about). now is the node's clock: the JWT verifier checks exp/nbf/iat
-// on it, so a chaos clock skew moves sign-in with the lease clock, as on a real skewed host.
-func buildAuth(cfg Config, now func() time.Time) (gateway.Authenticator, []byte, error) {
-	var secret []byte
+// signIn is what the auth mode comes down to.
+type signIn struct {
+	auth           gateway.Authenticator
+	clientIDSecret []byte // HMAC secret; nil = the gateway's dev secret, which it warns about
+
+	// With AuthSecret only.
+	tokens http.Handler               // makes tokens
+	files  map[string]*signin.Watched // by the name that the metrics give them
+}
+
+// buildAuth sets sign-in up. now is the node's clock: the JWT verifier checks exp/nbf/iat on it, so a
+// chaos clock skew moves sign-in with the lease clock, as on a real skewed host.
+func buildAuth(cfg Config, now func() time.Time, m *metrics) (signIn, error) {
+	var in signIn
 	if cfg.ClientIDSecretFile != "" {
 		s, err := readSecretFile(cfg.ClientIDSecretFile)
 		if err != nil {
-			return nil, nil, fmt.Errorf("AETHER_CLIENT_ID_SECRET_FILE: %w", err)
+			return signIn{}, fmt.Errorf("AETHER_CLIENT_ID_SECRET_FILE: %w", err)
 		}
-		secret = s
+		in.clientIDSecret = s
 	}
 	switch cfg.AuthMode {
 	case AuthDev:
-		return newDevAuthenticator(), secret, nil
+		in.auth = newDevAuthenticator()
 	case AuthJWT:
 		keys, err := jwtKeys(cfg.JWT)
 		if err != nil {
-			return nil, nil, err
+			return signIn{}, err
 		}
 		// Leeway (10s) and the longest accepted token lifetime (24h) keep the gateway defaults.
-		a, err := gateway.NewJWTAuthenticator(gateway.JWTConfig{
+		in.auth, err = gateway.NewJWTAuthenticator(gateway.JWTConfig{
 			Issuer: cfg.JWT.Issuer, Audience: cfg.JWT.Audience, Keys: keys, Now: now,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("AETHER_JWT_*: %w", err)
+			return signIn{}, fmt.Errorf("AETHER_JWT_*: %w", err)
 		}
-		return a, secret, nil
+	case AuthSecret:
+		secrets, keys := signin.NewSecrets(), signin.NewKeys(now, keyHoldRefreshes*cfg.SignIn.Refresh)
+		secretsFile, err := signin.Watch(cfg.SignIn.SecretsFile, secrets.Load)
+		if err != nil {
+			return signIn{}, fmt.Errorf("AETHER_SECRETS_FILE: %s: %w", cfg.SignIn.SecretsFile, err)
+		}
+		keysFile, err := signin.Watch(cfg.SignIn.SigningKeysFile, keys.Load)
+		if err != nil {
+			return signIn{}, fmt.Errorf("AETHER_SIGNING_KEYS_FILE: %s: %w", cfg.SignIn.SigningKeysFile, err)
+		}
+		tokens, err := signin.NewTokens(secrets, keys, now, m.countToken)
+		if err != nil {
+			return signIn{}, fmt.Errorf("AETHER_AUTH_MODE=secret: %w", err)
+		}
+		in.auth, in.tokens = tokens, tokens
+		in.files = map[string]*signin.Watched{"secrets": secretsFile, "signing_keys": keysFile}
 	default:
-		return nil, nil, fmt.Errorf("AETHER_AUTH_MODE: unknown mode %q", cfg.AuthMode)
+		return signIn{}, fmt.Errorf("AETHER_AUTH_MODE: unknown mode %q", cfg.AuthMode)
 	}
+	return in, nil
 }
 
-// authorizerFor is the per-room permission check for the auth mode. Signed-in principals (jwt) get
-// the classroom policy: deny by default, role- and room-scoped (policy/classroom). Dev principals
+// authorizerFor is the per-room permission check for the auth mode. Signed-in principals (jwt,
+// secret) get the classroom policy: deny by default, role- and room-scoped (policy/classroom). Dev principals
 // keep the gateway's RoomScopeAuthorizer: they name their own identity and carry no role, which the
 // classroom policy would deny everything, and a dev node is already open to whoever connects.
 func authorizerFor(cfg Config) gateway.Authorizer {
-	if cfg.AuthMode == AuthJWT {
+	if cfg.AuthMode != AuthDev {
 		return classroomAuthorizer{}
 	}
 	return nil // the gateway's default, gateway.RoomScopeAuthorizer

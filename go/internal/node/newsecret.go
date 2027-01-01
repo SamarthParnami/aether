@@ -57,3 +57,27 @@ func newSecret(args []string, stdout, stderr io.Writer) int {
 	}
 	return 0
 }
+
+// NewSigningKeyCommand is the first argument that makes aether-node print a new signing key.
+const NewSigningKeyCommand = "new-signing-key"
+
+// newSigningKey prints the entry of a new signing key. Unlike a secret's, it has to stay secret.
+func newSigningKey(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		_, _ = fmt.Fprintf(stderr, "usage: aether-node %s\n", NewSigningKeyCommand)
+		return 2
+	}
+	key := signin.NewKey(time.Now())
+	line, err := json.Marshal(key)
+	if err == nil {
+		_, err = fmt.Fprintf(stdout, "A signing key, for \"keys\" in the key file of every Aether server. Keep it secret: whoever has it can sign\n"+
+			"anybody in. Servers sign with it from %s on, but not before they have known it for a few\n"+
+			"minutes. An only key signs at once.\n\n"+
+			"  %s\n", key.SignFrom.Format(time.RFC3339), line)
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "aether-node %s: %v\n", NewSigningKeyCommand, err)
+		return 1
+	}
+	return 0
+}

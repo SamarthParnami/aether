@@ -90,7 +90,7 @@ func TestTheFileIsReadAgainAndTheLastGoodOneIsKept(t *testing.T) {
 			t.Fatalf("an unchanged file was loaded %d times", k.loads)
 		}
 		write(t, path, "two")
-		check("a new file", 1, "two", 0, true)
+		check("a new file", 3, "two", 1, true)
 		write(t, path, "bad 1")
 		check("a bad one, for a while", 5, "two", 1, false)
 		write(t, path, "bad 2")
@@ -102,6 +102,6 @@ func TestTheFileIsReadAgainAndTheLastGoodOneIsKept(t *testing.T) {
 		write(t, path, "two")
 		check("back as it was", 2, "two", 1, true)
 		write(t, path, "three")
-		check("and a new one", 1, "three", 0, true)
+		check("and a new one", 3, "three", 1, true)
 	})
 }

@@ -4,29 +4,28 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
-	"strings"
 )
 
-// strictJSON reads exactly one JSON value. A field that it does not know, or that is there twice, is an
-// error: passing over one would quietly do something else than what somebody wrote.
-func strictJSON(data []byte, into any) error {
+// strictJSON reads exactly one JSON value, whose objects have only these fields, spelled just so, and
+// each once. Passing over a field would quietly do something else than what somebody wrote, and so would
+// encoding/json by itself: it takes "LEAKED" for "leaked", and the last of two.
+func strictJSON(data []byte, into any, fields ...string) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
+	dec.DisallowUnknownFields() // for a field that is in the wrong object
 	if err := dec.Decode(into); err != nil {
 		return err
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("there is something after it")
 	}
-	return noFieldTwice(json.NewDecoder(bytes.NewReader(data)))
+	return checkFields(json.NewDecoder(bytes.NewReader(data)), fields)
 }
 
-// noFieldTwice walks the next value. encoding/json takes the last of two fields with the same name, and
-// fills it over what the first one left behind. It does not mind the case of a name, so "Leaked" is
-// "leaked" here too.
-func noFieldTwice(dec *json.Decoder) error {
+// checkFields walks the next value.
+func checkFields(dec *json.Decoder, allowed []string) error {
 	start, err := dec.Token()
 	if err != nil {
 		return err
@@ -34,7 +33,7 @@ func noFieldTwice(dec *json.Decoder) error {
 	if start != json.Delim('{') && start != json.Delim('[') {
 		return nil
 	}
-	var fields []string
+	var seen []string
 	for dec.More() {
 		if start == json.Delim('{') {
 			tok, err := dec.Token()
@@ -42,12 +41,15 @@ func noFieldTwice(dec *json.Decoder) error {
 				return err
 			}
 			name, _ := tok.(string)
-			if slices.ContainsFunc(fields, func(f string) bool { return strings.EqualFold(f, name) }) {
+			switch {
+			case !slices.Contains(allowed, name):
+				return fmt.Errorf("unknown field %q", name)
+			case slices.Contains(seen, name):
 				return errors.New("it has a field twice")
 			}
-			fields = append(fields, name)
+			seen = append(seen, name)
 		}
-		if err := noFieldTwice(dec); err != nil {
+		if err := checkFields(dec, allowed); err != nil {
 			return err
 		}
 	}

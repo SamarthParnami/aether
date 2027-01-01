@@ -103,7 +103,7 @@ func spawn(t *testing.T, extra map[string]string, args ...string) *child {
 	select {
 	case rec := <-ready:
 		c.addrs = map[string]string{}
-		for _, k := range []string{"http", "rpc", "admin", "metrics"} {
+		for _, k := range []string{"http", "rpc", "admin", "metrics", "tokens"} {
 			c.addrs[k], _ = rec[k].(string)
 		}
 	case err := <-c.exited:

@@ -91,3 +91,22 @@ func TestNewSecretCommandMistakes(t *testing.T) {
 		t.Errorf("-h: exit %d, %q", code, errs.String())
 	}
 }
+
+// The same for a signing key: servers take its entry as it is.
+func TestNewSigningKeyCommand(t *testing.T) {
+	var out, errs bytes.Buffer
+	if code := Main([]string{"new-signing-key"}, MapEnv(nil), &out, &errs); code != 0 || errs.Len() > 0 {
+		t.Fatalf("exit %d, %s", code, errs.String())
+	}
+	entries := entryInText.FindAllStringSubmatch(out.String(), -1)
+	if len(entries) != 1 {
+		t.Fatalf("printed %d entries", len(entries))
+	}
+	if err := signin.NewKeys(time.Now, 0).Load([]byte(`{"keys": [` + entries[0][1] + `]}`)); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := Main([]string{"new-signing-key", "x"}, MapEnv(nil), &out, &errs); code != 2 || out.Len() > 0 {
+		t.Errorf("with an argument: exit %d, %d bytes printed", code, out.Len())
+	}
+}
