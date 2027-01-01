@@ -10,6 +10,7 @@ pip install aether-rt
 <!-- runs: backend.py -->
 
 ```python
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -46,6 +47,7 @@ async def aether_token(join: Join, request: Request) -> SignInToken:
             rooms=[join.roomId],
         )
     except AetherError as err:
+        logging.exception("no token for Aether")  # FastAPI does not log what is behind a 503
         raise HTTPException(503) from err  # the app asks again by itself
 ```
 
