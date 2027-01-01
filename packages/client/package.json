@@ -47,7 +47,7 @@
   "typesVersions": {
     "*": {
       "shared": [
-        "./dist/cjs/shared.d.ts"
+        "./dist/esm/shared.d.ts"
       ]
     }
   },

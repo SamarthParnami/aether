@@ -67,6 +67,20 @@ answer is then `{ "repeated": true }`, and nothing was written. Without a key ev
   repeat is safe for as long as anybody would wait for an answer, but a key cannot stand for "once and never again".
 - It may not be empty: leave the field out if you have none.
 
+## Stay in rooms
+
+A backend that wants to know what happens connects to `GET /v1/ws` on the same listener, with the same token in the
+`Authorization` header. It speaks the WebSocket protocol of the apps
+([aether.proto](../proto/aether/v1/aether.proto)), and may join up to 1,000 rooms on one connection. Two fields of `Join` are
+for it:
+
+- `shared`: when one room ends, such as after its server was replaced, only that room gets an `Error`, with its `room_id`
+  and a `reason`. Without it the whole connection is closed, as for an app.
+- `without_signals`: no cursors and no presence, which are most of what happens in a room.
+
+Each room has a queue of its own on the server, so one that is slow holds up no other. All writes of a connection count
+up one `client_seq`, whatever room they go to.
+
 ## Remove somebody
 
 ```json
