@@ -92,7 +92,8 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
 
 **Answer your app with an error too**, such as a 503, and let its `getToken` throw. The app then goes on trying
-by itself. A `null` would mean that the user is signed out, and the room would close for good.
+by itself. Only for somebody who may not come in answer 403, and let `getToken` return `null`: the room then
+closes for good. [The first page](../../docs/sdk.md) has both.
 
 While Aether is down, every browser asks for a new token about 16 times a minute, and a phone on screen up to
 60 times. The package tries a call a second time only while most calls succeed, so it does not add to that.
