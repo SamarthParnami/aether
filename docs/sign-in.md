@@ -59,6 +59,13 @@ Authorization: Bearer aether_sk_...
 A token ends up to a tenth early, at random, so that a class that signed in together does not reconnect
 together. `expiresInSeconds` is what is left of it.
 
+**An app that stays gets a new token before the old one ends**, and hands it over on the connection it has, so
+nobody is dropped. The SDKs do that by themselves. Without one, send a `Refresh`
+([aether.proto](../proto/aether/v1/aether.proto)). The new token has to be for the same person and let them
+into every room that they are in. From then on its role and rooms count. One that is refused changes
+nothing: the old one stays good until its end. Then the connection closes with code 4401, and the app signs in
+again. `aether_token_refreshes_total` counts them by result.
+
 A refusal has a `code` that stays the same, and a `message` for people:
 
 | status | `code` | |
