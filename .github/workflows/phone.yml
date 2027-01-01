@@ -36,9 +36,6 @@ on:
   workflow_dispatch:
   workflow_call: # see release.yml
     inputs:
-      ref:
-        description: The release's tag
-        type: string
       released:
         description: Try this version of the packages, from npm
         type: string
@@ -60,8 +57,6 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }} # empty: what started this
       - uses: ./.github/actions/phone-setup
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -100,8 +95,6 @@ jobs:
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }} # empty: what started this
       - uses: ./.github/actions/phone-setup
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

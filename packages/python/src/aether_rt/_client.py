@@ -3,7 +3,9 @@
 import asyncio
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from queue import Empty, SimpleQueue
+from threading import Thread
 from types import TracebackType
 from typing import Self
 from urllib.parse import urlsplit
@@ -11,7 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ._errors import AetherError
-from ._http import _LIMITS, _TIMEOUT, Answer, _Calls
+from ._http import TRY, Answer, _Calls, async_http, http
 from ._secret import Secret
 from ._tokens import AsyncTokens, Tokens
 
@@ -25,12 +27,17 @@ class AsyncAether(_Calls):
         It is not the address that apps connect to.
     :param secret: the secret of this backend, ``aether_sk_…``. Keep it in your server's settings.
 
-    Close it with :meth:`aclose`, or use ``async with``.
+    Close it with :meth:`aclose`, or use ``async with``. It belongs to the event loop that it is
+    first used in. Where each request has a loop of its own, as under WSGI, take :class:`Aether`.
     """
 
     def __init__(self, url: str | None, *, secret: str | None) -> None:
-        super().__init__(_address(url), Secret(secret))
-        self._http = httpx.AsyncClient(timeout=_TIMEOUT, limits=_LIMITS)
+        options = _options(url, secret)
+        del url, secret  # a crash report may collect what is still here
+        if isinstance(options, AetherError):
+            raise options
+        super().__init__(*options)
+        self._http = async_http()
         self.tokens = AsyncTokens(self._post)
 
     async def _post(self, path: str, body: Mapping[str, object]) -> Answer:
@@ -46,9 +53,13 @@ class AsyncAether(_Calls):
     async def _once(self, path: str, body: Mapping[str, object]) -> Answer:
         request = self._request(path, body)
         try:
-            response = await self._http.post(**request)
-        except httpx.RequestError as err:
+            async with asyncio.timeout(TRY):
+                response = await self._http.post(**request)
+        except (httpx.RequestError, TimeoutError) as err:
             failed = self._unreachable(err)
+        except asyncio.CancelledError as err:
+            # The steps it was in have the header among their variables.
+            raise err.with_traceback(None)  # noqa: B904
         else:
             return self._read(response)
         raise failed  # out here, so that it does not lead to what httpx raised
@@ -76,8 +87,12 @@ class Aether(_Calls):
     """
 
     def __init__(self, url: str | None, *, secret: str | None) -> None:
-        super().__init__(_address(url), Secret(secret))
-        self._http = httpx.Client(timeout=_TIMEOUT, limits=_LIMITS)
+        options = _options(url, secret)
+        del url, secret  # a crash report may collect what is still here
+        if isinstance(options, AetherError):
+            raise options
+        super().__init__(*options)
+        self._http = http()
         self.tokens = Tokens(self._post)
 
     def _post(self, path: str, body: Mapping[str, object]) -> Answer:
@@ -93,8 +108,8 @@ class Aether(_Calls):
     def _once(self, path: str, body: Mapping[str, object]) -> Answer:
         request = self._request(path, body)
         try:
-            response = self._http.post(**request)
-        except httpx.RequestError as err:
+            response = _within(TRY, lambda: self._http.post(**request))
+        except (httpx.RequestError, TimeoutError) as err:
             failed = self._unreachable(err)
         else:
             return self._read(response)
@@ -116,6 +131,38 @@ class Aether(_Calls):
         self.close()
 
 
+def _within(seconds: float, call: Callable[[], httpx.Response]) -> httpx.Response:
+    """Make the call in a thread of its own, and wait for it only this long.
+
+    Nothing else ends a slow name lookup, or an answer that comes a byte at a time. A call that is
+    given up goes on until httpx ends it, and does not keep the program from ending.
+    """
+    done: SimpleQueue[httpx.Response | BaseException] = SimpleQueue()
+
+    def work() -> None:
+        try:
+            done.put(call())
+        except BaseException as err:
+            done.put(err)
+
+    Thread(target=work, name="aether-rt", daemon=True).start()
+    try:
+        result = done.get(timeout=seconds)
+    except Empty:
+        raise TimeoutError from None
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
+def _options(url: str | None, secret: str | None) -> tuple[str, Secret] | AetherError:
+    """Return what is wrong instead of raising it: here the settings are still variables."""
+    try:
+        return _address(url), Secret(secret)
+    except AetherError as err:
+        return err.with_traceback(None)
+
+
 def _address(url: str | None) -> str:
     if sys.platform == "emscripten":  # Pyodide
         message = (
@@ -125,7 +172,8 @@ def _address(url: str | None) -> str:
         raise AetherError("INVALID_OPTIONS", message)
     try:
         parts = urlsplit(url or "")
-    except ValueError:
+        httpx.URL(url or "")  # it looks at more, such as the port
+    except (ValueError, httpx.InvalidURL):
         parts = urlsplit("")
     if parts.scheme not in ("http", "https") or not parts.hostname:
         # Without repeating it: somebody may have mixed up the two settings.
