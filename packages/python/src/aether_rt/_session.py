@@ -704,7 +704,7 @@ class LinkedRoom:
     def write(self, body: _wire.EventBody, done: Done) -> None:
         """Write, and say when the room has it for good, or why it will not."""
         if self._closed:
-            done(self.error or _left())
+            done(self.error or left())
             return
         full = len(self._writes) >= MAX_WAITING
         if self.status() != "live" and full and not self._replaces(body):
@@ -854,7 +854,7 @@ class LinkedRoom:
     def leave(self) -> None:
         """Go for good."""
         line = self._line
-        self._shut_down(_left())
+        self._shut_down(left())
         if line:
             self._link.remove(line)
 
@@ -884,7 +884,7 @@ def _end(write: _Write, err: AetherError | None) -> None:
         done(err)
 
 
-def _left() -> AetherError:
+def left() -> AetherError:
     return AetherError("INVALID_REQUEST", "you have left this room")
 
 

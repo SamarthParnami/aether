@@ -468,6 +468,55 @@ async def test_closing_the_client_leaves_every_room(node: Node, net: Network) ->
         await aether.room("maths-7b").join()
 
 
+@pytest.mark.parametrize("token", [False, True], ids=["before the token", "after it"])
+async def test_closing_the_client_ends_a_join_that_is_on_its_way(
+    node: Node, net: Network, token: bool
+) -> None:
+    aether = AsyncAether(net.url, secret=node.secrets["bot"])
+    if token:
+        await (await aether.room(name()).join()).leave()
+    net.deaf = True
+    joining = asyncio.create_task(aether.room(name()).join())
+    await asyncio.sleep(0.2)
+    await aether.aclose()
+    async with asyncio.timeout(1):
+        err = await failure(joining)
+    assert (err.code, str(err)) == ("INVALID_REQUEST", "you have left this room")
+
+
+@pytest.mark.parametrize("room_id", ["", "\ud83d", "x" * 200_000, 7])
+async def test_a_room_id_that_cannot_be_one_disturbs_no_other_room(
+    bot: AsyncAether, net: Network, room_id: Any
+) -> None:
+    async with asyncio.timeout(5):
+        one, err, other = await asyncio.gather(
+            bot.room(name()).join(), failure(bot.room(room_id).join()), bot.room(name()).join()
+        )
+        await one.set_hand("sam", True)
+        await other.set_hand("sam", True)
+    assert err.code == "INVALID_REQUEST"
+    assert net.sockets == 1
+
+
+async def test_a_write_that_is_too_big_does_not_go_out(bot: AsyncAether, net: Network) -> None:
+    live = await bot.room(name()).join()
+    big = "x" * 3_000_000
+    for write in (
+        live.set_slide(deck_id=big, slide_index=0),
+        live.set_muted(big, True),
+        live.set_hand(big, True),
+        live.remove_participant(big),
+        live.readmit_participant(big),
+        live.set_value(big, b""),
+        live.set_value("key", big),
+    ):
+        err = await failure(write)
+        assert err.code == "INVALID_REQUEST"
+        assert "65536 is the limit" in str(err)
+    await live.set_value("key", "x" * 65_000)
+    assert net.sockets == 1
+
+
 async def test_the_token_is_in_no_log(
     bot: AsyncAether, net: Network, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -19,7 +19,7 @@ from ._events import (
     room_signal,
     room_state,
 )
-from ._session import Link, LinkedRoom, Timer, World
+from ._session import Link, LinkedRoom, Timer, World, left
 
 LiveStatus: TypeAlias = Literal["live", "waiting", "closed"]
 """How a live room is.
@@ -141,10 +141,7 @@ class Inside:
             if self._timer:
                 self._timer.cancel()
             self._timer = None
-            if status == "live":
-                done(self)
-            elif self.room.error:
-                done(self.room.error)
+            done(self if status == "live" else self.room.error or left())
         else:
             self.tell((status, self.room.error.code) if self.room.error else status)
 
@@ -178,8 +175,7 @@ class LiveRooms:
         self, room_id: str, *, signals: bool, done: Callable[[Inside | AetherError], None]
     ) -> Inside:
         """Go into a room. ``done`` hears when we are in, or why not."""
-        if not isinstance(room_id, str) or not room_id:
-            raise AetherError("INVALID_REQUEST", "the id of the room is missing")
+        _writes.check_room(room_id)
         if room_id in self._rooms:
             raise AetherError("INVALID_REQUEST", "this client is in that room already")
 
