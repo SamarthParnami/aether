@@ -1,5 +1,6 @@
 """What both clients do around a token, against an HTTP server that stands in for Aether."""
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -66,6 +67,7 @@ async def test_sends_only_what_it_was_given(
         {"ttl": 3600},
         {"ttl": "1h"},
         {"rooms": "maths-7b"},
+        {"rooms": None},
     ],
     ids=str,
 )
@@ -176,8 +178,45 @@ async def test_gives_up_on_a_server_that_never_answers(
     started = time.monotonic()
     err = await failure(connect(fake.url, secret))
     assert (err.code, err.retryable) == ("UNAVAILABLE", True)
-    assert str(err).startswith("could not reach Aether: ReadTimeout")
+    assert str(err).startswith("could not reach Aether: ")
+    assert "Timeout" in str(err)
     assert time.monotonic() - started < 6  # an app gives its getToken ten seconds
+
+
+async def test_gives_up_on_an_answer_that_comes_a_byte_at_a_time(
+    fake: FakeAether, connect: Connect, secret: str
+) -> None:
+    fake.says_slowly(8)
+    started = time.monotonic()
+    err = await failure(connect(fake.url, secret))
+    assert (err.code, err.retryable) == ("UNAVAILABLE", True)
+    assert time.monotonic() - started < 6
+
+
+async def test_gives_up_on_a_slow_name_lookup(
+    connect: Connect, secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lookup(*_: object, **__: object) -> None:
+        time.sleep(4)
+        raise OSError("no such name")
+
+    monkeypatch.setattr("socket.getaddrinfo", lookup)
+    started = time.monotonic()
+    err = await failure(connect("http://aether.example.com", secret))
+    assert (err.code, err.retryable) == ("UNAVAILABLE", True)
+    assert time.monotonic() - started < 6
+
+
+async def test_goes_past_a_proxy_and_keeps_no_cookie(
+    fake: FakeAether, connect: Connect, secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    fake.says(200, TOKEN, {"Set-Cookie": "server=3; Path=/"})
+    create = connect(fake.url, secret)
+    await create(**ASHA)
+    await create(**ASHA)
+    assert [call.cookie for call in fake.calls] == [None, None]
 
 
 async def test_nobody_listens(connect: Connect, secret: str) -> None:
@@ -197,6 +236,8 @@ async def test_nobody_listens(connect: Connect, secret: str) -> None:
         (404, "404 page not found"),
         (401, "who are you?"),
         (404, {"code": "route_not_found", "message": "no"}),
+        (200, "[" * 100_000),
+        (200, {"token": "a.b.c", "expiresInSeconds": True}),
     ],
     ids=[
         "a page",
@@ -207,6 +248,8 @@ async def test_nobody_listens(connect: Connect, secret: str) -> None:
         "404",
         "a login page",
         "a gateway with codes of its own",
+        "deep",
+        "a length that is none",
     ],
 )
 async def test_something_that_is_not_aether(
@@ -266,7 +309,8 @@ class TestOptions:
 
     def test_an_address_that_is_none(self, kind: type[AsyncAether | Aether], secret: str) -> None:
         plain = "url must be the http(s) address where Aether answers backends"
-        for bad in (None, "", "rt.example.com", "wss://rt.example.com", "http://[", secret):
+        typo = "http://rt.example.com:443x"
+        for bad in (None, "", "rt.example.com", "wss://rt.example.com", "http://[", typo, secret):
             assert self.refused(kind, bad, secret) == plain
         for bad in ("https://me@rt.example.com", "https://rt.example.com/?a=1", "http://a/#x"):
             self.refused(kind, bad, secret)
@@ -299,6 +343,14 @@ async def test_the_secret_is_in_nothing_that_can_be_printed(
     with caplog.at_level(logging.INFO):  # at DEBUG, httpcore logs such an answer as it came
         not_http = await failure(create)
     assert (not_http.code, not_http.retryable) == ("UNAVAILABLE", True)
+    # The words beside the status, which httpx logs.
+    fake.answers.clear()
+    fake.says_raw(f"HTTP/1.1 400 Bearer {secret}\r\nContent-Length: 0\r\n\r\n".encode())
+    with caplog.at_level(logging.INFO):
+        in_the_status = await failure(create)
+    fake.answers.clear()
+    fake.says(400, f"Bearer {secret}", {"Content-Type": "text/plain; charset=utf-16"})
+    strange = await failure(create)
     # An answer that says it is packed, and is not.
     fake.answers.clear()
     fake.says(200, f"Bearer {secret}", {"Content-Encoding": "gzip"})
@@ -310,7 +362,22 @@ async def test_the_secret_is_in_nothing_that_can_be_printed(
     silent = await failure(create)
 
     printed = [caplog.text]
-    for err in (echoed, proxied, in_the_code, not_http, not_packed, gone, silent):
+    no_port = "http://rt.example.com:x"
+    wrong = [
+        (no_port, secret),
+        ("http://a/?b", secret),
+        ("http://a", f"{secret}\n"),
+        (secret, "http://a"),
+    ]
+    options = []
+    for kind in (AsyncAether, Aether):
+        for url, value in wrong:
+            with pytest.raises(AetherError) as caught:
+                kind(url, secret=value)
+            # Without the first frame, which is this one.
+            options.append(caught.value.with_traceback(caught.tb.tb_next))
+    answers = (echoed, proxied, in_the_code, not_http, in_the_status, strange, not_packed)
+    for err in (*answers, gone, silent, *options):
         printed += [
             repr(err),
             *traceback.TracebackException.from_exception(err, capture_locals=True).format(),
@@ -323,6 +390,28 @@ async def test_the_secret_is_in_nothing_that_can_be_printed(
     text = "\n".join(printed)
     assert "_post" in text  # the locals are in there
     assert secret[10:30] not in text
+
+
+async def test_a_call_that_is_cancelled_does_not_carry_the_secret(
+    fake: FakeAether, secret: str
+) -> None:
+    fake.says(200, TOKEN)
+    async with AsyncAether(fake.url, secret=secret) as aether:
+        for turns in range(60):
+            call = asyncio.ensure_future(aether.tokens.create(**ASHA))
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            call.cancel()
+            cancelled = None
+            try:
+                await call
+            except asyncio.CancelledError as err:
+                cancelled = err
+            if cancelled and cancelled.__traceback__:
+                # Without the first frame, which is this test with the secret in it.
+                frames = cancelled.with_traceback(cancelled.__traceback__.tb_next)
+                found = traceback.TracebackException.from_exception(frames, capture_locals=True)
+                assert secret[10:30] not in "\n".join(found.format()), turns
 
 
 def test_an_error_survives_a_process_pool() -> None:
