@@ -300,7 +300,7 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 	if m.storeUse != nil {
 		sc := m.storeUse()
 		fmt.Fprintf(&b, "# HELP aether_room_store_pauses_total Times a room waited before it asked a store again that had not answered it "+
-			"three times in a row; about one a second for each room that waits for the store.\n"+
+			"three times in a row; one a second or more for each room that waits for the store.\n"+
 			"# TYPE aether_room_store_pauses_total counter\n"+
 			"aether_room_store_pauses_total{call=\"lease_claim\"} %d\n"+
 			"aether_room_store_pauses_total{call=\"log_read\"} %d\n"+
