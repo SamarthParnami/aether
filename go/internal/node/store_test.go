@@ -137,6 +137,24 @@ func (s *ddbStore) lease(ctx context.Context, t *testing.T, room string) (owner 
 	return l.Owner, l.Token, ok
 }
 
+// roomOn waits until the membership table has both nodes, and returns a room that placement puts on the first.
+func (s *ddbStore) roomOn(ctx context.Context, t *testing.T, id, other string) string {
+	t.Helper()
+	members := membershipdynamo.New(s.client(), s.members)
+	eventually(t, 10*time.Second, "both nodes in the DynamoDB membership view", func() bool {
+		v, err := members.View(ctx, time.Now())
+		if err != nil {
+			return false
+		}
+		seen := map[string]bool{}
+		for _, n := range v.Nodes() {
+			seen[n.ID] = true
+		}
+		return seen[id] && seen[other]
+	})
+	return roomWithPrimary(t, members, id, "room")
+}
+
 // leaseRow reads the room's lease row as stored, expired or not: the last claimant and its token.
 func (s *ddbStore) leaseRow(ctx context.Context, t *testing.T, room string) (owner string, token uint64) {
 	t.Helper()
@@ -337,31 +355,21 @@ func TestProcessDynamoDBTwoNodesShareARoom(t *testing.T) {
 	b := spawnDDB(t, s.with(map[string]string{"AETHER_NODE_ID": "b"}), "-dev")
 	aID, bID := nodeID(t, a), nodeID(t, b)
 
-	eventually(t, 10*time.Second, "both nodes in the DynamoDB membership view", func() bool {
-		v, err := membershipdynamo.New(s.client(), s.members).View(ctx, time.Now())
-		if err != nil {
-			return false
-		}
-		seen := map[string]bool{}
-		for _, n := range v.Nodes() {
-			seen[n.ID] = true
-		}
-		return seen[aID] && seen[bID]
-	})
+	shared := s.roomOn(ctx, t, aID, bID)
 
 	alice := dialAddr(ctx, t, a.addrs["http"], "alice")
-	joinAndConfirm(ctx, t, alice, "shared", "na", 0)
-	commitAndConfirm(ctx, t, alice, "shared", 1, "from", "alice")
-	owner, _, ok := s.lease(ctx, t, "shared")
+	joinAndConfirm(ctx, t, alice, shared, "na", 0)
+	commitAndConfirm(ctx, t, alice, shared, 1, "from", "alice")
+	owner, _, ok := s.lease(ctx, t, shared)
 	if !ok || owner != aID {
-		t.Fatalf("lease owner = %q (held %v), want %s (the node alice committed through)", owner, ok, aID)
+		t.Fatalf("lease owner = %q (held %v), want the room's primary %s", owner, ok, aID)
 	}
 
 	bob := dialAddr(ctx, t, b.addrs["http"], "bob")
-	if j := joinAndConfirm(ctx, t, bob, "shared", "nb", 0); j.GetCurrentSeq() != 1 {
+	if j := joinAndConfirm(ctx, t, bob, shared, "nb", 0); j.GetCurrentSeq() != 1 {
 		t.Fatalf("bob joined through b at %v, want current_seq 1", j)
 	}
-	if ev := commitAndConfirm(ctx, t, bob, "shared", 1, "from", "bob"); ev.GetRoomSeq() != 2 {
+	if ev := commitAndConfirm(ctx, t, bob, shared, 1, "from", "bob"); ev.GetRoomSeq() != 2 {
 		t.Fatalf("bob's commit got room_seq %d, want 2", ev.GetRoomSeq())
 	}
 	for { // alice, on the owner, sees bob's commit
@@ -372,7 +380,7 @@ func TestProcessDynamoDBTwoNodesShareARoom(t *testing.T) {
 			break
 		}
 	}
-	if owner, _, _ := s.lease(ctx, t, "shared"); owner != aID {
+	if owner, _, _ := s.lease(ctx, t, shared); owner != aID {
 		t.Fatalf("bob's commit moved the room to %s; the owner %s is alive", owner, aID)
 	}
 }
@@ -389,13 +397,14 @@ func TestProcessDynamoDBOwnerKilled(t *testing.T) {
 	owner := spawnDDB(t, s.with(map[string]string{"AETHER_NODE_ID": "owner", "AETHER_LEASE_TTL": "2s"}), "-dev")
 	gw := spawnDDB(t, s.with(fast), "-dev")
 
-	alice := dialAddr(ctx, t, owner.addrs["http"], "alice")
-	joinAndConfirm(ctx, t, alice, "room", "nonce", 0)
-	for i := uint64(1); i <= 3; i++ {
-		commitAndConfirm(ctx, t, alice, "room", i, fmt.Sprint("k", i), "v")
-	}
 	deadID := nodeID(t, owner)
-	_, deadToken, _ := s.lease(ctx, t, "room")
+	room := s.roomOn(ctx, t, deadID, nodeID(t, gw))
+	alice := dialAddr(ctx, t, owner.addrs["http"], "alice")
+	joinAndConfirm(ctx, t, alice, room, "nonce", 0)
+	for i := uint64(1); i <= 3; i++ {
+		commitAndConfirm(ctx, t, alice, room, i, fmt.Sprint("k", i), "v")
+	}
+	_, deadToken, _ := s.lease(ctx, t, room)
 	if err := owner.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -411,23 +420,23 @@ func TestProcessDynamoDBOwnerKilled(t *testing.T) {
 	// alice reconnects to another gateway and resumes from her cursor, re-sending nothing (all
 	// three were confirmed), then commits once more.
 	alice2 := dialAddr(ctx, t, gw.addrs["http"], "alice")
-	if j := joinAndConfirm(ctx, t, alice2, "room", "nonce", 3); j.GetCurrentSeq() != 3 {
+	if j := joinAndConfirm(ctx, t, alice2, room, "nonce", 3); j.GetCurrentSeq() != 3 {
 		t.Fatalf("resume after the kill: current_seq %d, want 3", j.GetCurrentSeq())
 	}
-	ev := commitAndConfirm(ctx, t, alice2, "room", 4, "k4", "v")
+	ev := commitAndConfirm(ctx, t, alice2, room, 4, "k4", "v")
 	if ev.GetRoomSeq() != 4 {
 		t.Fatalf("first commit after the kill got room_seq %d, want 4", ev.GetRoomSeq())
 	}
 	// The row, not Current: until the renewal loop is wired (#101) a claim lapses one TTL after the
 	// commit that made it, so "held" here would race the machine's speed. Who claimed it and with
 	// which token stays on the row after it lapses.
-	newOwner, newToken := s.leaseRow(ctx, t, "room")
+	newOwner, newToken := s.leaseRow(ctx, t, room)
 	if live := []string{nodeID(t, restarted), nodeID(t, gw)}; (newOwner != live[0] && newOwner != live[1]) || newToken <= deadToken {
 		t.Fatalf("after the kill: lease row names %q with token %d; want one of the live processes %v (not the dead %s) with a token above %d",
 			newOwner, newToken, live, deadID, deadToken)
 	}
 
-	evs := s.events(ctx, t, "room")
+	evs := s.events(ctx, t, room)
 	if len(evs) != 4 {
 		t.Fatalf("DynamoDB log holds %d events, want 4", len(evs))
 	}
