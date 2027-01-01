@@ -25,6 +25,12 @@ test.beforeAll(async () => {
 });
 test.afterAll(() => project.remove());
 
+/** What a test started. It is stopped, last one first, however the test ends. */
+const running: (() => Promise<void>)[] = [];
+test.afterEach(async () => {
+  while (running.length > 0) await running.pop()?.();
+});
+
 const tsconfig = (options: object, include: string[]): string =>
   JSON.stringify({
     compilerOptions: { strict: true, noEmit: true, target: 'ES2022', ...options },
@@ -72,6 +78,10 @@ test('import and require find each package and its types, as Node resolves them'
   const options = { module: 'nodenext', moduleResolution: 'nodenext', noEmit: false };
   await project.write('modules/tsconfig.json', tsconfig(options, ['.']));
   await project.run('npx', 'tsc', '-p', 'modules');
+  // This one also refuses types of the wrong kind, such as those of `import` for a `require`.
+  const strict = { module: 'node16', moduleResolution: 'node16' };
+  await project.write('modules/tsconfig.json', tsconfig(strict, ['use.mts', 'use.cts']));
+  await project.run('npx', 'tsc', '-p', 'modules');
   for (const file of ['modules/use.mjs', 'modules/use.cjs'])
     expect(await project.run('node', file)).toBe('idle 1 function INVALID_OPTIONS\n');
 });
@@ -99,6 +109,9 @@ test('the first page of the docs works as it says', async ({ browser }) => {
     return found.code;
   };
   const node = await AetherNode.start();
+  let nodeIsGone: Promise<void> | undefined;
+  const removeNode = (): Promise<void> => (nodeIsGone ??= node.remove());
+  running.push(removeNode);
   const { secret, entry } = await node.newSecret({
     backend: 'school',
     roles: ['student', 'tutor'],
@@ -119,7 +132,9 @@ test('the first page of the docs works as it says', async ({ browser }) => {
   );
   await project.run('npx', 'vite', 'build', 'web', '--logLevel', 'error');
   const backend = await Backend.start(project, node.tokenPort, secret);
+  running.push(() => backend.stop());
   const site = await serve(join(project.dir, 'web/dist'), backend.port);
+  running.push(() => site.stop());
 
   const tara = await open(browser, site.url, 'Tara');
   const sam = await open(browser, site.url, 'Sam');
@@ -136,16 +151,16 @@ test('the first page of the docs works as it says', async ({ browser }) => {
   // Somebody who is not in the class gets no token, and the page stops asking for one.
   const mallory = await open(browser, site.url, 'Mallory');
   await expect(mallory.getByText('You are not in this class.')).toBeVisible();
+  let asked = 0;
+  mallory.on('request', (r) => void (r.url().endsWith('/aether-token') && asked++));
 
   // Aether is gone: the page asks again and again, and the backend stays up and says "not now".
-  await node.remove();
+  await removeNode();
   const answer = await tara.waitForResponse((r) => r.url().endsWith('/aether-token'));
   expect(answer.status()).toBe(503);
   await tara.waitForResponse((r) => r.url().endsWith('/aether-token'));
   await expect(tara.getByText('Connecting…')).toBeVisible();
-
-  await site.stop();
-  await backend.stop();
+  expect(asked, 'Mallory’s page asked no more').toBe(0);
 });
 
 /** The backend of the docs, as a process of its own. */
