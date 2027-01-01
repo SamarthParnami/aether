@@ -1,6 +1,6 @@
 import { effectiveSlide, type Event } from '@aether-rt/protocol';
 
-import { sleep } from '../faultProxy.js';
+import { sleep, wasGivenUp } from '../faultProxy.js';
 import { event, expect, note, OS, type Phone, slideSet, test } from './fixtures.js';
 
 // The sample app on React Native, in the Android emulator or the iOS simulator, against the real server.
@@ -119,6 +119,7 @@ const backOnConnection = async (
 test('the background: a moment, and longer than 30 seconds', async ({ phone }) => {
   const back = new Return(phone);
   let before = 0;
+  let atReturn = 0; // one more than before if iOS let it run for a moment, and it dialled
   await phone.run('background', {
     joined: joined(phone),
     'a-moment': async () => {
@@ -133,7 +134,8 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       const goodbyes = phone.goodbyes;
       const writing = phone.ola.write(1, 38, 1000);
       await sleep(25_000);
-      expect(phone.connection().closedAt, 'still there after 25 seconds').toBeUndefined();
+      if (!wasGivenUp(phone.connection()))
+        expect(phone.connection().closedAt, 'still there after 25 seconds').toBeUndefined();
       await phone.ola.room.commit(slideSet(8));
       await writing;
       const { closedAt } = phone.connection();
@@ -143,6 +145,13 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
         );
         expect(OS, 'only iOS stops the whole app').toBe('ios');
         return;
+      }
+      if (wasGivenUp(phone.connection())) {
+        note(
+          'iOS held it still until the server had given up on it, and then let it run for a moment',
+        );
+        expect(OS, 'only iOS stops the whole app').toBe('ios');
+        return; // it did not hang up, so there is no goodbye either
       }
       note(`it hung up after ${((closedAt - since) / 1000).toFixed(1)} s in the background`);
       // Counted from when the flow says so, a second or two after the app went.
@@ -159,9 +168,13 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       expect(phone.goodbyes, 'it hung up once').toBe(goodbyes + 1);
       before = handshakes.length;
     },
-    returning: () => Promise.resolve(back.ask()),
+    returning: () => {
+      atReturn = phone.net.handshakes.length;
+      back.ask();
+      return Promise.resolve();
+    },
     back: async () => {
-      const most = back.wasSlow() ? before + 2 : before + 1;
+      const most = back.wasSlow() ? atReturn + 2 : atReturn + 1;
       const { length } = phone.net.handshakes;
       expect(length, 'a new connection').toBeGreaterThan(before);
       expect(length, 'and only one').toBeLessThanOrEqual(most);
