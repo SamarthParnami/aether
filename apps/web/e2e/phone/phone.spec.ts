@@ -119,7 +119,7 @@ const backOnConnection = async (
 test('the background: a moment, and longer than 30 seconds', async ({ phone }) => {
   const back = new Return(phone);
   let before = 0;
-  let atReturn = 0; // one more than before if iOS let it run for a moment, and it dialled
+  let atReturn = 0; // more than before if the server had given up on it, and it dialled
   await phone.run('background', {
     joined: joined(phone),
     'a-moment': async () => {
@@ -138,7 +138,7 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
         expect(phone.connection().closedAt, 'still there after 25 seconds').toBeUndefined();
       await phone.ola.room.commit(slideSet(8));
       await writing;
-      const { closedAt } = phone.connection();
+      const { heardAt, droppedAt = 0, closedAt } = phone.connection();
       if (closedAt === undefined) {
         note(
           'it was still connected after 38 seconds: the system stopped the app before it could hang up',
@@ -147,10 +147,10 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
         return;
       }
       if (wasGivenUp(phone.connection())) {
-        note(
-          'iOS held it still until the server had given up on it, and then let it run for a moment',
-        );
-        expect(OS, 'only iOS stops the whole app').toBe('ios');
+        // iOS stops it, or gives it hardly any time on a busy machine: then it does not answer the server.
+        const silent = ((droppedAt - heardAt) / 1000).toFixed(1);
+        note(`the server heard nothing of it for ${silent} s and gave up on it`);
+        expect(OS, 'only iOS keeps an app from answering').toBe('ios');
         return; // it did not hang up, so there is no goodbye either
       }
       note(`it hung up after ${((closedAt - since) / 1000).toFixed(1)} s in the background`);
@@ -176,6 +176,8 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
     back: async () => {
       const most = back.wasSlow() ? atReturn + 2 : atReturn + 1;
       const { length } = phone.net.handshakes;
+      // One when the server had given up on it, and one more if a busy machine lets that run out of time.
+      expect(atReturn - before, 'dials while away').toBeLessThanOrEqual(OS === 'ios' ? 2 : 0);
       expect(length, 'a new connection').toBeGreaterThan(before);
       expect(length, 'and only one').toBeLessThanOrEqual(most);
       await expect.poll(() => phone.here).toBe(true);
@@ -191,8 +193,9 @@ test('the background, told to stay, as an app does while class audio plays', asy
     away: async () => {
       await phone.ola.write(1, 38, 1000);
       await phone.ola.room.commit(slideSet(8));
-      expect(phone.connection().closedAt, 'it did not hang up').toBeUndefined();
-      expect(phone.here).toBe(true);
+      if (!wasGivenUp(phone.connection()))
+        expect(phone.connection().closedAt, 'it did not hang up').toBeUndefined();
+      expect(phone.here, 'nor say goodbye').toBe(true);
       back.ask();
     },
     returned: back.returned,

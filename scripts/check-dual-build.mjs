@@ -21,6 +21,7 @@ const require = createRequire(import.meta.url);
 const PACKAGES = [
   '@aether-rt/protocol',
   '@aether-rt/client',
+  '@aether-rt/client/shared',
   '@aether-rt/react',
   '@aether-rt/react-native',
   '@aether-rt/server',
@@ -49,7 +50,7 @@ for (const pkg of PACKAGES) {
     `${pkg}: require() resolved to ${cjsPath}, not dist/cjs`,
   );
   assert.equal(
-    require(`${pkg}/package.json`).type,
+    require(`${pkg.split('/', 2).join('/')}/package.json`).type,
     'module',
     `${pkg}: package should still declare itself ESM-first`,
   );

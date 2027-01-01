@@ -51,6 +51,20 @@ export interface Client {
   attach(room: Room): () => void;
   /** A dialer for one Room. Each has a token of its own, so nobody joins on someone else's. */
   dialer(roomId: string): Dialer;
+  /** Only if its Rooms share one connection: see {@link createSharedClient}. */
+  readonly session?: Session;
+}
+
+/** To the server, all Rooms on one connection are one client. So they have these together. */
+export interface Session {
+  /** What the server derives the client_id from. */
+  readonly nonce: string;
+  /**
+   * The number of the next write, in whatever Room. It lives and dies with the nonce: the server drops a
+   * write whose number is not above the last one that it had from this client in that room, so a room that
+   * is opened a second time must not start at 1 again.
+   */
+  nextSeq(): bigint;
 }
 
 interface Token {

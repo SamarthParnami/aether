@@ -56,8 +56,6 @@ import {
   type MaterializedState,
   type Nack,
   NackReason,
-  type Refreshed,
-  RefreshRefusal,
   type RoomStatus,
   RoomStatus_Status,
   type ServerMessage,
@@ -65,9 +63,10 @@ import {
 import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
-import type { Client } from './client.js';
+import type { Client, Session } from './client.js';
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
 import { mistakeCode, type Platform, platformWith, timeSince } from './platform.js';
+import { TokenRefresh } from './refresh.js';
 import {
   CLOSE_REMOVED,
   type CloseInfo,
@@ -94,6 +93,11 @@ export interface RoomOptions {
    * the old one then serves until it ends.
    */
   onError?: (code: string, message: string) => void;
+  /**
+   * False for a Room that needs no signals of others (cursors, presence): the server then does not send
+   * them. An older server does all the same.
+   */
+  signals?: boolean;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
   onEphemeral?: (originClientId: string, body: EphemeralBody) => void;
   /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing, or refused for good). */
@@ -160,6 +164,9 @@ export type ConnectionStatus =
   | 'frozen'
   | 'reconnecting'
   | 'closed';
+
+/** Receives each durable event once, in order, when it is part of the state: see {@link Room.subscribeEvent}. */
+export type EventListener = (event: Event) => void;
 
 /** Receives another client's broadcast (and our own, echoed back). Lossy: best-effort only. */
 export type EphemeralListener = (originClientId: string, body: EphemeralBody) => void;
@@ -255,6 +262,17 @@ export class RemovedError extends Error {
   }
 }
 
+/** The server will never let this session into the room, whatever it is for that the `code` says. */
+export class JoinRejectedError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(`join rejected: ${code}: ${message}`);
+    this.name = 'JoinRejectedError';
+  }
+}
+
 /**
  * A commit a live server ignored {@link RoomOptions.commitMaxAttempts} times without ever acking it.
  *
@@ -286,9 +304,6 @@ export const backoff =
 const MAX_RESPONSE_MS = 60_000;
 /** Deadline for the probe behind {@link Room.checkConnection}: someone is looking at the screen. */
 const WAKE_PROBE_MS = 3000;
-/** A new token is asked for at a random point between these two of a token's life. */
-const REFRESH_FROM = 0.7;
-const REFRESH_TO = 0.85;
 /** checkConnection() may cut a backoff short, but only to this long after the last drop. */
 const MIN_REDIAL_MS = 1000;
 
@@ -300,8 +315,7 @@ type TimerName =
   | 'retryTimer'
   | 'handshakeTimer'
   | 'keepAliveTimer'
-  | 'probeTimer'
-  | 'refreshTimer';
+  | 'probeTimer';
 
 export class Room {
   /** What this Room and the hooks on it use of the browser, Node or React Native. */
@@ -314,6 +328,8 @@ export class Room {
    * the owner counts writes per client_id, and would take one Room's write for the other's.
    */
   private readonly nonce: string;
+  private readonly session: Session | undefined; // the nonce is its own, and so is the count of writes
+  private readonly signals: boolean;
   private readonly onError: ((code: string, message: string) => void) | undefined;
   private readonly onEphemeral: ((originClientId: string, body: EphemeralBody) => void) | undefined;
   private readonly onStatus: ((live: boolean) => void) | undefined;
@@ -358,9 +374,7 @@ export class Room {
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   private keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
   private probeTimer: ReturnType<typeof setTimeout> | undefined;
-  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  private tokenLife = 0; // ms that the token which counts now lasts in all
-  private refreshPlan = 0; // counts the tokens that came into force
+  private readonly refresh: TokenRefresh;
 
   private detach: (() => void) | undefined; // tells the client that this Room is done
   private connecting: Promise<void> | undefined; // the one connect() promise; makes connect() idempotent
@@ -368,6 +382,8 @@ export class Room {
   private readonly pings = new Map<string, Waiter>();
   private readonly outstanding = new Map<bigint, Outstanding>(); // client_seq → un-acked commit
   private readonly listeners = new Listeners<[]>();
+  private readonly eventListeners = new Listeners<Parameters<EventListener>>();
+  private readonly resetListeners = new Listeners<[]>();
   private readonly connectionListeners = new Listeners<[]>();
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
   private readonly refusalListeners = new Listeners<[reason: NackReason]>();
@@ -382,15 +398,26 @@ export class Room {
     this.platform = platformWith(opts.platform, client?.platform);
     this.dial = client ? client.dialer(opts.roomId) : (opts as RoomOptions).dial;
     this.roomId = opts.roomId;
-    this.nonce = this.platform.randomId();
+    this.session = client?.session;
+    this.nonce = this.session?.nonce ?? this.platform.randomId();
+    this.signals = opts.signals ?? true;
     this.onError = opts.onError;
     this.onEphemeral = opts.onEphemeral;
     this.onStatus = opts.onStatus;
     this.reconnectDelayMs = opts.reconnectDelayMs ?? client?.reconnectDelayMs ?? backoff(5000);
     this.commitRetryMs = delayOrOff(opts.commitRetryMs ?? 5000);
     this.commitMaxAttempts = opts.commitMaxAttempts ?? 10;
-    this.keepAliveMs = delayOrOff(opts.keepAliveMs ?? 30_000);
+    // A shared connection is looked after by whoever shares it out.
+    this.keepAliveMs = this.session ? 0 : delayOrOff(opts.keepAliveMs ?? 30_000);
     this.responseTimeoutMs = delayOrOff(opts.responseTimeoutMs ?? 10_000);
+    this.refresh = new TokenRefresh({
+      send: (token) => this.send({ case: 'refresh', value: { token } }),
+      refuse: (err) => this.refuse(err),
+      failed: (err) => this.reportMistake(err),
+      notTaken: (why) =>
+        this.reportError('token_refused', `the server did not take the new token: ${why}`),
+      leastPauseMs: this.responseTimeoutMs,
+    });
   }
 
   /**
@@ -489,6 +516,20 @@ export class Room {
     return this.listeners.add(fn);
   }
 
+  /**
+   * Subscribe to the events themselves: each one once, in order, and after the state has it. Those that
+   * were missed while the connection was gone come after a reconnect. Only if it was gone for so long that
+   * the server keeps no more of them is the state replaced as a whole: see {@link subscribeReset}.
+   */
+  subscribeEvent(fn: EventListener): () => void {
+    return this.eventListeners.add(fn);
+  }
+
+  /** The state was replaced as a whole, and the events in between will not come: read it again. */
+  subscribeReset(fn: StateListener): () => void {
+    return this.resetListeners.add(fn);
+  }
+
   /** Subscribe to changes of {@link status} or {@link pendingCommits}; returns an unsubscribe. */
   subscribeConnection(fn: StateListener): () => void {
     return this.connectionListeners.add(fn);
@@ -531,7 +572,7 @@ export class Room {
     }
     if (!this.isLive() && this.outstanding.size >= MAX_WAITING_COMMITS && !this.replaces(copy))
       return Promise.reject(new QueueFullError());
-    this.clientSeq += 1n;
+    this.clientSeq = this.session ? this.session.nextSeq() : this.clientSeq + 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
       const waiters = [{ resolve, reject }];
@@ -683,7 +724,8 @@ export class Room {
       if (this.paused || this.closedByUser || seq !== this.dialSeq) return t.close();
       this.transport = t;
       this.dialAge = timeSince(this.platform.now);
-      this.armHandshakeTimer();
+      // Who shares a connection out sees to the dial. The Room then waits for its Join alone.
+      if (!this.session) this.armHandshakeTimer();
       await t.open({
         onMessage: (d) => {
           if (isCurrent()) this.receive(d);
@@ -694,7 +736,9 @@ export class Room {
         openSocket: this.platform.openSocket,
         sendsHeaders: this.platform.sendsHeaders,
       });
-      if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
+      if (!isCurrent()) return;
+      if (this.session) this.armHandshakeTimer();
+      this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
     } catch (err) {
       if (t && !isCurrent()) return;
       if (isSignInRefused(err)) return this.refuse(err);
@@ -760,7 +804,7 @@ export class Room {
     this.clearTimer('handshakeTimer');
     this.clearTimer('keepAliveTimer');
     this.clearTimer('probeTimer');
-    this.clearTimer('refreshTimer');
+    this.refresh.stop();
   }
 
   private scheduleReconnect(): void {
@@ -796,7 +840,8 @@ export class Room {
    * Returns the Ping's id. With no deadline (0) it still asks, but nothing happens if no answer comes.
    */
   private probe(deadlineMs: number): string {
-    if (deadlineMs > 0) this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
+    if (deadlineMs > 0 && !this.session)
+      this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
     const id = `aether-probe-${++this.probeSeq}`;
     this.send({ case: 'ping', value: { id } });
     return id;
@@ -816,60 +861,6 @@ export class Room {
       if (this.inFlight !== undefined) this.probeStreak++;
       this.replaceConnection(new Error('connection stopped responding'));
     }, deadlineMs);
-  }
-
-  // ===== a new token on the open connection =====
-
-  /**
-   * Ask for the next token in time: a whole class that signed in together must not ask, or reconnect, in
-   * the same minute. The server says how long this one still counts, because a phone's clock can be wrong.
-   * It says 0 if there is nothing to refresh, or if it is too old to take a new token.
-   */
-  private planRefresh(secondsLeft: number): void {
-    this.clearTimer('refreshTimer');
-    this.refreshPlan++;
-    const tokens = this.transport?.tokens;
-    if (!tokens || secondsLeft === 0) return;
-    const spent = tokens.age();
-    const left = secondsLeft * 1000;
-    this.tokenLife = spent + left;
-    // A token that is used again after a reconnect may be past that point. Then it is soon, but still spread.
-    const from = Math.max(0, this.tokenLife * REFRESH_FROM - spent);
-    const to = Math.max(left / 2, this.tokenLife * REFRESH_TO - spent);
-    this.armRefresh(from + Math.random() * (to - from));
-  }
-
-  private armRefresh(ms: number): void {
-    this.clearTimer('refreshTimer');
-    this.refreshTimer = setTimeout(() => void this.refresh(), Math.min(ms, 0x7fffffff));
-  }
-
-  private async refresh(): Promise<void> {
-    const t = this.transport;
-    if (!t?.tokens) return;
-    // Plan the next try before this one. Only a Refreshed that says yes calls it off, so it does not matter
-    // how this one goes wrong. The old token stays good meanwhile, and there is time for two or three.
-    const pause = this.tokenLife * (0.05 + Math.random() * 0.05);
-    this.armRefresh(Math.max(pause, this.responseTimeoutMs));
-    const plan = this.refreshPlan;
-    try {
-      const token = await t.tokens.next();
-      if (this.transport === t && plan === this.refreshPlan)
-        this.send({ case: 'refresh', value: { token } });
-    } catch (err) {
-      // The next dial asks for itself, and a newer token than this answer may be in force by now.
-      if (this.transport !== t || plan !== this.refreshPlan) return;
-      if (isSignInRefused(err)) return this.refuse(err);
-      this.reportMistake(err);
-    }
-  }
-
-  private onRefreshed({ refusal, tokenExpiresInSeconds }: Refreshed): void {
-    if (refusal === RefreshRefusal.UNSPECIFIED) return this.planRefresh(tokenExpiresInSeconds);
-    this.transport?.tokens?.refused();
-    if (refusal === RefreshRefusal.UNAVAILABLE) return; // nobody's mistake
-    const why = RefreshRefusal[refusal] ?? String(refusal);
-    this.reportError('token_refused', `the server did not take the new token: ${why}`);
   }
 
   // ===== message handling =====
@@ -914,7 +905,7 @@ export class Room {
         break;
       }
       case 'refreshed':
-        this.onRefreshed(m.body.value);
+        this.refresh.answered(m.body.value);
         break;
       case 'error':
         this.reportError(m.body.value.code, m.body.value.message);
@@ -948,7 +939,7 @@ export class Room {
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       // Terminal: this session can never join.
       const removed = reason === ErrorReason.REMOVED;
-      this.refuse(removed ? new RemovedError() : new Error(`join rejected: ${code}: ${message}`));
+      this.refuse(removed ? new RemovedError() : new JoinRejectedError(code, message));
       return;
     }
 
@@ -966,13 +957,14 @@ export class Room {
     // its snapshot would rewind state already applied. It changes no state, identity, handshake
     // timer or write; like every frame, it still counts as hearing from the server (receive()).
     if (!this.joinPending) return;
+    const before = this.clientIdValue;
     this.clientIdValue = j.clientId;
     this.presenceIntervalValue = j.presenceIntervalSeconds;
     this.joinPending = false;
     this.joined = true;
     this.clearTimer('handshakeTimer');
     this.armKeepAlive();
-    this.planRefresh(j.tokenExpiresInSeconds);
+    this.refresh.plan(this.transport?.tokens, j.tokenExpiresInSeconds);
     // A successful join resets backoff, unless each join only leads to another gap.
     this.reconnectAttempt = this.gapStreak;
     this.slowDials = this.hurried = 0;
@@ -1003,6 +995,7 @@ export class Room {
     // events after `cursor` to backfill.
     this.setLive(true);
     this.bump();
+    if (j.snapshot && before !== undefined) this.resetListeners.emit();
     this.joinWaiter?.resolve(); // resolves the first connect(); a no-op on later reconnects
     this.joinWaiter = undefined;
     if (j.snapshot) this.settleUpTo(j.lastClientSeq);
@@ -1010,7 +1003,8 @@ export class Room {
   }
 
   private onEvent(e: Event): void {
-    // The owner leaves room_id empty on events. No ambiguity: each Room has a socket of its own.
+    // An older owner leaves room_id empty on events. No ambiguity: each Room has a socket of its own, or one
+    // that hands it only what is its own.
     if (e.roomId !== '' && e.roomId !== this.roomId) return;
     // Fan-out is the ack: our own committed event returning resolves the outstanding commit. This runs
     // BEFORE the replay/gap gates below on purpose — the ack signals DURABILITY (the commit is in the
@@ -1038,6 +1032,7 @@ export class Room {
     }
     this.cursor = e.roomSeq;
     this.gapStreak = 0;
+    this.eventListeners.emit(e);
     this.bump();
   }
 
@@ -1233,7 +1228,14 @@ export class Room {
 
   private sendJoin(fromSeq: bigint): void {
     this.joinPending = true;
-    this.send({ case: 'join', value: { roomId: this.roomId, fromSeq, sessionNonce: this.nonce } });
+    const value = {
+      roomId: this.roomId,
+      fromSeq,
+      sessionNonce: this.nonce,
+      shared: this.session !== undefined,
+      withoutSignals: !this.signals,
+    };
+    this.send({ case: 'join', value });
   }
 
   private sendCommit(clientSeq: bigint, body: EventBody): void {
