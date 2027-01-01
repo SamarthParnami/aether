@@ -1,7 +1,7 @@
 # @aether-rt/react
 
 React hooks over the Aether SDK. A room recovers by itself after any failure, so an app built on
-these never needs to ask for a page reload. New here? [Start with this page](../../docs/sdk.md).
+these never needs to ask for a page reload. New here? [Start with this page](https://github.com/SamarthParnami/aether/blob/main/docs/sdk.md).
 
 ```tsx
 import { createClient } from '@aether-rt/client';
@@ -23,14 +23,14 @@ export const App = () => (
 );
 
 function Lesson() {
-  const [topic, setTopic, { pending, error }] = useRoomState<string>('topic');
+  const [open, setOpen, { pending, error }] = useRoomState<boolean>('poll-open');
   const { status, pendingCommits } = useConnection();
   return (
-    <label>
-      Topic <input value={topic ?? ''} onChange={(e) => void setTopic(e.target.value)} />
+    <p>
+      <button onClick={() => void setOpen(!open)}>{open ? 'Close' : 'Open'} the poll</button>
       {pending && 'saving…'} {error?.message}
       {status !== 'live' && `${status}, ${pendingCommits} waiting`}
-    </label>
+    </p>
   );
 }
 ```
@@ -53,6 +53,9 @@ function Lesson() {
 - **A value changes once the room confirms it**, so every screen shows the same thing. Use `pending`
   to show that a write is on its way. Updater functions see the same hook's own
   unconfirmed write, but not one made by another component.
+- **Text that somebody types** belongs in a `useState` of its own. Set the room's value when they are done, such
+  as on blur or submit. At each key, letters would get lost while the room confirms, and each would be
+  stored for good.
 - **Setters return a promise you may ignore.** A failure shows up in `error` and is never an
   unhandled rejection. Writes made offline wait and are sent after the reconnect.
 - **While the room is not `live`, only the newest unsent write for the same thing is kept**: the slide,
@@ -110,7 +113,7 @@ Render `useCursors()` in a component of its own: it re-renders on every pointer 
 | **30 s** (default) | 1 message a second, 30 deliveries | about $366 | listed for up to 105 s (measured: 85 to 99) |
 | 60 s | half of that | about $183 | listed for up to 195 s (measured: 159 to 180) |
 
-- The money is the ephemeral line of [the cost model](../../docs/09-cost.md): about $366 a month for
+- The money is the ephemeral line of [the cost model](https://github.com/SamarthParnami/aether/blob/main/docs/09-cost.md): about $366 a month for
   one ephemeral message per class-second. It is a model, not a bill.
 - Someone who leaves properly, or closes the tab in Chromium or Safari, is gone at once with either.
   Only a crash, a dead network or a closed tab in Firefox takes the time above: three missed
@@ -128,7 +131,7 @@ place, `platform.ts` in the client: an id, a clock, opening a WebSocket (and whe
 to the background, came back or is closing. Each has a default that uses what is there; replace any of
 them with `createClient({ platform: { … } })`, or for one room with `options={{ platform: { … } }}`.
 
-- **On a phone, use [@aether-rt/react-native](../react-native/README.md).** It has these same hooks, and
+- **On a phone, use [@aether-rt/react-native](https://github.com/SamarthParnami/aether/blob/main/packages/react-native/README.md).** It has these same hooks, and
   a client that closes the connection in the background and checks it on return. Without a page and
   without that package, nothing says that the app came back, and a dead connection is noticed only by
   the next keepalive.
@@ -142,7 +145,8 @@ them with `createClient({ platform: { … } })`, or for one room with `options={
 - `useRoom()` returns the SDK `Room`: `status()`, `currentSeq()` and `pendingCommits()` say where it
   stands. Two clients with the same `currentSeq()` have the same state.
 - Stuck on `connecting`: the dial or the token is failing. A browser hides why a WebSocket handshake
-  was refused, so look at the server's log.
+  was refused, so look at the server's log. Often Aether does not know the address of your page yet:
+  `AETHER_ALLOWED_ORIGINS` in [their guide](../../docs/sign-in.md#let-your-web-app-in).
 - `frozen`: connected, but the room is moving to another server. A quiet room can stay `frozen` until
   the next event, which may be the user's own write, so never disable writing because of it.
 

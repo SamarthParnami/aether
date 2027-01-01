@@ -30,8 +30,8 @@ on:
         default: '5'
   workflow_call: # see release.yml
     inputs:
-      ref:
-        description: The release's tag
+      repeat:
+        description: Times to run each test
         type: string
       released:
         description: Only try this version of the packages, from npm
@@ -54,12 +54,10 @@ jobs:
       matrix:
         project: ${{ fromJSON(inputs.released && '["outside"]' || '["node", "outside", "chromium", "firefox", "webkit"]') }}
     env:
-      REPEAT: ${{ (github.event_name == 'pull_request' || inputs.ref) && '1' || inputs.repeat || '5' }}
+      REPEAT: ${{ inputs.repeat || (github.event_name == 'pull_request' && '1' || '5') }}
       AETHER_SDK_VERSION: ${{ inputs.released }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }} # empty: what started this
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc

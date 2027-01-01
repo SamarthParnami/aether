@@ -45,7 +45,7 @@ const client = createClient({
 
 - **`url`** is the address where Aether answers backends. It is not the one that apps connect to, and
   should not be on the internet.
-- **`secret`** comes from whoever runs Aether ([how to make one](../../docs/sign-in.md)). A secret that is
+- **`secret`** comes from whoever runs Aether ([how to make one](https://github.com/SamarthParnami/aether/blob/main/docs/sign-in.md)). A secret that is
   missing or mistyped stops your server at the start, not at the first user.
 - **`role`** is `student`, `tutor` or `admin`. Your secret limits the roles, the rooms and the length you may
   ask for.
