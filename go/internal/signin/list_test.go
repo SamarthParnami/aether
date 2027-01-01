@@ -72,17 +72,21 @@ func TestListsThatAreRefused(t *testing.T) {
 		// The one mistake that must not be passed over in silence.
 		"leaked misspelled": {strings.Replace(ok, `"id"`, `"leeked":true,"id"`, 1), "unknown field"},
 
-		"no id":              {with(func(e *Entry) { e.ID = "" }), "id must be"},
-		"id with a space":    {with(func(e *Entry) { e.ID = "a b" }), "id must be"},
-		"no backend":         {with(func(e *Entry) { e.Backend = "" }), "backend must be"},
-		"backend with a :":   {with(func(e *Entry) { e.Backend = "a:b" }), "backend must be"},
-		"no hash":            {with(func(e *Entry) { e.SHA256 = "" }), "sha256 must be"},
-		"half a hash":        {with(func(e *Entry) { e.SHA256 = e.SHA256[:32] }), "sha256 must be"},
-		"no roles":           {with(func(e *Entry) { e.Roles = nil }), "roles must name"},
-		"an empty role":      {with(func(e *Entry) { e.Roles = []string{""} }), "empty entry"},
-		"an unknown role":    {with(func(e *Entry) { e.Roles = []string{"teacher"} }), `"teacher" is not`},
-		"no rooms":           {with(func(e *Entry) { e.Rooms = nil }), "rooms must name"},
-		"not a room id":      {with(func(e *Entry) { e.Rooms = []string{"a b"} }), `"a b" is not a room id`},
+		"no id":            {with(func(e *Entry) { e.ID = "" }), "id must be"},
+		"id with a space":  {with(func(e *Entry) { e.ID = "a b" }), "id must be"},
+		"no backend":       {with(func(e *Entry) { e.Backend = "" }), "backend must be"},
+		"backend with a :": {with(func(e *Entry) { e.Backend = "a:b" }), "backend must be"},
+		"no hash":          {with(func(e *Entry) { e.SHA256 = "" }), "sha256 must be"},
+		"half a hash":      {with(func(e *Entry) { e.SHA256 = e.SHA256[:32] }), "sha256 must be"},
+		"no roles":         {with(func(e *Entry) { e.Roles = nil }), "roles must name"},
+		"an empty role":    {with(func(e *Entry) { e.Roles = []string{""} }), "empty entry"},
+		"an unknown role":  {with(func(e *Entry) { e.Roles = []string{"teacher"} }), `"teacher" is not`},
+		"no rooms":         {with(func(e *Entry) { e.Rooms = nil }), "rooms must name"},
+		"not a room id":    {with(func(e *Entry) { e.Rooms = []string{"a b"} }), `"a b" is not a room id`},
+		"secrets twice":    {`{"secrets": [], "secrets": []}`, "a field twice"},
+		// Two lists put together by hand, and a mark that is taken back in the same breath.
+		"leaked twice":       {strings.Replace(ok, `"id"`, `"leaked":true,"Leaked":false,"id"`, 1), "a field twice"},
+		"9 seconds":          {with(func(e *Entry) { e.MaxTTLSeconds = 9 }), "maxTtlSeconds must be"},
 		"no longest token":   {with(func(e *Entry) { e.MaxTTLSeconds = 0 }), "maxTtlSeconds must be"},
 		"longer than a day":  {with(func(e *Entry) { e.MaxTTLSeconds = 86401 }), "maxTtlSeconds must be"},
 		"longer than an int": {with(func(e *Entry) { e.MaxTTLSeconds = 1 << 62 }), "maxTtlSeconds must be"},
@@ -108,15 +112,25 @@ func TestAnErrorNeverRepeatsASecret(t *testing.T) {
 		"as the hash":    func(e *Entry) { e.SHA256 = secret },
 		"as the id":      func(e *Entry) { e.ID = secret },
 		"as the backend": func(e *Entry) { e.Backend = secret },
+		"as a role":      func(e *Entry) { e.Roles = []string{secret} },
+		"as a room":      func(e *Entry) { e.Rooms = []string{secret} },
+		"with Bearer":    func(e *Entry) { e.Rooms = []string{"Bearer " + secret} },
 	} {
 		bad := e
 		change(&bad)
-		_, err := parseList(list(t, bad))
-		if err == nil {
-			t.Errorf("%s: accepted", name)
-		} else if strings.Contains(err.Error(), secret) {
-			t.Errorf("%s: the error repeats the secret", name)
-		}
+		refusedWithout(t, name, list(t, bad), secret)
+	}
+	refusedWithout(t, "as a field", []byte(strings.Replace(string(list(t, e)), `"id"`, `"`+secret+`":1,"id"`, 1)), secret)
+	refusedWithout(t, "instead of an entry", []byte(`{"secrets": ["`+secret+`"]}`), secret)
+	refusedWithout(t, "instead of the list", []byte(secret), secret)
+}
+
+func refusedWithout(t *testing.T, name string, data []byte, secret string) {
+	t.Helper()
+	if _, err := parseList(data); err == nil {
+		t.Errorf("%s: accepted", name)
+	} else if strings.Contains(err.Error(), secret) {
+		t.Errorf("%s: the error repeats the secret", name)
 	}
 }
 
