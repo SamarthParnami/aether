@@ -39,6 +39,8 @@ const mute = (participantId: string, muted: boolean) =>
   body({ case: 'muteSet', value: { participantId, muted } });
 const hand = (participantId: string, raised: boolean) =>
   body({ case: 'handRaise', value: { participantId, raised } });
+const removal = (participantId: string, removed: boolean) =>
+  body({ case: 'removalSet', value: { participantId, removed } });
 const kv = (key: string, value: string) =>
   body({ case: 'kvSet', value: { key, value: new TextEncoder().encode(value) } });
 const pin = (muted: boolean, reason: string) =>
@@ -56,6 +58,8 @@ function say({ kind }: EventBody): string {
       return `mute ${kind.value.participantId} ${kind.value.muted}`;
     case 'handRaise':
       return `hand ${kind.value.participantId} ${kind.value.raised}`;
+    case 'removalSet':
+      return `removal ${kind.value.participantId} ${kind.value.removed}`;
     case 'kvSet':
       return `kv ${kind.value.key} ${new TextDecoder().decode(kind.value.value)}`;
     case 'adminOverride':
@@ -191,13 +195,22 @@ describe('of the writes made while the room is not live', () => {
   it('that goes for each person and each key by itself', async () => {
     const { server, room, write } = await setup();
     server.drop();
+    write(removal('sam', true), removal('ada', true), removal('sam', false));
     write(mute('sam', true), mute('ada', true), hand('sam', true), hand('ada', true));
     write(kv('sam', '1'), kv('ada', '1'), kv('slideSet', '1'), slide(1));
     write(mute('sam', false), hand('ada', false), kv('sam', '2'));
     server.restore();
     await settle(100);
     expect(server.written()).toEqual([
-      ...['mute ada true', 'hand sam true', 'kv ada 1', 'kv slideSet 1', 'slide 1'],
+      ...[
+        'removal ada true',
+        'removal sam false',
+        'mute ada true',
+        'hand sam true',
+        'kv ada 1',
+        'kv slideSet 1',
+        'slide 1',
+      ],
       ...['mute sam false', 'hand ada false', 'kv sam 2'],
     ]);
     room.close();

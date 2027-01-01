@@ -95,6 +95,7 @@ them, whatever token they bring, also after all servers were started again. Ever
 - It is for this room, and for as long as the room has its log. Stop making tokens for them as well, or they can
   still enter other rooms.
 - A backend cannot be removed.
+- Who was removed is part of the room's state, as the mutes are, so every app in the room can read those ids.
 - During an update, servers that do not know the event yet do not act on it. Update all of them first.
 
 ## Refusals
