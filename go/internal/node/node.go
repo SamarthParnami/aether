@@ -317,7 +317,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		// until it lapsed (one membership TTL), with nothing serving them.
 		lctx, lcancel := context.WithTimeout(context.Background(), 2*drainStoreBound)
 		epoch, _ := n.hb.stop(lctx)
-		_ = n.deregister(lctx, epoch)
+		_ = callBounded(lctx, drainStoreBound, func(ctx context.Context) error { return n.deregister(ctx, epoch) })
 		lcancel()
 		n.Close()
 		return nil, err
