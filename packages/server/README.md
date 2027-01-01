@@ -11,8 +11,11 @@ const aether = new Aether({ url: process.env.AETHER_URL, secret: process.env.AET
 
 app.post('/aether-token', async (req, res) => {
   try {
-    const user = await currentUser(req); // your own checks: who is it, and
-    if (!(await isMember(user, req.body.roomId))) return res.sendStatus(403); // may they be in this class?
+    const user = await currentUser(req); // your own checks: who is signed in, and
+    if (!user || !(await isMember(user, req.body.roomId))) {
+      res.sendStatus(403); // may they be in this class?
+      return;
+    }
     res.json(
       await aether.tokens.create({
         participantId: user.id,
