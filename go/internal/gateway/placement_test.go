@@ -546,3 +546,39 @@ func TestFleetExpiredEmptiesTheViewAtOnce(t *testing.T) {
 		}
 	})
 }
+
+// PlacementView is exactly the view OwnerOrPlace ranks over: empty before any view has loaded, the
+// fleet once one has, and empty again once that view is ViewMaxAge old with every refresh failing.
+// Without WithPlacement it is always empty. aether-node waits on it before reporting ready.
+func TestPlacementViewIsTheViewPlacementRanksOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &flakyRegistry{Registry: registryOf(t, time.Now(), fleetNodes()...)}
+		loc := gateway.NewOwnerLocator(coord.NewMemory(), gateway.WithPlacement(reg, time.Second))
+		if got := loc.PlacementView().Len(); got != 0 {
+			t.Fatalf("before any refresh: PlacementView has %d nodes, want 0", got)
+		}
+		if err := loc.RefreshView(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		v := loc.PlacementView()
+		if v.Len() != len(fleetNodes()) {
+			t.Fatalf("after a refresh: PlacementView has %d nodes, want %d", v.Len(), len(fleetNodes()))
+		}
+		p, _ := v.Primary("room")
+		if _, addr, err := loc.OwnerOrPlace(t.Context(), "room"); err != nil || addr != p.Addr {
+			t.Fatalf("OwnerOrPlace = %q, %v; want the PlacementView primary %s", addr, err, p.Addr)
+		}
+		reg.fail(errRegistry)
+		time.Sleep(gateway.ViewMaxAge(time.Second))
+		_ = loc.RefreshView(t.Context())
+		if got := loc.PlacementView().Len(); got != 0 {
+			t.Fatalf("a view ViewMaxAge old: PlacementView has %d nodes, want 0", got)
+		}
+		if _, _, err := loc.OwnerOrPlace(t.Context(), "room"); !errors.Is(err, gateway.ErrNoPlacement) {
+			t.Fatalf("OwnerOrPlace on the aged view = %v, want ErrNoPlacement", err)
+		}
+	})
+	if got := gateway.NewOwnerLocator(coord.NewMemory()).PlacementView().Len(); got != 0 {
+		t.Fatalf("without WithPlacement: PlacementView has %d nodes, want 0", got)
+	}
+}

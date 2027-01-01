@@ -272,6 +272,24 @@ func (p *placement) usableView(now time.Time) membership.View {
 		log.Printf("gateway: placement asked before any fleet view has loaded — unowned rooms freeze until RunPlacement (or RefreshView) succeeds")
 		p.unloaded = true
 	}
+	return p.viewAtLocked(now)
+}
+
+// PlacementView is the fleet view placement would rank an unowned room over right now: the cached
+// view, or the empty view if none has loaded, it has aged out (ViewMaxAge), or placement is off. It
+// is read-only and never logs, so a readiness probe may call it before the first refresh (aether-node
+// reports ready only once it sees itself here).
+func (l *OwnerLocator) PlacementView() membership.View {
+	p := l.placement
+	if p == nil {
+		return membership.View{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.viewAtLocked(l.now())
+}
+
+func (p *placement) viewAtLocked(now time.Time) membership.View {
 	age := now.Sub(p.fetchedAt)
 	if p.fetchedAt.IsZero() || age < 0 || age >= viewStaleRefreshes*p.refresh {
 		return membership.View{}

@@ -550,7 +550,8 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		// An owner that does not answer in time must not hold up the Joined, nor the connection's other
 		// rooms: the client keeps what it has for now, and the relay asks again before it streams anything.
 		// Only a Join that has nowhere to go is refused, so that the client tries again instead of sitting on
-		// a relay that cannot start. Like the snapshot above, the question claims an unowned room.
+		// a relay that cannot start. The question is answered from the log and claims nothing, unless the room
+		// started over: it is the relay's Subscribe that claims an unowned room.
 		err := c.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
 			cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
 			defer cancel()
@@ -999,7 +1000,7 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	// the cheapest frame in the protocol to send must not be the one that creates rooms and writes to
 	// coord (07-design-placement §3.2). A broadcast to an unowned room is dropped, as before; the
 	// sender's relay is what places the room. Lookup only, too: a directory that itself places on a
-	// miss (aether-node's localPlacement, until the node adopts WithPlacement) must not either.
+	// miss must not either (aether-node had one, localPlacement, until it adopted WithPlacement).
 	owner, addr, err := c.srv.locator.Owner(withLookupOnly(ctx), room)
 	if err != nil {
 		return // no reachable owner — drop the ephemeral (best-effort)

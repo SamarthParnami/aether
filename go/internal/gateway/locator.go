@@ -193,7 +193,7 @@ func (l *OwnerLocator) lookup(ctx context.Context, roomID string, now time.Time)
 //
 // A lookup-only read (LookupOnly: a Broadcast's) is never shared with a placing one (a Join's, the
 // relay's, a Commit's): the key holds both. The shared read runs on its first caller's ctx values, and
-// a directory that places on a miss (aether-node's localPlacement) reads LookupOnly from them, so a
+// a directory that places on a miss reads LookupOnly from them, so a
 // shared read would either let a Broadcast place a room by riding a Join's read, or hand a Join a
 // lookup-only "unowned" and freeze it for nothing.
 //
@@ -282,10 +282,11 @@ func withLookupOnly(ctx context.Context) context.Context {
 
 // LookupOnly reports whether an owner lookup's ctx forbids placing an unowned room. The gateway
 // sets it for the ephemeral Broadcast path (07-design-placement §2, §3.3: Join, the relay and Commit
-// may place; Broadcast may not). A directory that claims a room on a miss — the node binary's
-// local placement, until aether-node adopts WithPlacement — must check it and answer "no owner"
-// instead. The gateway's own placement needs no such flag: Broadcast resolves with Owner, never
-// OwnerOrPlace.
+// may place; Broadcast may not). A directory that claims a room on a miss must check it and answer
+// "no owner" instead. aether-node's was the only one (localPlacement), and it now places through
+// WithPlacement, so no production directory reads the flag today; it stays so that a directory that
+// places on a miss can never be wired in with Broadcast placing through it. The gateway's own
+// placement needs no such flag: Broadcast resolves with Owner, never OwnerOrPlace.
 func LookupOnly(ctx context.Context) bool {
 	v, _ := ctx.Value(lookupOnlyKey{}).(bool)
 	return v

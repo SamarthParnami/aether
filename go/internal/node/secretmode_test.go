@@ -487,6 +487,7 @@ func TestTheTokenListenerAndTheWatchersStopWithTheNode(t *testing.T) {
 		if got := httpStatus(t, "http://"+addr); got != 0 {
 			t.Errorf("after %s the token address still answers: %d", name, got)
 		}
+		time.Sleep(40 * time.Millisecond) // two refreshes: one may have been under way
 		if err := os.Remove(f.secrets); err != nil {
 			t.Fatal(err)
 		}
