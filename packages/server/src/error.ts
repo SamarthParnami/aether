@@ -27,9 +27,9 @@ export class AetherError extends Error {
   constructor(
     code: AetherErrorCode,
     message: string,
-    { retryable = false, cause }: { retryable?: boolean; cause?: unknown } = {},
+    { retryable = false }: { retryable?: boolean } = {},
   ) {
-    super(message, cause === undefined ? undefined : { cause });
+    super(message); // never with a `cause`: that would be printed too, and can hold anything
     this.name = 'AetherError';
     this.code = code;
     this.retryable = retryable;
