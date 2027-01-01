@@ -501,3 +501,36 @@ func TestAResumeGoesByTheOwnersAnswer(t *testing.T) {
 		})
 	}
 }
+
+// Somebody was away for longer than the log goes back. They come back to a snapshot, with the mark for the
+// writes they never saw confirmed, and then to what comes next. It is no start-over: the room is the same.
+func TestAClientThatWasAwayForLongIsGivenASnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	log, rt, gw := expiryRig(t, 10)
+	ws := dial(ctx, t, gw, "student")
+	away := joinFrom(ctx, t, ws, 0)
+	if _, _, err := rt.Commit(ctx, "room", away.GetClientId(), 1, kvBody("mine", "unconfirmed")); err != nil {
+		t.Fatal(err)
+	}
+	_ = ws.CloseNow()
+	for seq := range uint64(440) {
+		commitAt(t, rt, seq+11)
+	}
+	for floor := uint64(0); floor < 11; { // the snapshots are written in the background
+		var err error
+		if floor, err = log.Floor(ctx, "room"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ws = dial(ctx, t, gw, "student")
+	defer func() { _ = ws.Close(websocket.StatusNormalClosure, "") }()
+	j := joinFrom(ctx, t, ws, 10)
+	if s := j.GetSnapshot(); s.GetRoomSeq() != 451 || j.GetCurrentSeq() != 451 || j.GetLastClientSeq() != 1 ||
+		j.GetClientId() != away.GetClientId() || string(s.GetState().GetEntries()["mine"]) != "unconfirmed" {
+		t.Fatalf("joining from 10 = %v, want the snapshot at 451 with the mark 1", j)
+	}
+	commitAt(t, rt, 451)
+	wantNextEvent(ctx, t, ws, 452)
+}

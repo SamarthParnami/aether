@@ -57,7 +57,7 @@ of the bill, and almost all of that is lease writes and log reads that buy nothi
 | Durable event size | s_d | 300 B (stored item ≈ 450 B) | 200–500 B | includes #82's `room_id`; under the 1 KB write unit, so 1 WRU per item |
 | Ephemeral sends per class-second | r_e | 5 | 2–20 | each one goes to N−1 members; never stored |
 | Ephemeral size | s_e | 150 B | — | plus about 50 B of WS/TLS/envelope framing to the client, 30 B on the RPC hop |
-| Snapshot cadence and size | K, s_s | every 100 events + on release, so 7 written per class-hour; 4 KB blob | 2–8 KB | the newest 3 snapshots are kept per room; the runtime prunes the rest (§3.1) |
+| Snapshot cadence and size | K, s_s | every 100 events, so 6 written per class-hour; 4 KB blob | 2–8 KB | the newest 3 snapshots are kept per room; the runtime prunes the rest (§3.1) |
 | Reconnects per student per class | R | 2 | 1–5 | joins = N(1+R) = 93: 31 fresh (with snapshot) + 62 resumes (no snapshot) |
 | Log retention | — | 15 days (D-RET; `AETHER_LOG_RETENTION` 360h) | 0 (forever) – any | §4 #7, §3.1 |
 | Node capacity (c7g.xlarge) | — | 8,000 connections at ≤60% CPU | — | **assumption**: replace with a load-test number |
@@ -122,11 +122,14 @@ on them.
 | `Claim` on every Commit, once per fresh join's GetSnapshot (resumes skip it), once per Subscribe and SubscribeEphemeral subscription | 1 WRU | 600 + 31 + 2 × 93 = 817 | 0 | 104 → 0 |
 | Tail-tick renew, one per **stream** per idle 3 s tick (#53) | 1 WRU | 31 × 925 = 28,672 | 0 | **3,664 → 0** |
 | Per-room renewal loop, every TTL/3 = 2 s, **only for rooms with a live stream**; idle rooms are released or evicted (replaces the tick) | 1 WRU | 0 (1,800 with the loop) | 1,800 | 0 → 230 |
-| Snapshot write (txn: META 2 + Put of 4 KB blob + attributes, so 5 KB → 10), plus the runtime's prune of the older 4 (DeleteItem, 5 WRU each) | 12 + 5 WRU | 7 writes + 4 deletes | 7 + 4 | 13 → 13 |
+| Snapshot write (txn: META 2 + Put of 4 KB blob + attributes, so 5 KB → 10), the prune that follows (txn: META 2 + a delete of 5 KB → 10) and the Compact (META, 1) | 12 + 12 + 1 WRU | 6 | 6 | 19 → 19 |
 | Tail log read, per **stream** on every wake and every idle tick | 1 RRU (strong) | 31 × (600 + 925) = 47,272 | 1,525 (one reader per node+room) | **1,213 → 39** |
 | `Current()` owner lookup (ConsistentRead GetItem): twice per Join (`handleJoin`, then the relay), once per Commit and Broadcast | 1 RRU | 2 × 93 + 600 + 18,000 = 18,786 | ≤ 99 (cache until error, §4 #15) | 482 → 3 |
 | Membership heartbeat + view, every 2 s per aether-node, over the fleet shape (3.95 node-months at 1,000) | 1 WRU + 1 RRU | — | — | 4 → 4 (≈ $1.1/node-month) |
 | **Total requests** | | 49,993 WRU + 66,058 RRU | 4,304 WRU + 1,624 RRU | **8,088 → 596** (4,654 with the loop) |
+
+The snapshot line was $13 before the runtime had snapshots. The totals, here and below, still count that, so
+they are $6 low at 1,000.
 
 Not in the table: each resuming join asks the owner whether the room's log still reaches its cursor, one
 small consistent read. That is 62 RRU per class-hour, about $1.6/mo at 1,000.
@@ -193,8 +196,7 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
     open is sent the empty class, and what is written to it from then on (#172).
   - The first write more than 2 days after the last pass starts a new one: 4 chunks itself, the rest
     by later Appends, or in the background 5 s after the last of them. 1,200 events are 13
-    transactions and ≈2,400 WRU, ≈$0.0015. (The runtime writes no snapshots yet; WriteSnapshot would
-    complete a pass too.)
+    transactions and ≈2,400 WRU, ≈$0.0015. (A WriteSnapshot completes a pass too.)
   - The exception is a process that stops before that background work is done (or a store that takes
     no writes for 5 minutes), when nobody then opens the room or writes to it: either has the pass
     finished. The pass has already raised META, while the oldest
@@ -322,7 +324,7 @@ top of the cheaper one.
 | 3 | Lease TTL / renew interval | 15 s / 5 s ($92) or 10 s / 3.3 s ($138) | 6 s / 2 s ($230) | +$92 (vs 10 s) | The hard-crash and AZ-loss freeze is 6 s instead of 10–15 s for every room on the dead node | **6 s / 2 s** (`AETHER_LEASE_TTL` default). $92/mo is cheap for 4 s less freeze on the core failure. These figures assume the loop renews only rooms with a live stream, every TTL/3; renewing every room the node ever held has no bound. `defaultLeaseTTL` in `runtime.go` follows the node default (6 s) as of #101 |
 | 4 | Tail reads: polling vs push wake | One shared log reader per (node, room), woken by push, 3 s poll floor | Every Subscribe stream reads the log per wake and per tick (main) | +$1,174 | Nothing: same events, same order | **Shared reader per (node, room).** Invariant 5 is kept: events still come from the log, just once per room instead of once per subscriber |
 | 5 | Lease writes on hot paths | Per-room renewal loop only, for rooms with a live stream (idle rooms released or evicted); Claim skips the store while the held lease is fresh, i.e. has more than the claim skew left (07 P2, `WithClaimSkew`) | Claim per Broadcast and Commit, once per join path, plus #53's per-stream tick renewal | +$5,839 (today), +$2,405 (with the loop) | Nothing: the loop already keeps the lease fresh | **Loop only + coalesced Claim.** This is the largest line in today's code |
-| 6 | Snapshot cadence | Every 500 events ($3) | Every 50 ($26) | +$10 (100 vs 500) | Re-home replays ≤100 events (one Query page, ~12 RRU), so rebuild stays sub-second | **Every 100 events + on graceful release.** The cost is noise, so pick by rebuild latency |
+| 6 | Snapshot cadence | Every 500 events ($3) | Every 50 ($26) | +$10 (100 vs 500) | Re-home replays ≤100 events (one Query page, ~12 RRU), so rebuild stays sub-second | **Every 100 events.** The cost is noise, so pick by rebuild latency. None on release: it would save the next owner 100 events at most |
 | 7 | Log retention / compaction | Expire the whole room 15 days after the last write to it (D-RET), every item stamped at write time; refresh the room's events while it runs ($6 storage + PITR, refresh ≈ $0 for normal classes) | 30 days ($19) · keep forever ($306/mo after 1 year, $931 after 3, still growing) | +$13 (30 d), +$300 (forever, month 12) | Event-level replay of classes older than 15 days | **15 days, decided (D-RET).** `AETHER_LOG_RETENTION` (default 360h; 0 keeps everything) feeds `dynamolog.WithRetention`. Stamping and TTL deletes are free. The refresh costs 2 WRU per live event, once per 2 days of a room's life: $0 for a class of hours, ≈ $0.30 per weekly room over a 26-week course until compaction makes it ≈ 13 WRU (§3.1). DPDP data minimization for minors points the same way |
 | 8 | Multi-AZ | Single AZ | 3 AZs + AZ-loss headroom | +$248 | Surviving an AZ loss (Q9, 1–2/year): ~1/3 of rooms freeze briefly instead of a total outage | **3 AZs** (D6). A little money for a lot of reliability |
 | 9 | Load balancer | NLB, TLS listener (ACM), cross-zone off | ALB | +$43 (ALB) | L7 routing, WAF | **NLB.** There is one WebSocket path, LCUs are 25% cheaper, and there are no inter-AZ LB charges with cross-zone off |

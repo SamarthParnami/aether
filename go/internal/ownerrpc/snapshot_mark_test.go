@@ -82,7 +82,7 @@ func TestGetSnapshotReportsTheClientsDedupMark(t *testing.T) {
 //     just after. Commits then landed on both sides of its critical section, while it ran.
 func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 	ctx := context.Background()
-	log := logstore.NewMemory()
+	log := &appendTape{LogStore: logstore.NewMemory()}
 	rt := roomruntime.New(log, fanout.NewMemory())
 	client := newClient(t, rt)
 	const (
@@ -173,13 +173,9 @@ func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 		return // a commit or a snapshot failed; it is reported above
 	}
 
-	// Check every snapshot against the log in one read (the in-memory log clones on Read, so
-	// reading it per snapshot would dominate the test). maxAt[id][rs] is id's highest client_seq
-	// among events with room_seq <= rs.
-	events, err := log.Read(ctx, "room", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Check every snapshot against all that was written: the log itself keeps only the end of it.
+	// maxAt[id][rs] is id's highest client_seq among events with room_seq <= rs.
+	events := log.recorded()
 	maxAt := map[string][]uint64{}
 	for _, id := range ids {
 		maxAt[id] = make([]uint64, len(events)+1)
@@ -217,4 +213,27 @@ func TestGetSnapshotDedupMarkIsAtomicWithState(t *testing.T) {
 			raced, len(obs), minRaced)
 	}
 	t.Logf("%d snapshots at %d distinct room_seqs, %d raced, over %d commits", len(obs), len(seen), raced, len(events))
+}
+
+// appendTape is a log that also keeps every event it took, in order.
+type appendTape struct {
+	logstore.LogStore
+	mu     sync.Mutex
+	events []*aetherv1.Event
+}
+
+func (l *appendTape) Append(ctx context.Context, room string, seq, epoch uint64, ev *aetherv1.Event) error {
+	if err := l.LogStore.Append(ctx, room, seq, epoch, ev); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, ev)
+	return nil
+}
+
+func (l *appendTape) recorded() []*aetherv1.Event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.events
 }

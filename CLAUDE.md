@@ -110,6 +110,9 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`fanout`** — live-only delivery bus, separate durable + ephemeral tiers, in-memory impl. (Redis pending.)
 - **`roomruntime`** — the owner: the write journey (ownership → dedup → seq → **ack-after-persist** →
   fan-out-is-the-ack), `Tail` (in-order gap-free event stream), ephemeral `Broadcast`/`TailEphemeral`.
+  It also writes a snapshot of a room every 100 events, in the background, keeps three, and compacts the log
+  below the oldest (`snapshot.go`, format in [snapshot.proto](proto/aether/storage/v1/snapshot.proto)). A cursor
+  from before that is answered with a snapshot, like one of a room that started over (`Reaches`).
 - **`ownerrpc`** — Connect `RoomService` server over a `Runtime`; maps `ErrNotOwner`/`ErrConflict`/`ErrFenced` →
   `FAILED_PRECONDITION`.
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
@@ -141,13 +144,15 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 ## Load-bearing invariants (do not break these)
 
 1. **The per-room log is the only truth.** Gateways and Redis hold nothing unrecoverable. Any state
-   can be rebuilt by replaying the log (`roomcore.RestoreAndReplay`).
+   can be rebuilt from the newest snapshot and the log after it (`roomcore.RestoreAndReplay`). A snapshot only
+   ever holds what the log held, and the log is shortened only once a durable snapshot covers it.
 2. **Ack-after-persist.** A durable event becomes "real" only when `logstore.Append` succeeds; only
    then is it fanned out. Never ack a commit before the append. Fan-out *is* the ack (matched by
    `origin_client_seq`) — or, for commits a snapshot Join already holds, `Joined.last_client_seq`.
 3. **Exactly-once via dedup.** `(client_id, client_seq)` high-water in `roomcore` makes replays no-ops.
    `client_id` must be stable across reconnects — hence HMAC derivation from principal + session nonce,
-   never a per-connection server assignment.
+   never a per-connection server assignment. The one thing forgotten are one-off calls, after the room has seen
+   another 1,000 of them (`roomcore.MaxCalls`).
 4. **At-most-one effective owner.** Two guards: the coord lease (soft) **and** the log's conditional
    `Append` (hard). Correctness must not rest on the lease alone.
 5. **In-order, gap-free delivery.** `roomruntime.Tail` always reads events from the log (fan-out is

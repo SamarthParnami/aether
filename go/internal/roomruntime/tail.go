@@ -35,7 +35,8 @@ import (
 //
 // If the room's log starts over (it expired while it was open), Tail returns logstore.ErrCursorAhead, at
 // the start or later on: the cursor is of a log that is gone, and the caller has to start from a snapshot.
-// (Once compaction exists, a fromSeq below the log floor will need its own signal for the same.)
+// It returns logstore.ErrTooOld for the same if the events after the cursor are no longer kept: the log is
+// compacted below its snapshots, and the cursor, or a reader that has fallen that far behind, is older.
 func (r *Runtime) Tail(
 	ctx context.Context, roomID string, fromSeq uint64, send func(*aetherv1.Event) error, opts ...TailOption,
 ) error {

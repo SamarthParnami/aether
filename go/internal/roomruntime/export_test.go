@@ -69,3 +69,11 @@ func (r *Runtime) StartedOverRooms() int {
 	defer r.mu.Unlock()
 	return len(r.startedOver)
 }
+
+// WithSnapshotsAtOnce writes each snapshot before the Commit that made it due returns.
+func WithSnapshotsAtOnce() Option { return WithSnapshotRunner(func(write func()) { write() }) }
+
+// WithSnapshotRunner has run start the writing of a snapshot, in place of a goroutine.
+func WithSnapshotRunner(run func(write func())) Option {
+	return func(r *Runtime) { r.snaps.run = run }
+}

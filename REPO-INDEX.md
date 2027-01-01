@@ -157,14 +157,14 @@ gen (protobuf) ─┐
 
 ### `roomcore` — the pure state machine (no I/O)
 Everything correctness-critical, testable in isolation.
-- [roomcore.go](go/internal/roomcore/roomcore.go): `Room{state, nextSeq, dedup}`. `Apply(clientID, clientSeq, body)`
+- [roomcore.go](go/internal/roomcore/roomcore.go): `Room{state, nextSeq, dedup, calls, partial}`. `Apply(clientID, clientSeq, body)`
   dedups on `(clientID, clientSeq)` high-water, assigns the next `room_seq`, folds the body, returns
   the `Event` (or `(nil,false)` for a duplicate → exactly-once). `Replay(snapshot, events)` rebuilds
   state purely. `fold` is last-write-wins for `KeyValueSet` (copies the value bytes).
 - [classroom.go](go/internal/roomcore/classroom.go): the fold rules for the classroom events.
 - [cursor.go](go/internal/roomcore/cursor.go): `Cursor` + `Decision{Apply|Skip|Gap}` — the gap-detection the
   SDK/gateway use to apply, ignore a dup, or trigger a resume.
-- [recovery.go](go/internal/roomcore/recovery.go): `Snapshot{RoomSeq, State, Dedup}`, `Restore`,
+- [recovery.go](go/internal/roomcore/recovery.go): `Snapshot{RoomSeq, State, Dedup, Calls}`, `Restore`,
   `RestoreAndReplay(snapshot, tail)` — the re-home / cold-start reconstruction (carries dedup marks
   so a re-home never double-applies).
 - Tests: [roomcore_test.go](go/internal/roomcore/roomcore_test.go), [property_test.go](go/internal/roomcore/property_test.go)
@@ -208,10 +208,13 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
     → fan out *outside the lock* (fan-out is the ack). On `ErrConflict`, drop the in-mem room so it rebuilds.
   - `Join`: claim + return a snapshot clone (never the live mutable state).
   - `Release`: graceful lease release + drop the room so a survivor claims instantly.
-  - `acquire`/`ensureRoom`: the ownership gate + log-replay rebuild (`RestoreAndReplay`).
+  - `acquire`/`ensureRoom`: the ownership gate + the rebuild from the newest snapshot and the log after it.
   - Two ownership guards: **soft** = the coord lease (`ErrNotOwner`); **hard** = the log's conditional
     `Append`. Each room has its own lock ([roomlock.go](go/internal/roomruntime/roomlock.go)), held across
     its store calls, so a slow store call in one room stalls no other; a runtime-wide mutex guards the maps only.
+- [snapshot.go](go/internal/roomruntime/snapshot.go): a snapshot every 100 events or 1 MiB of them, in the
+  background, fenced with the lease token; then prune to three and compact below the oldest. `restore` falls back to
+  an older one if the newest cannot be read, and serves nothing rather than part of a room (`ErrRoomUnrecoverable`).
 - [tail.go](go/internal/roomruntime/tail.go): `Tail(roomID, fromSeq, send)` — streams events in strict
   `room_seq` order, gap-free, replaying history from the log then going live. **The fan-out bus is only
   a wakeup;** events are always read from the log, so the stream is immune to fan-out reorder/dup. A
@@ -229,8 +232,8 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
   `RoomServiceHandler`. Maps `Runtime.Commit`'s three outcomes to `CommitResponse{committed|nack|duplicate}`;
   pipes `Tail`→`Subscribe` and `TailEphemeral`→`SubscribeEphemeral`. **Error mapping:** `ErrNotOwner` /
   `ErrConflict` / `ErrFenced` → Connect `FAILED_PRECONDITION` (gateway re-resolves); a cancelled ctx is a clean end,
-  not a failed stream. `ErrCursorAhead` (the room's log started over) → `OUT_OF_RANGE`: the client must start
-  from a snapshot. A cursor below a log floor joins it once compaction exists.
+  not a failed stream. `ErrCursorAhead` (the room's log started over) and `ErrTooOld` (the events after the cursor are
+  no longer kept) → `OUT_OF_RANGE`: the client must start from a snapshot.
 - [limits.go](go/internal/ownerrpc/limits.go): `NewHandler` — the mount every owner uses, with a 512 KiB
   request limit (`RESOURCE_EXHAUSTED` over it); a body over `protocol.MaxEventBodyBytes`
   (`roomruntime.ErrEventBodyTooLarge`) is answered `Nack{INVALID}`, a response, so nothing retries it.
@@ -347,10 +350,9 @@ briefs → [01](01-design-backbone.md) → [05](05-design-gateway.md) → this i
 - **No real infra adapters** — `logstore`/`coord` are in-memory (no DynamoDB); `fanout` is in-memory
   (no Redis). The interfaces exist; the AWS-backed impls do not.
 - **No TS SDK / React / web app** — only the shared `protocol` reducer.
-- **No snapshots-to-logstore / compaction** — there's no log floor yet, so every cursor of the current log
-  replays. A room that expired and started over sends its readers a snapshot. The owner tells by the log
-  being shorter, and remembers for an hour; an owner that did not see it happen does not recognise a cursor
-  that the new log has already passed.
+- **No id for a log's lifetime** — a room that expired and started over sends its readers a snapshot. The owner
+  tells by the log being shorter, and remembers for an hour; an owner that did not see it happen does not
+  recognise a cursor that the new log has already passed.
 - **No background lease-renewal loop** — ownership is "claim-on-serve" (each Commit/Join renews); a quiet
   room's lease lapses and is re-homed on next touch.
 - **Gateway G11 + full-stack chaos harness** (`test/chaos/`) — pending; the current DST is owner-layer only.

@@ -19,6 +19,7 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
+	"github.com/SamarthParnami/aether/go/internal/roomcore"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 )
 
@@ -129,6 +130,9 @@ func TestACallIsSeenByTheRoom(t *testing.T) {
 	ev := readFrame(ctx, t, ws).GetEvent()
 	if ev.GetRoomSeq() != 1 || ev.GetBody().GetSlideSet().GetSlideIndex() != 7 {
 		t.Errorf("the room sees %v, want slide 7 as event 1", ev)
+	}
+	if !strings.HasPrefix(ev.GetOriginClientId(), roomcore.CallPrefix) {
+		t.Errorf("the call's client is %q: the owner would remember it for ever", ev.GetOriginClientId())
 	}
 	setSlide(t, srv, "lessons", "room", "k1", 7)
 	setSlide(t, srv, "person", "room", "k1", 7)
