@@ -183,6 +183,14 @@ type strictOwner struct {
 	aetherv1connect.UnimplementedRoomServiceHandler
 	refuse chan struct{}
 	commit chan string
+	cursor chan string
+}
+
+func (o *strictOwner) Broadcast(
+	_ context.Context, req *connect.Request[aetherv1.BroadcastRequest],
+) (*connect.Response[aetherv1.BroadcastResponse], error) {
+	o.cursor <- req.Msg.GetParticipantId()
+	return nil, connect.NewError(connect.CodePermissionDenied, errors.New("removed"))
 }
 
 func (o *strictOwner) GetSnapshot(
@@ -215,7 +223,7 @@ func (o *strictOwner) Subscribe(
 func TestTheOwnerIsToldWhoCommitsAndWhoReads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
-	owner := &strictOwner{refuse: make(chan struct{}), commit: make(chan string, 1)}
+	owner := &strictOwner{refuse: make(chan struct{}), commit: make(chan string, 1), cursor: make(chan string, 1)}
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
 	srv := httptest.NewServer(mux)
@@ -228,6 +236,72 @@ func TestTheOwnerIsToldWhoCommitsAndWhoReads(t *testing.T) {
 	if who := next(ctx, t, "a Commit", owner.commit); who != "sam" {
 		t.Errorf("the commit is from %q, want sam", who)
 	}
+	writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
+		RoomId: "room", Body: &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Cursor{Cursor: &aetherv1.Cursor{ParticipantId: "sam"}}},
+	}}})
+	if who := next(ctx, t, "a Broadcast", owner.cursor); who != "sam" {
+		t.Errorf("the cursor is from %q, want sam", who)
+	}
+	n := readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetNack() != nil }).GetNack()
+	if n.GetReason() != aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED || n.GetClientSeq() != 0 {
+		t.Errorf("the answer to the cursor is %v, want PERMISSION_DENIED", n)
+	}
 	close(owner.refuse)
 	wantSentAway(ctx, t, "sam", ws)
+}
+
+// unsureOwner has the removal of sam in its log, and that they were let back in. It cannot say at first whether
+// the removal counts.
+type unsureOwner struct {
+	aetherv1connect.UnimplementedRoomServiceHandler
+	asked atomic.Int64
+}
+
+func (o *unsureOwner) GetSnapshot(
+	_ context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
+) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
+	if req.Msg.GetFromSeq() == 8 && o.asked.Add(1) == 1 {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("the log does not answer"))
+	}
+	return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: 9}), nil
+}
+
+func (o *unsureOwner) Subscribe(
+	ctx context.Context, req *connect.Request[aetherv1.SubscribeRequest], s *connect.ServerStream[aetherv1.SubscribeResponse],
+) error {
+	for seq := req.Msg.GetFromSeq() + 1; seq <= 9; seq++ {
+		if err := s.Send(&aetherv1.SubscribeResponse{Event: &aetherv1.Event{
+			RoomId: "room", RoomSeq: seq, OriginClientId: "admin", Body: &aetherv1.EventBody{Kind: &aetherv1.EventBody_RemovalSet{
+				RemovalSet: &aetherv1.RemovalSet{ParticipantId: "sam", Removed: seq == 8},
+			}},
+		}}); err != nil {
+			return err
+		}
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// While nobody can say whether a removal counts, its event is not passed on, and not passed over either.
+func TestARemovalThatNobodyCanJudgeYet(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	owner := &unsureOwner{}
+	mux := http.NewServeMux()
+	mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	co := coord.NewMemory()
+	mustClaim(t, co, "room", "A", srv.Listener.Addr().String(), time.Now(), time.Minute)
+	ws := dial(ctx, t, gatewayVia(t, co), "sam")
+	joinFrom(ctx, t, ws, 7)
+	for _, want := range []uint64{8, 9} {
+		ev := readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool { return m.GetEvent() != nil }).GetEvent()
+		if ev.GetRoomSeq() != want {
+			t.Fatalf("got event %d, want %d", ev.GetRoomSeq(), want)
+		}
+	}
+	if owner.asked.Load() < 2 {
+		t.Error("the removal was passed on, and the owner had not said that it does not count")
+	}
 }
