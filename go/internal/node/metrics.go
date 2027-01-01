@@ -90,7 +90,12 @@ type metrics struct {
 
 	tokensMu sync.Mutex
 	tokens   map[tokenKey]uint64 // answers of the token address
+
+	refreshes [len(refreshResults)]atomic.Uint64 // new tokens on open connections, by refusal
 }
+
+// refreshResults are the names of what came of a Refresh, by aetherv1.RefreshRefusal.
+var refreshResults = [...]string{"OK", "INVALID_TOKEN", "OTHER_PERSON", "NO_ACCESS", "UNAVAILABLE"}
 
 type rpcKey struct{ procedure, code string }
 
@@ -114,6 +119,8 @@ func (m *metrics) countToken(c signin.Caller, code string) {
 	m.tokens[tokenKey{c.Name, c.Credential, code}]++
 	m.tokensMu.Unlock()
 }
+
+func (m *metrics) countRefresh(refusal aetherv1.RefreshRefusal) { m.refreshes[refusal].Add(1) }
 
 func (m *metrics) setOwned(roomID string, expiry time.Time) {
 	m.ownedMu.Lock()
@@ -224,6 +231,11 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		m.wsDrainHurried.Load())
 	counter("aether_ws_slow_disconnects_total", "Client connections dropped because their outbound queue was full.",
 		m.wsSlowDisconnects.Load())
+	b.WriteString("# HELP aether_token_refreshes_total New tokens that clients handed over on an open connection, by result (OK = it took the place of the old one).\n" +
+		"# TYPE aether_token_refreshes_total counter\n")
+	for i, name := range refreshResults {
+		fmt.Fprintf(&b, "aether_token_refreshes_total{result=%q} %d\n", name, m.refreshes[i].Load())
+	}
 	counter("aether_relay_frozen_total", "RoomStatus FROZEN frames sent to clients (relay lost its owner feed).",
 		m.relayFrozen.Load())
 	counter("aether_relay_live_total", "RoomStatus LIVE frames sent to clients (relay recovered).", m.relayLive.Load())

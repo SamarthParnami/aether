@@ -77,7 +77,15 @@ func NewTokens(secrets *Secrets, keys *Keys, now func() time.Time, asked func(c 
 // Authenticate implements gateway.Authenticator: it checks a token as the gateway does, and that the
 // secret behind it has not leaked. The connection ends if it leaks later.
 func (t *Tokens) Authenticate(ctx context.Context, r *http.Request) (gateway.Principal, error) {
-	p, err := t.check.Authenticate(ctx, r)
+	return t.unlessLeaked(t.check.Authenticate(ctx, r))
+}
+
+// Verify implements gateway.TokenVerifier: a new token on an open connection is held to the same.
+func (t *Tokens) Verify(ctx context.Context, token string) (gateway.Principal, error) {
+	return t.unlessLeaked(t.check.Verify(ctx, token))
+}
+
+func (t *Tokens) unlessLeaked(p gateway.Principal, err error) (gateway.Principal, error) {
 	if err != nil {
 		return gateway.Principal{}, err
 	}
@@ -253,5 +261,6 @@ func (t *Tokens) issue(c Caller, ask tokenRequest, ttl time.Duration) (tokenAnsw
 
 var (
 	_ gateway.Authenticator = (*Tokens)(nil)
+	_ gateway.TokenVerifier = (*Tokens)(nil)
 	_ http.Handler          = (*Tokens)(nil)
 )

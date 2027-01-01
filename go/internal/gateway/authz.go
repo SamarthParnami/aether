@@ -76,12 +76,17 @@ const (
 // roster lookup that hangs would otherwise park every later frame (the W16 failure #76 fixed for
 // owner calls). A timeout is transient: UNAVAILABLE. An Authorizer that does I/O must honour ctx.
 func (c *conn) authorize(ctx context.Context, roomID string, action Action, body proto.Message) string {
+	return c.authorizeAs(ctx, *c.who(), roomID, action, body)
+}
+
+// authorizeAs is authorize for a principal that is not, or not yet, this connection's own.
+func (c *conn) authorizeAs(ctx context.Context, p Principal, roomID string, action Action, body proto.Message) string {
 	if d := c.srv.locator.callTimeout; d > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, d)
 		defer cancel()
 	}
-	err := c.srv.authz.Authorize(ctx, c.principal, roomID, action, body)
+	err := c.srv.authz.Authorize(ctx, p, roomID, action, body)
 	switch {
 	case err == nil:
 		return ""
@@ -140,38 +145,59 @@ const expiryGrace = time.Second
 
 // closeWithCredential closes the connection when its principal's credentials expire
 // (Principal.ExpiresAt) or are revoked (Principal.Revoked), so a token's lifetime bounds the session it
-// opened rather than only the handshake.
+// opened rather than only the handshake. After a Refresh it goes by the new ones.
 func (c *conn) closeWithCredential(ctx context.Context) {
-	var expired, myTurn <-chan time.Time // nil: not yet, or never
-	if !c.principal.ExpiresAt.IsZero() {
-		expired = c.srv.clock.After(c.principal.ExpiresAt.Sub(c.srv.clock.Now()))
-	}
-	revoked := c.principal.Revoked
 	for {
-		select {
-		case <-ctx.Done():
+		reason := c.untilCredentialEnds(ctx, c.who())
+		if ctx.Err() != nil {
 			return
-		case <-expired:
-			c.expire()
-			return
-		case <-revoked:
-			revoked = nil // it stays closed: do not come here again
-			myTurn = c.srv.clock.After(time.Duration(c.srv.rng.Int64N(int64(c.srv.revokeSpread) + 1)))
-		case <-myTurn:
-			c.endCredential(CloseTokenRevokedReason)
+		}
+		if reason != "" {
+			c.endCredential(reason)
 			return
 		}
 	}
 }
 
+// untilCredentialEnds waits for the end of who's credentials and returns why they ended, or "" if they
+// are no longer the ones that count, or ctx is over.
+func (c *conn) untilCredentialEnds(ctx context.Context, who *Principal) string {
+	var expired, myTurn <-chan time.Time // nil: not yet, or never
+	if !who.ExpiresAt.IsZero() {
+		expired = c.srv.clock.After(who.ExpiresAt.Sub(c.srv.clock.Now()))
+	}
+	revoked := who.Revoked
+	for {
+		reason := ""
+		select {
+		case <-ctx.Done():
+		case <-c.renewed:
+		case <-revoked:
+			revoked = nil // it stays closed: do not come here again
+			myTurn = c.srv.clock.After(time.Duration(c.srv.rng.Int64N(int64(c.srv.revokeSpread) + 1)))
+			continue
+		case <-expired:
+			reason = CloseTokenExpiredReason
+		case <-myTurn:
+			reason = CloseTokenRevokedReason
+		}
+		if c.who() != who {
+			return "" // also if both came at the same moment
+		}
+		return reason
+	}
+}
+
 // expiredAt reports whether a frame read at t arrived at or after the credential's expiry.
 func (c *conn) expiredAt(t time.Time) bool {
-	return !c.principal.ExpiresAt.IsZero() && !t.Before(c.principal.ExpiresAt)
+	ends := c.who().ExpiresAt
+	return !ends.IsZero() && !t.Before(ends)
 }
 
 // pastExpiryGrace reports whether, at t, even a frame read before expiry may no longer be served.
 func (c *conn) pastExpiryGrace(t time.Time) bool {
-	return !c.principal.ExpiresAt.IsZero() && !t.Before(c.principal.ExpiresAt.Add(expiryGrace))
+	ends := c.who().ExpiresAt
+	return !ends.IsZero() && !t.Before(ends.Add(expiryGrace))
 }
 
 // expire ends a session whose credential has expired. It sends close code CloseTokenExpired where the

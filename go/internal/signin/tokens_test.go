@@ -317,16 +317,27 @@ func TestTokensOfARemovedAndOfALeakedSecret(t *testing.T) {
 	if err != nil {
 		t.Fatalf("its token must run out by itself: %v", err)
 	}
+	refreshed, err := srv.Verify(t.Context(), token)
+	if err != nil {
+		t.Fatalf("nor is it refused on an open connection: %v", err)
+	}
 
 	e.Leaked = true
 	load(t, srv.secrets, e)
-	if !isClosed(p.Revoked) {
+	if !isClosed(p.Revoked) || !isClosed(refreshed.Revoked) {
 		t.Error("the connection of a leaked token stays open")
 	}
-	if p, err := srv.signIn(token); !errors.Is(err, gateway.ErrUnauthenticated) || p.ID != "" {
-		t.Errorf("a leaked token signs in %+v: %v", p, err)
-	} else if strings.Contains(err.Error(), token) {
-		t.Error("the error repeats the token")
+	for how, check := range map[string]func(string) (gateway.Principal, error){
+		"signs in": srv.signIn,
+		"takes over an open connection": func(token string) (gateway.Principal, error) {
+			return srv.Verify(t.Context(), token)
+		},
+	} {
+		if p, err := check(token); !errors.Is(err, gateway.ErrUnauthenticated) || p.ID != "" {
+			t.Errorf("a leaked token %s as %+v: %v", how, p, err)
+		} else if strings.Contains(err.Error(), token) {
+			t.Errorf("a leaked token %s: the error repeats it", how)
+		}
 	}
 }
 

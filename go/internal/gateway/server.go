@@ -16,6 +16,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -70,7 +71,8 @@ var (
 // room protocol against owners resolved through the locator.
 type Server struct {
 	auth    Authenticator
-	authz   Authorizer // per-room Join/Commit/Broadcast permission (default RoomScopeAuthorizer)
+	tokens  TokenVerifier // auth, if it can check the token of a Refresh; else nil
+	authz   Authorizer    // per-room Join/Commit/Broadcast permission (default RoomScopeAuthorizer)
 	clock   ExpiryClock
 	origins []string // extra browser Origin patterns allowed to open a socket (same-origin always is)
 	locator *OwnerLocator
@@ -97,6 +99,9 @@ type Observer struct {
 	RoomStatus func(roomID string, status aetherv1.RoomStatus_Status)
 	// SlowClient is called once per connection dropped because its outbound queue filled up.
 	SlowClient func()
+	// TokenRefresh is called for every Refresh: with why the new token was refused, or UNSPECIFIED if it
+	// was accepted.
+	TokenRefresh func(refusal aetherv1.RefreshRefusal)
 }
 
 // jitterRand is the randomness the relay backoff jitter draws from. Production uses the global
@@ -178,6 +183,7 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 	if err := s.presence.Validate(); err != nil {
 		panic("gateway: " + err.Error())
 	}
+	s.tokens, _ = auth.(TokenVerifier)
 	if s.secret == nil {
 		// Fail loud, not silent: a prod gateway that forgot WithClientIDSecret would otherwise
 		// derive ids under a publicly-known key. (Once per process so tests don't spam.)
@@ -200,13 +206,7 @@ func NewServer(auth Authenticator, locator *OwnerLocator, opts ...ServerOption) 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	principal, err := s.auth.Authenticate(r.Context(), r)
 	if err != nil {
-		if errors.Is(err, ErrWildcardNotAdmin) {
-			// A correctly signed token that its issuer should never have minted: worth an operator's
-			// look. Other refusals are attacker-driven and unbounded, so they are not logged. The
-			// sentinel's text is fixed: no token, sub or room reaches the log. A replayed token must
-			// not flood the log either, so this is at most one line per refusalLogEvery.
-			s.wildcardLog.event(s.clock.Now(), "gateway: handshake refused: "+ErrWildcardNotAdmin.Error())
-		}
+		s.logWildcard("handshake", err)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -218,18 +218,30 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	newConn(s, principal, newWSFrameConn(ws)).run(r.Context())
 }
 
+// logWildcard logs the one refusal of a token that is worth an operator's look: a correctly signed token
+// that its issuer should never have minted. The others are attacker-driven and unbounded, so they are not
+// logged. The sentinel's text is fixed: no token, sub or room reaches the log. A replayed token must not
+// flood the log either, so this is at most one line per refusalLogEvery.
+func (s *Server) logWildcard(what string, err error) {
+	if errors.Is(err, ErrWildcardNotAdmin) {
+		s.wildcardLog.event(s.clock.Now(), "gateway: "+what+" refused: "+ErrWildcardNotAdmin.Error())
+	}
+}
+
 // newConn builds a connection over a frame transport. Production passes a wsFrameConn (from
 // ServeHTTP); the DST harness passes an in-memory pipe.
 func newConn(s *Server, principal Principal, ft frameConn) *conn {
-	return &conn{
-		srv:       s,
-		principal: principal,
-		ft:        ft,
-		out:       make(chan *aetherv1.ServerMessage, outQueue),
-		slots:     make(chan struct{}, streamOutLimit),
-		ops:       make(chan *aetherv1.ClientMessage, opsQueue),
-		rooms:     map[string]context.CancelFunc{},
+	c := &conn{
+		srv:     s,
+		renewed: make(chan struct{}, 1),
+		ft:      ft,
+		out:     make(chan *aetherv1.ServerMessage, outQueue),
+		slots:   make(chan struct{}, streamOutLimit),
+		ops:     make(chan *aetherv1.ClientMessage, opsQueue),
+		rooms:   map[string]context.CancelFunc{},
 	}
+	c.principal.Store(&principal)
+	return c
 }
 
 // conn is one client WebSocket: a read loop decoding ClientMessage frames, an ops worker that
@@ -245,8 +257,9 @@ func newConn(s *Server, principal Principal, ft frameConn) *conn {
 // One worker preserves per-connection arrival order (a client's commits stay client_seq ordered).
 type conn struct {
 	srv       *Server
-	principal Principal
-	clientID  string // derived at Join (HMAC of principal+nonce); the dedup identity for commits
+	principal atomic.Pointer[Principal] // who(); the ops worker replaces it on a Refresh, for the same ID
+	renewed   chan struct{}             // tells closeWithCredential that principal was replaced
+	clientID  string                    // derived at Join (HMAC of principal+nonce); the dedup identity for commits
 	ft        frameConn
 	out       chan *aetherv1.ServerMessage
 	slots     chan struct{}                // one token per relayed Event/Ephemeral in out (see sendEvent)
@@ -263,6 +276,9 @@ type conn struct {
 	// closes readDone, and the ops worker reads it only after it has seen readDone closed.
 	drainUntil time.Time
 }
+
+// who is behind this connection, by the token that counts now. What it points to never changes.
+func (c *conn) who() *Principal { return c.principal.Load() }
 
 func (c *conn) run(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
@@ -281,7 +297,7 @@ func (c *conn) run(parent context.Context) {
 	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer close(opsDone); c.opsLoop(opsCtx, ctx, readDone) }()
-	if !c.principal.ExpiresAt.IsZero() || c.principal.Revoked != nil {
+	if who := c.who(); c.srv.tokens != nil || !who.ExpiresAt.IsZero() || who.Revoked != nil {
 		c.wg.Add(1)
 		go func() { defer c.wg.Done(); c.closeWithCredential(ctx) }()
 	}
@@ -442,6 +458,8 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 		c.handleCommit(ctx, b.Commit)
 	case *aetherv1.ClientMessage_Broadcast:
 		c.handleBroadcast(ctx, b.Broadcast)
+	case *aetherv1.ClientMessage_Refresh:
+		c.handleRefresh(ctx, b.Refresh)
 	default:
 		c.send(errorFrame("INVALID", "empty or unknown frame"))
 	}
@@ -477,7 +495,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		c.send(errorFrame("INVALID", "session_nonce required"))
 		return
 	}
-	clientID := deriveClientID(c.srv.secret, c.principal.ID, join.GetSessionNonce())
+	clientID := deriveClientID(c.srv.secret, c.who().ID, join.GetSessionNonce())
 	// Pin the dedup identity on the FIRST Join. A later Join with a different nonce would shift
 	// c.clientID mid-session, so a subsequent commit (even to an earlier room) would go out under a
 	// different identity and a replay wouldn't dedup — breaking exactly-once. Reject the mismatch
@@ -537,6 +555,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		RoomId:                  room,
 		ClientId:                clientID,
 		PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
+		TokenExpiresInSeconds:   c.secondsLeft(),
 	}
 	if snap != nil {
 		fromSeq = snap.GetRoomSeq()
