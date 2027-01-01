@@ -840,7 +840,8 @@ export class Room {
    * Returns the Ping's id. With no deadline (0) it still asks, but nothing happens if no answer comes.
    */
   private probe(deadlineMs: number): string {
-    if (deadlineMs > 0 && !this.session) this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
+    if (deadlineMs > 0 && !this.session)
+      this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
     const id = `aether-probe-${++this.probeSeq}`;
     this.send({ case: 'ping', value: { id } });
     return id;
