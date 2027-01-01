@@ -9,7 +9,7 @@ import { type Browser, expect, type Page, test } from '@playwright/test';
 import { freePort } from '../aetherServer.js';
 import { AetherNode } from '../node/aetherNode.js';
 import { type Example, OutsideProject } from './project.js';
-import { REACT_NATIVE_TYPES, WORLD_JS, WORLD_TYPES } from './world.js';
+import { APP_WORLD_JS, REACT_NATIVE_TYPES, WORLD_JS, WORLD_TYPES } from './world.js';
 
 // The packages as somebody else gets them, and the docs as somebody else reads them.
 
@@ -93,12 +93,12 @@ test('every example in the docs compiles', async () => {
 
 test('the first page of the docs works as it says', async ({ browser }) => {
   test.setTimeout(120_000);
+  const node = await AetherNode.start();
   const example = (name: string): string => {
     const found = examples.find((e) => e.runs === name);
-    if (!found) throw new Error(`docs/sdk.md has no "runs: ${name}"`);
-    return found.code;
+    if (!found) throw new Error(`no page has an example with "runs: ${name}"`);
+    return found.code.replace('wss://rt.example.com', `ws://127.0.0.1:${node.port}`);
   };
-  const node = await AetherNode.start();
   const { secret, entry } = await node.newSecret({
     backend: 'school',
     roles: ['student', 'tutor'],
@@ -113,10 +113,7 @@ test('the first page of the docs works as it says', async ({ browser }) => {
     'web/index.html',
     '<div id="root"></div><script type="module" src="/main.tsx">',
   );
-  await project.write(
-    'web/main.tsx',
-    example('main.tsx').replace('wss://rt.example.com', `ws://127.0.0.1:${node.port}`),
-  );
+  await project.write('web/main.tsx', example('main.tsx'));
   await project.run('npx', 'vite', 'build', 'web', '--logLevel', 'error');
   const backend = await Backend.start(project, node.tokenPort, secret);
   const site = await serve(join(project.dir, 'web/dist'), backend.port);
@@ -133,6 +130,19 @@ test('the first page of the docs works as it says', async ({ browser }) => {
   await expect(sam.getByText(/PERMISSION_DENIED/)).toBeVisible();
   await expect(tara.getByRole('heading')).toHaveText('Slide 3');
 
+  // The example of the client's README, in Node: it says where the class is.
+  await project.write('app/world.mjs', APP_WORLD_JS);
+  await project.write('app/join.ts', example('join.ts'));
+  const app = runExample(project, 'app', 'join.ts', {
+    BACKEND: `http://127.0.0.1:${backend.port}`,
+    USER: 'Nina',
+  });
+  let said = '';
+  app.stdout?.on('data', (chunk) => (said += String(chunk)));
+  await expect.poll(() => said).toMatch(/^live$/m);
+  await expect.poll(() => said).toMatch(/now .*slideIndex: 2/);
+  app.kill();
+
   // Somebody who is not in the class gets no token, and never gets in.
   const mallory = await open(browser, site.url, 'Mallory');
   await mallory.waitForResponse((r) => r.url().endsWith('/aether-token') && r.status() === 403);
@@ -144,6 +154,21 @@ test('the first page of the docs works as it says', async ({ browser }) => {
   await node.remove();
 });
 
+/** Runs an example in a process of its own, after the world.mjs that lies beside it. */
+function runExample(
+  project: OutsideProject,
+  dir: string,
+  file: string,
+  env: Record<string, string>,
+): ChildProcess {
+  const flags = ['--experimental-strip-types', '--no-warnings', '--import', `./${dir}/world.mjs`];
+  return spawn('node', [...flags, `${dir}/${file}`], {
+    cwd: project.dir,
+    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { PATH: process.env.PATH, ...env },
+  });
+}
+
 /** The backend of the docs, as a process of its own. */
 class Backend {
   private constructor(
@@ -153,27 +178,12 @@ class Backend {
 
   static async start(project: OutsideProject, tokenPort: number, secret: string): Promise<Backend> {
     const port = await freePort();
-    const child = spawn(
-      'node',
-      [
-        '--experimental-strip-types',
-        '--no-warnings',
-        '--import',
-        './backend/world.mjs',
-        'backend/backend.ts',
-      ],
-      {
-        cwd: project.dir,
-        stdio: ['ignore', 'inherit', 'inherit'],
-        env: {
-          PATH: process.env.PATH,
-          PORT: String(port),
-          NODE_ENV: 'test', // express prints every refusal otherwise
-          AETHER_URL: `http://127.0.0.1:${tokenPort}`,
-          AETHER_SECRET: secret,
-        },
-      },
-    );
+    const child = runExample(project, 'backend', 'backend.ts', {
+      PORT: String(port),
+      NODE_ENV: 'test', // express prints every refusal otherwise
+      AETHER_URL: `http://127.0.0.1:${tokenPort}`,
+      AETHER_SECRET: secret,
+    });
     await expect
       .poll(() =>
         fetch(`http://127.0.0.1:${port}/`).then(

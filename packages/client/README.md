@@ -8,6 +8,8 @@ browsers and Node 22 or newer.
 [@aether-rt/react-native](../react-native/README.md) on a phone. They are made of this, and say how
 signing in, going offline and errors work.
 
+<!-- runs: join.ts -->
+
 ```ts
 import { createClient, Room } from '@aether-rt/client';
 

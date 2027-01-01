@@ -1,0 +1,124 @@
+# The release of the SDK's packages. docs/sdk-release.md says how it goes, and what has to be set up once.
+#
+# It does nothing until the repository variable SDK_RELEASES is `on`. From then on, a push to main keeps one
+# pull request open with the next version and its changelog. Merging that is the decision to release: the
+# tests run once more on the tagged commit, the packages go out, and a last job installs them from the
+# registry and joins a room with them.
+#
+# No password is stored. npm knows this workflow by its name ("trusted publishing"), so do not rename it.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Publish this release again, such as sdk-v0.1.0. What is out already is passed over.
+        required: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false # never cut a release short
+
+permissions:
+  contents: read
+
+jobs:
+  pull-request:
+    name: release pull request
+    if: vars.SDK_RELEASES == 'on' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the branch, the tag and the GitHub release
+      pull-requests: write
+      issues: write # its labels
+      actions: write # to start the checks, see below
+    outputs:
+      tag: ${{ steps.release.outputs.tag_name }}
+      released: ${{ steps.release.outputs.release_created }}
+    steps:
+      - uses: googleapis/release-please-action@v4
+        id: release
+      # GitHub starts no checks for a pull request that a workflow opened or pushed to, and without them
+      # it cannot be merged. Started like this they run on the same commit, and count.
+      - name: Start the checks of the release pull request
+        if: steps.release.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
+        run: |
+          for workflow in ci.yml e2e.yml security.yml; do gh workflow run "$workflow" --ref "$BRANCH"; done
+
+  which:
+    name: which release
+    needs: pull-request
+    if: ${{ !cancelled() && vars.SDK_RELEASES == 'on' && (needs.pull-request.outputs.released == 'true' || inputs.tag) }}
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - id: tag
+        env:
+          TAG: ${{ inputs.tag || needs.pull-request.outputs.tag }}
+        run: |
+          [[ $TAG =~ ^sdk-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "not a release of the SDK: $TAG" >&2; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: which
+    if: ${{ !cancelled() && needs.which.result == 'success' }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.which.outputs.tag }}
+  e2e:
+    needs: which
+    if: ${{ !cancelled() && needs.which.result == 'success' }}
+    uses: ./.github/workflows/e2e.yml
+    with:
+      ref: ${{ needs.which.outputs.tag }}
+
+  npm:
+    name: npm
+    needs: [which, ci, e2e]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.e2e.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # who this is, for npm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.which.outputs.tag }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24 # its npm is new enough for trusted publishing (11.5.1)
+          registry-url: https://registry.npmjs.org
+      - run: corepack enable
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - run: buf generate
+      - run: yarn install --immutable
+      - run: yarn build
+      - run: node scripts/publish-npm.mjs
+
+  # What is out now, in projects that have never seen this repo.
+  try-it:
+    needs: [which, npm]
+    if: ${{ !cancelled() && needs.npm.result == 'success' }}
+    uses: ./.github/workflows/e2e.yml
+    with:
+      ref: ${{ needs.which.outputs.tag }}
+      released: ${{ needs.which.outputs.version }}
+  try-it-on-a-phone:
+    needs: [which, npm]
+    if: ${{ !cancelled() && needs.npm.result == 'success' }}
+    uses: ./.github/workflows/phone.yml
+    with:
+      ref: ${{ needs.which.outputs.tag }}
+      released: ${{ needs.which.outputs.version }}

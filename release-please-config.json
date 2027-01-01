@@ -1,0 +1,38 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "5299ac7d41fd442ca830b0d59165b57ee1380077",
+  "bump-minor-pre-major": true,
+  "packages": {
+    ".": {
+      "release-type": "node",
+      "package-name": "aether-sdk",
+      "component": "sdk",
+      "changelog-path": "CHANGELOG.md",
+      "exclude-paths": [
+        ".github",
+        "apps",
+        "docs",
+        "examples",
+        "go",
+        "infra",
+        "packages/media",
+        "scripts",
+        "test",
+        "testdata"
+      ],
+      "extra-files": [
+        { "type": "json", "path": "packages/protocol/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "packages/client/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "packages/react/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "packages/react-native/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "packages/server/package.json", "jsonpath": "$.version" }
+      ],
+      "changelog-sections": [
+        { "type": "feat", "section": "New" },
+        { "type": "fix", "section": "Fixed" },
+        { "type": "perf", "section": "Faster" },
+        { "type": "revert", "section": "Taken back" }
+      ]
+    }
+  }
+}

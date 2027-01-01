@@ -1,5 +1,6 @@
 // `yarn phone install`      puts the packed SDK packages into the sample app, and makes its
-//                           native projects
+//                           native projects. With AETHER_SDK_VERSION, the packages of that
+//                           release, from npm
 // `yarn phone test <os>`    runs the phone tests against an emulator or simulator that is up
 //                           and has the app; <os> is android or ios
 //
@@ -18,20 +19,25 @@ function run(cmd, args, options = {}) {
   if (status !== 0) process.exit(status ?? 1);
 }
 
-/** Packed as they would be published, not linked: so this also proves that they install. */
-function install() {
+function pack() {
   run('yarn', ['build']);
   rmSync(`${app}/packed`, { recursive: true, force: true });
   mkdirSync(`${app}/packed`);
-  const packed = PACKAGES.map((name) => {
+  return PACKAGES.map((name) => {
     const file = `${app}/packed/${name}.tgz`;
     run('yarn', ['workspace', `@aether-rt/${name}`, 'pack', '--out', file]);
     return file;
   });
+}
+
+/** Packed as they would be published, not linked: so this also proves that they install. */
+function install() {
+  const version = process.env.AETHER_SDK_VERSION;
+  const packages = version ? PACKAGES.map((name) => `@aether-rt/${name}@${version}`) : pack();
   run('npm', ['ci', '--no-audit', '--no-fund'], { cwd: app });
   // Not into the lockfile: they change with every commit.
   const quietly = ['--no-save', '--no-package-lock', '--no-audit', '--no-fund'];
-  run('npm', ['install', ...quietly, ...packed], { cwd: app });
+  run('npm', ['install', ...quietly, ...packages], { cwd: app });
   run('node', ['native.mjs'], { cwd: app });
 }
 

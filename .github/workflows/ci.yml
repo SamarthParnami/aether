@@ -5,9 +5,16 @@ on:
   merge_group:
   push:
     branches: [main]
+  workflow_dispatch: # for the release pull request: see release.yml
+  workflow_call: # once more, before a release
+    inputs:
+      ref:
+        description: The release's tag
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # "ci" as well, because in a release github.workflow is the name of that one.
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -20,6 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }} # empty: what started this
           fetch-depth: 0
       - uses: bufbuild/buf-setup-action@v1
         with:
@@ -59,6 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }} # empty: what started this
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
@@ -124,6 +133,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref }} # empty: what started this
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
@@ -143,6 +153,8 @@ jobs:
       - run: yarn verify:dual-build
       # What an app downloads for the SDK, against its limit.
       - run: yarn check:sdk-size
+      # All of a release but the upload.
+      - run: node scripts/publish-npm.mjs --dry-run
 
   pr-title:
     name: pr-title
