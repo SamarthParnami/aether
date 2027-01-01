@@ -28,9 +28,17 @@ on:
       repeat:
         description: Times to run each test
         default: '5'
+  workflow_call: # see release.yml
+    inputs:
+      repeat:
+        description: Times to run each test
+        type: string
+      released:
+        description: Only try this version of the packages, from npm
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-e2e-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -44,9 +52,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [node, outside, chromium, firefox, webkit]
+        project: ${{ fromJSON(inputs.released && '["outside"]' || '["node", "outside", "chromium", "firefox", "webkit"]') }}
     env:
-      REPEAT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeat || '5' }}
+      REPEAT: ${{ inputs.repeat || (github.event_name == 'pull_request' && '1' || '5') }}
+      AETHER_SDK_VERSION: ${{ inputs.released }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

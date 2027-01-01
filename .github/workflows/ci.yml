@@ -5,9 +5,11 @@ on:
   merge_group:
   push:
     branches: [main]
+  workflow_call: # once more, before a release: see release.yml
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # "ci" as well, because in a release github.workflow is the name of that one.
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -143,6 +145,8 @@ jobs:
       - run: yarn verify:dual-build
       # What an app downloads for the SDK, against its limit.
       - run: yarn check:sdk-size
+      # All of a release but the upload.
+      - run: node scripts/publish-npm.mjs --dry-run
 
   pr-title:
     name: pr-title

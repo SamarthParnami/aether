@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
+import { sleep } from '../faultProxy.js';
+
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 const SDK = ['protocol', 'client', 'react', 'react-native', 'server'];
 
@@ -45,7 +47,11 @@ export class OutsideProject {
 
   private async sdk(): Promise<string[]> {
     const version = process.env.AETHER_SDK_VERSION;
-    if (version) return SDK.map((name) => `@aether-rt/${name}@${version}`);
+    if (version) {
+      const specs = SDK.map((name) => `@aether-rt/${name}@${version}`);
+      for (const spec of specs) await this.untilOut(spec);
+      return specs;
+    }
     await run(root, 'yarn', 'build');
     return Promise.all(
       SDK.map(async (name) => {
@@ -54,6 +60,16 @@ export class OutsideProject {
         return file;
       }),
     );
+  }
+
+  /** npm takes a moment to show a new version to everybody. */
+  private async untilOut(spec: string): Promise<void> {
+    for (let i = 0; i < 20; i++) {
+      const version = await this.run('npm', 'view', spec, 'version').catch(() => '');
+      if (version.trim()) return;
+      await sleep(10_000);
+    }
+    throw new Error(`${spec} is not on npm`);
   }
 
   /** What npm unpacked of a package. */

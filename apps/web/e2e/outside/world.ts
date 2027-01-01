@@ -35,6 +35,21 @@ declare module 'react-native' {
 }
 `;
 
+/** For an app in Node: it asks the backend as the person in USER. */
+export const APP_WORLD_JS = `
+globalThis.api = {
+  post: async (path, body) => {
+    const res = await fetch(process.env.BACKEND + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: 'user=' + process.env.USER },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error('the backend answered ' + res.status);
+    return res.json();
+  },
+};
+`;
+
 /** Who is signed in is in a cookie, and everybody is in every class except for Mallory. */
 export const WORLD_JS = `
 globalThis.currentUser = async (req) => {

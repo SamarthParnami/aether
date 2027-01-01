@@ -18,6 +18,7 @@ machine. In Chrome, set the tab to Offline in the developer tools instead.)
 yarn workspace @aether/web playwright install   # once
 yarn e2e                                        # all, in Node and in three browsers
 yarn e2e --project=node                         # the SDK alone: no browser needed
+yarn e2e --project=outside                      # the packed packages and the docs, in an empty project
 yarn e2e --project=chromium -g "two tabs"       # one of them
 yarn e2e --repeat-each=5                        # look for flaky ones
 ```

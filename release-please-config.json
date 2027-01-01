@@ -1,0 +1,27 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "5299ac7d41fd442ca830b0d59165b57ee1380077",
+  "initial-version": "0.1.0",
+  "bump-minor-pre-major": true,
+  "pull-request-header": "**Merging this releases the SDK:** every check runs again, and then the packages go out. docs/sdk-release.md says how.",
+  "packages": {
+    "packages": {
+      "release-type": "simple",
+      "component": "sdk",
+      "exclude-paths": ["packages/media"],
+      "extra-files": [
+        { "type": "json", "path": "protocol/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "client/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "react/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "react-native/package.json", "jsonpath": "$.version" },
+        { "type": "json", "path": "server/package.json", "jsonpath": "$.version" }
+      ],
+      "changelog-sections": [
+        { "type": "feat", "section": "New" },
+        { "type": "fix", "section": "Fixed" },
+        { "type": "perf", "section": "Faster" },
+        { "type": "revert", "section": "Taken back" }
+      ]
+    }
+  }
+}

@@ -1,6 +1,6 @@
 # @aether-rt/react-native
 
-The Aether SDK for a phone app: the hooks of [@aether-rt/react](../react/README.md), and a client that
+The Aether SDK for a phone app: the hooks of [@aether-rt/react](https://github.com/SamarthParnami/aether/blob/main/packages/react/README.md), and a client that
 knows when the app goes to the background and comes back. Plain JavaScript, so there is no native
 module to build, and an over-the-air update can carry it.
 
@@ -43,7 +43,7 @@ function Lesson() {
 ```
 
 Everything of `@aether-rt/react` and `@aether-rt/client` can be imported from here, and `Role` and
-`NackReason` too. What the [React README](../react/README.md) says about signing in, writes and
+`NackReason` too. What the [React README](https://github.com/SamarthParnami/aether/blob/main/packages/react/README.md) says about signing in, writes and
 presence holds here as well.
 
 ## In the background
@@ -101,7 +101,7 @@ nothing. The hooks are the same.
 ## What was tested
 
 - **Unit tests** (`yarn vitest run packages/react-native`) against a stand-in for React Native.
-- **[The sample app](../../examples/phone/README.md)** on React Native 0.88.2, in an Android emulator
+- **[The sample app](https://github.com/SamarthParnami/aether/blob/main/examples/phone/README.md)** on React Native 0.88.2, in an Android emulator
   (Android 14) and an iOS simulator (iOS 26), against the real server behind a proxy that cuts, refuses
   and swallows: joining, writing, the background and back, `setBackground('stay')` (on Android only), a
   lost network, and tokens that end in mid-class. It runs on every change that can reach a phone. **No audio plays in it**,

@@ -1,0 +1,131 @@
+# The release of the SDK's packages. docs/sdk-release.md says how it goes, and what has to be set up once.
+#
+# It does nothing until the repository variable SDK_RELEASES is `on`. From then on, a push to main keeps one
+# pull request open with the next version and its changelog. Merging that is the decision to release: the
+# version is tagged, and this workflow runs once more on the tag. That run tests the tagged commit, sends the
+# packages out, and installs them from the registry to join a room with them.
+#
+# Its actions are pinned to a commit, because some of its jobs may write here or publish.
+#
+# No password is stored. npm knows this workflow by its name ("trusted publishing"), so do not rename it.
+name: release
+
+on:
+  push:
+    branches: [main]
+  # On a tag, such as sdk-v0.1.0: publish that release. What is out already is passed over, so one that
+  # broke off is started again like this. On main: the same as a push.
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false # never cut a release short
+
+permissions:
+  contents: read
+
+jobs:
+  pull-request:
+    name: release pull request
+    if: vars.SDK_RELEASES == 'on' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the branch, the tag and the GitHub release
+      pull-requests: write
+      issues: write # its labels
+      actions: write # to start the release
+    steps:
+      # The checks of a pull request that a workflow opens wait until somebody presses "Approve workflows to run".
+      - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
+        id: release
+      # Not in this run: it has the code of whatever was pushed last, and main's cache.
+      - name: Start the release, on its tag
+        if: steps.release.outputs['packages--release_created'] == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.release.outputs['packages--tag_name'] }}
+        run: gh workflow run release.yml --ref "$TAG"
+
+  which:
+    name: which release
+    if: vars.SDK_RELEASES == 'on' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          [[ $TAG =~ ^sdk-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "not a release of the SDK: $TAG" >&2; exit 1; }
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+  ci:
+    needs: which
+    uses: ./.github/workflows/ci.yml
+    permissions: # all that a job in there asks for, or GitHub refuses this whole file
+      contents: read
+      pull-requests: read
+  e2e:
+    needs: which
+    uses: ./.github/workflows/e2e.yml
+    with:
+      repeat: '1'
+
+  # Builds and packs, with everything that takes. It may not publish.
+  pack:
+    needs: [ci, e2e]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - run: buf generate
+      - run: yarn install --immutable
+      - run: yarn build
+      - run: node scripts/publish-npm.mjs --pack packed
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm
+          path: packed
+          if-no-files-found: error
+
+  # May publish, so it builds and installs nothing: whatever runs in here could do it too.
+  npm:
+    name: npm
+    needs: pack
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # who this is, for npm
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24 # its npm is new enough for trusted publishing (11.5.1)
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm
+          path: packed
+      - run: node scripts/publish-npm.mjs --packed packed
+
+  # What is out now, in projects that have never seen this repo.
+  try-it:
+    needs: [which, npm]
+    uses: ./.github/workflows/e2e.yml
+    with:
+      repeat: '1'
+      released: ${{ needs.which.outputs.version }}
+  try-it-on-a-phone:
+    needs: [which, npm]
+    uses: ./.github/workflows/phone.yml
+    with:
+      released: ${{ needs.which.outputs.version }}

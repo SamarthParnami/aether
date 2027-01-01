@@ -34,13 +34,21 @@ on:
   schedule:
     - cron: '41 3 * * 2' # weekly, for what changes around us: the server, the runners, the emulator
   workflow_dispatch:
+  workflow_call: # see release.yml
+    inputs:
+      released:
+        description: Try this version of the packages, from npm
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-phone-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
+
+env:
+  AETHER_SDK_VERSION: ${{ inputs.released }}
 
 jobs:
   android:
