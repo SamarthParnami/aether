@@ -1,10 +1,13 @@
+import { RemovedError, Room } from '@aether-rt/client';
+import { EventBodySchema } from '@aether-rt/protocol';
 import { Aether, AetherError } from '@aether-rt/server';
+import { create } from '@bufbuild/protobuf';
 import { expect, test as base } from '@playwright/test';
 
 import { FaultProxy, sleep } from '../faultProxy.js';
 import { AetherNode, type Limits } from './aetherNode.js';
 import { Backend } from './backend.js';
-import { Lesson } from './fixtures.js';
+import { Lesson, type Person } from './fixtures.js';
 
 // One-off calls, end to end: a backend writes into a room of the real aether-node with @aether-rt/server,
 // and never joins it.
@@ -139,5 +142,48 @@ test('on a network that keeps failing, every call counts once', async ({ node, l
   await expect.poll(() => tara.room.getState().size).toBe(60);
   expect(tara.room.currentSeq(), `each is one event, after ${again} more tries`).toBe(60n);
   expect(again, 'the network did fail').toBeGreaterThan(0);
+  await backend.stop();
+});
+
+test('somebody is removed: out at once, out for good, and the class goes on', async ({
+  node,
+  lesson,
+}) => {
+  const school = await node.newSecret(SCHOOL);
+  await node.setSecrets(school.entry);
+  await untilSecret(node, school.secret);
+  const backend = await Backend.start(node.tokenPort, school.secret);
+  const join = (name: string): Promise<Person> => lesson.join(name, { client: backend.app(name) });
+  const tara = await join('tara');
+  const [phone, laptop] = [await join('sam'), await join('sam')]; // two devices of one person
+  await phone.write(1, 3);
+  const hand = { case: 'handRaise', value: { participantId: 'sam', raised: true } } as const;
+  await phone.room.commit(create(EventBodySchema, { kind: hand }));
+  const class_ = new Aether({ url: url(node.tokenPort), secret: school.secret }).room('maths-7b');
+
+  const writing = tara.write(1, 40, 25);
+  await class_.removeParticipant('sam', { idempotencyKey: 'sam-out' });
+  for (const { room } of [phone, laptop]) {
+    await expect.poll(() => room.status()).toBe('closed');
+    expect(room.closeError()).toBeInstanceOf(RemovedError);
+  }
+  const asked = backend.asked.get('sam');
+  await writing;
+  expect(tara.drops, 'the others notice nothing').toEqual([]);
+  expect(tara.room.getClassroom().removed).toEqual(['sam']);
+  expect(tara.room.getClassroom().raisedHands).toEqual([]);
+
+  // A new token does not help, and nobody asks for one over and over.
+  const client = backend.app('sam')(node.port);
+  await expect(new Room({ client, roomId: 'maths-7b' }).connect()).rejects.toThrow(RemovedError);
+  await sleep(1000);
+  expect(backend.asked.get('sam')).toBe((asked ?? 0) + 1);
+
+  await class_.readmitParticipant('sam');
+  const again = await join('sam');
+  await again.write(4, 5);
+  const ofSam = (): string[] =>
+    [...tara.room.getState().keys()].filter((k) => k.startsWith('sam/'));
+  await expect.poll(ofSam).toEqual(['sam/1', 'sam/2', 'sam/3', 'sam/4', 'sam/5']);
   await backend.stop();
 });

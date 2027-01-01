@@ -65,6 +65,7 @@ await room.setSlide({ deckId: 'algebra-1', slideIndex: 0 }, { idempotencyKey: `s
 await room.setMuted('user-42', true);
 await room.setHand('user-42', false);
 await room.setValue('title', 'Fractions');
+await room.removeParticipant('user-42');
 ```
 
 Each is one request. When it is done the room has it for good: everybody in it sees it, and whoever joins
@@ -77,6 +78,9 @@ later too. Nobody has to be there.
   does nothing. Without a key every call counts.
 - **After an error that is `retryable`** the call may have got through all the same. With a key you can simply make it
   again. The package's own second try never counts twice, with a key or without.
+- **`removeParticipant`** closes their connections at once, on every device, and the room refuses them from then on,
+  whatever token they have, for as long as it exists. Their app gets a `RemovedError` and does not come back.
+  `readmitParticipant` lets them in again. Stop making tokens for them too, or they can still enter other rooms.
 - Calls that are under way at the same time may arrive in either order: `await` the first if it matters.
 - The package gets a token of its own for this, for 5 minutes, and uses it for every call.
 

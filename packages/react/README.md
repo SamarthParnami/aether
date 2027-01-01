@@ -84,6 +84,9 @@ function Lesson() {
     room keeps trying. Give the request a timeout below 10 seconds; after that the room asks again.
   - Something that is neither a token nor `null` is reported to `options.onError` once, as `no_token`.
   - The token travels in a header where the platform can send one, and in the address in a browser.
+- **Somebody can be removed from a room**, by your backend or an admin. Their room closes at once,
+  `useConnection().error` is a `RemovedError`, and nothing is tried again: the server would refuse them,
+  whatever token they bring. Say so on the screen. If they are let back in, change the `RoomProvider`'s `key`.
 - **Each room asks for a token of its own**, even if it is the same room again. So nobody joins with
   the token of whoever was signed in before.
 - **A new client does not reconnect; a new `roomId` does.** To join as another user, change the

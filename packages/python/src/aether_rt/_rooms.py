@@ -208,6 +208,23 @@ class Room:
         """Raise somebody's hand, or lower it."""
         self._commit(self._room_id, _hand(participant_id, raised), idempotency_key)
 
+    def remove_participant(
+        self, participant_id: str, *, idempotency_key: str | None = None
+    ) -> None:
+        """Take somebody out of the room.
+
+        Their connections are closed, and the room refuses them from then on, whatever token they
+        have. Their app gets a ``RemovedError``. Stop making tokens for them as well, or they can
+        still enter other rooms.
+        """
+        self._commit(self._room_id, _removal(participant_id, True), idempotency_key)
+
+    def readmit_participant(
+        self, participant_id: str, *, idempotency_key: str | None = None
+    ) -> None:
+        """Let somebody back in who was removed. Their app has to open the room again."""
+        self._commit(self._room_id, _removal(participant_id, False), idempotency_key)
+
     def set_value(
         self, key: str, value: str | bytes, *, idempotency_key: str | None = None
     ) -> None:
@@ -246,6 +263,18 @@ class AsyncRoom:
         """Raise somebody's hand, or lower it."""
         await self._commit(self._room_id, _hand(participant_id, raised), idempotency_key)
 
+    async def remove_participant(
+        self, participant_id: str, *, idempotency_key: str | None = None
+    ) -> None:
+        """Take somebody out of the room. See :meth:`Room.remove_participant`."""
+        await self._commit(self._room_id, _removal(participant_id, True), idempotency_key)
+
+    async def readmit_participant(
+        self, participant_id: str, *, idempotency_key: str | None = None
+    ) -> None:
+        """Let somebody back in who was removed. Their app has to open the room again."""
+        await self._commit(self._room_id, _removal(participant_id, False), idempotency_key)
+
     async def set_value(
         self, key: str, value: str | bytes, *, idempotency_key: str | None = None
     ) -> None:
@@ -271,6 +300,10 @@ def _muted(participant_id: str, muted: bool) -> Event:
 
 def _hand(participant_id: str, raised: bool) -> Event:
     return {"handRaise": {"participantId": _person(participant_id), "raised": _flag(raised)}}
+
+
+def _removal(participant_id: str, removed: bool) -> Event:
+    return {"removalSet": {"participantId": _person(participant_id), "removed": removed}}
 
 
 def _value(key: str, value: str | bytes) -> Event:

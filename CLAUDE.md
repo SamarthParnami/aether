@@ -117,6 +117,8 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   token on the open connection (`refresh.go`: same person, still allowed in every joined room). Also one event
   from a backend that joins nothing (`calls.go`, `POST /v1/commit`): each idempotency key is a client_id whose only
   write has client_seq 1, so the owner's own dedup makes a repeat count once. See [docs/calls.md](docs/calls.md).
+  And it closes whoever was removed from a room (`removal.go`, 4403): the event (`RemovalSet`) only makes it ask,
+  the owner decides by the room's state (`roomruntime.ErrRemoved`, the one meaning of PERMISSION_DENIED there).
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
 - **`presence`** — pure: the beat-interval settings (`Intervals`: default 30 s, accepted 20–120 s, 20 s
   hard floor) and the owner's per-room leave table (`Tracker`: per connection, keyed by the beat's

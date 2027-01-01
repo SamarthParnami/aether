@@ -199,11 +199,15 @@ describe('aether.room', () => {
     const room = new Aether({ url, secret }).room('maths-7b');
     await room.setMuted('user-42', true);
     await room.setHand('user-42', false);
+    await room.removeParticipant('user-42');
+    await room.readmitParticipant('user-42');
     await room.setValue('title', 'Brüche');
     await room.setValue('bytes', new Uint8Array([9, 0, 255, 9]).subarray(1, 3));
     expect(fake.calls.slice(1).map((c) => (c.body as { event: unknown }).event)).toEqual([
       { muteSet: { participantId: 'user-42', muted: true } },
       { handRaise: { participantId: 'user-42', raised: false } },
+      { removalSet: { participantId: 'user-42', removed: true } },
+      { removalSet: { participantId: 'user-42', removed: false } },
       { kvSet: { key: 'title', value: Buffer.from('Brüche').toString('base64') } },
       { kvSet: { key: 'bytes', value: 'AP8=' } },
     ]);
@@ -355,6 +359,7 @@ describe('aether.room', () => {
     ['nobody', (r) => r.setMuted('', true)],
     ['nothing to do', (r) => r.setMuted('u', undefined as unknown as boolean)],
     ['a hand of nobody', (r) => r.setHand(undefined as unknown as string, true)],
+    ['the removal of nobody', (r) => r.removeParticipant('')],
     ['a value without a key', (r) => r.setValue('', 'x')],
     ['a value of another kind', (r) => r.setValue('k', 7 as unknown as string)],
     ['an empty idempotency key', (r) => r.setSlide(SLIDE, { idempotencyKey: '' })],
