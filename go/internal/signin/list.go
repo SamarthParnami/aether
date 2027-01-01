@@ -1,6 +1,7 @@
 package signin
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -58,20 +59,17 @@ var (
 	backendPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 )
 
-// validate reports everything that is wrong with an entry. An error never repeats the hash, nor
-// anything else that somebody may have pasted in its place.
+// validate reports everything that is wrong with an entry.
 func (e *Entry) validate() error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
-	if !idPattern.MatchString(e.ID) || strings.Contains(e.ID, secretPrefix) {
-		bad("id must be 1 to 64 letters, digits, - or _, and not the secret itself")
+	if !idPattern.MatchString(e.ID) {
+		bad("id must be 1 to 64 letters, digits, - or _")
 	}
 	if !backendPattern.MatchString(e.Backend) {
 		bad("backend must be 1 to 63 lower-case letters, digits or -, and start with a letter or digit")
 	}
-	if strings.Contains(e.SHA256, secretPrefix) {
-		bad("sha256 holds the secret itself: treat that secret as leaked, and make a new one")
-	} else if _, err := parseHash(e.SHA256); err != nil {
+	if _, err := parseHash(e.SHA256); err != nil {
 		bad("sha256 must be 64 hex digits")
 	}
 	if len(e.Roles) == 0 {
@@ -111,6 +109,11 @@ func parseHash(s string) (hash, error) {
 // parseList reads the whole list or refuses it: half a list would lock out the backends in the other
 // half. A field that it does not know counts as a mistake: a misspelled "leaked" must not be passed over.
 func parseList(data []byte) ([]Entry, error) {
+	// Before anything else, because the errors below say what they found, and they go to the log.
+	if bytes.Contains(data, []byte(secretPrefix)) {
+		return nil, errors.New("the list has a secret itself in it, not only hashes: " +
+			"treat that secret as leaked, and make a new one")
+	}
 	var f listFile
 	if err := strictJSON(data, &f); err != nil {
 		return nil, fmt.Errorf("not a list of secrets: %w", err)

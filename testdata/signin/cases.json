@@ -5,6 +5,7 @@
     "next": { "backend": "lesson-service", "roles": ["student", "tutor"], "rooms": ["maths-7b", "physics-101"], "maxTtlSeconds": 3600 },
     "short": { "backend": "trial-lessons", "roles": ["student"], "rooms": ["*"], "maxTtlSeconds": 900 },
     "admin": { "backend": "night-jobs", "roles": ["admin"], "rooms": ["*"], "maxTtlSeconds": 86400 },
+    "one-room-admin": { "backend": "maths-club", "roles": ["admin"], "rooms": ["maths-7b"], "maxTtlSeconds": 3600 },
     "removed": { "backend": "lesson-service", "roles": ["student", "tutor"], "rooms": ["*"], "maxTtlSeconds": 3600, "state": "removed" },
     "leaked": { "backend": "lesson-service", "roles": ["student", "tutor"], "rooms": ["*"], "maxTtlSeconds": 3600, "state": "leaked" }
   },
@@ -87,6 +88,12 @@
       "name": "one room too many",
       "secret": "good",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b", "chemistry-9"] },
+      "code": "NOT_ALLOWED", "status": 403
+    },
+    {
+      "name": "every room, with a secret for one",
+      "secret": "one-room-admin",
+      "ask": { "participantId": "head-1", "role": "admin", "rooms": ["*"] },
       "code": "NOT_ALLOWED", "status": 403
     },
     {

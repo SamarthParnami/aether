@@ -3,6 +3,7 @@ package signin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -37,10 +38,14 @@ type Secrets struct {
 	byHash map[hash]Caller // without the leaked ones
 	// revoked holds a channel for each id that somebody asked about or that leaked: closed if it leaked.
 	revoked map[string]chan struct{}
+	// leaked is the hash behind each id that leaked while this server was running.
+	leaked map[string]hash
 }
 
 // NewSecrets returns an empty list, which lets nobody in. Load fills it.
-func NewSecrets() *Secrets { return &Secrets{revoked: map[string]chan struct{}{}} }
+func NewSecrets() *Secrets {
+	return &Secrets{revoked: map[string]chan struct{}{}, leaked: map[string]hash{}}
+}
 
 // Load replaces the list with the one in data. If data is not a good list, nothing changes.
 func (s *Secrets) Load(data []byte) error {
@@ -48,31 +53,37 @@ func (s *Secrets) Load(data []byte) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	byHash := make(map[hash]Caller, len(entries))
 	for _, e := range entries {
-		if e.Leaked {
-			continue
-		}
 		h, _ := parseHash(e.SHA256) // parseList checked it
-		byHash[h] = Caller{
-			Name: e.Backend, Credential: e.ID, Roles: e.Roles, Rooms: e.Rooms,
-			MaxTTL: time.Duration(e.MaxTTLSeconds) * time.Second,
+		if before, ok := s.leaked[e.ID]; ok && before != h {
+			// The tokens of the leaked secret carry this id, and they would be good again.
+			return fmt.Errorf("the id %s belongs to a secret that leaked: give the new secret an entry of its own", e.ID)
+		}
+		if !e.Leaked {
+			byHash[h] = Caller{
+				Name: e.Backend, Credential: e.ID, Roles: e.Roles, Rooms: e.Rooms,
+				MaxTTL: time.Duration(e.MaxTTLSeconds) * time.Second,
+			}
 		}
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.byHash = byHash
 	for _, e := range entries {
-		ch, ok := s.revoked[e.ID]
+		_, known := s.leaked[e.ID]
 		switch {
-		case e.Leaked && !ok:
-			ch = make(chan struct{})
-			s.revoked[e.ID] = ch
+		case e.Leaked && !known:
+			ch, ok := s.revoked[e.ID]
+			if !ok {
+				ch = make(chan struct{})
+				s.revoked[e.ID] = ch
+			}
 			close(ch)
-		case e.Leaked && !isClosed(ch):
-			close(ch)
-		case !e.Leaked && ok && isClosed(ch): // marked by mistake, and taken back
+			s.leaked[e.ID], _ = parseHash(e.SHA256)
+		case !e.Leaked && known: // marked by mistake, and taken back
+			delete(s.leaked, e.ID)
 			delete(s.revoked, e.ID)
 		}
 	}

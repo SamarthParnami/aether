@@ -109,19 +109,23 @@ func TestKeyFilesThatAreRefused(t *testing.T) {
 	k := NewKeys((&clock{start}).now)
 	loadKeys(t, k, good)
 	for name, tc := range map[string]struct{ data, want string }{
-		"empty":           {"", "not a list of signing keys"},
-		"cut in half":     {ok[:len(ok)/2], "not a list of signing keys"},
-		"no key":          {`{"keys": []}`, "no signing key"},
-		"a secrets list":  {`{"secrets": []}`, "unknown field"},
-		"no kid":          {string(keyData(t, change(good, func(k *Key) { k.ID = "" }))), "kid must be"},
-		"half a key":      {string(keyData(t, change(good, func(k *Key) { k.PrivateKey = k.PrivateKey[:20] }))), "privateKey must be"},
-		"a longer key":    {string(keyData(t, change(good, func(k *Key) { k.PrivateKey = base64.StdEncoding.EncodeToString(make([]byte, 64)) }))), "privateKey must be"},
-		"no signFrom":     {strings.Replace(ok, `"signFrom"`, `"signfrom2"`, 1), "unknown field"},
-		"signFrom zero":   {string(keyData(t, change(good, func(k *Key) { k.SignFrom = time.Time{} }))), "signFrom is missing"},
-		"kid twice":       {string(keyData(t, good, change(other, func(k *Key) { k.ID = good.ID }))), "kid is there twice"},
-		"key twice":       {string(keyData(t, good, change(other, func(k *Key) { k.PrivateKey = good.PrivateKey }))), "privateKey is there twice"},
-		"same moment":     {string(keyData(t, good, change(other, func(k *Key) { k.SignFrom = good.SignFrom }))), "same signFrom"},
-		"a key as signer": {strings.Replace(ok, good.ID, good.PrivateKey, 1), "kid must be"},
+		"empty":            {"", "not a list of signing keys"},
+		"cut in half":      {ok[:len(ok)/2], "not a list of signing keys"},
+		"no key":           {`{"keys": []}`, "no signing key"},
+		"a secrets list":   {`{"secrets": []}`, "not one of kid"},
+		"no kid":           {string(keyData(t, change(good, func(k *Key) { k.ID = "" }))), "kid must be"},
+		"half a key":       {string(keyData(t, change(good, func(k *Key) { k.PrivateKey = k.PrivateKey[:20] }))), "privateKey must be"},
+		"a longer key":     {string(keyData(t, change(good, func(k *Key) { k.PrivateKey = base64.StdEncoding.EncodeToString(make([]byte, 64)) }))), "privateKey must be"},
+		"no signFrom":      {strings.Replace(ok, `"signFrom"`, `"signfrom2"`, 1), "not one of kid"},
+		"a key as a field": {strings.Replace(ok, `"kid"`, `"`+good.PrivateKey+`"`, 1), "not one of kid"},
+		"a key as a time":  {strings.Replace(ok, `"signFrom":"`, `"signFrom":"`+good.PrivateKey, 1), "not one of kid"},
+		"just a key":       {good.PrivateKey, "no JSON"},
+		"signFrom twice":   {strings.Replace(ok, `"kid"`, `"signFrom":"2020-01-01T00:00:00Z","kid"`, 1), "there twice"},
+		"signFrom zero":    {string(keyData(t, change(good, func(k *Key) { k.SignFrom = time.Time{} }))), "signFrom is missing"},
+		"kid twice":        {string(keyData(t, good, change(other, func(k *Key) { k.ID = good.ID }))), "kid is there twice"},
+		"key twice":        {string(keyData(t, good, change(other, func(k *Key) { k.PrivateKey = good.PrivateKey }))), "privateKey is there twice"},
+		"same moment":      {string(keyData(t, good, change(other, func(k *Key) { k.SignFrom = good.SignFrom }))), "same signFrom"},
+		"a key as signer":  {strings.Replace(ok, good.ID, good.PrivateKey, 1), "kid must be"},
 	} {
 		err := k.Load([]byte(tc.data))
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

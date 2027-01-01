@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -63,13 +64,16 @@ func NewKeys(now func() time.Time) *Keys { return &Keys{now: now} }
 // Load replaces the keys with the ones in data. If data is not good, nothing changes.
 func (k *Keys) Load(data []byte) error {
 	var f keyFile
+	// No error here repeats anything from the file: what is in the wrong place may be a key.
 	if err := strictJSON(data, &f); err != nil {
-		return fmt.Errorf("not a list of signing keys: %w", err)
+		if syntax := new(json.SyntaxError); errors.As(err, &syntax) {
+			return fmt.Errorf("not a list of signing keys: no JSON from byte %d on", syntax.Offset)
+		}
+		return errors.New("not a list of signing keys: a field is missing its value, there twice, or not one of kid, privateKey and signFrom")
 	}
 	if len(f.Keys) == 0 {
 		return errors.New("there is no signing key in it")
 	}
-	// No error repeats a key: it is secret.
 	var errs []error
 	keys := make([]signingKey, 0, len(f.Keys))
 	for i, e := range f.Keys {

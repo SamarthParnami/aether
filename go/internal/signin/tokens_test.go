@@ -160,7 +160,7 @@ func TestSharedCases(t *testing.T) {
 			}
 		})
 	}
-	if seen["OK"] < 6 || seen["SECRET_REFUSED"] < 4 || seen["NOT_ALLOWED"] < 4 || seen["INVALID_REQUEST"] < 11 {
+	if seen["OK"] < 6 || seen["SECRET_REFUSED"] < 4 || seen["NOT_ALLOWED"] < 5 || seen["INVALID_REQUEST"] < 11 {
 		t.Errorf("cases went missing: %v", seen)
 	}
 }
@@ -177,6 +177,7 @@ func TestBodiesThatAreNotARequest(t *testing.T) {
 	for name, body := range map[string]string{
 		"nothing": "", "not JSON": "hello", "null": "null", "an array": "[]", "two": good + good,
 		// Passing over "ttl" would give a longer token than was asked for.
+		"a field twice":             strings.Replace(good, `"role"`, `"Rooms":["other"],"role"`, 1),
 		"a field that there is not": strings.Replace(good, `"role"`, `"ttl":60,"role"`, 1),
 		"a number as a string":      strings.Replace(good, `"role"`, `"ttlSeconds":"60","role"`, 1),
 		"part of a second":          strings.Replace(good, `"role"`, `"ttlSeconds":60.5,"role"`, 1),

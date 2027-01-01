@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/signin"
 )
@@ -89,10 +90,15 @@ func newTestSecret(t *testing.T, backend string) (string, signin.Entry) {
 	return secret, e
 }
 
-// askToken posts to the token address and returns the status and the token.
+// askToken asks for a tutor's token and returns the status and the token.
 func askToken(t *testing.T, hostport, secret, user string) (int, string) {
 	t.Helper()
-	body := fmt.Sprintf(`{"participantId":%q,"role":"tutor","rooms":["room-a"],"ttlSeconds":600}`, user)
+	return askTokenFor(t, hostport, secret, user, "tutor")
+}
+
+func askTokenFor(t *testing.T, hostport, secret, user, role string) (int, string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"participantId":%q,"role":%q,"rooms":["room-a"],"ttlSeconds":600}`, user, role)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+hostport+"/v1/token", strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -142,6 +148,18 @@ func TestProcessSecretSignIn(t *testing.T) {
 	alice.commit(ctx, "room-a", 1, "k", "v")
 	if ev := alice.mustRecv(ctx).GetEvent(); ev.GetRoomSeq() != 1 {
 		t.Fatalf("echo = %v, want room_seq 1", ev)
+	}
+
+	// The role in the token counts for every message, and its rooms for every join.
+	_, token = askTokenFor(t, c.addrs["tokens"], secret, "sam", "student")
+	sam := signInToClass(ctx, t, c.addrs["http"], token, "sam")
+	sam.commit(ctx, "room-a", 1, "k", "mine") // kv_set is for staff
+	if n := sam.mustRecv(ctx).GetNack(); n.GetReason() != aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED {
+		t.Errorf("a student writes what only staff may: %v", n)
+	}
+	sam.join(ctx, "room-b", "nonce-sam", 0)
+	if code := sam.mustRecv(ctx).GetError().GetCode(); code != "PERMISSION_DENIED" {
+		t.Errorf("a student joins another room: %q", code)
 	}
 
 	for _, other := range []string{"http", "metrics", "admin", "rpc"} {

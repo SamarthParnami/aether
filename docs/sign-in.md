@@ -71,7 +71,8 @@ aether-node new-secret -backend lesson-service
 ```
 
 It prints the secret, once, and its entry for the list. Put the secret in the settings of that backend
-and the entry in the list. Nothing keeps the secret itself.
+and the entry in the list. Nothing keeps the secret itself. Run it on your own machine: a job in a
+cluster would leave the secret in the cluster's logs.
 
 | flag | default | |
 |---|---|---|
@@ -103,23 +104,29 @@ A JSON file that every server reads. It holds a hash of each secret, so a stolen
 ```
 
 - The `id` names the secret in tokens and metrics. It is not secret.
-- A list with a mistake is refused as a whole, and so is a field that servers do not know: a misspelled
-  `leaked` must not be passed over.
+- Nodes read it again every `AETHER_SIGN_IN_REFRESH`: every minute, unless you change it.
+- A list with any mistake is refused as a whole, and so is a field that servers do not know or that is
+  there twice: a misspelled `leaked` must not be passed over. A running node then **goes on with the last
+  good list**, as above, so look at its log after each change: it says when the new one is in use.
 
 ### Replace a secret
 
-1. Make a second one for the same backend, and add its entry. Both work now.
-2. Give the new secret to the backend.
-3. Delete the old entry once nothing uses it: its `OK` count in `aether_tokens_total` stands still on
-   every node. The tokens it asked for run out by themselves.
+1. Make a second one for the same backend, and add its entry beside the old one. Every secret has an entry
+   and an `id` of its own.
+2. Wait until every server has read the list: 5 minutes. Both secrets work now.
+3. Give the new secret to the backend.
+4. Delete the old entry once nothing uses it: its `OK` count in `aether_tokens_total` stands still on every
+   node. The tokens it asked for run out by themselves.
 
 ### A secret has leaked
 
-Add `"leaked": true` to its entry. Within 5 minutes of the change reaching them, the servers refuse the
-secret and every token it asked for, and close the connections opened with them (WebSocket close code
-4401), spread over a minute. Their users are back as soon as the backend has a new secret.
+Add `"leaked": true` to its entry. Within 5 minutes the servers refuse the secret and every token it asked
+for, and close the connections opened with them (WebSocket close code 4401), spread over a minute.
 
-**Keep the entry in the list for a day**, the longest that a token can last. A server that starts later
+Their users are back as soon as the backend has a new secret. If you can wait the few minutes, give it
+one first, as above: then they are away for seconds only. Whoever has the old secret can use it until then.
+
+**Keep the entry in the list for two days.** A token lasts a day at most, and a server that starts later
 knows about the leak only from there.
 
 ## The signing keys
@@ -145,7 +152,7 @@ A first key signs at once.
 
 1. Make a new key, and add its entry. Its `signFrom` is 15 minutes ahead, so every node knows the key
    before any of them uses it. They change over by themselves, and nobody is dropped.
-2. A day after that, when the longest token of the old key has ended, delete the old entry.
+2. Two days later, when every token of the old key has ended, delete the old entry.
 
 If a key itself has leaked, delete it at once instead. Nodes refuse its tokens after the next refresh, but
 connections that are already open stay until their token ends. To close those as well, restart the nodes.

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -152,6 +153,50 @@ func TestAServerThatStartsAfterTheLeakRefusesItsTokens(t *testing.T) {
 	if !isClosed(s.Revoked(e.ID)) {
 		t.Fatal("its tokens are good here")
 	}
+}
+
+// Every connection that signs in around the moment of a leak has to hear of it. Run with -race, this is
+// also what holds the locks in place.
+func TestALeakReachesEveryoneWhoSignsInAtThatMoment(t *testing.T) {
+	for range 300 {
+		s := NewSecrets()
+		secret, e := newEntry(t, lessonService())
+		load(t, s, e)
+		e.Leaked = true
+		leaked := list(t, e)
+		var all [8]<-chan struct{}
+		var wg sync.WaitGroup
+		for i := range all {
+			wg.Go(func() { all[i] = s.Revoked(e.ID) })
+		}
+		wg.Go(func() { _ = s.Load(leaked) })
+		wg.Go(func() { _, _ = ask(s, "Bearer "+secret) })
+		wg.Wait()
+		for i, ch := range all {
+			if !isClosed(ch) {
+				t.Fatalf("connection %d never hears of the leak", i)
+			}
+		}
+		mustRefuse(t, s, "the leaked secret", "Bearer "+secret)
+	}
+}
+
+// Somebody puts the next secret into the entry of the leaked one. The id is in the leaked tokens.
+func TestANewSecretCannotTakeTheIDOfALeakedOne(t *testing.T) {
+	s := NewSecrets()
+	_, e := newEntry(t, lessonService())
+	nextSecret, next := newEntry(t, lessonService())
+	leaked := e
+	leaked.Leaked = true
+	load(t, s, leaked)
+	next.ID = e.ID
+	if err := s.Load(list(t, next)); err == nil || !strings.Contains(err.Error(), "belongs to a secret that leaked") {
+		t.Errorf("err = %v", err)
+	}
+	if !isClosed(s.Revoked(e.ID)) {
+		t.Error("the tokens of the leaked secret are good again")
+	}
+	mustRefuse(t, s, "the next secret, from a list that was refused", "Bearer "+nextSecret)
 }
 
 // The leak is found only after the secret was removed: its entry comes back, with the mark.

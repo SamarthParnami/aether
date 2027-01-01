@@ -53,7 +53,8 @@ type Principal struct {
 
 	// Revoked is closed when this authentication is taken back before ExpiresAt, such as when the
 	// secret that the token was made with has leaked. The connection is then closed as if the token had
-	// ended, at a random moment within the revoke spread. Nil means that it never is.
+	// ended, at a random moment within the revoke spread. Nil means that it never is. An Authenticator
+	// must itself refuse a credential that is revoked already: the gateway would still serve it that long.
 	Revoked <-chan struct{}
 }
 
