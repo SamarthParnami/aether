@@ -75,7 +75,7 @@ message Ping {
 
 // Refresh hands over a new token on the open connection, before the one it was opened with ends, so
 // that nobody has to reconnect. It must be for the same person and let them into every room that this
-// connection has joined. From then on its role, rooms, name and end count for the whole connection.
+// connection has joined. From then on its role, rooms and end count for the whole connection.
 // Every Refresh gets one Refreshed. One that is refused changes nothing: the old token stays in force
 // until its own end, when the connection closes with 4401 as it does without any Refresh.
 //

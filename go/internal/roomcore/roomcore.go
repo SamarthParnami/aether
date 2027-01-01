@@ -32,6 +32,12 @@ func New() *Room {
 // State returns the current materialized state. Callers must not mutate it.
 func (r *Room) State() *aetherv1.RoomState { return r.state }
 
+// CopyState returns a copy of the current state that is the caller's own.
+func (r *Room) CopyState() *aetherv1.RoomState { return cloneState(r.state) }
+
+// Mark returns the highest client_seq of that client that the room has (0 if none).
+func (r *Room) Mark(clientID string) uint64 { return r.dedup[clientID] }
+
 // Seq returns the highest room_seq assigned so far (0 if none).
 func (r *Room) Seq() uint64 { return r.nextSeq - 1 }
 

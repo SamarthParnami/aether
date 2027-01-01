@@ -65,7 +65,7 @@ func (c *conn) refresh(ctx context.Context, token string) aetherv1.RefreshRefusa
 	c.principal.Store(&p)
 	select {
 	case c.renewed <- struct{}{}:
-	default: // closeWithCredential has yet to hear of the one before; it will find this one
+	default: // closeWithCredential has yet to hear of the one before and will find this one, or it has ended
 	}
 	return aetherv1.RefreshRefusal_REFRESH_REFUSAL_UNSPECIFIED
 }

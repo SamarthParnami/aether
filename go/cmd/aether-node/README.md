@@ -24,7 +24,7 @@ can run all of it in-process.
 | client | `AETHER_HTTP_ADDR` (`:8080`; dev `127.0.0.1:8080`) | `/v1/ws` (WebSocket), `/healthz`, `/readyz`. The only listener the client load balancer targets. |
 | owner RPC | `AETHER_RPC_ADDR` (`:9090`; dev `127.0.0.1:9090`) | Connect `RoomService` over h2c (HTTP/1.1 also accepted) |
 | metrics | `AETHER_METRICS_ADDR` (`:9091`; dev `127.0.0.1:9091`; `off` disables) | `/metrics`. Every interface outside dev so Prometheus can scrape the pod IP; admit only the scraper with a NetworkPolicy. |
-| tokens | `AETHER_TOKEN_ADDR` (`:9092`; dev `127.0.0.1:9092`; `off` disables) | `POST /v1/token`, with `AETHER_AUTH_MODE=secret` only. For your backends: keep it off the internet. |
+| tokens | `AETHER_TOKEN_ADDR` (`:9092`; dev `127.0.0.1:9092`; `off` disables) | `POST /v1/token`, `/v1/service-token` and `/v1/commit`, with `AETHER_AUTH_MODE=secret` only. For your backends: keep it off the internet. |
 | admin | `AETHER_ADMIN_ADDR` (`127.0.0.1:6060`, `off` disables) | `/debug/pprof/*`, `/metrics`, `/node` (this process's identity as JSON: `node_id`, `configured_id`, `advertise_rpc`, `zone`, `version`); `/chaos/*` in chaos builds only |
 
 - `/healthz` reports only that the process is alive. It never checks the store, so a store outage
@@ -36,11 +36,11 @@ can run all of it in-process.
   text format: `go_goroutines`, `go_memstats_heap_*`, `process_open_fds`, `aether_ws_connections`,
   `aether_rooms_owned`, `aether_commits_total`, `aether_log_append_conflicts_total`, `aether_lease_*`,
   `aether_membership_*` (including `_registrations_total`, which counts rejoins), `aether_redis_enabled`,
-  `aether_relay_frozen_total`/`_live_total`, `aether_ws_slow_disconnects_total`,
+  `aether_relay_frozen_total`/`_live_total`, `aether_ws_slow_disconnects_total`, `aether_token_refreshes_total{result}`,
   `aether_rpc_handled_total{procedure,code}`, `aether_rpc_streams_active`, `aether_ready`,
-  `aether_draining`, and with secrets `aether_tokens_total{backend,secret,code}` and
-  `aether_sign_in_file_ok{file}`. Memory figures come from `runtime/metrics`, which does not stop the world
-  (`runtime.ReadMemStats` does).
+  `aether_draining`, and with secrets `aether_tokens_total{backend,secret,code}`,
+  `aether_calls_total{backend,code}` and `aether_sign_in_file_ok{file}`. Memory figures come from
+  `runtime/metrics`, which does not stop the world (`runtime.ReadMemStats` does).
 
 ## Configuration
 
@@ -65,7 +65,7 @@ means the machine failed (a port in use, a store that does not answer).
 | `AETHER_REDIS_PASSWORD_FILE` | — | File holding the Redis AUTH token (mounted from the Secrets Manager secret). Read once at start and handed to the client as its password, never put in a URL or a log line. An error without `AETHER_REDIS_ADDR`, and when missing or empty (exit 2). |
 | `AETHER_AUTH_MODE` | `jwt` (dev: `dev`) | `jwt`: backends sign the tokens themselves. `secret`: backends ask this node for them (next row). `dev` refuses to start unless `AETHER_ALLOW_DEV_AUTH=1` or `-dev`; with a durable store (`AETHER_STORE` other than `memory`) it needs `AETHER_ALLOW_DEV_AUTH=1` even under `-dev`, because the store is shared. Dev auth takes the principal from the `X-Aether-Principal` header **or the `?principal=` query parameter**, because browsers cannot set headers on a WebSocket. |
 | `AETHER_JWT_ISSUER`, `AETHER_JWT_AUDIENCE` | — | Required in jwt mode: every token's `iss` must equal the issuer and its `aud` contain the audience. |
-| `AETHER_JWT_HS256_SECRET_FILE` / `_PUBLIC_KEY_FILE` / `_JWKS_URL` | — | Exactly one must be set. The HS256 file holds the shared secret as text (≥ 32 bytes; a trailing newline is trimmed; a public key or certificate is refused). The public key file is a PEM `PUBLIC KEY`: Ed25519 verifies EdDSA only, RSA ≥ 2048 bits RS256 only. Keys are read once at start (rotate with a rolling deploy). `_JWKS_URL` is not built yet: exit 2. Tokens come as `Authorization: Bearer` or, for browsers, `?access_token=`; leeway 10s, longest lifetime 24h; a session is closed with 4401 when its token expires. The verifier and that timer run on the node's clock (so `AETHER_CHAOS_CLOCK_SKEW` moves them too). |
+| `AETHER_JWT_HS256_SECRET_FILE` / `_PUBLIC_KEY_FILE` / `_JWKS_URL` | — | Exactly one must be set. The HS256 file holds the shared secret as text (≥ 32 bytes; a trailing newline is trimmed; a public key or certificate is refused). The public key file is a PEM `PUBLIC KEY`: Ed25519 verifies EdDSA only, RSA ≥ 2048 bits RS256 only. Keys are read once at start (rotate with a rolling deploy). `_JWKS_URL` is not built yet: exit 2. Tokens come as `Authorization: Bearer` or, for browsers, `?access_token=`; leeway 10s, longest lifetime 24h; a session is closed with 4401 when its token expires, unless the client handed over a new one in time. The verifier and that timer run on the node's clock (so `AETHER_CHAOS_CLOCK_SKEW` moves them too). |
 | `AETHER_SECRETS_FILE`, `AETHER_SIGNING_KEYS_FILE`, `AETHER_SIGN_IN_REFRESH`, `AETHER_TOKEN_ADDR` | —, —, `1m`, `:9092` | With `AETHER_AUTH_MODE=secret`, and an error without it: the backends' secrets, the keys that sign tokens, how often both are read again (at most `4m`), and the address for backends. See [docs/sign-in.md](../../../docs/sign-in.md). |
 | `AETHER_ALLOWED_ORIGINS` | `""` | Comma-separated browser origins, besides the node's own, that may open the WebSocket: `class.example.com`, `localhost:*`, `https://class.example.com` (path.Match on the Origin's host, or on scheme://host when the pattern has `://`). Empty: same-origin only. A request without an `Origin` (non-browser clients) is not origin-checked. A malformed pattern, one with a path, or one matching every origin (`*`, `*://*`) outside `-dev` exits 2. |
 | `AETHER_CLIENT_ID_SECRET_FILE` | — | Cluster HMAC key, at least 32 bytes; a trailing newline is trimmed. Required unless auth is `dev`. |

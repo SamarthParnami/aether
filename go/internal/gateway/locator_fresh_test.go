@@ -158,7 +158,7 @@ func TestWithOwnerReResolveAfterARefusalSkipsAPreRefusalRead(t *testing.T) {
 		}
 
 		done := make(chan error, 1)
-		go func() { done <- c.withOwner(bg, "class", failFast, call) }()
+		go func() { done <- c.srv.withOwner(bg, "class", failFast, call) }()
 		synctest.Wait()
 		dir.releaseAll() // read 1: unowned → placed on A, which is now answering
 		synctest.Wait()

@@ -58,7 +58,7 @@ type signIn struct {
 	clientIDSecret []byte // HMAC secret; nil = the gateway's dev secret, which it warns about
 
 	// With AuthSecret only.
-	tokens http.Handler               // makes tokens
+	tokens *signin.Tokens             // makes tokens
 	files  map[string]*signin.Watched // by the name that the metrics give them
 }
 

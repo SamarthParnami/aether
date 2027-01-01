@@ -114,7 +114,9 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   `FAILED_PRECONDITION`.
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
   supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`, and a new
-  token on the open connection (`refresh.go`: same person, still allowed in every joined room).
+  token on the open connection (`refresh.go`: same person, still allowed in every joined room). Also one event
+  from a backend that joins nothing (`calls.go`, `POST /v1/commit`): each idempotency key is a client_id whose only
+  write has client_seq 1, so the owner's own dedup makes a repeat count once. See [docs/calls.md](docs/calls.md).
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
 - **`presence`** — pure: the beat-interval settings (`Intervals`: default 30 s, accepted 20–120 s, 20 s
   hard floor) and the owner's per-room leave table (`Tracker`: per connection, keyed by the beat's
