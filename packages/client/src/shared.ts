@@ -203,7 +203,7 @@ class Link {
     if (body.case !== 'ping') return;
     const id = `${++this.pings}`;
     this.asked.set(id, { line, id: body.value.id });
-    this.expectAnswer(); // the Room gives up on its line then, but it is the connection that is dead
+    this.expectAnswer();
     this.write({ case: 'ping', value: { id } });
   }
 

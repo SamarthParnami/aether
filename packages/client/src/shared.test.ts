@@ -347,6 +347,27 @@ describe('many Rooms on one connection', () => {
     expect(a.closeError()?.message).toContain('PERMISSION_DENIED');
   });
 
+  it('a Join that nobody answers is given up by its Room alone, with more patience each time', async () => {
+    const { server, open } = rig();
+    const b = open('b');
+    await settle();
+    server.hangs.add('a');
+    const a = open('a');
+    const joins = (): number => server.of('join').filter((j) => j.roomId === 'a').length;
+    await settle(9_900);
+    expect(joins()).toBe(1);
+    await settle(200);
+    expect([joins(), server.of('leave').length]).toEqual([2, 1]);
+    await settle(19_500);
+    expect(joins()).toBe(2);
+    await settle(1_000);
+    expect(joins()).toBe(3);
+    server.wake(); // all at once: the first answers are for Joins that were given up
+    await settle(10);
+    expect([a.status(), b.status()]).toEqual(['live', 'live']);
+    expect(server.tokens).toHaveLength(1);
+  });
+
   it('what was meant for a Room that has left does not reach the next one for that room', async () => {
     const { server, open } = rig();
     open('b');
