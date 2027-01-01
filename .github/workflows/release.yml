@@ -7,7 +7,8 @@
 #
 # Its actions are pinned to a commit, because some of its jobs may write here or publish.
 #
-# No password is stored. npm knows this workflow by its name ("trusted publishing"), so do not rename it.
+# No password is stored. npm and PyPI know this workflow by its name ("trusted publishing"), so do not
+# rename it.
 name: release
 
 on:
@@ -72,10 +73,13 @@ jobs:
     uses: ./.github/workflows/e2e.yml
     with:
       repeat: '1'
+  python:
+    needs: which
+    uses: ./.github/workflows/python.yml
 
   # Builds and packs, with everything that takes. It may not publish.
   pack:
-    needs: [ci, e2e]
+    needs: [ci, e2e, python]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -95,8 +99,15 @@ jobs:
           name: npm
           path: packed
           if-no-files-found: error
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - run: uv build --project packages/python --out-dir wheel packages/python
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pypi
+          path: wheel
+          if-no-files-found: error
 
-  # May publish, so it builds and installs nothing: whatever runs in here could do it too.
+  # These two may publish, so they build and install nothing: whatever runs in here could do it too.
   npm:
     name: npm
     needs: pack
@@ -117,6 +128,22 @@ jobs:
           path: packed
       - run: node scripts/publish-npm.mjs --packed packed
 
+  pypi:
+    name: pypi
+    needs: pack
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write # who this is, for PyPI
+    steps:
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pypi
+          path: wheel
+      - run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ wheel/*
+
   # What is out now, in projects that have never seen this repo.
   try-it:
     needs: [which, npm]
@@ -127,5 +154,10 @@ jobs:
   try-it-on-a-phone:
     needs: [which, npm]
     uses: ./.github/workflows/phone.yml
+    with:
+      released: ${{ needs.which.outputs.version }}
+  try-it-in-python:
+    needs: [which, pypi]
+    uses: ./.github/workflows/python.yml
     with:
       released: ${{ needs.which.outputs.version }}

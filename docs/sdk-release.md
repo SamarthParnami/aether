@@ -14,10 +14,10 @@ variable `SDK_RELEASES` is `on`, and npm does not know it yet.
 2. **You merge it. That is the decision to release.** A workflow wrote it, so its checks wait until you press
    "Approve workflows to run". Once it is merged, the version is tagged, `sdk-v0.1.0`, and the workflow
    starts once more on that tag.
-3. Every check runs again on the tagged commit. Then the packages go to npm, without a stored password: npm
-   knows the workflow itself.
-4. At last the new version is installed into empty projects, for the web, Node and a phone, and joins
-   a room with each.
+3. Every check runs again on the tagged commit. Then the packages go to npm and PyPI, without a stored
+   password: both know the workflow itself.
+4. At last the new version is installed into empty projects, for the web, Node, a phone and Python, and
+   joins a room with each.
 
 Before 1.0, a change that breaks something raises the middle number (0.1 to 0.2), and everything else the
 last one or, for something new, the middle one as well.
@@ -34,14 +34,16 @@ gh workflow run release.yml --ref sdk-v0.1.0
 npm deprecate @aether-rt/client@0.1.0 "Loses writes in Safari. Use 0.1.1."
 ```
 
+On PyPI that is "Yank", in the project's settings: pip then only installs it for those who ask for it by name.
+
 ## What has to be set up once, by the owner
 
 In this order, and the last two steps within two days of each other:
 
-1. An organization `aether-rt` on npm, with two-factor sign-in.
+1. An organization `aether-rt` on npm and an account on PyPI, both with two-factor sign-in.
 2. In this repository, under Settings:
-   - Environments: one called `npm`. Under "Deployment branches and tags" it takes only the tags `sdk-v*`.
-     Make yourself a required reviewer, and each upload waits until you press a button. Otherwise whoever can
+   - Environments: `npm` and `pypi`. Under "Deployment branches and tags" each takes only the tags `sdk-v*`.
+     Make yourself a required reviewer of both, and each upload waits until you press a button. Otherwise whoever can
      push a tag can publish.
    - Actions, General: "Allow GitHub Actions to create and approve pull requests".
 3. An upload by hand, because npm lets you trust a workflow only for a package that is there. In a fresh clone
@@ -50,11 +52,14 @@ In this order, and the last two steps within two days of each other:
    yarn install --immutable && buf generate && yarn build
    npm login && node scripts/publish-npm.mjs
    ```
-4. On npmjs.com, in the settings of each of the five packages, under "Trusted publishing": GitHub Actions, this
+4. On PyPI, under "Publishing", a **pending publisher**: project `aether-rt`, this repository, workflow
+   `release.yml`, environment `pypi`. PyPI needs no first upload by hand. It does not hold the name until
+   then, though.
+5. On npmjs.com, in the settings of each of the five packages, under "Trusted publishing": GitHub Actions, this
    repository, workflow `release.yml`, environment `npm`, and allow `npm publish`. Under "Publishing access",
    disallow tokens. **npm forgets a trusted publisher that has published nothing within two days,** so do
    the next step right after this one.
-5. Switch it on, and release 0.1.0:
+6. Switch it on, and release 0.1.0:
    ```bash
    gh variable set SDK_RELEASES --body on
    gh workflow run release.yml

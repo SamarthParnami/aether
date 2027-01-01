@@ -7,6 +7,7 @@ checked by the tests.
 | You build | Install |
 |---|---|
 | a backend on Node 22 or newer | [`@aether-rt/server`](../packages/server/README.md) |
+| a backend on Python 3.11 or newer | [`aether-rt`](../packages/python/README.md) |
 | a web app with React | [`@aether-rt/react`](../packages/react/README.md) and [`@aether-rt/client`](../packages/client/README.md) |
 | a phone app with React Native 0.88 or newer | [`@aether-rt/react-native`](../packages/react-native/README.md) |
 | something else in a browser or Node | [`@aether-rt/client`](../packages/client/README.md) |
@@ -63,6 +64,8 @@ app.post('/aether-token', express.json(), async (req, res) => {
 
 app.listen(process.env.PORT);
 ```
+
+In Python it looks the same: see [its README](../packages/python/README.md).
 
 ## 2. Your app joins
 

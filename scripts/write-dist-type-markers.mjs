@@ -3,6 +3,7 @@
 // tsc emits `.js` for both formats, so without these markers Node would interpret dist/cjs/*.js
 // as ESM (the package itself is "type": "module") and every require() would throw. Writing a
 // nested package.json overrides `type` for that subtree — the same trick @bufbuild/protobuf uses.
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +17,7 @@ const MARKERS = [
 ];
 
 const packages = (await readdir(packagesDir, { withFileTypes: true }))
-  .filter((e) => e.isDirectory())
+  .filter((e) => e.isDirectory() && existsSync(join(packagesDir, e.name, 'package.json')))
   .map((e) => e.name);
 
 for (const pkg of packages) {
