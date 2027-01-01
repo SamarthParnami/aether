@@ -1,4 +1,5 @@
-// Package signin decides which backend is asking for a sign-in token, and the most it may get.
+// Package signin makes the tokens that apps connect with: it decides which backend is asking for one,
+// and the most it may get.
 //
 // A backend proves itself with a secret that Aether made for it once. The server holds a list of those
 // secrets (Entry, one per secret): a hash of each, never the secret, and its limits: the roles, the
@@ -13,4 +14,8 @@
 //     only from there.
 //
 // An Adapter is the slot for the ways a backend can prove itself. Secrets is the first.
+//
+// Tokens answers the backend (PathToken) with a token for one user, signed with a key of Aether's own
+// (Keys, another file that is read again), and checks that token when the user's app connects. Any
+// server can check what any other has signed, without asking anybody.
 package signin

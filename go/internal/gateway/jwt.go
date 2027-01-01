@@ -41,8 +41,9 @@ const (
 	// MaxTokenLifetimeCap caps JWTConfig.MaxLifetime. A week is already far longer than an access
 	// token should live, and the cap keeps maxLifetime+leeway far from time.Duration overflow.
 	MaxTokenLifetimeCap = 7 * 24 * time.Hour
+	// MaxTokenBytes is the longest token read: a bigger one is abuse, and is refused before any parsing.
+	MaxTokenBytes = 8 << 10
 
-	maxTokenBytes       = 8 << 10 // a compact JWS this big is abuse; checked before any parsing
 	maxSubjectBytes     = 256
 	maxNameBytes        = 256
 	maxRoomIDBytes      = 128
@@ -202,6 +203,9 @@ type JWTConfig struct {
 	// most MaxTokenLifetimeCap), so a token minted with a far-future exp is refused rather than
 	// honoured for years.
 	MaxLifetime time.Duration
+	// CredentialClaim names the claim that becomes Principal.Credential. If it is set, a token without
+	// it is refused. "" (the default) reads no such claim.
+	CredentialClaim string
 	// Now is the verifier's clock. nil → time.Now.
 	Now func() time.Time
 }
@@ -235,11 +239,12 @@ type JWTConfig struct {
 //     Principal.Rooms (empty when absent: no rooms)
 //   - exp + Leeway → Principal.ExpiresAt
 type JWTAuthenticator struct {
-	keys        KeySource
-	leeway      time.Duration
-	maxLifetime time.Duration
-	now         func() time.Time
-	parser      *jwt.Parser
+	keys            KeySource
+	leeway          time.Duration
+	maxLifetime     time.Duration
+	credentialClaim string
+	now             func() time.Time
+	parser          *jwt.Parser
 }
 
 // NewJWTAuthenticator validates cfg and returns the authenticator.
@@ -278,10 +283,11 @@ func NewJWTAuthenticator(cfg JWTConfig) (*JWTAuthenticator, error) {
 		now = time.Now
 	}
 	return &JWTAuthenticator{
-		keys:        cfg.Keys,
-		leeway:      leeway,
-		maxLifetime: maxLifetime,
-		now:         now,
+		keys:            cfg.Keys,
+		leeway:          leeway,
+		maxLifetime:     maxLifetime,
+		credentialClaim: cfg.CredentialClaim,
+		now:             now,
 		parser: jwt.NewParser(
 			jwt.WithValidMethods(algs),
 			jwt.WithIssuer(cfg.Issuer),
@@ -309,8 +315,8 @@ func (a *JWTAuthenticator) Authenticate(ctx context.Context, r *http.Request) (P
 // where the jwt library produced them, its sentinels, e.g. jwt.ErrTokenExpired) and never contain
 // the token.
 func (a *JWTAuthenticator) Verify(ctx context.Context, token string) (Principal, error) {
-	if len(token) > maxTokenBytes {
-		return Principal{}, fmt.Errorf("%w: token exceeds %d bytes", ErrUnauthenticated, maxTokenBytes)
+	if len(token) > MaxTokenBytes {
+		return Principal{}, fmt.Errorf("%w: token exceeds %d bytes", ErrUnauthenticated, MaxTokenBytes)
 	}
 	if err := checkSegments(token); err != nil {
 		return Principal{}, fmt.Errorf("%w: %w: %w", ErrUnauthenticated, jwt.ErrTokenMalformed, err)
@@ -438,7 +444,16 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 		}
 	}
 
-	return Principal{ID: sub, Name: name, Role: role, Rooms: rooms, ExpiresAt: exp.Add(a.leeway)}, nil
+	credential := ""
+	if a.credentialClaim != "" {
+		if credential, _ = c[a.credentialClaim].(string); credential == "" {
+			return Principal{}, fmt.Errorf("token %s is missing or not a string", a.credentialClaim)
+		}
+	}
+
+	return Principal{
+		ID: sub, Name: name, Role: role, Rooms: rooms, ExpiresAt: exp.Add(a.leeway), Credential: credential,
+	}, nil
 }
 
 // ValidRoomID reports whether id is shaped like a room id: not empty, not the AllRooms wildcard, at

@@ -1,12 +1,9 @@
 package signin
 
 import (
-	"bytes"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"slices"
 	"strings"
@@ -112,16 +109,11 @@ func parseHash(s string) (hash, error) {
 }
 
 // parseList reads the whole list or refuses it: half a list would lock out the backends in the other
-// half. A field it does not know is refused too, so that a misspelled "leaked" is not passed over.
+// half. A field that it does not know counts as a mistake: a misspelled "leaked" must not be passed over.
 func parseList(data []byte) ([]Entry, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
 	var f listFile
-	if err := dec.Decode(&f); err != nil {
+	if err := strictJSON(data, &f); err != nil {
 		return nil, fmt.Errorf("not a list of secrets: %w", err)
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("not a list of secrets: there is something after it")
 	}
 	if f.Secrets == nil {
 		return nil, errors.New(`not a list of secrets: no "secrets"`)

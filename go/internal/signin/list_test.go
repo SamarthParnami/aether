@@ -49,6 +49,14 @@ func TestNewEntryGoesStraightIntoTheList(t *testing.T) {
 	}
 }
 
+func mustJSON(v any) []byte {
+	data, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}
+
 func TestListsThatAreRefused(t *testing.T) {
 	_, good := newEntry(t, lessonService())
 	with := func(change func(*Entry)) string {

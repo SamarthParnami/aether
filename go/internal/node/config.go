@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/presence"
 )
 
@@ -38,8 +39,17 @@ const (
 
 // Auth modes.
 const (
-	AuthJWT = "jwt"
-	AuthDev = "dev"
+	AuthJWT    = "jwt"    // backends sign the tokens themselves; the node checks them
+	AuthSecret = "secret" // backends ask the node for a token, with a secret (package signin)
+	AuthDev    = "dev"
+)
+
+// A leaked secret must be out of use everywhere within 5 minutes: after the next read of the list
+// (AETHER_SIGN_IN_REFRESH), and the minute over which its connections are closed
+// (gateway.DefaultRevokeSpread).
+const (
+	defaultSignInRefresh = time.Minute
+	maxSignInRefresh     = 5*time.Minute - gateway.DefaultRevokeSpread
 )
 
 // HTTP/2 concurrent-stream limits for the owner RPC listener. Every relayed room on a gateway holds
@@ -64,6 +74,7 @@ type Config struct {
 	HTTPAddr    string // client WebSocket + /healthz /readyz (the only listener the client LB targets)
 	RPCAddr     string // owner RoomService over h2c
 	MetricsAddr string // Prometheus /metrics; "" disables. Not on HTTPAddr: it names the node and its load
+	TokenAddr   string // POST /v1/token, with AuthSecret only; "" disables. Only backends call it, so it has no place on HTTPAddr
 	AdminAddr   string // /debug/pprof, /metrics (and chaos hooks in chaos builds); "" disables
 
 	// AdvertiseRPC is the host:port other nodes dial to reach this node's RPC listener; it is
@@ -82,6 +93,7 @@ type Config struct {
 	AuthMode           string
 	AllowDevAuth       bool
 	JWT                JWTConfig
+	SignIn             SignInConfig
 	ClientIDSecretFile string // cluster HMAC key for client_id derivation
 
 	// AllowedOrigins are the browser origins, besides the node's own, that may open the client
@@ -172,6 +184,14 @@ type JWTConfig struct {
 	JWKSURL         string
 }
 
+// SignInConfig is the setting of AuthSecret: two files that are read again every Refresh, so that a
+// secret or a key can change while the node runs. See docs/sign-in.md.
+type SignInConfig struct {
+	SecretsFile     string // the backends' secrets: a hash and the limits of each
+	SigningKeysFile string // the keys that sign tokens; secret
+	Refresh         time.Duration
+}
+
 // Getenv looks up one environment variable; os.LookupEnv in production, a map in tests.
 type Getenv func(key string) (string, bool)
 
@@ -208,7 +228,8 @@ func ParseFlags(args []string, out io.Writer) (Flags, error) {
 		"create the DynamoDB tables in DynamoDB Local (needs AETHER_STORE=dynamodb and AETHER_DYNAMODB_ENDPOINT) and exit")
 	fs.Usage = func() {
 		_, _ = fmt.Fprintf(out, "usage: aether-node [-dev] [-version] [-create-tables]\n"+
-			"       aether-node "+NewSecretCommand+" -backend <name> [-roles …] [-rooms …] [-max-ttl …]\n\n"+
+			"       aether-node "+NewSecretCommand+" -backend <name> [-roles …] [-rooms …] [-max-ttl …]\n"+
+			"       aether-node "+NewSigningKeyCommand+"\n\n"+
 			"aether-node is configured from the environment; see NODE-CONTRACT.md for every AETHER_* variable.\n\n")
 		fs.PrintDefaults()
 	}
@@ -307,6 +328,23 @@ func Load(f Flags, getenv Getenv) (Config, error) {
 		PublicKeyFile:   p.str("AETHER_JWT_PUBLIC_KEY_FILE", ""),
 		JWKSURL:         p.str("AETHER_JWT_JWKS_URL", ""),
 	}
+	var defaultTokenAddr string
+	var defaultRefresh time.Duration
+	if c.AuthMode == AuthSecret {
+		defaultRefresh = defaultSignInRefresh
+		// Every interface outside dev, as the metrics: backends reach it inside the network, and the
+		// internet does not as long as the client load balancer targets AETHER_HTTP_ADDR only.
+		defaultTokenAddr = devOr("127.0.0.1:9092", ":9092")
+	}
+	c.SignIn = SignInConfig{
+		SecretsFile:     p.str("AETHER_SECRETS_FILE", ""),
+		SigningKeysFile: p.str("AETHER_SIGNING_KEYS_FILE", ""),
+		Refresh:         p.duration("AETHER_SIGN_IN_REFRESH", defaultRefresh),
+	}
+	c.TokenAddr = p.str("AETHER_TOKEN_ADDR", defaultTokenAddr)
+	if strings.EqualFold(c.TokenAddr, "off") {
+		c.TokenAddr = ""
+	}
 	c.ClientIDSecretFile = p.str("AETHER_CLIENT_ID_SECRET_FILE", "")
 	c.AllowedOrigins = splitList(p.str("AETHER_ALLOWED_ORIGINS", ""))
 
@@ -369,7 +407,9 @@ func (c *Config) validate() []error {
 			bad(key, "%v", err)
 		}
 	}
-	for key, addr := range map[string]string{"AETHER_ADMIN_ADDR": c.AdminAddr, "AETHER_METRICS_ADDR": c.MetricsAddr} {
+	for key, addr := range map[string]string{
+		"AETHER_ADMIN_ADDR": c.AdminAddr, "AETHER_METRICS_ADDR": c.MetricsAddr, "AETHER_TOKEN_ADDR": c.TokenAddr,
+	} {
 		if addr == "" {
 			continue // "off"
 		}
@@ -450,11 +490,30 @@ func (c *Config) validate() []error {
 		if n != 1 {
 			bad("AETHER_JWT_*", "exactly one of AETHER_JWT_HS256_SECRET_FILE, AETHER_JWT_PUBLIC_KEY_FILE, AETHER_JWT_JWKS_URL must be set (got %d)", n)
 		}
-		if c.ClientIDSecretFile == "" {
-			bad("AETHER_CLIENT_ID_SECRET_FILE", "required unless AETHER_AUTH_MODE=dev: every gateway must derive client ids with the same cluster secret")
+	case AuthSecret:
+		if c.SignIn.SecretsFile == "" {
+			bad("AETHER_SECRETS_FILE", "required with AETHER_AUTH_MODE=secret")
+		}
+		if c.SignIn.SigningKeysFile == "" {
+			bad("AETHER_SIGNING_KEYS_FILE", "required with AETHER_AUTH_MODE=secret")
+		}
+		if c.SignIn.Refresh <= 0 || c.SignIn.Refresh > maxSignInRefresh {
+			bad("AETHER_SIGN_IN_REFRESH", "must be more than 0 and at most %v (got %v), or a leaked secret is in use for over 5 minutes",
+				maxSignInRefresh, c.SignIn.Refresh)
 		}
 	default:
-		bad("AETHER_AUTH_MODE", "%q is not one of %q, %q", c.AuthMode, AuthJWT, AuthDev)
+		bad("AETHER_AUTH_MODE", "%q is not one of %q, %q, %q", c.AuthMode, AuthJWT, AuthSecret, AuthDev)
+	}
+	if c.AuthMode != AuthDev && c.ClientIDSecretFile == "" {
+		bad("AETHER_CLIENT_ID_SECRET_FILE", "required unless AETHER_AUTH_MODE=dev: every gateway must derive client ids with the same cluster secret")
+	}
+	// One node takes one kind of token. A setting of the other kind would have no effect, and whoever set
+	// it expects one.
+	if c.AuthMode == AuthSecret && c.JWT != (JWTConfig{}) {
+		bad("AETHER_JWT_*", "set with AETHER_AUTH_MODE=secret: a node checks its own tokens, or those that backends sign, not both")
+	}
+	if c.AuthMode != AuthSecret && (c.SignIn != (SignInConfig{}) || c.TokenAddr != "") {
+		bad("AETHER_{SECRETS_FILE,SIGNING_KEYS_FILE,SIGN_IN_REFRESH,TOKEN_ADDR}", "set without AETHER_AUTH_MODE=secret")
 	}
 	for _, pat := range c.AllowedOrigins {
 		if err := checkOriginPattern(pat, c.Dev); err != nil {

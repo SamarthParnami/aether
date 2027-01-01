@@ -49,8 +49,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/aether-node /aether-node
-# Client WebSocket + health, the owner RPC, and /metrics. The admin listener (pprof, /node) stays
-# on loopback unless AETHER_ADMIN_ADDR says otherwise.
-EXPOSE 8080 9090 9091
+# Client WebSocket + health, the owner RPC, /metrics, and the token address for backends. The admin
+# listener (pprof, /node) stays on loopback unless AETHER_ADMIN_ADDR says otherwise.
+EXPOSE 8080 9090 9091 9092
 USER nonroot:nonroot
 ENTRYPOINT ["/aether-node"]

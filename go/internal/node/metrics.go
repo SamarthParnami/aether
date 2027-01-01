@@ -1,14 +1,17 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"runtime"
 	rtmetrics "runtime/metrics"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,6 +27,7 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/fanout/redisfanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
+	"github.com/SamarthParnami/aether/go/internal/signin"
 )
 
 // metrics is the node's Prometheus surface, hand-rolled in the text exposition format (0.0.4). It
@@ -81,9 +85,16 @@ type metrics struct {
 
 	rpcMu sync.Mutex
 	rpc   map[rpcKey]uint64 // completed RPCs by procedure and code
+
+	signInFiles map[string]*signin.Watched // by name; set once at Start, nil unless AuthSecret
+
+	tokensMu sync.Mutex
+	tokens   map[tokenKey]uint64 // answers of the token address
 }
 
 type rpcKey struct{ procedure, code string }
+
+type tokenKey struct{ backend, secret, code string }
 
 func newMetrics(nodeID string, now func() time.Time) *metrics {
 	return &metrics{
@@ -92,7 +103,16 @@ func newMetrics(nodeID string, now func() time.Time) *metrics {
 		start:  time.Now(),
 		owned:  map[string]time.Time{},
 		rpc:    map[rpcKey]uint64{},
+		tokens: map[tokenKey]uint64{},
 	}
+}
+
+// countToken counts one answer of the token address. Backends and secrets are few, and a caller that
+// was refused has neither, so the map stays small.
+func (m *metrics) countToken(c signin.Caller, code string) {
+	m.tokensMu.Lock()
+	m.tokens[tokenKey{c.Name, c.Credential, code}]++
+	m.tokensMu.Unlock()
 }
 
 func (m *metrics) setOwned(roomID string, expiry time.Time) {
@@ -279,9 +299,36 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		fmt.Fprintf(&b, "aether_rpc_handled_total{procedure=%q,code=%q} %d\n", k.procedure, k.code, m.rpc[k])
 	}
 	m.rpcMu.Unlock()
+	m.writeSignIn(&b)
 
 	n, err := io.WriteString(out, b.String())
 	return int64(n), err
+}
+
+func (m *metrics) writeSignIn(b *strings.Builder) {
+	if m.signInFiles == nil {
+		return
+	}
+	b.WriteString("# HELP aether_sign_in_file_ok 1 while the file is in use as it is now; 0 = it cannot be read or has a mistake, and the last good one is in use. Alert on 0.\n" +
+		"# TYPE aether_sign_in_file_ok gauge\n")
+	for _, name := range slices.Sorted(maps.Keys(m.signInFiles)) {
+		ok := 1
+		if m.signInFiles[name].Err() != nil {
+			ok = 0
+		}
+		fmt.Fprintf(b, "aether_sign_in_file_ok{file=%q} %d\n", name, ok)
+	}
+
+	b.WriteString("# HELP aether_tokens_total Answers of the token address, by backend, secret id and code (OK = a token). Remove an old secret once its OK count stands still.\n" +
+		"# TYPE aether_tokens_total counter\n")
+	m.tokensMu.Lock()
+	defer m.tokensMu.Unlock()
+	keys := slices.SortedFunc(maps.Keys(m.tokens), func(x, y tokenKey) int {
+		return cmp.Or(cmp.Compare(x.backend, y.backend), cmp.Compare(x.secret, y.secret), cmp.Compare(x.code, y.code))
+	})
+	for _, k := range keys {
+		fmt.Fprintf(b, "aether_tokens_total{backend=%q,secret=%q,code=%q} %d\n", k.backend, k.secret, k.code, m.tokens[k])
+	}
 }
 
 // fmtFloat renders without an exponent so scrapers and humans read the same number.

@@ -47,6 +47,10 @@ type Principal struct {
 	// clock-skew leeway). Zero means it never expires (DevAuthenticator).
 	ExpiresAt time.Time
 
+	// Credential names what vouched for this principal, such as the id of the secret that its token was
+	// made with (JWTConfig.CredentialClaim). Empty when nothing does. It is not secret.
+	Credential string
+
 	// Revoked is closed when this authentication is taken back before ExpiresAt, such as when the
 	// secret that the token was made with has leaked. The connection is then closed as if the token had
 	// ended, at a random moment within the revoke spread. Nil means that it never is.

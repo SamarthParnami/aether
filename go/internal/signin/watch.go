@@ -23,24 +23,24 @@ type Watched struct {
 // Watch reads the file for the first time. An error here means that there is nothing to go on with.
 func Watch(path string, load func([]byte) error) (*Watched, error) {
 	w := &Watched{path: path, load: load}
-	if err := w.Refresh(); err != nil {
+	if _, err := w.Refresh(); err != nil {
 		return nil, err
 	}
 	return w, nil
 }
 
 // Refresh reads the file again, and loads it if it has changed.
-func (w *Watched) Refresh() error {
+func (w *Watched) Refresh() (changed bool, err error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	data, err := os.ReadFile(w.path)
 	if err == nil && (w.loaded == nil || !bytes.Equal(data, w.loaded)) {
 		if err = w.load(data); err == nil {
-			w.loaded = data
+			w.loaded, changed = data, true
 		}
 	}
 	w.err = err
-	return err
+	return changed, err
 }
 
 // Err is why the file as it is now is not in use: nil when it is.
@@ -50,26 +50,26 @@ func (w *Watched) Err() error {
 	return w.err
 }
 
-// Run refreshes the file every interval until ctx ends. A problem is logged when it appears or changes,
-// not on every pass.
+// Run refreshes the file every interval until ctx ends. It logs each change that it takes up, and a
+// problem when it appears or becomes another one, not on every pass.
 func (w *Watched) Run(ctx context.Context, every time.Duration, log *slog.Logger) {
 	t := time.NewTicker(every)
 	defer t.Stop()
-	last := ""
+	problem := ""
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
-		err := w.Refresh()
+		changed, err := w.Refresh()
 		switch {
-		case err != nil && err.Error() != last:
-			last = err.Error()
+		case err != nil && err.Error() != problem:
+			problem = err.Error()
 			log.Error("cannot use this file as it is now; going on with what it said before", "file", w.path, "err", err)
-		case err == nil && last != "":
-			last = ""
-			log.Info("the file is good again", "file", w.path)
+		case err == nil && (changed || problem != ""):
+			problem = ""
+			log.Info("read this file again; it is in use as it is now", "file", w.path)
 		}
 	}
 }
