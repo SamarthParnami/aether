@@ -75,7 +75,8 @@ with Aether(os.environ["AETHER_URL"], secret=os.environ["AETHER_SECRET"]) as aet
   that a class does not reconnect all at once.
 
 **Keep it on the server.** Whoever has the secret can sign in as anybody. The errors and objects of this
-package never show it when they are printed.
+package never show it when they are printed. At level `DEBUG`, though, `httpcore` logs an answer that is not
+HTTP as it came, and a wrong `url` can lead to something that sends back what it got.
 
 ## When it fails
 
