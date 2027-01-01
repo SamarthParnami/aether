@@ -35,8 +35,8 @@ jobs:
       issues: write # its labels
       actions: write # to start the checks, see below
     outputs:
-      tag: ${{ steps.release.outputs.tag_name }}
-      released: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs['packages--tag_name'] }}
+      released: ${{ steps.release.outputs['packages--release_created'] }}
     steps:
       - uses: googleapis/release-please-action@v4
         id: release

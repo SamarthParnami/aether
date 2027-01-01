@@ -9,8 +9,8 @@ variable `SDK_RELEASES` is `on`, and npm does not know it yet.
 ## How a release goes
 
 1. Pull request titles say what a change is (`feat(client): …`, `fix(react): …`). From them, release-please
-   keeps **one pull request open** with the next version and its changelog. Changes that touch only the
-   server, the tests or the docs are not in it.
+   keeps **one pull request open** with the next version and its changelog
+   (`packages/CHANGELOG.md`). Only changes to something in `packages/` count.
 2. **You merge it. That is the decision to release.** The version is tagged, `sdk-v0.1.0`.
 3. Every check runs again on that commit. Then the packages go to npm, without a stored password: npm
    knows the workflow itself.
