@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,5 +145,101 @@ func TestARemovalIsALeaveForTheOthers(t *testing.T) {
 	rt.mu.Unlock()
 	if len(gone) != 1 || gone[0].ParticipantID != "asha" {
 		t.Errorf("still tracked: %v, want asha", gone)
+	}
+}
+
+// countedReads is a log that counts how often it is read.
+type countedReads struct {
+	logstore.LogStore
+	n atomic.Int64
+}
+
+func (l *countedReads) Read(ctx context.Context, room string, from uint64) ([]*aetherv1.Event, error) {
+	l.n.Add(1)
+	return l.LogStore.Read(ctx, room, from)
+}
+
+// The same goes for cursors and presence, which are in no log: an owner that has just begun looks the removal up
+// once, and then knows it by heart.
+func TestARemovedParticipantBroadcastsNothing(t *testing.T) {
+	ctx := t.Context()
+	log := &countedReads{LogStore: logstore.NewMemory()}
+	bus := fanout.NewMemoryEphemeral()
+	var heard []string
+	sub := bus.Subscribe("room", func(e *aetherv1.Ephemeral) { heard = append(heard, e.GetOriginClientId()) })
+	defer sub.Cancel()
+	rt := New(log, fanout.NewMemory(), WithEphemeralFanout(bus))
+	send := func(who string, want error) {
+		t.Helper()
+		heard = nil
+		err := rt.Broadcast(ctx, "room", who+"-1", &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{
+			Presence: &aetherv1.Presence{ParticipantId: who, DisplayName: "any text"},
+		}}, FromParticipant(who))
+		if !errors.Is(err, want) || (len(heard) == 1) != (want == nil) {
+			t.Errorf("a beat of %s: %v, and the others heard %q; want %v", who, err, heard, want)
+		}
+	}
+	send("sam", nil)
+	if _, _, err := rt.Commit(ctx, "room", "T", 1, removal("sam", true)); err != nil {
+		t.Fatal(err)
+	}
+	send("sam", ErrRemoved)
+	send("asha", nil)
+	if got := log.n.Load(); got != 1 {
+		t.Errorf("the log was read %d times, want once", got)
+	}
+	if _, tracked := rt.presence.rooms["room"].tracker.Next(); !tracked || len(rt.presence.rooms["room"].tracker.Remove("sam")) != 0 {
+		t.Error("sam is in the presence table again")
+	}
+
+	rt = New(log, fanout.NewMemory(), WithEphemeralFanout(bus))
+	send("sam", ErrRemoved)
+	send("sam", ErrRemoved) // from memory now
+	send("asha", nil)
+	if err := rt.Broadcast(ctx, "room", "x", &aetherv1.EphemeralBody{}); err != nil {
+		t.Errorf("an older gateway, which does not say who it is: %v", err)
+	}
+	if got := log.n.Load(); got != 2 {
+		t.Errorf("the log was read %d times, want once by each owner", got)
+	}
+	if _, _, err := rt.Commit(ctx, "room", "T", 2, removal("sam", false)); err != nil {
+		t.Fatal(err)
+	}
+	send("sam", nil)
+}
+
+// A beat is on its way when its sender is removed. The others may get it after the leave, so they get another.
+func TestABeatThatCrossesTheRemoval(t *testing.T) {
+	bus := fanout.NewMemoryEphemeral()
+	rt := New(logstore.NewMemory(), fanout.NewMemory(), WithEphemeralFanout(bus))
+	beat := func() error {
+		return rt.Broadcast(t.Context(), "room", "sam-1", &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{
+			Presence: &aetherv1.Presence{ParticipantId: "sam"},
+		}}, FromParticipant("sam"))
+	}
+	if err := beat(); err != nil {
+		t.Fatal(err)
+	}
+	var heard []string
+	during := true
+	sub := bus.Subscribe("room", func(e *aetherv1.Ephemeral) {
+		if during { // the beat is out, and its Broadcast is not over
+			during = false
+			if _, _, err := rt.Commit(t.Context(), "room", "T", 1, removal("sam", true)); err != nil {
+				t.Error(err)
+			}
+		}
+		if e.GetBody().GetPresence().GetLeaving() {
+			heard = append(heard, "leave")
+		} else {
+			heard = append(heard, "beat")
+		}
+	})
+	defer sub.Cancel()
+	if err := beat(); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"leave", "beat", "leave"}; !slices.Equal(heard, want) {
+		t.Errorf("the others got %q, want %q", heard, want)
 	}
 }

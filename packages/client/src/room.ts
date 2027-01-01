@@ -100,7 +100,7 @@ export interface RoomOptions {
   signals?: boolean;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
   onEphemeral?: (originClientId: string, body: EphemeralBody) => void;
-  /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing). */
+  /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing, or refused for good). */
   onStatus?: (live: boolean) => void;
   /**
    * Backoff before reconnect attempt `n` (0-based), in ms. Default: exponential 100ms→5s cap, with
@@ -674,8 +674,12 @@ export class Room {
 
   /** The server or the sign-in said no for good. */
   private refuse(err: Error): void {
+    const wasLive = this.liveValue;
     this.closeErrorValue = err;
     this.shutDown(err);
+    if (!wasLive) return;
+    this.liveValue = false;
+    callApp(() => this.onStatus?.(false));
   }
 
   /** The one way to `closed`. */
@@ -720,7 +724,8 @@ export class Room {
       if (this.paused || this.closedByUser || seq !== this.dialSeq) return t.close();
       this.transport = t;
       this.dialAge = timeSince(this.platform.now);
-      this.armHandshakeTimer();
+      // Who shares a connection out sees to the dial. The Room then waits for its Join alone.
+      if (!this.session) this.armHandshakeTimer();
       await t.open({
         onMessage: (d) => {
           if (isCurrent()) this.receive(d);
@@ -731,7 +736,9 @@ export class Room {
         openSocket: this.platform.openSocket,
         sendsHeaders: this.platform.sendsHeaders,
       });
-      if (isCurrent()) this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
+      if (!isCurrent()) return;
+      if (this.session) this.armHandshakeTimer();
+      this.sendJoin(this.cursor); // 0 on first connect, cursor on resume
     } catch (err) {
       if (t && !isCurrent()) return;
       if (isSignInRefused(err)) return this.refuse(err);
@@ -833,7 +840,7 @@ export class Room {
    * Returns the Ping's id. With no deadline (0) it still asks, but nothing happens if no answer comes.
    */
   private probe(deadlineMs: number): string {
-    if (deadlineMs > 0) this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
+    if (deadlineMs > 0 && !this.session) this.armProbeTimer(this.patient(deadlineMs, this.probeStreak));
     const id = `aether-probe-${++this.probeSeq}`;
     this.send({ case: 'ping', value: { id } });
     return id;

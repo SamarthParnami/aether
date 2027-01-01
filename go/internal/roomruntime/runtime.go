@@ -205,7 +205,7 @@ type Runtime struct {
 	//   - a *roomcore.Room is touched only under its room's lock; mu guards the map, not the room.
 	mu    sync.Mutex
 	locks map[string]*roomLock // rooms somebody is working on or waiting for; see roomlock.go
-	rooms map[string]*roomcore.Room
+	rooms map[string]*roomCopy
 
 	// owned maps a room to what this node knows about its lease on it. It is NOT the same as rooms:
 	// a conflicted append drops the in-memory room while the lease may still be held, so tracking
@@ -349,7 +349,7 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		ttl:      defaultLeaseTTL,
 		tailPoll: defaultTailPollInterval,
 		locks:    map[string]*roomLock{},
-		rooms:    map[string]*roomcore.Room{},
+		rooms:    map[string]*roomCopy{},
 		owned:    map[string]*leaseRecord{},
 		active:   map[string]*streamSet{},
 
@@ -461,6 +461,7 @@ func (r *Runtime) persist(
 		r.mu.Unlock()
 		return nil, nil, err
 	}
+	r.noteRemoval(roomID, body)
 	return ev, r.snapshotIfDue(roomID, token, room, ev), nil
 }
 
@@ -1196,12 +1197,13 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (
 	}
 	r.mu.Unlock()
 	if room != nil {
-		return room, nil
+		return room.Room, nil
 	}
-	room, snap, err := r.restore(ctx, roomID)
+	restored, snap, err := r.restore(ctx, roomID)
 	if err != nil {
 		return nil, err
 	}
+	room = copyOf(restored)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.servesLocked(roomID, token) {
@@ -1217,5 +1219,5 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (
 	snap.writing = rec.snap.writing
 	rec.snap = snap
 	r.rooms[roomID] = room
-	return room, nil
+	return room.Room, nil
 }

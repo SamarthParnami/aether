@@ -912,7 +912,8 @@ describe('Room under failures that raise no event', () => {
   });
 
   it('somebody who is removed in mid-class does not come back', async () => {
-    const { room, dials, at } = await live();
+    const onStatus = vi.fn();
+    const { room, dials, at } = await live({ onStatus });
     const statuses: string[] = [];
     room.subscribeConnection(() => statuses.push(room.status()));
     const write = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(RemovedError);
@@ -926,6 +927,7 @@ describe('Room under failures that raise no event', () => {
     expect(room.closeError()).toBeInstanceOf(RemovedError);
     expect(room.lastClose()?.code).toBe(CLOSE_REMOVED);
     expect(statuses.at(-1)).toBe('closed');
+    expect(onStatus.mock.calls).toEqual([[true], [false]]);
     await expect(room.commit(kvBody('a', '2'))).rejects.toThrow();
   });
 
