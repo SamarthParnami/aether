@@ -130,6 +130,17 @@ func signInToClass(ctx context.Context, t *testing.T, hostport, token, user stri
 	return c
 }
 
+// refresh hands over a new token on the open connection.
+func (c *wsClient) refresh(ctx context.Context, token string) *aetherv1.Refreshed {
+	c.t.Helper()
+	c.send(ctx, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Refresh{Refresh: &aetherv1.Refresh{Token: token}}})
+	for {
+		if r := c.mustRecv(ctx).GetRefreshed(); r != nil {
+			return r
+		}
+	}
+}
+
 // The real process: a backend asks for a token, the user joins with it, and the token address is
 // nowhere but on its own listener.
 func TestProcessSecretSignIn(t *testing.T) {
@@ -285,14 +296,43 @@ func TestSecretsAndKeysChangeWhileTheNodeRuns(t *testing.T) {
 	}
 	goesOn("after the leak")
 	_, token = askToken(t, tokens, lastSecret, "bob")
-	signInToClass(ctx, t, ws, token, "bob") // back, with the backend's new secret
+	bob = signInToClass(ctx, t, ws, token, "bob") // back, with the backend's new secret
+
+	// alice's own first token is of a secret and a key that are both gone. She gets a new one on the
+	// connection she has, and the leak of the last secret then closes that.
+	_, token = askToken(t, tokens, lastSecret, "alice")
+	if r := alice.refresh(ctx, signedByNext); r.GetRefusal() != aetherv1.RefreshRefusal_REFRESH_REFUSAL_INVALID_TOKEN {
+		t.Errorf("a token of the leaked secret on alice's connection: %v", r)
+	}
+	if r := alice.refresh(ctx, token); r.GetRefusal() != 0 || r.GetTokenExpiresInSeconds() < 500 {
+		t.Fatalf("a good token on alice's connection: %v", r)
+	}
+	goesOn("with her new token")
 
 	m := scrape(t, n)
-	if got := m[`aether_tokens_total{backend="lesson-service",secret="`+lastEntry.ID+`",code="OK"}`]; got != 1 {
-		t.Errorf("tokens counted for the last secret: %v, want 1", got)
+	if got := m[`aether_tokens_total{backend="lesson-service",secret="`+lastEntry.ID+`",code="OK"}`]; got != 2 {
+		t.Errorf("tokens counted for the last secret: %v, want 2", got)
 	}
 	if m[`aether_tokens_total{backend="",secret="",code="SECRET_REFUSED"}`] < 2 {
 		t.Errorf("refusals are not counted: %v", m)
+	}
+	for result, want := range map[string]float64{"OK": 1, "INVALID_TOKEN": 1, "OTHER_PERSON": 0, "NO_ACCESS": 0, "UNAVAILABLE": 0} {
+		if got, there := m[`aether_token_refreshes_total{result="`+result+`"}`]; !there || got != want {
+			t.Errorf("refreshes counted as %s: %v, want %v", result, got, want)
+		}
+	}
+
+	lastEntry.Leaked = true
+	f.setSecrets(nextEntry, lastEntry)
+	for name, c := range map[string]*wsClient{"alice": alice, "bob": bob} {
+		for {
+			if _, err := c.recv(ctx); err != nil {
+				if got := websocket.CloseStatus(err); got != gateway.CloseTokenExpired {
+					t.Errorf("%s's connection ended with %v, want 4401", name, err)
+				}
+				break
+			}
+		}
 	}
 }
 

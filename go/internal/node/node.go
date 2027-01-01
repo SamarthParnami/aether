@@ -237,8 +237,9 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	)
 	gwOpts := []gateway.ServerOption{
 		gateway.WithObserver(gateway.Observer{
-			RoomStatus: n.m.observeRoomStatus,
-			SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
+			RoomStatus:   n.m.observeRoomStatus,
+			SlowClient:   func() { n.m.wsSlowDisconnects.Add(1) },
+			TokenRefresh: n.m.countRefresh,
 		}),
 		gateway.WithExpiryClock(expiryClock{now: now}),
 		gateway.WithPresenceIntervals(cfg.PresenceIntervals()),

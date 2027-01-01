@@ -660,4 +660,7 @@ func unhex(c byte) byte {
 	}
 }
 
-var _ Authenticator = (*JWTAuthenticator)(nil)
+var (
+	_ Authenticator = (*JWTAuthenticator)(nil)
+	_ TokenVerifier = (*JWTAuthenticator)(nil)
+)
