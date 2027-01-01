@@ -5,6 +5,7 @@ import {
   type Event,
   type EventBody,
   EventBodySchema,
+  EventSchema,
   foldClassroom,
   ServerMessageSchema,
 } from '@aether-rt/protocol';
@@ -14,13 +15,9 @@ type Body = MessageInitShape<typeof ClientMessageSchema>['body'];
 
 const LOG_KEY = 'log';
 
-/**
- * Reads a room's whole log straight from the server, without the SDK, which is what is on
- * trial here. A resume replays only what comes after its cursor, so `openLog` first writes
- * event 1, and `readLog` resumes from there.
- */
+/** Writes event 1, without the SDK, so that the room is there. `readLog` leaves it out. */
 export async function openLog(port: number, room: string): Promise<void> {
-  await session(port, room, 0n, (send, m) => {
+  await session(port, room, (send, m) => {
     if (m.case === 'joined')
       send({
         case: 'commit',
@@ -36,20 +33,20 @@ export async function openLog(port: number, room: string): Promise<void> {
   });
 }
 
+/**
+ * Every event that the room was ever given, straight from the server's disk: without the SDK, which is what is on
+ * trial here, and with those that the room has dropped since. It keeps only its last few hundred.
+ */
 export async function readLog(port: number, room: string): Promise<Event[]> {
-  let head = 0n; // only a fresh join says where the log ends
-  await session(port, room, 0n, (_, m) => {
-    if (m.case === 'joined') head = m.value.snapshot?.roomSeq ?? 0n;
-    return m.case === 'joined';
+  const res = await fetch(`http://127.0.0.1:${port}/v1/dev/log?room=${encodeURIComponent(room)}`);
+  if (!res.ok) throw new Error(`reading the log: ${res.status} ${await res.text()}`);
+  const stored = ((await res.json()) as { events: string[] | null }).events ?? [];
+  const events = stored.map((e) => fromBinary(EventSchema, Buffer.from(e, 'base64')));
+  if (events.length === 0) throw new Error('the log is empty: event 1 is gone');
+  events.forEach(({ roomSeq }, i) => {
+    if (roomSeq !== BigInt(i + 1)) throw new Error(`event ${i + 1} of the log is ${roomSeq}`);
   });
-  if (head === 0n) throw new Error('the log is empty: event 1 is gone');
-  const events: Event[] = [];
-  if (head > 1n)
-    await session(port, room, 1n, (_, m) => {
-      if (m.case === 'event') events.push(m.value);
-      return BigInt(1 + events.length) >= head;
-    });
-  return events;
+  return events.slice(1);
 }
 
 /** The key/value state after these events, and `openLog`'s before them. */
@@ -96,7 +93,6 @@ const decode = (data: ArrayBuffer) => fromBinary(ServerMessageSchema, new Uint8A
 async function session(
   port: number,
   roomId: string,
-  fromSeq: bigint,
   onMessage: (send: (body: Body) => void, m: Received) => boolean,
 ): Promise<void> {
   const ws = new WebSocket(await signIn(port, roomId, 'auditor'));
@@ -105,8 +101,11 @@ async function session(
     ws.send(toBinary(ClientMessageSchema, create(ClientMessageSchema, body ? { body } : {})));
   try {
     await new Promise<void>((done, fail) => {
-      const timer = setTimeout(() => fail(new Error('reading the log took too long')), 10_000);
-      ws.onopen = () => send({ case: 'join', value: { roomId, fromSeq, sessionNonce: 'auditor' } });
+      const timer = setTimeout(
+        () => fail(new Error('the server did not answer the auditor')),
+        10_000,
+      );
+      ws.onopen = () => send({ case: 'join', value: { roomId, sessionNonce: 'auditor' } });
       ws.onclose = () => fail(new Error('the server hung up on the auditor'));
       ws.onmessage = (m: MessageEvent<ArrayBuffer>) => {
         if (!onMessage(send, decode(m.data))) return;
