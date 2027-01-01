@@ -1,0 +1,103 @@
+import { AetherError } from './error.js';
+
+/** How long one try may take. An answer takes a few milliseconds, so by then it is not coming. */
+const TRY_MS = 2_000;
+/** The second try waits this long, at random, up to half a second. */
+const MIN_PAUSE_MS = 50;
+const MAX_PAUSE_MS = 500;
+
+/**
+ * Whether a second try is worth it. One helps when a server just went away, as in every deploy. While
+ * all of Aether is down it would only double the calls, at the moment when every app asks its backend
+ * again and again: so failures use up the tries, and only answers bring them back.
+ */
+class Tries {
+  private left = 10;
+
+  answered(): void {
+    this.left = Math.min(10, this.left + 0.1);
+  }
+
+  /** Counts a failure, and says if it may be tried again. */
+  failed(): boolean {
+    this.left = Math.max(0, this.left - 1);
+    return this.left > 5;
+  }
+}
+
+/** Calls to Aether with this backend's secret. */
+export class Http {
+  readonly #url: string;
+  readonly #secret: string;
+  readonly #tries = new Tries();
+
+  constructor(url: string, secret: string) {
+    this.#url = url;
+    this.#secret = secret;
+  }
+
+  /** Posts JSON and returns the JSON that comes back. Only for calls that may safely happen twice. */
+  async post(path: string, body: object): Promise<Record<string, unknown>> {
+    for (let second = false; ; second = true) {
+      try {
+        const answer = await this.#once(path, body);
+        this.#tries.answered();
+        return answer;
+      } catch (err) {
+        const again = err instanceof AetherError && err.retryable && this.#tries.failed();
+        if (!again || second) throw err;
+      }
+      const pause = MIN_PAUSE_MS + Math.random() * (MAX_PAUSE_MS - MIN_PAUSE_MS);
+      await new Promise((resolve) => setTimeout(resolve, pause));
+    }
+  }
+
+  async #once(path: string, body: object): Promise<Record<string, unknown>> {
+    let status: number;
+    let text: string;
+    try {
+      const res = await fetch(this.#url + path, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.#secret}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        // Following one would send the secret to wherever it points.
+        redirect: 'manual',
+        signal: AbortSignal.timeout(TRY_MS),
+      });
+      status = res.status;
+      text = await res.text();
+    } catch (cause) {
+      throw new AetherError('UNAVAILABLE', 'could not reach Aether', { retryable: true, cause });
+    }
+    const answer = jsonObject(text);
+    if (status === 200 && answer) return answer;
+    // 502 to 504 and 429 come from something in between, mostly as a page of HTML.
+    if (status >= 500 || status === 429)
+      throw new AetherError('UNAVAILABLE', this.#say(answer, `Aether answered ${status}`), {
+        retryable: true,
+      });
+    if (answer && typeof answer.code === 'string')
+      throw new AetherError(answer.code, this.#say(answer, answer.code));
+    throw new AetherError(
+      'UNEXPECTED_ANSWER',
+      `got ${status} from something that is not Aether’s token address: check url`,
+    );
+  }
+
+  /** What the server said. Whatever answered was sent the secret, so make sure that it is not in there. */
+  #say(answer: Record<string, unknown> | undefined, otherwise: string): string {
+    const said = typeof answer?.message === 'string' ? answer.message : otherwise;
+    return said.replaceAll(this.#secret, 'aether_sk_…').slice(0, 500);
+  }
+}
+
+function jsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}

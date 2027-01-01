@@ -17,6 +17,7 @@ export default defineConfig({
       '@aether-rt/client': src('client'),
       '@aether-rt/react': src('react'),
       '@aether-rt/react-native': src('react-native'),
+      '@aether-rt/server': src('server'),
       '@aether-rt/media': src('media'),
       // Only on a phone: the package's tests use a stand-in, and the sample app the real one.
       'react-native': fileURLToPath(
