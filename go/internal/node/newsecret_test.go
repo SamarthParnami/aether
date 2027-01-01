@@ -102,7 +102,7 @@ func TestNewSigningKeyCommand(t *testing.T) {
 	if len(entries) != 1 {
 		t.Fatalf("printed %d entries", len(entries))
 	}
-	if err := signin.NewKeys(time.Now).Load([]byte(`{"keys": [` + entries[0][1] + `]}`)); err != nil {
+	if err := signin.NewKeys(time.Now, 0).Load([]byte(`{"keys": [` + entries[0][1] + `]}`)); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()

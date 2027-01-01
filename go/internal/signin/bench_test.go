@@ -33,7 +33,7 @@ func benchServer(b *testing.B) (*server, string) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	s := &server{secrets: NewSecrets(), keys: NewKeys(time.Now)}
+	s := &server{secrets: NewSecrets(), keys: NewKeys(time.Now, 0)}
 	e.Leaked = false
 	if err := s.secrets.Load(mustJSON(listFile{Secrets: []Entry{e}})); err != nil {
 		b.Fatal(err)

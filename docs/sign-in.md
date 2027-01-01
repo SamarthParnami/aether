@@ -19,7 +19,11 @@ of a cluster shares:
 | `AETHER_TOKEN_ADDR` | `:9092` | The address for backends. `off` on a node that makes no tokens. |
 
 A node uses either this or `AETHER_AUTH_MODE=jwt`, where backends sign the tokens themselves. Settings of
-the other kind are an error.
+the other kind are an error. Nodes of one kind refuse the tokens of the other, so change a cluster over
+when no class is running.
+
+The nodes' clocks have to agree within 10 seconds: a token from a node that is further ahead is refused by
+the others until then.
 
 **Keep the token address off the internet.** Only your backends call it, so it has a listener of its own,
 apart from the one that apps connect to. It speaks plain HTTP, and the secret travels in a header: put
@@ -46,16 +50,16 @@ Authorization: Bearer aether_sk_...
 
 | field | |
 |---|---|
-| `participantId` | Who it is for: your own id of the user, up to 256 bytes. It may not start with `service:`. |
+| `participantId` | Who it is for: your own id of the user, up to 256 bytes, without hidden characters. It may not start with `service:`. |
 | `name` | Optional. What others see. |
 | `role` | `student`, `tutor` or `admin`. |
-| `rooms` | The ids of the rooms it opens, up to 50. An admin can have `["*"]`, every room. |
-| `ttlSeconds` | Optional: how long it lasts, 10 or more. An hour if you leave it out, or less if the secret allows less. |
+| `rooms` | The ids of the rooms it opens, up to 50, or fewer if they are long. An admin can have `["*"]`, every room. |
+| `ttlSeconds` | Optional: how long it lasts, a whole number from 10 up (`3600`, not `3600.0`). An hour if you leave it out, or less if the secret allows less. |
 
 A token ends up to a tenth early, at random, so that a class that signed in together does not reconnect
 together. `expiresInSeconds` is what is left of it.
 
-Any other answer has a `code` that stays the same, and a `message` for people:
+A refusal has a `code` that stays the same, and a `message` for people:
 
 | status | `code` | |
 |---|---|---|
@@ -63,6 +67,9 @@ Any other answer has a `code` that stays the same, and a `message` for people:
 | 401 | `SECRET_REFUSED` | No secret, or one that is unknown, removed or leaked. |
 | 403 | `NOT_ALLOWED` | A role, a room or a length above the limits of this secret. |
 | 503 | `UNAVAILABLE` | Not now. Ask again. |
+
+There may be new codes one day, and an answer can come without one: for a wrong path or method, or from
+something in between. Then go by the status.
 
 ## Make a secret
 
@@ -109,6 +116,8 @@ A JSON file that every server reads. It holds a hash of each secret, so a stolen
   there twice: a misspelled `leaked` must not be passed over. A running node then **goes on with the last
   good list**, as above, so look at its log after each change: it says when the new one is in use.
 
+- New limits in an entry count for the tokens asked for from then on.
+
 ### Replace a secret
 
 1. Make a second one for the same backend, and add its entry beside the old one. Every secret has an entry
@@ -135,7 +144,8 @@ knows about the leak only from there.
 aether-node new-signing-key
 ```
 
-It prints an entry for the key file, a JSON file like the list:
+Run this one on your own machine too: whoever has the key can sign anybody in. It prints an entry for the
+key file, a JSON file like the list:
 
 ```json
 {
@@ -146,13 +156,24 @@ It prints an entry for the key file, a JSON file like the list:
 ```
 
 Every node checks tokens with each key in the file, and signs with the newest whose `signFrom` has come.
-A first key signs at once.
+An only key signs at once.
 
 ### Change the key
 
-1. Make a new key, and add its entry. Its `signFrom` is 15 minutes ahead, so every node knows the key
-   before any of them uses it. They change over by themselves, and nobody is dropped.
+1. Make a new key, and add its entry beside the old one. Its `signFrom` is 15 minutes ahead. By then
+   every node knows the key, they all change over by themselves, and nobody is dropped. If the file
+   reaches them later than that, they wait for five refreshes before they sign with it.
 2. Two days later, when every token of the old key has ended, delete the old entry.
 
-If a key itself has leaked, delete it at once instead. Nodes refuse its tokens after the next refresh, but
-connections that are already open stay until their token ends. To close those as well, restart the nodes.
+Do not start or restart nodes in the first minutes after you changed the file: a node that starts cannot
+tell that a key is new.
+
+### A key has leaked
+
+Put a new key **in the place of** the leaked one, in one change: a file without any key is refused, and
+then the leaked one stays in use. After the next refresh the nodes refuse every token of the old key, and
+sign with the new one.
+
+Everybody then needs a new token when they next connect. For a minute, nodes that have read the file and
+nodes that have not refuse each other's tokens, and the apps try again. Connections that are already open
+stay until their token ends. To close those too, restart the nodes.

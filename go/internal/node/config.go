@@ -50,6 +50,9 @@ const (
 const (
 	defaultSignInRefresh = time.Minute
 	maxSignInRefresh     = 5*time.Minute - gateway.DefaultRevokeSpread
+	// keyHoldRefreshes: a node signs with a new key once it has known it for this many refreshes, so that
+	// every other node has read it too, also where the file itself does not change everywhere at once.
+	keyHoldRefreshes = 5
 )
 
 // HTTP/2 concurrent-stream limits for the owner RPC listener. Every relayed room on a gateway holds

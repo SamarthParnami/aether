@@ -93,13 +93,15 @@ func TestListsThatAreRefused(t *testing.T) {
 		"not a room id":    {with(func(e *Entry) { e.Rooms = []string{"a b"} }), `"a b" is not a room id`},
 		"secrets twice":    {`{"secrets": [], "secrets": []}`, "a field twice"},
 		// Two lists put together by hand, and a mark that is taken back in the same breath.
-		"leaked twice":       {strings.Replace(ok, `"id"`, `"leaked":true,"Leaked":false,"id"`, 1), "a field twice"},
-		"9 seconds":          {with(func(e *Entry) { e.MaxTTLSeconds = 9 }), "maxTtlSeconds must be"},
-		"no longest token":   {with(func(e *Entry) { e.MaxTTLSeconds = 0 }), "maxTtlSeconds must be"},
-		"longer than a day":  {with(func(e *Entry) { e.MaxTTLSeconds = 86401 }), "maxTtlSeconds must be"},
-		"longer than an int": {with(func(e *Entry) { e.MaxTTLSeconds = 1 << 62 }), "maxTtlSeconds must be"},
-		"the same id":        {string(list(t, good, sameID)), "secret 2: its id is there twice"},
-		"the same hash":      {string(list(t, good, sameHash)), "secret 2: its sha256 is there twice"},
+		"leaked twice":                {strings.Replace(ok, `"id"`, `"leaked":true,"leaked":false,"id"`, 1), "a field twice"},
+		"LEAKED":                      {strings.Replace(ok, `"id"`, `"LEAKED":true,"id"`, 1), "unknown field"},
+		"an entry in the wrong place": {`{"id": "x", "secrets": []}`, "unknown field"},
+		"9 seconds":                   {with(func(e *Entry) { e.MaxTTLSeconds = 9 }), "maxTtlSeconds must be"},
+		"no longest token":            {with(func(e *Entry) { e.MaxTTLSeconds = 0 }), "maxTtlSeconds must be"},
+		"longer than a day":           {with(func(e *Entry) { e.MaxTTLSeconds = 86401 }), "maxTtlSeconds must be"},
+		"longer than an int":          {with(func(e *Entry) { e.MaxTTLSeconds = 1 << 62 }), "maxTtlSeconds must be"},
+		"the same id":                 {string(list(t, good, sameID)), "secret 2: its id is there twice"},
+		"the same hash":               {string(list(t, good, sameHash)), "secret 2: its sha256 is there twice"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := parseList([]byte(tc.data))
