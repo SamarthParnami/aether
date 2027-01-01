@@ -50,6 +50,8 @@ func TestProcessOneOffCalls(t *testing.T) {
 	}
 	_, token := askTokenFor(t, c.addrs["tokens"], secret, "alice", "student")
 	alice := signInToClass(ctx, t, c.addrs["http"], token, "alice")
+	// A backend that stays in a room connects to the address that it has already.
+	lessons := signInToClass(ctx, t, c.addrs["tokens"], own, "service:lesson-service")
 
 	slide := func(room string, n int, key string) string {
 		return fmt.Sprintf(`{"roomId":%q,"event":{"slideSet":{"deckId":"d","slideIndex":%d}},"idempotencyKey":%q}`, room, n, key)
@@ -60,6 +62,9 @@ func TestProcessOneOffCalls(t *testing.T) {
 	}
 	if ev := alice.mustRecv(ctx).GetEvent(); ev.GetRoomSeq() != 1 || ev.GetBody().GetSlideSet().GetSlideIndex() != 4 {
 		t.Errorf("the class sees %v, want slide 4", ev)
+	}
+	if ev := lessons.mustRecv(ctx).GetEvent(); ev.GetRoomSeq() != 1 || ev.GetBody().GetSlideSet().GetSlideIndex() != 4 {
+		t.Errorf("the backend in the room sees %v, want slide 4", ev)
 	}
 	status, a = postJSON(t, backends+gateway.PathCommit, own, slide("room-a", 4, "k1"))
 	if status != http.StatusOK || a["repeated"] != true {
