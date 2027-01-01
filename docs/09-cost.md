@@ -173,8 +173,7 @@ META row, and each snapshot. Terraform enables TTL on it in both tables.
   |---|---|---|
   | Normal class, 1–2 h, 600–1,200 events | 0. The room never lives 2 days | **$0** |
   | Weekly recurring room, N events per session, before compaction | One pass per session, over everything still in the log: k·N events at session k. A weekly room never expires, so its log only grows | 2·k·N WRU at session k. For N = 600, session 10 = 12,000 WRU ≈ $0.009; a 26-week course ≈ 421k WRU ≈ **$0.30 per room** (≈ $0.05/room-month) |
-  | Same room with compaction (#123), as built | The pass still stamps every event, those below the floor too, and the newest snapshot (its manifest and parts) | as above, plus the snapshot's size in WRU |
-  | Follow-up: a refresh that is WriteSnapshot(head) + Compact(head) (#123 D8) | Only META and one snapshot would need to stay live: the pass would stamp nothing below the floor | ≈ **13 WRU** per refresh, whatever N |
+  | Same room with compaction (#123) | One pass per session, over the events above the floor, 200 to 300 of them, and the newest snapshot. What is below the floor expires 15 days after it was written | ≈ 600 WRU per session, whatever N. A 26-week course ≈ **$0.01 per room** |
   | A room that is opened and watched, and not written to | 1 WRU per opening (the Fence). Nothing is re-stamped: only writing keeps a room | ≈ **$0** |
 
 - **Reads: nothing extra for a stream.** A Tail reads on from its own cursor, and the event at the cursor

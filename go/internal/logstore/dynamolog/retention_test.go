@@ -1137,3 +1137,102 @@ func TestRetentionOpeningKeepsTheRoomsOwnRetention(t *testing.T) {
 		}
 	}
 }
+
+// A class that meets every week never expires, but what is below its floor does, 15 days after it was written:
+// so its table does not grow. Nothing above the floor is lost, and a pass that has begun before the floor was
+// raised ends where the floor is now.
+func TestRetentionWhatIsBelowTheFloorIsLetGo(t *testing.T) {
+	t.Parallel()
+	r := newRetRig(t)
+	s := r.store(0, dynamolog.WithRefreshChunk(3))
+	const room, each = "weekly", 20
+	for week := uint64(1); week <= 6; week++ {
+		from, to := (week-1)*each+1, week*each
+		appendN(t, s, room, from, to, 1)
+		snap := to - 5
+		if err := s.WriteSnapshot(bg(t), room, snap, 1, []byte(fmt.Sprint("week ", week))); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Compact(bg(t), room, snap, 1); err != nil {
+			t.Fatal(err)
+		}
+		r.clock.Advance(7 * day)
+		r.reap(t)
+		wantLog(t, s, room, snap, to)
+		notShort(t, s, room, 0, to)
+		if blob, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != snap || string(blob) != fmt.Sprint("week ", week) {
+			t.Fatalf("week %d: the snapshot is %q at %d, %v, %v", week, blob, seq, ok, err)
+		}
+		// Three sessions at most are within 15 days, or 5 above the floor, and META.
+		if n := len(r.items(t, r.tables.Log, room)); n > 3*each+1 {
+			t.Fatalf("week %d: %d items are stored", week, n)
+		}
+		if _, err := s.Read(bg(t), room, 0); week > 3 && !errors.Is(err, logstore.ErrTooOld) {
+			t.Fatalf("week %d: a Read of the whole log = %v, want ErrTooOld", week, err)
+		}
+	}
+}
+
+// The floor passes what a pass has still to stamp, or is at the head when one begins: then META and the snapshot
+// are all there is to stamp.
+func TestRetentionAPassWhoseRestIsBelowTheFloor(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		floor uint64
+		early bool // the floor is there before the pass begins
+		kept  uint64
+	}{{"raised during the pass", 30, false, 29}, {"at the head", 40, true, 41}, {"within the first chunk", 39, true, 40}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRetRig(t)
+			s := r.store(0, dynamolog.WithRefreshChunk(3), dynamolog.WithFinishAfter(200*time.Millisecond))
+			const room = "overtaken"
+			compact := func() {
+				t.Helper()
+				if err := s.Compact(bg(t), room, tc.floor, 1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendN(t, s, room, 1, 40, 1)
+			if err := s.WriteSnapshot(bg(t), room, tc.floor, 1, []byte("s")); err != nil {
+				t.Fatal(err)
+			}
+			if tc.early {
+				compact()
+			}
+			old := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+			r.clock.Advance(5 * day)
+			appendN(t, s, room, 41, 41, 1) // it stamps 12 events itself, 29 to 40, and leaves the rest to the background
+			next, under := numAttr(t, r.metaItem(t, room), "ref_next")
+			if under == tc.early || under && next != 28 {
+				t.Fatalf("a pass is under way: %v, with %d the next to stamp", under, next)
+			}
+			if !tc.early {
+				compact()
+			}
+			finished(t, s)
+
+			want := unix(r.clock.Now().Add(dynamolog.DefaultRetention))
+			m := r.metaItem(t, room)
+			if live, _ := numAttr(t, m, "live_exp"); m["ref_next"] != nil || live != want {
+				t.Fatalf("the pass is not over: %v", m)
+			}
+			for _, it := range r.items(t, r.tables.Log, room) {
+				seq, _ := numAttr(t, it, "room_seq")
+				x, _ := numAttr(t, it, "expires_at")
+				if kept := seq == 0 || seq >= tc.kept; kept && x != want || !kept && x != old {
+					t.Errorf("item %d expires at %d; kept: %v (%d or %d)", seq, x, kept, want, old)
+				}
+			}
+			r.clock.Advance(12 * day)
+			r.reap(t)
+			wantLog(t, s, room, tc.floor, 41)
+			appendN(t, s, room, 42, 42, 1)
+			wantLog(t, s, room, tc.floor, 42)
+			if _, seq, ok, err := s.ReadSnapshot(bg(t), room); err != nil || !ok || seq != tc.floor {
+				t.Fatalf("the snapshot is at %d, %v, %v", seq, ok, err)
+			}
+			finished(t, s)
+		})
+	}
+}
