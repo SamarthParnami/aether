@@ -6,18 +6,21 @@ import re
 from collections.abc import Generator, Mapping
 from http import HTTPStatus
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+from time import monotonic
 from typing import Any
 
 import httpx
 
 from ._errors import AetherError
-from ._secret import Secret, without_secrets
+from ._secret import Secret, Token, without_secrets, without_tokens
 
 # One try may take this long, in seconds. An answer takes a few milliseconds, so by then it is not
 # coming. httpx counts each of its steps by itself, so the clients look at the whole.
 TRY = 2.0
 # The second try waits this long, at random.
 _PAUSE = (0.05, 0.5)
+# Time alone brings back one second try in so many seconds: at most so many more calls in an outage.
+_TRY_BACK = 20.0
 # As many connections as there are calls: whoever waits here is a user who waits to get in.
 _LIMITS = httpx.Limits(max_connections=None, max_keepalive_connections=100)
 # What Aether's own codes look like. Something in between may have a "code" too.
@@ -73,29 +76,36 @@ class _Tries:
 
     One helps when a server just went away, as in every deploy. While all of Aether is down it would
     only double the calls, at the moment when every app asks its backend again and again: so
-    failures use up the tries, and only answers bring them back.
+    failures use up the tries, and only answers bring them back, or time, for a backend that has
+    little to ask.
     """
 
     def __init__(self) -> None:
         self._left = 10.0
+        self._at = monotonic()
+
+    def _add(self, tries: float) -> None:
+        now = monotonic()
+        self._left = max(0.0, min(10.0, self._left + (now - self._at) / _TRY_BACK) + tries)
+        self._at = now
 
     def answered(self) -> None:
-        self._left = min(10.0, self._left + 0.1)
+        self._add(0.1)
 
     def failed(self) -> bool:
         """Count a failure, and say if it may be tried again."""
-        self._left = max(0.0, self._left - 1)
+        self._add(-1.0)
         return self._left > 5
 
 
 class _Bearer(httpx.Auth):
-    """Puts the secret into the request at the last moment.
+    """Puts the secret, or the token, into the request at the last moment.
 
     As an ordinary header it would be a local variable of half a dozen functions, and a crash report
     that collects those would have it.
     """
 
-    def __init__(self, secret: Secret) -> None:
+    def __init__(self, secret: Secret | Token) -> None:
         self._secret = secret
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
@@ -114,7 +124,9 @@ class _Calls:
         self._auth = _Bearer(secret)
         self._tries = _Tries()
 
-    def _request(self, path: str, body: Mapping[str, object]) -> dict[str, Any]:
+    def _request(
+        self, path: str, body: Mapping[str, object], token: Token | None
+    ) -> dict[str, Any]:
         try:
             content = json.dumps(body)
         except (TypeError, ValueError) as err:
@@ -124,7 +136,7 @@ class _Calls:
             "url": self._url + path,
             "content": content,
             "headers": {"Content-Type": "application/json"},
-            "auth": self._auth,
+            "auth": _Bearer(token) if token else self._auth,
             # Following a redirect would send the secret to wherever it points.
             "follow_redirects": False,
         }
@@ -138,14 +150,16 @@ class _Calls:
 
     def _unreachable(self, err: httpx.RequestError | TimeoutError) -> AetherError:
         # Only its text, and cleaned: it can quote what came back, and has the whole request.
-        why = without_secrets(f"{type(err).__name__}: {err}".removesuffix(": "))
+        why = without_tokens(f"{type(err).__name__}: {err}".removesuffix(": "))
         return AetherError("UNAVAILABLE", f"could not reach Aether: {why}", retryable=True)
 
     def _read(self, response: httpx.Response) -> Answer:
-        # Whatever answered was sent the secret, so make sure that it is not in what it says.
+        # Whatever answered was sent the secret or the token, so make sure that it is not in what it
+        # says. Only a good answer may have a token: the one that was asked for.
+        status = response.status_code
+        clean = without_secrets if status == HTTPStatus.OK else without_tokens
         # JSON is UTF-8, whatever the answer says of itself.
-        text = without_secrets(response.content.decode("utf-8", "replace"))
-        status, answer = response.status_code, _json_object(text)
+        answer = _json_object(clean(response.content.decode("utf-8", "replace")))
         if status == HTTPStatus.OK and answer is not None:
             self._tries.answered()
             return answer
@@ -156,7 +170,10 @@ class _Calls:
         code = (answer or {}).get("code")
         if isinstance(code, str) and _CODE.fullmatch(code):
             raise AetherError(code, _message(answer, code))
-        message = f"got {status} from something that is not Aether's token address: check url"
+        message = (
+            f"got {status} from something that is not Aether's address for backends, "
+            "or too old for this: check url"
+        )
         raise AetherError("UNEXPECTED_ANSWER", message)
 
 

@@ -1,4 +1,4 @@
-"""A backend's secret: its form, and a wrapper that does not show it."""
+"""A backend's secret and its token, in wrappers that do not show them."""
 
 import re
 import zlib
@@ -33,6 +33,27 @@ class Secret:
 
     def __repr__(self) -> str:
         return "Secret(aether_sk_…)"
+
+
+class Token:
+    """Holds the backend's own token in the same way."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def reveal(self) -> str:
+        """Return the token itself, for the one header that it goes into."""
+        return self._value
+
+    def __repr__(self) -> str:
+        return "Token(eyJ…)"
+
+
+def without_tokens(text: str) -> str:
+    """Take out any token, and any secret. Not for whole answers: one of them brings the token."""
+    return re.sub(r"eyJ[\w-]*(\.[\w-]*){0,2}", "eyJ…", without_secrets(text), flags=re.ASCII)
 
 
 def without_secrets(text: str) -> str:

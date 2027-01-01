@@ -1,7 +1,7 @@
 # aether-rt
 
-Aether for your backend, on Python 3.11 or newer. For now it does one thing: it gets the tokens that sign
-your users in. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
+Aether for your backend, on Python 3.11 or newer. It gets the tokens that sign your users in, and it can act in
+a room without joining it. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
 
 ```bash
 pip install aether-rt
@@ -84,6 +84,36 @@ package never show it when they are printed, and it goes to no proxy that the en
 `DEBUG`, though, `httpcore` logs an answer that is not
 HTTP as it came, and a wrong `url` can lead to something that sends back what it got.
 
+## Act in a room
+
+<!-- runs: room.py -->
+
+```python
+import os
+
+from aether_rt import Aether
+
+with Aether(os.environ["AETHER_URL"], secret=os.environ["AETHER_SECRET"]) as aether:
+    room = aether.room("maths-7b")
+    room.set_slide(deck_id="algebra-1", slide_index=0, idempotency_key=f"start-{lesson_id}")
+    room.set_muted("user-42", True)
+    room.set_hand("user-42", False)
+    room.set_value("title", "Fractions")
+```
+
+With `AsyncAether` it is the same, and you `await` each. Each is one request. When it is done the room has it for
+good: everybody in it sees it, and whoever joins later too. Nobody has to be there.
+
+- **Your secret must allow the role `admin`**, and the room. One that may only sign in students and tutors
+  cannot act in a room itself.
+- **`idempotency_key`** makes a repeat count once: if a job runs again, or two copies of your backend do the same.
+  Name what it is for. It goes by the key alone, for your backend and this room: the same key with another slide
+  does nothing. Without a key every call counts.
+- **After an error that is `retryable`** the call may have got through all the same. With a key you can simply make it
+  again. The package's own second try never counts twice, with a key or without.
+- Calls that are under way at the same time may arrive in either order.
+- The package gets a token of its own for this, for 5 minutes, and uses it for every call.
+
 ## When it fails
 
 Every error is an `AetherError` with a `code` that stays the same, and `retryable`.
@@ -92,7 +122,7 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 |---|---|---|
 | `UNAVAILABLE` | yes | Aether cannot be reached, or cannot answer now. |
 | `SECRET_REFUSED` | no | Aether does not know this secret, or no longer. Put the current one in the settings. |
-| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length. |
+| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length, or not act in that room. |
 | `INVALID_REQUEST` | no | This can never work, such as an empty user id. The message says why. |
 | `INVALID_OPTIONS` | no | The client got something it cannot use. |
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
