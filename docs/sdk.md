@@ -35,17 +35,25 @@ const app = express();
 
 app.post('/aether-token', express.json(), async (req, res) => {
   const { roomId } = req.body as { roomId: string };
-  const user = await requireUser(req); // yours: who is signed in?
-  await requireMember(user, roomId); // yours: are they in this class?
-  res.json(
-    await aether.tokens.create({
-      participantId: user.id,
-      name: user.name,
-      role: user.teaches ? 'tutor' : 'student',
-      rooms: [roomId],
-      ttl: '1h',
-    }),
-  );
+  try {
+    const user = await currentUser(req); // yours: who is signed in, and
+    if (!user || !(await isMember(user, roomId))) {
+      res.sendStatus(403); // may they be in this class?
+      return;
+    }
+    res.json(
+      await aether.tokens.create({
+        participantId: user.id,
+        name: user.name,
+        role: user.teaches ? 'tutor' : 'student',
+        rooms: [roomId],
+        ttl: '1h',
+      }),
+    );
+  } catch (err) {
+    console.error(err);
+    res.sendStatus(503); // not now: the app asks again by itself
+  }
 });
 
 app.listen(process.env.PORT);
@@ -76,7 +84,7 @@ const client = createClient({
       body: JSON.stringify({ roomId }),
       signal: AbortSignal.timeout(8_000),
     });
-    if (res.status === 401) return null; // signed out: the room closes
+    if (res.status === 403) return null; // they may not come in: the room closes
     if (!res.ok) throw new Error(`no token: ${res.status}`); // not now: the room tries again
     return (await res.json()) as { token: string; expiresInSeconds: number };
   },
@@ -94,8 +102,9 @@ function App() {
 
 function Lesson() {
   const [slide, setSlide, { pending, error }] = useSlide();
-  const { status } = useConnection();
+  const { status, error: refused } = useConnection();
   const index = slide?.slideIndex ?? 0;
+  if (refused) return <p>You are not in this class.</p>;
   return (
     <main>
       <h1>Slide {index + 1}</h1>
@@ -119,8 +128,9 @@ up by itself.
 ## Good to know
 
 - **Ask Aether for a token each time your app asks you.** Do not keep them: a token says who may enter now.
-- **When your backend has no token to give, answer with an error**, such as a 503. Only answer 401 when the
-  user is signed out, because then the room closes for good.
+- **When your backend has no token to give, answer with an error**, such as the 503 above. The
+  app goes on trying by itself. Only for somebody who may not come in let `getToken` return `null`: the
+  room then closes for good.
 - While Aether cannot be reached, each app asks your backend for a new token on every try: about 16 times
   a minute from a browser, up to 60 from a phone on screen.
 - The packages all have the same version number. Use the same one for all of them.
