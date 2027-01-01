@@ -63,7 +63,7 @@ import {
 import { type DescMessage, fromBinary, type MessageShape, toBinary } from '@bufbuild/protobuf';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 
-import type { Client } from './client.js';
+import type { Client, Session } from './client.js';
 import { decodeServerMessage, encodeClientMessage } from './codec.js';
 import { mistakeCode, type Platform, platformWith, timeSince } from './platform.js';
 import { TokenRefresh } from './refresh.js';
@@ -93,6 +93,11 @@ export interface RoomOptions {
    * the old one then serves until it ends.
    */
   onError?: (code: string, message: string) => void;
+  /**
+   * False for a Room that needs no signals of others (cursors, presence): the server then does not send
+   * them. An older server does all the same.
+   */
+  signals?: boolean;
   /** Invoked for each received Ephemeral (another client's broadcast). Lossy — best-effort only. */
   onEphemeral?: (originClientId: string, body: EphemeralBody) => void;
   /** Invoked when the room's live/frozen status changes (false = FROZEN / re-homing). */
@@ -159,6 +164,9 @@ export type ConnectionStatus =
   | 'frozen'
   | 'reconnecting'
   | 'closed';
+
+/** Receives each durable event once, in order, when it is part of the state: see {@link Room.subscribeEvent}. */
+export type EventListener = (event: Event) => void;
 
 /** Receives another client's broadcast (and our own, echoed back). Lossy: best-effort only. */
 export type EphemeralListener = (originClientId: string, body: EphemeralBody) => void;
@@ -254,6 +262,17 @@ export class RemovedError extends Error {
   }
 }
 
+/** The server will never let this session into the room, whatever it is for that the `code` says. */
+export class JoinRejectedError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+  ) {
+    super(`join rejected: ${code}: ${message}`);
+    this.name = 'JoinRejectedError';
+  }
+}
+
 /**
  * A commit a live server ignored {@link RoomOptions.commitMaxAttempts} times without ever acking it.
  *
@@ -309,6 +328,8 @@ export class Room {
    * the owner counts writes per client_id, and would take one Room's write for the other's.
    */
   private readonly nonce: string;
+  private readonly session: Session | undefined; // the nonce is its own, and so is the count of writes
+  private readonly signals: boolean;
   private readonly onError: ((code: string, message: string) => void) | undefined;
   private readonly onEphemeral: ((originClientId: string, body: EphemeralBody) => void) | undefined;
   private readonly onStatus: ((live: boolean) => void) | undefined;
@@ -361,6 +382,8 @@ export class Room {
   private readonly pings = new Map<string, Waiter>();
   private readonly outstanding = new Map<bigint, Outstanding>(); // client_seq → un-acked commit
   private readonly listeners = new Listeners<[]>();
+  private readonly eventListeners = new Listeners<Parameters<EventListener>>();
+  private readonly resetListeners = new Listeners<[]>();
   private readonly connectionListeners = new Listeners<[]>();
   private readonly ephemeralListeners = new Listeners<Parameters<EphemeralListener>>();
   private readonly refusalListeners = new Listeners<[reason: NackReason]>();
@@ -375,14 +398,17 @@ export class Room {
     this.platform = platformWith(opts.platform, client?.platform);
     this.dial = client ? client.dialer(opts.roomId) : (opts as RoomOptions).dial;
     this.roomId = opts.roomId;
-    this.nonce = this.platform.randomId();
+    this.session = client?.session;
+    this.nonce = this.session?.nonce ?? this.platform.randomId();
+    this.signals = opts.signals ?? true;
     this.onError = opts.onError;
     this.onEphemeral = opts.onEphemeral;
     this.onStatus = opts.onStatus;
     this.reconnectDelayMs = opts.reconnectDelayMs ?? client?.reconnectDelayMs ?? backoff(5000);
     this.commitRetryMs = delayOrOff(opts.commitRetryMs ?? 5000);
     this.commitMaxAttempts = opts.commitMaxAttempts ?? 10;
-    this.keepAliveMs = delayOrOff(opts.keepAliveMs ?? 30_000);
+    // A shared connection is looked after by whoever shares it out.
+    this.keepAliveMs = this.session ? 0 : delayOrOff(opts.keepAliveMs ?? 30_000);
     this.responseTimeoutMs = delayOrOff(opts.responseTimeoutMs ?? 10_000);
     this.refresh = new TokenRefresh({
       send: (token) => this.send({ case: 'refresh', value: { token } }),
@@ -490,6 +516,20 @@ export class Room {
     return this.listeners.add(fn);
   }
 
+  /**
+   * Subscribe to the events themselves: each one once, in order, and after the state has it. Those that
+   * were missed while the connection was gone come after a reconnect. Only if it was gone for so long that
+   * the server keeps no more of them is the state replaced as a whole: see {@link subscribeReset}.
+   */
+  subscribeEvent(fn: EventListener): () => void {
+    return this.eventListeners.add(fn);
+  }
+
+  /** The state was replaced as a whole, and the events in between will not come: read it again. */
+  subscribeReset(fn: StateListener): () => void {
+    return this.resetListeners.add(fn);
+  }
+
   /** Subscribe to changes of {@link status} or {@link pendingCommits}; returns an unsubscribe. */
   subscribeConnection(fn: StateListener): () => void {
     return this.connectionListeners.add(fn);
@@ -532,7 +572,7 @@ export class Room {
     }
     if (!this.isLive() && this.outstanding.size >= MAX_WAITING_COMMITS && !this.replaces(copy))
       return Promise.reject(new QueueFullError());
-    this.clientSeq += 1n;
+    this.clientSeq = this.session ? this.session.nextSeq() : this.clientSeq + 1n;
     const seq = this.clientSeq;
     return new Promise<void>((resolve, reject) => {
       const waiters = [{ resolve, reject }];
@@ -891,7 +931,7 @@ export class Room {
     if (code === 'INVALID' || code === 'PERMISSION_DENIED') {
       // Terminal: this session can never join.
       const removed = reason === ErrorReason.REMOVED;
-      this.refuse(removed ? new RemovedError() : new Error(`join rejected: ${code}: ${message}`));
+      this.refuse(removed ? new RemovedError() : new JoinRejectedError(code, message));
       return;
     }
 
@@ -909,6 +949,7 @@ export class Room {
     // its snapshot would rewind state already applied. It changes no state, identity, handshake
     // timer or write; like every frame, it still counts as hearing from the server (receive()).
     if (!this.joinPending) return;
+    const before = this.clientIdValue;
     this.clientIdValue = j.clientId;
     this.presenceIntervalValue = j.presenceIntervalSeconds;
     this.joinPending = false;
@@ -946,6 +987,7 @@ export class Room {
     // events after `cursor` to backfill.
     this.setLive(true);
     this.bump();
+    if (j.snapshot && before !== undefined) this.resetListeners.emit();
     this.joinWaiter?.resolve(); // resolves the first connect(); a no-op on later reconnects
     this.joinWaiter = undefined;
     if (j.snapshot) this.settleUpTo(j.lastClientSeq);
@@ -953,7 +995,8 @@ export class Room {
   }
 
   private onEvent(e: Event): void {
-    // The owner leaves room_id empty on events. No ambiguity: each Room has a socket of its own.
+    // An older owner leaves room_id empty on events. No ambiguity: each Room has a socket of its own, or one
+    // that hands it only what is its own.
     if (e.roomId !== '' && e.roomId !== this.roomId) return;
     // Fan-out is the ack: our own committed event returning resolves the outstanding commit. This runs
     // BEFORE the replay/gap gates below on purpose — the ack signals DURABILITY (the commit is in the
@@ -981,6 +1024,7 @@ export class Room {
     }
     this.cursor = e.roomSeq;
     this.gapStreak = 0;
+    this.eventListeners.emit(e);
     this.bump();
   }
 
@@ -1176,7 +1220,14 @@ export class Room {
 
   private sendJoin(fromSeq: bigint): void {
     this.joinPending = true;
-    this.send({ case: 'join', value: { roomId: this.roomId, fromSeq, sessionNonce: this.nonce } });
+    const value = {
+      roomId: this.roomId,
+      fromSeq,
+      sessionNonce: this.nonce,
+      shared: this.session !== undefined,
+      withoutSignals: !this.signals,
+    };
+    this.send({ case: 'join', value });
   }
 
   private sendCommit(clientSeq: bigint, body: EventBody): void {

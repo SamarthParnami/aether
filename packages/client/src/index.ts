@@ -17,5 +17,6 @@ export {
   timeSince,
 } from './platform.js';
 export * from './room.js';
+export * from './shared.js';
 export * from './store.js';
 export * from './transport.js';
