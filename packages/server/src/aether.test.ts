@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { inspect } from 'node:util';
+import { format, inspect } from 'node:util';
 
 import type { ClientOptions } from '@aether-rt/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -350,7 +350,7 @@ describe('the secret', () => {
         inspect(thing, { depth: 20, showHidden: true }),
         JSON.stringify(thing),
         JSON.stringify(thing, Object.getOwnPropertyNames(thing)),
-        String(thing),
+        format('%s', thing),
       ].join('\n');
       expect(printed).not.toContain(secret);
       expect(printed).not.toContain(secret.slice(10, 30));
