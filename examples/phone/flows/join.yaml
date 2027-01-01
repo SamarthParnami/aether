@@ -1,3 +1,6 @@
+# Every wait in these flows is up to a minute: on a busy machine Maestro has taken half a minute to read the
+# screen once, and a wait ends as soon as it sees what it waits for. How long the SDK itself takes is measured
+# by the test, not here.
 appId: ${APP_ID}
 ---
 # Before the app starts: a flow that fails from here on is not tried again.
@@ -14,5 +17,5 @@ appId: ${APP_ID}
 - pressKey: Enter
 - extendedWaitUntil:
     visible: 'Status: live'
-    timeout: 30000
+    timeout: 60000
 - runScript: { file: tell.js, env: { STEP: joined } }

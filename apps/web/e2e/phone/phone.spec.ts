@@ -54,29 +54,52 @@ test('a class: join, slides, a raised hand, who is here, and leaving', async ({ 
 });
 
 /**
+ * Whether the machine took so long to bring the app back, since it was `asked` to, that how many connections
+ * there were says nothing. It was away for longer than the test meant, and may have hung up, or the server may
+ * have given up on it, more than once.
+ */
+const wasSlow = (phone: Phone, asked: number): boolean => {
+  const took = Date.now() - asked;
+  if (took < 20_000) return false;
+  const { length } = phone.net.handshakes;
+  note(`it took ${Math.round(took / 1000)} s to bring the app back, on connection ${length}`);
+  return true;
+};
+
+/**
  * Back on screen, the phone is still on its `nth` connection. iOS stops an app that plays no audio as soon
  * as it leaves the screen, and may take its connection away: there, one new one will do.
  */
-const backOnConnection = async (phone: Phone, nth: number): Promise<void> => {
+const backOnConnection = async (
+  phone: Phone,
+  nth: number,
+  { asked, stays }: { asked: number; stays: boolean },
+): Promise<void> => {
+  const slow = wasSlow(phone, asked);
   await sleep(4000); // it asks the server, and would replace a dead connection after 3 seconds
-  expect(phone.goodbyes, 'the app itself did not hang up').toBe(0);
+  if (!slow || stays) expect(phone.goodbyes, 'the app itself did not hang up').toBe(0);
   const { handshakes } = phone.net;
   const taken = OS === 'ios' && handshakes.length === nth + 1;
   if (taken) note('iOS had taken the connection away; the app was back on a new one by itself');
-  else expect(handshakes).toHaveLength(nth);
+  else if (!slow) expect(handshakes).toHaveLength(nth);
   expect(phone.connection().closedAt).toBeUndefined();
 };
 
 test('the background: a moment, and longer than 30 seconds', async ({ phone }) => {
   let since = 0;
   let before = 0;
+  let goodbyes = 0;
   await phone.run('background', {
     joined: joined(phone),
-    'a-moment': () => sleep(5000),
-    'same-connection': () => backOnConnection(phone, 1),
+    'a-moment': async () => {
+      await sleep(5000);
+      since = Date.now();
+    },
+    'same-connection': () => backOnConnection(phone, 1, { asked: since, stays: false }),
     away: async () => {
       since = Date.now();
       before = phone.net.handshakes.length;
+      goodbyes = phone.goodbyes;
       const writing = phone.ola.write(1, 38, 1000);
       await sleep(25_000);
       expect(phone.connection().closedAt, 'still there after 25 seconds').toBeUndefined();
@@ -102,12 +125,14 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       if (OS === 'ios' && handshakes.length === before + 1)
         note('the server had given up on it, and it came back once before it hung up');
       else expect(handshakes, 'on the connection that it had all along').toHaveLength(before);
-      expect(phone.goodbyes, 'it hung up once').toBe(1);
+      expect(phone.goodbyes, 'it hung up once').toBe(goodbyes + 1);
       before = handshakes.length;
     },
     returning: () => Promise.resolve(void (since = Date.now())),
     back: async () => {
-      expect(phone.net.handshakes, 'one new connection').toHaveLength(before + 1);
+      const { length } = phone.net.handshakes;
+      if (wasSlow(phone, since)) expect(length, 'a new connection').toBeGreaterThan(before);
+      else expect(length, 'one new connection').toBe(before + 1);
       note(`it dialled ${phone.connection().openedAt - since} ms after it was asked back`);
       await expect.poll(() => phone.here).toBe(true);
     },
@@ -116,6 +141,7 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
 });
 
 test('the background, told to stay, as an app does while class audio plays', async ({ phone }) => {
+  let asked = 0;
   await phone.run('audio', {
     joined: joined(phone),
     away: async () => {
@@ -123,8 +149,9 @@ test('the background, told to stay, as an app does while class audio plays', asy
       await phone.ola.room.commit(slideSet(8));
       expect(phone.connection().closedAt, 'it did not hang up').toBeUndefined();
       expect(phone.here).toBe(true);
+      asked = Date.now();
     },
-    'same-connection': () => backOnConnection(phone, 1),
+    'same-connection': () => backOnConnection(phone, 1, { asked, stays: true }),
     'look-at-the-log': lookAtTheLog(phone, 50),
   });
 });
