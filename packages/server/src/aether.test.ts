@@ -27,9 +27,9 @@ interface Call {
 class FakeAether {
   calls: Call[] = [];
   answers: ((res: ServerResponse) => void)[] = [];
-  /** What it says while `answers` is empty: 200 and this, or the status and the body, or else 503. */
+  /** What it says while `answers` is empty: by the path, 200 and this, or 503. Or what `by` does. */
   byPath: Record<string, unknown> = {};
-  byPathStatus: Record<string, [number, unknown]> = {};
+  by: ((call: Call, res: ServerResponse) => void) | undefined;
   private server = createServer((req, res) => void this.take(req, res));
 
   async listen(port = 0): Promise<string> {
@@ -55,25 +55,26 @@ class FakeAether {
   private async take(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let text = '';
     for await (const chunk of req) text += String(chunk);
-    this.calls.push({
+    const call: Call = {
       method: req.method,
       path: req.url,
       authorization: req.headers.authorization,
       body: text ? JSON.parse(text) : undefined,
-    });
+    };
+    this.calls.push(call);
     const answer = this.answers.length > 1 ? this.answers.shift() : this.answers[0];
     const { url = '' } = req;
     if (answer) answer(res);
-    else if (Object.keys(this.byPath).length) {
-      const [status, body] =
-        this.byPathStatus[url] ?? (url in this.byPath ? [200, this.byPath[url]] : [503, {}]);
-      res.writeHead(status).end(JSON.stringify(body));
-    } // none: never answers
+    else if (this.by) this.by(call, res);
+    else if (Object.keys(this.byPath).length)
+      res.writeHead(url in this.byPath ? 200 : 503).end(JSON.stringify(this.byPath[url] ?? {}));
+    // none: never answers
   }
 }
 
 const SLIDE = { deckId: 'algebra-1', slideIndex: 3 };
 const WRITTEN = { repeated: false, roomSeq: 7 };
+const REFUSED = { code: 'TOKEN_REFUSED', message: 'no' };
 const own = (n: number, expiresInSeconds = 300): object => ({
   token: `eyJhbGci.eyJ${n}.sig${n}`,
   expiresInSeconds,
@@ -270,9 +271,11 @@ describe('aether.room', () => {
       fake.answers = [];
       fake.byPath = { '/v1/commit': WRITTEN }; // and 503 for the rest
       await room.setSlide(SLIDE);
+      // It tried twice, and nobody waited for it: that must not end the process.
       await vi.waitFor(() =>
-        expect(sent().filter((c) => c.includes('service-token'))).toHaveLength(2),
+        expect(sent().filter((c) => c.includes('service-token'))).toHaveLength(3),
       );
+      await new Promise((done) => setTimeout(done, 50));
       vi.advanceTimersByTime(39_000);
       expect(await failure(room.setSlide(SLIDE))).toMatchObject({ code: 'UNAVAILABLE' });
     } finally {
@@ -281,8 +284,7 @@ describe('aether.room', () => {
   });
 
   it('gets a new token when Aether refuses the one it has, once', async () => {
-    const refused = { code: 'TOKEN_REFUSED', message: 'no' };
-    fake.says(200, own(1)).says(401, refused).says(200, own(2)).says(200, WRITTEN);
+    fake.says(200, own(1)).says(401, REFUSED).says(200, own(2)).says(200, WRITTEN);
     const room = new Aether({ url, secret }).room('maths-7b');
     await room.setSlide(SLIDE);
     expect(sent().map((c) => c.replace(secret, 'secret'))).toEqual([
@@ -295,14 +297,29 @@ describe('aether.room', () => {
     expect(second).toEqual(first);
 
     fake.answers = [];
-    fake.byPath = { '/v1/service-token': own(3) };
-    fake.byPathStatus = { '/v1/commit': [401, refused] };
+    fake.says(401, REFUSED).says(200, own(3)).says(401, REFUSED);
     const before = fake.calls.length;
     expect(await failure(room.setSlide(SLIDE))).toMatchObject({
       code: 'UNAVAILABLE',
       retryable: true,
     });
     expect(fake.calls.length - before).toBe(3); // refused, a new token, refused
+  });
+
+  it('gets one new token when many calls are refused, one later than the other', async () => {
+    fake.says(200, own(1)).says(200, WRITTEN);
+    const room = new Aether({ url, secret }).room('maths-7b');
+    await room.setSlide(SLIDE);
+    let wait = 0;
+    fake.answers = [];
+    fake.by = (call, res) => {
+      const old = call.authorization?.endsWith('sig1');
+      const [status, body] =
+        call.path === '/v1/service-token' ? [200, own(2)] : old ? [401, REFUSED] : [200, WRITTEN];
+      setTimeout(() => res.writeHead(status).end(JSON.stringify(body)), old ? (wait += 60) : 0);
+    };
+    await Promise.all([1, 2, 3].map(() => room.setSlide(SLIDE)));
+    expect(sent().filter((c) => c.includes('service-token'))).toHaveLength(2);
   });
 
   it('says why a secret cannot act in a room', async () => {
