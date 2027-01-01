@@ -16,7 +16,6 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/coord"
-	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
@@ -43,8 +42,8 @@ func wantSentAway(ctx context.Context, t *testing.T, who string, ws *websocket.C
 	for {
 		_, data, err := ws.Read(ctx)
 		if err != nil {
-			if code := websocket.CloseStatus(err); code != gateway.CloseRemoved {
-				t.Errorf("%s: the connection ended with %v (%v), want %d", who, code, err, gateway.CloseRemoved)
+			if code := websocket.CloseStatus(err); code != 4403 { // the SDKs know it by this number
+				t.Errorf("%s: the connection ended with %v (%v), want 4403", who, code, err)
 			}
 			return
 		}
@@ -176,4 +175,59 @@ func TestARemovalThatTheJoinCouldNotAskFor(t *testing.T) {
 	if len(owner.from) != 0 {
 		t.Error("something was streamed to them")
 	}
+}
+
+// strictOwner lets everybody join, and refuses the stream of sam, like an owner that takes over from one too
+// old to know of removals. It notes who it is told each request is from.
+type strictOwner struct {
+	aetherv1connect.UnimplementedRoomServiceHandler
+	refuse chan struct{}
+	commit chan string
+}
+
+func (o *strictOwner) GetSnapshot(
+	context.Context, *connect.Request[aetherv1.GetSnapshotRequest],
+) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
+	return connect.NewResponse(&aetherv1.GetSnapshotResponse{RoomSeq: 9}), nil
+}
+
+func (o *strictOwner) Commit(
+	_ context.Context, req *connect.Request[aetherv1.CommitRequest],
+) (*connect.Response[aetherv1.CommitResponse], error) {
+	o.commit <- req.Msg.GetParticipantId()
+	return connect.NewResponse(&aetherv1.CommitResponse{}), nil
+}
+
+func (o *strictOwner) Subscribe(
+	ctx context.Context, req *connect.Request[aetherv1.SubscribeRequest], _ *connect.ServerStream[aetherv1.SubscribeResponse],
+) error {
+	select {
+	case <-o.refuse:
+	case <-ctx.Done():
+	}
+	if req.Msg.GetParticipantId() == "sam" {
+		return connect.NewError(connect.CodePermissionDenied, errors.New("removed"))
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestTheOwnerIsToldWhoCommitsAndWhoReads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	owner := &strictOwner{refuse: make(chan struct{}), commit: make(chan string, 1)}
+	mux := http.NewServeMux()
+	mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	co := coord.NewMemory()
+	mustClaim(t, co, "room", "A", srv.Listener.Addr().String(), time.Now(), time.Minute)
+	ws := dial(ctx, t, gatewayVia(t, co), "sam")
+	joinFrom(ctx, t, ws, 7)
+	sendCommit(ctx, t, ws, "room", 1, "v")
+	if who := next(ctx, t, "a Commit", owner.commit); who != "sam" {
+		t.Errorf("the commit is from %q, want sam", who)
+	}
+	close(owner.refuse)
+	wantSentAway(ctx, t, "sam", ws)
 }
