@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -369,6 +371,62 @@ func TestTheRoomsOfAConnectionHaveALimit(t *testing.T) {
 		if j := b.read().GetJoined(); j.GetRoomId() != "too many" {
 			t.Fatalf("once another was left = %v", j)
 		}
+	})
+}
+
+// A room that is joined again has one relay and not two, and what is left of the one before cannot end it. A room
+// that is left, or could not be joined, leaves nothing behind.
+func TestOneRoomHasOneSeat(t *testing.T) {
+	withBackend(t, func(b *backend) {
+		left := func(rooms int, lines ...string) {
+			b.Helper()
+			synctest.Wait()
+			b.conn.mu.Lock()
+			defer b.conn.mu.Unlock()
+			if got := slices.Sorted(maps.Keys(b.conn.lines)); b.conn.rooms != rooms || !slices.Equal(got, lines) {
+				b.Fatalf("%d rooms and the lines %q, want %d and %q", b.conn.rooms, got, rooms, lines)
+			}
+		}
+		b.join("b", 0, false)
+		b.read()
+		b.join("a", 0, false)
+		b.read()
+		synctest.Wait()
+		b.conn.mu.Lock()
+		before := b.conn.lines["a"].seat
+		b.conn.mu.Unlock()
+		b.join("a", 0, false)
+		b.read()
+		b.conn.unseat("a", before) // as its relay does when it ends
+		left(2, "a", "b")
+
+		b.write("a", 1)
+		b.commit("b", 1)
+		rooms := []string{b.read().GetEvent().GetRoomId(), b.read().GetEvent().GetRoomId()}
+		slices.Sort(rooms)
+		if !slices.Equal(rooms, []string{"a", "b"}) {
+			b.Fatalf("one event in each room came as %q", rooms)
+		}
+
+		sendLeave(t, b.client, "a")
+		left(1, "b")
+		b.write("a", 2)
+		b.commit("b", 2)
+		if ev := b.read().GetEvent(); ev.GetRoomId() != "b" {
+			b.Fatalf("after room a was left, this came: %v", ev)
+		}
+
+		// It has no owner, and nobody who would take it.
+		b.send(&aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{RoomId: "nobody's", SessionNonce: "n", Shared: true}}})
+		if e := b.read().GetError(); e.GetRoomId() != "nobody's" {
+			b.Fatalf("joining it = %v", e)
+		}
+		left(1, "b")
+		b.conn.mu.Lock()
+		seat := b.conn.lines["b"].seat
+		b.conn.mu.Unlock()
+		b.conn.unseat("b", seat) // when no frame of the room is being served
+		left(0)
 	})
 }
 
