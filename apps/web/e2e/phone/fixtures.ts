@@ -159,24 +159,33 @@ export class Phone {
       new URL(`../../../../examples/phone/results/${flow}`, import.meta.url),
     );
     const args = ['test', '--debug-output', results, '--flatten-debug-output', ...env];
-    if (driverIsThere && OS === 'ios') args.push('--no-reinstall-driver');
-    const maestro = (this.maestro = spawn(
-      process.env.MAESTRO ?? 'maestro',
-      [...args, `${FLOWS}${flow}.yaml`],
-      {
-        stdio: ['ignore', 'inherit', 'inherit'],
-        env: {
-          ...process.env,
-          MAESTRO_CLI_NO_ANALYTICS: '1',
-          MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
-          MAESTRO_DRIVER_STARTUP_TIMEOUT: '900000',
+    const start = async (): Promise<number> => {
+      const again = driverIsThere && OS === 'ios' ? ['--no-reinstall-driver'] : [];
+      const maestro = (this.maestro = spawn(
+        process.env.MAESTRO ?? 'maestro',
+        [...args, ...again, `${FLOWS}${flow}.yaml`],
+        {
+          stdio: ['ignore', 'inherit', 'inherit'],
+          env: {
+            ...process.env,
+            MAESTRO_CLI_NO_ANALYTICS: '1',
+            MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED: 'true',
+            MAESTRO_DRIVER_STARTUP_TIMEOUT: '900000',
+          },
         },
-      },
-    ));
-    const [code] = (await once(maestro, 'exit')) as [number];
+      ));
+      const [exit] = (await once(maestro, 'exit')) as [number];
+      driverIsThere = exit === 0;
+      return exit;
+    };
+    let code = await start();
+    // On a busy machine Maestro's own driver can crash before the flow begins. Then nothing was tested yet.
+    for (let n = 0; n < 2 && code !== 0 && called.size + this.net.accepted === 0; n++) {
+      note('Maestro broke off before the phone did anything: once more');
+      code = await start();
+    }
     control.closeAllConnections();
     control.close();
-    driverIsThere = code === 0;
     if (broken) throw broken as Error;
     expect(code, `the flow ${flow} got to its end`).toBe(0);
     expect([...called].sort(), 'and called every step').toEqual([...todo.keys()].sort());

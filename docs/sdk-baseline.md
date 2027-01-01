@@ -1,8 +1,9 @@
 # The SDK's size and speed: a baseline
 
 What the TypeScript SDK cost on the day it became one core for browsers, Node and React Native. These
-are measurements to compare with later, **not limits**: no check fails on them. (The web app has a
-limit of its own: `yarn check:size`.)
+are measurements to compare with later, **not limits**: no check fails on them. Only the size has one:
+`yarn check:sdk-size` fails when what an app downloads for the SDK outgrows it, on every pull request. (The
+demo app has a limit of its own: `yarn check:size`.)
 
 Run it again with `yarn baseline`. It takes under a minute.
 

@@ -141,6 +141,8 @@ jobs:
       - run: yarn format:check
       # Builds both module formats and loads each package via require() AND import().
       - run: yarn verify:dual-build
+      # What an app downloads for the SDK, against its limit.
+      - run: yarn check:sdk-size
 
   pr-title:
     name: pr-title
