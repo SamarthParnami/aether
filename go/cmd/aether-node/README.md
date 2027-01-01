@@ -10,6 +10,7 @@ task node                         # build bin/aether-node
 task node:chaos                   # build bin/aether-node-chaos (test-only hooks, see below)
 task node:image                   # container image (go/cmd/aether-node/Dockerfile, build from repo root)
 task node:image:multiarch         # linux/amd64 + linux/arm64 (Graviton), build cache only, never pushed
+aether-node new-secret -backend lesson-service   # make a secret for a backend: docs/sign-in.md
 ```
 
 `main.go` is a thin wrapper. The wiring lives in [`go/internal/node`](../../internal/node) so tests

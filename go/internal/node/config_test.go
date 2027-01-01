@@ -447,7 +447,7 @@ func TestMainExitsTwoForConfigProblemsFoundAtStart(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out strings.Builder
-			if code := Main([]string{"-dev"}, MapEnv(testEnv("n", extra)), &out); code != 2 {
+			if code := Main([]string{"-dev"}, MapEnv(testEnv("n", extra)), io.Discard, &out); code != 2 {
 				t.Fatalf("exit %d, want 2; output:\n%s", code, out.String())
 			}
 			if !strings.Contains(out.String(), "invalid configuration") {
@@ -513,7 +513,7 @@ func TestRedisOptions(t *testing.T) {
 	for _, path := range []string{empty, filepath.Join(t.TempDir(), "absent")} {
 		var out strings.Builder
 		env := testEnv("n", map[string]string{"AETHER_REDIS_ADDR": "127.0.0.1:6379", "AETHER_REDIS_PASSWORD_FILE": path})
-		if code := Main([]string{"-dev"}, MapEnv(env), &out); code != 2 || !strings.Contains(out.String(), "AETHER_REDIS_PASSWORD_FILE") {
+		if code := Main([]string{"-dev"}, MapEnv(env), io.Discard, &out); code != 2 || !strings.Contains(out.String(), "AETHER_REDIS_PASSWORD_FILE") {
 			t.Errorf("password file %s: exit %d, output %q; want 2 naming it", path, code, out.String())
 		}
 		if strings.Contains(out.String(), "s3cr") {

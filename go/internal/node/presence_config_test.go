@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -37,7 +38,7 @@ func TestPresenceIntervalSettings(t *testing.T) {
 				t.Fatalf("Load = %v, want an AETHER_PRESENCE_INTERVAL error", err)
 			}
 			var out strings.Builder
-			if code := Main([]string{"-dev"}, MapEnv(testEnv("n", env)), &out); code != 2 {
+			if code := Main([]string{"-dev"}, MapEnv(testEnv("n", env)), io.Discard, &out); code != 2 {
 				t.Fatalf("exit %d, want 2; output:\n%s", code, out.String())
 			}
 			if !strings.Contains(out.String(), "AETHER_PRESENCE_INTERVAL") {

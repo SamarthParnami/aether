@@ -103,10 +103,19 @@ func nackReasonFor(code string) aetherv1.NackReason {
 // CloseTokenExpired is the WebSocket close code sent, with reason CloseTokenExpiredReason, when a
 // connection's credentials expire (private range 4000–4999; mirrors HTTP 401). The client should
 // obtain a fresh token, then reconnect and resume from its cursor — nothing durable is lost.
+//
+// A revoked credential (Principal.Revoked) is closed with the same code, because the client has to do
+// the same, and with the reason CloseTokenRevokedReason, for logs.
 const (
 	CloseTokenExpired       websocket.StatusCode = 4401
 	CloseTokenExpiredReason                      = "token expired"
+	CloseTokenRevokedReason                      = "token revoked"
 )
+
+// DefaultRevokeSpread is the time over which the connections of a revoked credential are closed. One
+// secret can be behind every connection of a server, and each of them asks its backend for a new token
+// and comes straight back: 1,000 connections over a minute are 17 a second.
+const DefaultRevokeSpread = time.Minute
 
 // ExpiryClock is the time source for closing a connection at Principal.ExpiresAt.
 type ExpiryClock interface {
@@ -129,15 +138,30 @@ type statusCloser interface {
 // ExpiresAt is never served, and nothing at all is served once the grace has passed.
 const expiryGrace = time.Second
 
-// closeAtExpiry closes the connection when its principal's credentials expire (Principal.ExpiresAt),
-// so a token's lifetime bounds the session it opened rather than only the handshake.
-func (c *conn) closeAtExpiry(ctx context.Context) {
-	select {
-	case <-ctx.Done():
-		return
-	case <-c.srv.clock.After(c.principal.ExpiresAt.Sub(c.srv.clock.Now())):
+// closeWithCredential closes the connection when its principal's credentials expire
+// (Principal.ExpiresAt) or are revoked (Principal.Revoked), so a token's lifetime bounds the session it
+// opened rather than only the handshake.
+func (c *conn) closeWithCredential(ctx context.Context) {
+	var expired, myTurn <-chan time.Time // nil: not yet, or never
+	if !c.principal.ExpiresAt.IsZero() {
+		expired = c.srv.clock.After(c.principal.ExpiresAt.Sub(c.srv.clock.Now()))
 	}
-	c.expire()
+	revoked := c.principal.Revoked
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-expired:
+			c.expire()
+			return
+		case <-revoked:
+			revoked = nil // it stays closed: do not come here again
+			myTurn = c.srv.clock.After(time.Duration(c.srv.rng.Int64N(int64(c.srv.revokeSpread) + 1)))
+		case <-myTurn:
+			c.endCredential(CloseTokenRevokedReason)
+			return
+		}
+	}
 }
 
 // expiredAt reports whether a frame read at t arrived at or after the credential's expiry.
@@ -158,13 +182,15 @@ func (c *conn) pastExpiryGrace(t time.Time) bool {
 // gets no answer. The client reconnects with a fresh token and re-sends any commit that was never
 // acknowledged; dedup keeps that exactly-once. A PERMISSION_DENIED Nack would instead be final and
 // make the SDK drop a write that was merely late.
-func (c *conn) expire() {
+func (c *conn) expire() { c.endCredential(CloseTokenExpiredReason) }
+
+func (c *conn) endCredential(reason string) {
 	c.expireOnce.Do(func() {
 		// The order is load-bearing: close first, then cancel. coder/websocket closes the connection
 		// (context.AfterFunc) as soon as a Read's context is cancelled, so cancelling first races the
 		// 4401 close frame and the client may see an abnormal close instead of "token expired".
 		if sc, ok := c.ft.(statusCloser); ok {
-			_ = sc.closeWithStatus(CloseTokenExpired, CloseTokenExpiredReason)
+			_ = sc.closeWithStatus(CloseTokenExpired, reason)
 		}
 		c.cancel()
 	})
