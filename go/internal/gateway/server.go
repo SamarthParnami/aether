@@ -532,7 +532,8 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	// client_id is the HMAC-derived id above, never one from the frame: the mark GetSnapshot returns
 	// tells the client which of its commits are durable, so it may only ever be the caller's own.
 	fromSeq := join.GetFromSeq()
-	checked := true // that the client can go on from fromSeq
+	checked := true  // that the client can go on from fromSeq
+	var mark *uint64 // of the log that fromSeq is in
 	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: clientID, FromSeq: fromSeq, ParticipantId: c.who().ID}
 	var snap *aetherv1.GetSnapshotResponse // nil: resume
 	if fromSeq == 0 {
@@ -542,7 +543,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		if err := c.srv.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
 			resp, err := owner.GetSnapshot(ctx, connect.NewRequest(ask))
 			if err == nil {
-				snap = resp.Msg
+				snap, mark = resp.Msg, resp.Msg.LogMark
 			}
 			return err
 		}); err != nil {
@@ -567,8 +568,11 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
 			defer cancel()
 			resp, err := owner.GetSnapshot(cctx, connect.NewRequest(ask))
-			if err == nil && hasStartedOver(resp.Msg, fromSeq) {
-				snap = resp.Msg
+			if err == nil {
+				mark = resp.Msg.LogMark
+				if hasStartedOver(resp.Msg, fromSeq) {
+					snap = resp.Msg
+				}
 			}
 			return err
 		})
@@ -610,7 +614,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	// PAIRED ephemeral stream, and on an owner-side failure re-resolves the owner and re-subscribes
 	// both from the cursor — signalling FROZEN→LIVE. A single Leave/re-Join cancels it.
 	c.wg.Add(1)
-	go func() { defer c.wg.Done(); c.relay(relayCtx, room, fromSeq, checked) }()
+	go func() { defer c.wg.Done(); c.relay(relayCtx, room, fromSeq, checked, mark) }()
 }
 
 // relay supervises a room's live feed with auto-recovery, until ctx is cancelled (client Leave or
@@ -629,8 +633,9 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 // If the room started over, the client has to join again, for a snapshot (sendBackToJoin). checked says
 // that the Join could rule that out for fromSeq; if not, the owner is asked here before anything is
 // streamed. Once the relay knows, it does not subscribe again: the new log may have reached the cursor by
-// then, and the owner would take it.
-func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked bool) {
+// then, and an owner that has not seen the room start over would take it. mark is the owner's for the log
+// that fromSeq is in, and goes with every Subscribe.
+func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked bool, mark *uint64) {
 	cursor := fromSeq
 	startedOver := false
 	frozen := false
@@ -664,11 +669,13 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 				RoomId: roomID, FromSeq: cursor, ParticipantId: c.who().ID,
 			}))
 			checked, removed = err == nil, isRemoved(err)
-			startedOver = checked && hasStartedOver(resp.Msg, cursor)
+			if checked {
+				startedOver, mark = hasStartedOver(resp.Msg, cursor), resp.Msg.LogMark
+			}
 		}
 		if checked && !startedOver {
 			var why error
-			cursor, confirmed, why = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
+			cursor, confirmed, why = c.streamRoom(ctx, roomID, owner, cursor, mark, &frozen)
 			startedOver, removed = outOfRange(why), isRemoved(why)
 		}
 		if ctx.Err() != nil {
@@ -717,7 +724,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 // comes, so spawning the ephemeral relay after it would stall cursors/presence until the first
 // commit. Starting it first lets ephemerals flow immediately on join.
 func (c *conn) streamRoom(
-	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64, frozen *bool,
+	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64, mark *uint64, frozen *bool,
 ) (reached uint64, confirmed bool, why error) {
 	// Pair the ephemeral relay to this attempt: re-subscribed with the event stream, torn down with it.
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
@@ -731,7 +738,7 @@ func (c *conn) streamRoom(
 	go func() { defer c.wg.Done(); c.ephemeralRelay(attemptCtx, roomID, owner, jitter, attemptCancel) }()
 
 	stream, err := owner.Subscribe(attemptCtx, connect.NewRequest(&aetherv1.SubscribeRequest{
-		RoomId: roomID, FromSeq: cursor, WantReady: true, ParticipantId: c.who().ID,
+		RoomId: roomID, FromSeq: cursor, WantReady: true, ParticipantId: c.who().ID, LogMark: mark,
 	}))
 	if err != nil {
 		return cursor, false, err

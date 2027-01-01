@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -513,4 +514,48 @@ func TestALateReaderEndsNoStreamOfTheNewLog(t *testing.T) {
 		leave()
 		_ = settled(t, "the reader of the new log", fresh)
 	})
+}
+
+// A cursor is given out, the room starts over, and the new log passes the cursor before the stream from it is
+// opened. Nothing in the numbers shows that, but the mark that was given out with the cursor does.
+func TestAStreamOpenedAfterTheRoomStartedOverIsRefused(t *testing.T) {
+	log := &expiringLog{LogStore: logstore.NewMemory()}
+	rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal())
+	mustCommit(t, rt, "room", "teacher", 1)
+	before := rt.LogMark("room")
+	startOver(t, log, rt, 3)
+	after := rt.LogMark("room")
+	if before != 0 || after == 0 {
+		t.Fatalf("the marks are %d and %d, want 0 and another", before, after)
+	}
+	other := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(), roomruntime.WithNodeID("other")) // it saw nothing
+	stop := errors.New("that was the last one")
+	for _, tc := range []struct {
+		name string
+		rt   *roomruntime.Runtime
+		from uint64
+		mark *uint64
+		want []uint64 // nil: refused
+	}{
+		{"from the old log", rt, 1, &before, nil},
+		{"from the new log", rt, 1, &after, []uint64{2, 3}},
+		{"from the start", rt, 0, &before, []uint64{1, 2, 3}},
+		{"with no mark, as an older gateway", rt, 1, nil, []uint64{2, 3}},
+		{"at an owner that cannot know", other, 1, &after, []uint64{2, 3}},
+	} {
+		var got []uint64
+		ready := false
+		err := tc.rt.Tail(bg, "room", tc.from, func(ev *aetherv1.Event) error {
+			if got = append(got, ev.GetRoomSeq()); ev.GetRoomSeq() == 3 {
+				return stop
+			}
+			return nil
+		}, roomruntime.WithLogMark(tc.mark), roomruntime.WithTailReady(func() error { ready = true; return nil }))
+		switch {
+		case tc.want == nil && (!errors.Is(err, logstore.ErrCursorAhead) || got != nil || ready):
+			t.Errorf("%s: %v, ready %v, and then %v; want ErrCursorAhead and nothing", tc.name, got, ready, err)
+		case tc.want != nil && (!errors.Is(err, stop) || !slices.Equal(got, tc.want)):
+			t.Errorf("%s: %v, and then %v; want %v", tc.name, got, err, tc.want)
+		}
+	}
 }

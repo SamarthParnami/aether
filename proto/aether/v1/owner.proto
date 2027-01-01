@@ -113,6 +113,9 @@ message GetSnapshotResponse {
   // started_over answers a request with from_seq: that cursor is of a log that is gone, or of a part of it
   // that is, and this snapshot takes its place, whatever its room_seq (the new log may have grown past from_seq).
   bool started_over = 4;
+  // log_mark stands for the log that this answer is about, as far as this owner can tell one log of the room
+  // from the next. Hand it on in SubscribeRequest.log_mark. Unset: an older owner.
+  optional uint64 log_mark = 5;
 }
 
 message SubscribeRequest {
@@ -126,6 +129,9 @@ message SubscribeRequest {
   // participant_id is who the stream is for: see GetSnapshotRequest. It is checked once, when the stream
   // starts. A removal after that is an event in the stream, and the gateway's to act on.
   string participant_id = 4;
+  // log_mark is the one of the GetSnapshotResponse that from_seq goes back to. If the owner has seen the room
+  // start over since, the answer is OUT_OF_RANGE, even if the new log has grown past from_seq by now.
+  optional uint64 log_mark = 5;
 }
 
 // SubscribeResponse wraps a single streamed Event (named per the RPC for buf lint) — or, once, a

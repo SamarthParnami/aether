@@ -22,6 +22,7 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
+	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
@@ -533,4 +534,93 @@ func TestAClientThatWasAwayForLongIsGivenASnapshot(t *testing.T) {
 	}
 	commitAt(t, rt, 451)
 	wantNextEvent(ctx, t, ws, 452)
+}
+
+// heldOwner is an owner that the relay's Subscribe reaches late.
+type heldOwner struct {
+	aetherv1connect.RoomServiceHandler
+	came chan struct{} // a Subscribe is here
+	open chan struct{}
+	dumb atomic.Int64 // so many questions for a snapshot get no answer
+}
+
+func (o *heldOwner) GetSnapshot(
+	ctx context.Context, req *connect.Request[aetherv1.GetSnapshotRequest],
+) (*connect.Response[aetherv1.GetSnapshotResponse], error) {
+	if o.dumb.Add(-1) >= 0 {
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("not now"))
+	}
+	return o.RoomServiceHandler.GetSnapshot(ctx, req)
+}
+
+func (o *heldOwner) Subscribe(
+	ctx context.Context, req *connect.Request[aetherv1.SubscribeRequest], s *connect.ServerStream[aetherv1.SubscribeResponse],
+) error {
+	select {
+	case o.came <- struct{}{}:
+	default:
+	}
+	select {
+	case <-o.open:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return o.RoomServiceHandler.Subscribe(ctx, req, s)
+}
+
+// Between the Joined and the start of its stream the room starts over, and the new log passes the client's
+// cursor. The client may not be sent the new events for the state of the old log: it is sent back for a new one.
+func TestARoomThatStartsOverBeforeTheStreamBegins(t *testing.T) {
+	for _, tc := range []struct {
+		from uint64
+		dumb int64 // the relay asks again what the Join could not find out
+	}{{0, 0}, {5, 0}, {5, 2}} {
+		t.Run(fmt.Sprintf("join from %d, %d questions unanswered", tc.from, tc.dumb), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			log, co := &swapLog{LogStore: logstore.NewMemory()}, coord.NewMemory()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithNodeID("A"), roomruntime.WithAddr(ln.Addr().String()),
+				roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(time.Hour))
+			owner := &heldOwner{RoomServiceHandler: ownerrpc.NewServer(rt), came: make(chan struct{}, 1), open: make(chan struct{})}
+			owner.dumb.Store(tc.dumb)
+			mux := http.NewServeMux()
+			mux.Handle(aetherv1connect.NewRoomServiceHandler(owner))
+			srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+			go func() { _ = srv.Serve(ln) }()
+			t.Cleanup(func() { _ = srv.Close() })
+			for seq := range uint64(5) {
+				commitAt(t, rt, seq+1)
+			}
+			gw := gatewayVia(t, co)
+			ws := dial(ctx, t, gw, "watcher")
+			if j := joinFrom(ctx, t, ws, tc.from); j.GetCurrentSeq() != 5 {
+				t.Fatalf("joined at %d, want 5", j.GetCurrentSeq())
+			}
+			next(ctx, t, "a Subscribe", owner.came)
+
+			log.expire()
+			_, _, _ = rt.Commit(ctx, "room", "student", 1, kvBody("new", "1")) // a conflict: the owner finds out
+			for seq := range uint64(8) {
+				if _, _, err := rt.Commit(ctx, "room", "student", seq+1, kvBody("new", fmt.Sprint(seq+1))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(owner.open)
+			wantSentBack(ctx, t, ws)
+			ws = dial(ctx, t, gw, "watcher")
+			defer func() { _ = ws.CloseNow() }()
+			j := joinFrom(ctx, t, ws, 5)
+			if s := j.GetSnapshot(); s.GetRoomSeq() != 8 || len(s.GetState().GetEntries()) != 1 {
+				t.Fatalf("joining again = %v, want the new log's snapshot at 8", j)
+			}
+			if _, _, err := rt.Commit(ctx, "room", "student", 9, kvBody("new", "9")); err != nil {
+				t.Fatal(err)
+			}
+			wantNextEvent(ctx, t, ws, 9)
+		})
+	}
 }
