@@ -123,6 +123,7 @@ func handlers(dir, rpcAddr string) (owner, client http.Handler, err error) {
 		gateway.WithOriginPatterns("localhost:*", "127.0.0.1:*")))
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.Handle("POST /v1/dev/mint", mint(secret))
+	mux.Handle("GET /v1/dev/log", wholeLog(store))
 	return rpc, mux, nil
 }
 
@@ -216,6 +217,20 @@ func mint(secret []byte) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": token, "expires_at": expires.Format(time.RFC3339)})
+	})
+}
+
+// wholeLog answers with every event that a room was ever given, each as its Protobuf bytes in base64. A room itself
+// keeps only the last few hundred; the tests hold what the apps did against all of them.
+func wholeLog(store *fileLog) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		events, err := store.events(r.URL.Query().Get("room"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"events": events})
 	})
 }
 
