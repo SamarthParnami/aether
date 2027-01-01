@@ -95,7 +95,14 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       expect(closedAt - since).toBeGreaterThan(26_000);
       expect(closedAt - since).toBeLessThan(34_000);
       expect(phone.here, 'and said goodbye').toBe(false);
-      expect(phone.net.handshakes, 'and did not come back by itself').toHaveLength(before);
+      // That was its last connection, so it did not come back by itself. But iOS can hold an app still for
+      // longer than the server waits for a sign of life (40 seconds). Then it finds its connection gone when
+      // it may run again, and if that is before it is time to hang up, it makes one more.
+      const { handshakes } = phone.net;
+      if (OS === 'ios' && handshakes.length === before + 1)
+        note('the server had given up on it, and it came back once before it hung up');
+      else expect(handshakes, 'on the connection that it had all along').toHaveLength(before);
+      before = handshakes.length;
     },
     returning: () => Promise.resolve(void (since = Date.now())),
     back: async () => {
