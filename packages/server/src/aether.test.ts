@@ -364,12 +364,13 @@ describe('the secret', () => {
     fake.says(502, `<pre>Authorization: Bearer ${secret}</pre>`);
     const proxied = await failure(aether.tokens.create(ASHA));
     fake.answers = [];
-    fake.says(400, { code: `NO_${secret}`, message: `cut short: ${secret.slice(0, 40)}` });
+    fake.says(400, { code: `NO_${secret}` });
     const inTheCode = await failure(aether.tokens.create(ASHA));
-    // Not HTTP at all. Node then keeps the whole answer on its own error.
-    fake.answers = [
-      (res) => res.socket?.end(`HTTP/1.1 200 OK\r\nYou sent: Bearer ${secret}\r\n\x00\r\n`),
-    ];
+    fake.answers = [];
+    fake.says(400, { code: 'INVALID_REQUEST', message: `you sent ${secret.slice(0, 40)}` });
+    const cutShort = await failure(aether.tokens.create(ASHA));
+    // Not HTTP at all. Node's own error then has all of it.
+    fake.answers = [(res) => res.socket?.end(`You sent: Bearer ${secret}\r\n`)];
     const notHttp = await failure(aether.tokens.create(ASHA));
     expect(notHttp).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
     await fake.close();
@@ -377,15 +378,24 @@ describe('the secret', () => {
     fake = new FakeAether(); // for afterEach
     await fake.listen();
 
-    for (const thing of [aether, aether.tokens, echoed, proxied, inTheCode, notHttp, gone]) {
+    const things = {
+      aether,
+      tokens: aether.tokens,
+      echoed,
+      proxied,
+      inTheCode,
+      cutShort,
+      notHttp,
+      gone,
+    };
+    for (const [name, thing] of Object.entries(things)) {
       const printed = [
         inspect(thing, { depth: 20, showHidden: true }),
         JSON.stringify(thing),
         JSON.stringify(thing, Object.getOwnPropertyNames(thing)),
         format('%s', thing),
       ].join('\n');
-      expect(printed).not.toContain(secret);
-      expect(printed).not.toContain(secret.slice(10, 30));
+      expect.soft(printed.includes(secret.slice(10, 30)), name).toBe(false);
     }
     expect(echoed.message).toBe('bad header: Bearer aether_sk_…');
   });

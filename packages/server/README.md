@@ -11,8 +11,8 @@ const aether = new Aether({ url: process.env.AETHER_URL, secret: process.env.AET
 
 app.post('/aether-token', async (req, res) => {
   try {
-    const user = await requireUser(req); // your own checks: who is it, and
-    await requireMember(user, req.body.roomId); // may they be in this class?
+    const user = await currentUser(req); // your own checks: who is it, and
+    if (!(await isMember(user, req.body.roomId))) return res.sendStatus(403); // may they be in this class?
     res.json(
       await aether.tokens.create({
         participantId: user.id,
@@ -24,7 +24,7 @@ app.post('/aether-token', async (req, res) => {
     );
   } catch (err) {
     console.error(err);
-    res.status(503).end(); // the app tries again by itself
+    res.sendStatus(503); // the app tries again by itself
   }
 });
 ```
@@ -67,7 +67,8 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
 
 **Answer your app with an error too**, such as the 503 above, and let its `getToken` throw. The app then goes on
-trying by itself. Give that request a time limit in the app, below 10 seconds. A `null` would mean that the user is signed out, and the room would close for good.
+trying by itself. Only for the 403 let it return `null`, which means that this user may not come in: the room
+then closes for good. Give that request a time limit in the app, below 10 seconds.
 
 While Aether is down, every browser asks for a new token about 16 times a minute, and a phone on screen up to
 60 times. The package tries a call a second time only while most calls succeed, so it does not add to that.
