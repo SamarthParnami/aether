@@ -313,6 +313,33 @@ func (l *fileLog) Compact(ctx context.Context, room string, floor, epoch uint64)
 	return err
 }
 
+// events returns every event that the room was ever given, as it was stored. The journal is never shortened, so
+// the ones that the room itself has dropped since (Compact) are in there too.
+func (l *fileLog) events(room string) ([][]byte, error) {
+	l.mu.Lock() // no write is half done
+	defer l.mu.Unlock()
+	j := l.rooms[room]
+	if j == nil {
+		return nil, nil
+	}
+	b, err := os.ReadFile(j.f.Name())
+	if err != nil {
+		return nil, err
+	}
+	var events [][]byte
+	for len(b) > 0 {
+		r, size, err := decode(b)
+		if err != nil {
+			return nil, err
+		}
+		if r.kind == recordEvent {
+			events = append(events, r.data)
+		}
+		b = b[size:]
+	}
+	return events, nil
+}
+
 // TopEpoch is the highest epoch any room was written under.
 func (l *fileLog) TopEpoch() uint64 {
 	l.mu.Lock()
