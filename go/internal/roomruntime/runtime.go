@@ -496,19 +496,19 @@ func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (
 	if err := admitted(room, roomID, jo.participantID); err != nil {
 		return nil, err
 	}
-	// Snapshot() returns a CLONE — never hand out the room's live, mutable state, or a later
+	// A COPY of the state — never hand out the room's live, mutable one, or a later
 	// Commit's fold would race (fatal concurrent map read/write) a caller still reading it, and
 	// the snapshot wouldn't actually be pinned at CurrentSeq.
-	snap := room.Snapshot()
+	seq := room.Seq()
 	joined := &aetherv1.Joined{
 		RoomId:     roomID,
-		CurrentSeq: snap.RoomSeq,
-		Snapshot:   &aetherv1.Snapshot{RoomSeq: snap.RoomSeq, State: snap.State},
+		CurrentSeq: seq,
+		Snapshot:   &aetherv1.Snapshot{RoomSeq: seq, State: room.CopyState()},
 	}
 	if jo.clientID != "" {
-		// Read from the SAME snapshot as the state, under the room's lock (held across Apply+Append), so the
-		// mark counts exactly the commits folded into snap.RoomSeq.
-		joined.LastClientSeq = snap.Dedup[jo.clientID]
+		// Read together with the state, under the room's lock (held across Apply+Append), so the
+		// mark counts exactly the commits folded into it.
+		joined.LastClientSeq = room.Mark(jo.clientID)
 	}
 	return joined, nil
 }
@@ -604,7 +604,7 @@ func (r *Runtime) noteStartedOverLocked(roomID string, had, has uint64) {
 // The preStop ORDER is load-bearing and silently wrong if reversed:
 //
 //	cancel and wait for any in-flight Register → stop the heartbeat loop → Deregister →
-//	  wait 2× view refresh → SetDraining(true) → Release each room → exit
+//	  wait 4× view refresh → SetDraining(true) → Release each room → exit
 //
 // A heartbeat can no longer undo the drain: membership.Registry.Heartbeat only extends a live,
 // undrained epoch, so one that lands after Deregister — and one is in flight by construction,

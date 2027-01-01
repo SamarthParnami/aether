@@ -178,3 +178,7 @@ Commit may place; a Broadcast lookup never does (07 §3.3).
   deregisters and exits 1). It is checked once: readiness does not follow the view afterwards,
   because a store blip drops every node from every view at once.
 - An empty or stale view freezes new rooms rather than placing them here (07 §11).
+- **For about 8 s after a node has crashed, its share of the new rooms cannot be opened** (the membership TTL plus
+  one refresh). Placement asks only the first node of the ranking, and the dead one stays in it until then. The
+  client is told UNAVAILABLE and tries again by itself. Classes that are running move to another node as soon as
+  the lease has lapsed. Moving on to the next node of the ranking is still to come (07, P6).
