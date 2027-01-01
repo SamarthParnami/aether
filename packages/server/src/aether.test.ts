@@ -7,7 +7,7 @@ import type { ClientOptions } from '@aether-rt/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { checksum } from './aether.js';
-import { Aether, AetherError, type TokenRequest, type Ttl } from './index.js';
+import { Aether, AetherError, type RoomCalls, type TokenRequest, type Ttl } from './index.js';
 
 /** Made while the test runs, like every secret here: this repo is public. */
 function newSecret(): string {
@@ -27,6 +27,9 @@ interface Call {
 class FakeAether {
   calls: Call[] = [];
   answers: ((res: ServerResponse) => void)[] = [];
+  /** What it says while `answers` is empty: by the path, 200 and this, or 503. Or what `by` does. */
+  byPath: Record<string, unknown> = {};
+  by: ((call: Call, res: ServerResponse) => void) | undefined;
   private server = createServer((req, res) => void this.take(req, res));
 
   async listen(port = 0): Promise<string> {
@@ -52,16 +55,30 @@ class FakeAether {
   private async take(req: IncomingMessage, res: ServerResponse): Promise<void> {
     let text = '';
     for await (const chunk of req) text += String(chunk);
-    this.calls.push({
+    const call: Call = {
       method: req.method,
       path: req.url,
       authorization: req.headers.authorization,
       body: text ? JSON.parse(text) : undefined,
-    });
+    };
+    this.calls.push(call);
     const answer = this.answers.length > 1 ? this.answers.shift() : this.answers[0];
-    answer?.(res); // none: never answers
+    const { url = '' } = req;
+    if (answer) answer(res);
+    else if (this.by) this.by(call, res);
+    else if (Object.keys(this.byPath).length)
+      res.writeHead(url in this.byPath ? 200 : 503).end(JSON.stringify(this.byPath[url] ?? {}));
+    // none: never answers
   }
 }
+
+const SLIDE = { deckId: 'algebra-1', slideIndex: 3 };
+const WRITTEN = { repeated: false, roomSeq: 7 };
+const REFUSED = { code: 'TOKEN_REFUSED', message: 'no' };
+const own = (n: number, expiresInSeconds = 300): object => ({
+  token: `eyJhbGci.eyJ${n}.sig${n}`,
+  expiresInSeconds,
+});
 
 const ASHA: TokenRequest = {
   participantId: 'user-42',
@@ -142,6 +159,231 @@ describe('tokens.create', () => {
 });
 
 /** What the token address answers, held against the real one in Go and in the sign-in e2e tests. */
+describe('aether.room', () => {
+  const sent = (): string[] => fake.calls.map((c) => `${c.path} ${c.authorization}`);
+
+  it('gets a token for the backend itself, and uses it for every call', async () => {
+    fake.says(200, own(1)).says(200, WRITTEN);
+    const aether = new Aether({ url, secret });
+    await aether.room('maths-7b').setSlide(SLIDE, { idempotencyKey: 'start-812' });
+    await aether.room('physics').setSlide(SLIDE, { idempotencyKey: 'start-813' });
+    expect(fake.calls).toEqual([
+      {
+        method: 'POST',
+        path: '/v1/service-token',
+        authorization: `Bearer ${secret}`,
+        body: {},
+      },
+      ...[
+        ['maths-7b', 'start-812'],
+        ['physics', 'start-813'],
+      ].map(([roomId, idempotencyKey]) => ({
+        method: 'POST',
+        path: '/v1/commit',
+        authorization: 'Bearer eyJhbGci.eyJ1.sig1',
+        body: { roomId, event: { slideSet: SLIDE }, idempotencyKey },
+      })),
+    ]);
+  });
+
+  it('asks for one token when many calls start at once', async () => {
+    fake.says(200, own(1)).says(200, WRITTEN);
+    const room = new Aether({ url, secret }).room('maths-7b');
+    await Promise.all(Array.from({ length: 20 }, () => room.setSlide(SLIDE)));
+    expect(fake.calls.filter((c) => c.path === '/v1/service-token')).toHaveLength(1);
+    expect(fake.calls).toHaveLength(21);
+  });
+
+  it('writes each kind of event as Aether reads it', async () => {
+    fake.says(200, own(1)).says(200, WRITTEN);
+    const room = new Aether({ url, secret }).room('maths-7b');
+    await room.setMuted('user-42', true);
+    await room.setHand('user-42', false);
+    await room.setValue('title', 'Brüche');
+    await room.setValue('bytes', new Uint8Array([9, 0, 255, 9]).subarray(1, 3));
+    expect(fake.calls.slice(1).map((c) => (c.body as { event: unknown }).event)).toEqual([
+      { muteSet: { participantId: 'user-42', muted: true } },
+      { handRaise: { participantId: 'user-42', raised: false } },
+      { kvSet: { key: 'title', value: Buffer.from('Brüche').toString('base64') } },
+      { kvSet: { key: 'bytes', value: 'AP8=' } },
+    ]);
+  });
+
+  it('tries again under the same key, and makes a key for every call', async () => {
+    fake.says(200, own(1));
+    fake.answers.push((res) => res.socket?.destroy());
+    fake.says(200, { repeated: true }).says(200, WRITTEN);
+    const room = new Aether({ url, secret }).room('maths-7b');
+    expect(await room.setSlide(SLIDE)).toBeUndefined(); // it got in, whichever try it was
+    await room.setSlide(SLIDE);
+    const keys = fake.calls
+      .slice(1)
+      .map((c) => (c.body as { idempotencyKey: string }).idempotencyKey);
+    expect(keys).toHaveLength(3);
+    expect(keys[0]).toMatch(/^.{20,}$/);
+    expect(keys[1]).toBe(keys[0]);
+    expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it('gets the next token before the old one ends, while calls go on with the old one', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      fake.says(200, own(1)).says(200, WRITTEN);
+      const room = new Aether({ url, secret }).room('maths-7b');
+      await room.setSlide(SLIDE);
+      vi.advanceTimersByTime(239_000); // 61 s are left
+      await room.setSlide(SLIDE);
+      expect(fake.calls).toHaveLength(3);
+
+      vi.advanceTimersByTime(2_000);
+      fake.answers = [];
+      fake.byPath = { '/v1/service-token': own(2), '/v1/commit': WRITTEN };
+      await room.setSlide(SLIDE);
+      await vi.waitFor(() => expect(fake.calls).toHaveLength(5));
+      expect(sent().slice(3).sort()).toEqual([
+        '/v1/commit Bearer eyJhbGci.eyJ1.sig1',
+        `/v1/service-token Bearer ${secret}`,
+      ]);
+      await vi.waitFor(async () => {
+        await room.setSlide(SLIDE);
+        expect(sent().at(-1)).toBe('/v1/commit Bearer eyJhbGci.eyJ2.sig2');
+      });
+
+      vi.advanceTimersByTime(296_000); // 4 s are left: too few to send the old one
+      fake.byPath = { '/v1/service-token': own(3), '/v1/commit': WRITTEN };
+      await room.setSlide(SLIDE);
+      expect(sent().slice(-2)).toEqual([
+        `/v1/service-token Bearer ${secret}`,
+        '/v1/commit Bearer eyJhbGci.eyJ3.sig3',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('goes on with the old token while there is no new one', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      fake.says(200, own(1)).says(200, WRITTEN);
+      const room = new Aether({ url, secret }).room('maths-7b');
+      await room.setSlide(SLIDE);
+      vi.advanceTimersByTime(260_000);
+      fake.answers = [];
+      fake.byPath = { '/v1/commit': WRITTEN }; // and 503 for the rest
+      await room.setSlide(SLIDE);
+      // It tried twice, and nobody waited for it: that must not end the process.
+      await vi.waitFor(() =>
+        expect(sent().filter((c) => c.includes('service-token'))).toHaveLength(3),
+      );
+      await new Promise((done) => setTimeout(done, 50));
+      vi.advanceTimersByTime(39_000);
+      expect(await failure(room.setSlide(SLIDE))).toMatchObject({ code: 'UNAVAILABLE' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gets a new token when Aether refuses the one it has, once', async () => {
+    fake.says(200, own(1)).says(401, REFUSED).says(200, own(2)).says(200, WRITTEN);
+    const room = new Aether({ url, secret }).room('maths-7b');
+    await room.setSlide(SLIDE);
+    expect(sent().map((c) => c.replace(secret, 'secret'))).toEqual([
+      '/v1/service-token Bearer secret',
+      '/v1/commit Bearer eyJhbGci.eyJ1.sig1',
+      '/v1/service-token Bearer secret',
+      '/v1/commit Bearer eyJhbGci.eyJ2.sig2',
+    ]);
+    const [first, second] = [fake.calls[1]?.body, fake.calls[3]?.body];
+    expect(second).toEqual(first);
+
+    fake.answers = [];
+    fake.says(401, REFUSED).says(200, own(3)).says(401, REFUSED);
+    const before = fake.calls.length;
+    expect(await failure(room.setSlide(SLIDE))).toMatchObject({
+      code: 'UNAVAILABLE',
+      retryable: true,
+    });
+    expect(fake.calls.length - before).toBe(3); // refused, a new token, refused
+  });
+
+  it('gets one new token when many calls are refused, one later than the other', async () => {
+    fake.says(200, own(1)).says(200, WRITTEN);
+    const room = new Aether({ url, secret }).room('maths-7b');
+    await room.setSlide(SLIDE);
+    let wait = 0;
+    fake.answers = [];
+    fake.by = (call, res) => {
+      const old = call.authorization?.endsWith('sig1');
+      const [status, body] =
+        call.path === '/v1/service-token' ? [200, own(2)] : old ? [401, REFUSED] : [200, WRITTEN];
+      setTimeout(() => res.writeHead(status).end(JSON.stringify(body)), old ? (wait += 60) : 0);
+    };
+    await Promise.all([1, 2, 3].map(() => room.setSlide(SLIDE)));
+    expect(sent().filter((c) => c.includes('service-token'))).toHaveLength(2);
+  });
+
+  it('says why a secret cannot act in a room', async () => {
+    fake.says(403, { code: 'NOT_ALLOWED', message: 'a backend acts in a room as an admin' });
+    const room = new Aether({ url, secret }).room('maths-7b');
+    expect(await failure(room.setSlide(SLIDE))).toMatchObject({
+      code: 'NOT_ALLOWED',
+      retryable: false,
+      message: 'a backend acts in a room as an admin',
+    });
+    expect(fake.calls).toHaveLength(1);
+  });
+
+  it('knows an answer that is not Aether’s, or from a server that is too old', async () => {
+    fake.says(200, own(1)).says(200, { ok: true });
+    const room = new Aether({ url, secret }).room('maths-7b');
+    expect(await failure(room.setSlide(SLIDE))).toMatchObject({ code: 'UNEXPECTED_ANSWER' });
+    fake.answers = [];
+    fake.says(404, '404 page not found');
+    const err = await failure(new Aether({ url, secret }).room('maths-7b').setSlide(SLIDE));
+    expect(err).toMatchObject({ code: 'UNEXPECTED_ANSWER' });
+    expect(err.message).toContain('too old');
+  });
+
+  // Each of these would do something else than what was asked, and Aether could not tell.
+  it.each<[string, (r: RoomCalls) => Promise<void>]>([
+    ['no slide', (r) => r.setSlide({ deckId: 'a' } as typeof SLIDE)],
+    ['NaN as a slide', (r) => r.setSlide({ deckId: 'a', slideIndex: NaN })],
+    ['half a slide', (r) => r.setSlide({ deckId: 'a', slideIndex: 1.5 })],
+    ['a slide before the first', (r) => r.setSlide({ deckId: 'a', slideIndex: -1 })],
+    ['a slide that is too far', (r) => r.setSlide({ deckId: 'a', slideIndex: 2 ** 32 })],
+    ['no deck', (r) => r.setSlide({ slideIndex: 1 } as typeof SLIDE)],
+    ['nobody', (r) => r.setMuted('', true)],
+    ['nothing to do', (r) => r.setMuted('u', undefined as unknown as boolean)],
+    ['a hand of nobody', (r) => r.setHand(undefined as unknown as string, true)],
+    ['a value without a key', (r) => r.setValue('', 'x')],
+    ['a value of another kind', (r) => r.setValue('k', 7 as unknown as string)],
+    ['an empty idempotency key', (r) => r.setSlide(SLIDE, { idempotencyKey: '' })],
+  ])('refuses %s, without asking', async (_, call) => {
+    const err = await failure(call(new Aether({ url, secret }).room('maths-7b')));
+    expect(err).toMatchObject({ code: 'INVALID_REQUEST', retryable: false });
+    expect(fake.calls).toEqual([]);
+  });
+
+  it('shows its token in nothing that can be printed', async () => {
+    const aether = new Aether({ url, secret });
+    const room = aether.room('maths-7b');
+    const { token } = own(1) as { token: string };
+    fake.says(200, own(1)).says(403, { code: 'NOT_ALLOWED', message: `you sent Bearer ${token}` });
+    const echoed = await failure(room.setSlide(SLIDE));
+    fake.answers = [(res) => res.socket?.end(`You sent: Bearer ${token}\r\n`)];
+    const notHttp = await failure(room.setSlide(SLIDE));
+    for (const [name, thing] of Object.entries({ aether, room, echoed, notHttp })) {
+      const printed = [
+        inspect(thing, { depth: 20, showHidden: true }),
+        JSON.stringify(thing, Object.getOwnPropertyNames(thing)),
+      ].join('\n');
+      expect.soft(printed, name).not.toMatch(/eyJ1|sig1/);
+      expect.soft(printed.includes(secret.slice(10, 30)), name).toBe(false);
+    }
+    expect(echoed.message).toBe('you sent Bearer eyJ…');
+  });
+});
+
 interface SharedCase {
   name: string;
   ask: { participantId: string; name?: string; role: string; rooms: string[]; ttlSeconds?: number };
@@ -206,6 +448,26 @@ describe('when Aether does not answer as it should', () => {
     fake.answers = [];
     fake.says(503, {});
     expect(await ask()).toBe(2);
+  }, 20_000);
+
+  it('tries twice again some time after an outage, also when it has little to ask', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      fake.says(503, {});
+      const aether = new Aether({ url, secret });
+      for (let i = 0; i < 15; i++) await aether.tokens.create(ASHA).catch(() => undefined);
+      const calls = async (): Promise<number> => {
+        const before = fake.calls.length;
+        await aether.tokens.create(ASHA).catch(() => undefined);
+        return fake.calls.length - before;
+      };
+      vi.advanceTimersByTime(60_000);
+      expect(await calls()).toBe(1);
+      vi.advanceTimersByTime(90_000);
+      expect(await calls()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   }, 20_000);
 
   it('does not try twice for long while every other call fails', async () => {

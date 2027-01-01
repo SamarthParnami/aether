@@ -1,7 +1,7 @@
 # @aether-rt/server
 
-Aether for your backend, on Node 22 or newer. For now it does one thing: it gets the tokens that sign your
-users in. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
+Aether for your backend, on Node 22 or newer. It gets the tokens that sign your users in, and it can act in a
+room without joining it. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
 
 ```ts
 import { Aether } from '@aether-rt/server';
@@ -56,6 +56,30 @@ const client = createClient({
 browser, in React Native and in Electron, and its errors and objects never show the secret when they are
 printed.
 
+## Act in a room
+
+```ts
+const room = aether.room('maths-7b');
+
+await room.setSlide({ deckId: 'algebra-1', slideIndex: 0 }, { idempotencyKey: `start-${lessonId}` });
+await room.setMuted('user-42', true);
+await room.setHand('user-42', false);
+await room.setValue('title', 'Fractions');
+```
+
+Each is one request. When it is done the room has it for good: everybody in it sees it, and whoever joins
+later too. Nobody has to be there.
+
+- **Your secret must allow the role `admin`**, and the room. One that may only sign in students and tutors
+  cannot act in a room itself.
+- **`idempotencyKey`** makes a repeat count once: if a job runs again, or two copies of your backend do the same.
+  Name what it is for. It goes by the key alone, for your backend and this room: the same key with another slide
+  does nothing. Without a key every call counts.
+- **After an error that is `retryable`** the call may have got through all the same. With a key you can simply make it
+  again. The package's own second try never counts twice, with a key or without.
+- Calls that are under way at the same time may arrive in either order: `await` the first if it matters.
+- The package gets a token of its own for this, for 5 minutes, and uses it for every call.
+
 ## When it fails
 
 Every error is an `AetherError` with a `code` that stays the same, and `retryable`.
@@ -64,7 +88,7 @@ Every error is an `AetherError` with a `code` that stays the same, and `retryabl
 |---|---|---|
 | `UNAVAILABLE` | yes | Aether cannot be reached, or cannot answer now. |
 | `SECRET_REFUSED` | no | Aether does not know this secret, or no longer. Put the current one in the settings. |
-| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length. |
+| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length, or not act in that room. |
 | `INVALID_REQUEST` | no | This can never work, such as an empty user id. The message says why. |
 | `INVALID_OPTIONS` | no | `new Aether()` got something it cannot use. |
 | `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
