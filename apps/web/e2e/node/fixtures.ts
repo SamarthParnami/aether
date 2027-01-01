@@ -15,7 +15,7 @@ import { expect, test as base } from '@playwright/test';
 
 import { AetherServer } from '../aetherServer.js';
 import { FaultProxy, sleep } from '../faultProxy.js';
-import { foldEntries, mint, openLog, readLog } from '../roomLog.js';
+import { askRoom, foldEntries, foldLog, mint, openLog, readLog } from '../roomLog.js';
 
 export interface JoinOptions extends Partial<RoomOptions> {
   /** How long each token lives, in seconds. */
@@ -143,6 +143,11 @@ export class Lesson<S extends { port: number } = AetherServer> {
       expect(written, `${name}'s writes are in the log, each once and in order`).toEqual(asked);
     }
     const entries = foldEntries(log);
+    expect(await askRoom(this.server.port, this.room), 'what a newcomer gets').toEqual({
+      seq: BigInt(log.length + 1),
+      entries,
+      classroom: foldLog(log),
+    });
     for (const { name, room } of this.people) {
       await expect
         .poll(() => room.currentSeq(), { message: `${name} is at the end of the log`, timeout })

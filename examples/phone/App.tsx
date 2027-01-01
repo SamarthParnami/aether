@@ -42,8 +42,8 @@ export default function App(): ReactNode {
 
 function Join({ onJoin }: { onJoin: (me: Invitation) => void }): ReactNode {
   const [link, setLink] = useState('');
-  const join = (): void => {
-    const me = readLink(link || `${MACHINE}:5173/?room=demo&name=Sam&role=student`);
+  const join = (to: string): void => {
+    const me = readLink(to || `${MACHINE}:5173/?room=demo&name=Sam&role=student`);
     if (me) onJoin(me);
   };
   return (
@@ -55,13 +55,14 @@ function Join({ onJoin }: { onJoin: (me: Invitation) => void }): ReactNode {
         placeholder="Paste a class link"
         value={link}
         onChangeText={setLink}
-        onSubmitEditing={join}
+        // Its own text, not `link`: on a slow phone the last letters may not be rendered yet.
+        onSubmitEditing={({ nativeEvent }) => join(nativeEvent.text)}
         autoCapitalize="none"
         autoCorrect={false}
         spellCheck={false}
         keyboardType="url"
       />
-      <Button title="Join" onPress={join} />
+      <Button title="Join" onPress={() => join(link)} />
     </>
   );
 }
