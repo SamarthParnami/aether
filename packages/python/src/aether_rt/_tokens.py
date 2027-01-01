@@ -87,7 +87,7 @@ def _request(
     rooms: Sequence[str],
     ttl: timedelta | None,
 ) -> dict[str, object]:
-    if isinstance(rooms, str):  # which is a sequence of strings, too
+    if isinstance(rooms, str) or not isinstance(rooms, Sequence):  # a str is a sequence of str, too
         raise AetherError("INVALID_REQUEST", 'rooms must be a list, such as ["maths-7b"]')
     request: dict[str, object] = {
         "participantId": participant_id,
@@ -109,7 +109,7 @@ def _seconds(ttl: timedelta) -> int:
 
 def _token(answer: dict[str, Any]) -> SignInToken:
     token, seconds = answer.get("token"), answer.get("expiresInSeconds")
-    if not isinstance(token, str) or not token or not isinstance(seconds, int):
+    if not isinstance(token, str) or not token or type(seconds) is not int:
         message = "the answer has no token in it: check that url is Aether's token address"
         raise AetherError("UNEXPECTED_ANSWER", message)
     return {"token": token, "expiresInSeconds": seconds}
