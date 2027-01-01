@@ -136,9 +136,9 @@ func (t *Tokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	t.answer(w, r, t.forPerson)
 }
 
-// ServeService answers POST /v1/service-token: a token for the backend itself, in the rooms it names and
-// with the highest role that its secret may ask for. It gives a backend nothing new, as it could sign
-// somebody in with as much.
+// ServeService answers POST /v1/service-token: a token for the backend itself, as an admin in all the rooms
+// of its secret. So only a secret that may ask for an admin gets one: a backend that signs in students
+// and tutors cannot act in a room itself. The body is empty, or an empty JSON object.
 func (t *Tokens) ServeService(w http.ResponseWriter, r *http.Request) {
 	t.answer(w, r, t.forBackend)
 }
@@ -192,26 +192,16 @@ func (t *Tokens) forPerson(caller Caller, data []byte) (tokenAnswer, *refusal) {
 }
 
 func (t *Tokens) forBackend(caller Caller, data []byte) (tokenAnswer, *refusal) {
-	var ask struct {
-		Rooms []string `json:"rooms"`
-	}
-	if err := strictJSON(data, &ask, "rooms"); err != nil {
-		return tokenAnswer{}, invalid("the body must be a JSON object with rooms: %v", err)
-	}
-	role := gateway.RoleTutor
 	switch {
-	case slices.Contains(caller.Roles, gateway.RoleAdmin):
-		role = gateway.RoleAdmin
-	case !slices.Contains(caller.Roles, gateway.RoleTutor):
-		return tokenAnswer{}, notAllowed("this secret may sign in students only, so its backend has no say in a room")
-	case slices.Contains(ask.Rooms, gateway.AllRooms):
-		return tokenAnswer{}, notAllowed("every room takes a secret that may ask for the role admin: name the rooms")
-	}
-	if no := checkRooms(caller, role, ask.Rooms); no != nil {
-		return tokenAnswer{}, no
+	case len(data) > 0 && strictJSON(data, &struct{}{}) != nil:
+		return tokenAnswer{}, invalid("the body must be empty: this token is for the backend itself")
+	case !slices.Contains(caller.Roles, gateway.RoleAdmin):
+		return tokenAnswer{}, notAllowed("a backend acts in a room as an admin, and this secret may not ask for that role")
+	case len(caller.Rooms) > maxRooms:
+		return tokenAnswer{}, notAllowed(`this secret names over %d rooms, which is too many for one token: give it "*"`, maxRooms)
 	}
 	return t.issue(caller, tokenRequest{
-		ParticipantID: gateway.ServicePrefix + caller.Name, Role: role, Rooms: ask.Rooms,
+		ParticipantID: gateway.ServicePrefix + caller.Name, Role: gateway.RoleAdmin, Rooms: caller.Rooms,
 	}, min(ServiceTTL, caller.MaxTTL))
 }
 
@@ -229,6 +219,10 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 		return 0, invalid("participantId starts with %q, which is for backends", gateway.ServicePrefix)
 	case ask.Role == "": // gateway.ParseRole would read it as student
 		return 0, invalid("role is missing")
+	case len(ask.Rooms) == 0:
+		return 0, invalid("rooms is empty: the token would open nothing")
+	case len(ask.Rooms) > maxRooms:
+		return 0, invalid("rooms has over %d entries", maxRooms)
 	}
 	if _, err := gateway.ParseRole(ask.Role); err != nil {
 		return 0, invalid("role must be student, tutor or admin")
@@ -236,8 +230,20 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 	if !slices.Contains(c.Roles, ask.Role) {
 		return 0, notAllowed("this secret may not ask for the role %s", ask.Role)
 	}
-	if no := checkRooms(c, ask.Role, ask.Rooms); no != nil {
-		return 0, no
+	for _, room := range ask.Rooms {
+		switch {
+		case room == gateway.AllRooms:
+			if ask.Role != gateway.RoleAdmin {
+				return 0, invalid(`rooms has "*", which only an admin can have`)
+			}
+			if !slices.Contains(c.Rooms, gateway.AllRooms) {
+				return 0, notAllowed("this secret may not ask for every room")
+			}
+		case !gateway.ValidRoomID(room):
+			return 0, invalid("rooms has an entry that is not a room id: %.40q", room)
+		case !slices.Contains(c.Rooms, gateway.AllRooms) && !slices.Contains(c.Rooms, room):
+			return 0, notAllowed("this secret may not ask for the room %q", room)
+		}
 	}
 	if ask.TTLSeconds == nil {
 		return min(DefaultTTL, c.MaxTTL), nil
@@ -251,32 +257,6 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 		return 0, notAllowed("this secret may ask for %d seconds at most", int64(c.MaxTTL/time.Second))
 	}
 	return time.Duration(s) * time.Second, nil
-}
-
-// checkRooms returns why there is no token for these rooms in this role, or nil.
-func checkRooms(c Caller, role string, rooms []string) *refusal {
-	switch {
-	case len(rooms) == 0:
-		return invalid("rooms is empty: the token would open nothing")
-	case len(rooms) > maxRooms:
-		return invalid("rooms has over %d entries", maxRooms)
-	}
-	for _, room := range rooms {
-		switch {
-		case room == gateway.AllRooms:
-			if role != gateway.RoleAdmin {
-				return invalid(`rooms has "*", which only an admin can have`)
-			}
-			if !slices.Contains(c.Rooms, gateway.AllRooms) {
-				return notAllowed("this secret may not ask for every room")
-			}
-		case !gateway.ValidRoomID(room):
-			return invalid("rooms has an entry that is not a room id: %.40q", room)
-		case !slices.Contains(c.Rooms, gateway.AllRooms) && !slices.Contains(c.Rooms, room):
-			return notAllowed("this secret may not ask for the room %q", room)
-		}
-	}
-	return nil
 }
 
 // plainID: two different ids must never become the same one on the way (broken text turns into

@@ -35,6 +35,7 @@ func postJSON(t *testing.T, url, token, body string) (int, map[string]any) {
 func TestProcessOneOffCalls(t *testing.T) {
 	f := newSignInFiles(t)
 	secret, e := newTestSecret(t, "lesson-service")
+	e.Roles, e.Rooms = []string{"student", "admin"}, []string{"room-a", "room-b"}
 	f.setSecrets(e)
 	f.setKeys(signin.NewKey(time.Now()))
 	c := spawn(t, f.env(nil))
@@ -42,7 +43,7 @@ func TestProcessOneOffCalls(t *testing.T) {
 	defer cancel()
 
 	backends := "http://" + c.addrs["tokens"]
-	status, a := postJSON(t, backends+signin.PathServiceToken, secret, `{"rooms":["room-a","room-b"]}`)
+	status, a := postJSON(t, backends+signin.PathServiceToken, secret, "")
 	own, _ := a["token"].(string)
 	if status != http.StatusOK || own == "" {
 		t.Fatalf("POST %s = %d %v", signin.PathServiceToken, status, a["code"])
@@ -77,9 +78,7 @@ func TestProcessOneOffCalls(t *testing.T) {
 		"the secret in the token's place": {secret, slide("room-a", 5, "k2"), 401, "TOKEN_REFUSED"},
 		"a person's token":                {token, slide("room-a", 5, "k2"), 403, "NOT_ALLOWED"},
 		"a room of somebody else":         {own, slide("room-c", 5, "k2"), 403, "NOT_ALLOWED"},
-		"a hand raised by a backend": {
-			own, `{"roomId":"room-a","event":{"handRaise":{"participantId":"alice","raised":true}}}`, 403, "NOT_ALLOWED",
-		},
+		"an event that does nothing":      {own, `{"roomId":"room-a","event":{"adminOverride":{}}}`, 403, "NOT_ALLOWED"},
 	} {
 		if status, a := postJSON(t, backends+gateway.PathCommit, r.token, r.body); status != r.status || a["code"] != r.code {
 			t.Errorf("%s = %d %v, want %d %s", name, status, a["code"], r.status, r.code)

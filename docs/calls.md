@@ -12,8 +12,6 @@ This page is for a backend without [the server SDK](../packages/server/README.md
 ```http
 POST /v1/service-token
 Authorization: Bearer aether_sk_...
-
-{ "rooms": ["maths-7b"] }
 ```
 
 ```http
@@ -22,10 +20,11 @@ Authorization: Bearer aether_sk_...
 { "token": "eyJ...", "expiresInSeconds": 291 }
 ```
 
-- It lasts 5 minutes, or less if the secret allows less. Use it again until shortly before its end.
-- `rooms` has up to 50 room ids. `["*"]`, every room, takes a secret that may ask for the role `admin`.
-- It has the highest role that the secret may ask for: `admin`, or else `tutor`. A secret for students only gets
-  none.
+- It is for an **admin in all the rooms of the secret**. So it takes a secret that may ask for that role
+  (`aether-node new-secret -roles student,tutor,admin`). A backend that only signs in students and tutors cannot act in a
+  room itself.
+- It lasts 5 minutes, or less if the secret allows less. Use it for every call, and ask for the next one about a
+  minute before its end.
 - Its person is `service:` and the backend's name. No user can have such an id.
 
 Refusals are those of [`POST /v1/token`](sign-in.md#ask-for-a-token).
@@ -55,7 +54,7 @@ gets it. Nobody has to be in the room.
 | field | |
 |---|---|
 | `roomId` | The room. The token has to open it. |
-| `event` | One `EventBody` ([events.proto](../proto/aether/v1/events.proto)) as [Protobuf writes it in JSON](https://protobuf.dev/programming-guides/json/). What the role may not write in a connection, it may not write here either. |
+| `event` | One `EventBody` ([events.proto](../proto/aether/v1/events.proto)) as [Protobuf writes it in JSON](https://protobuf.dev/programming-guides/json/). An event that would change nothing, such as an empty `adminOverride`, is refused. |
 | `idempotencyKey` | Optional, up to 256 bytes. See below. |
 
 **Send a key, and you can send the call again.** If no answer comes, nobody knows if the event got in. With
@@ -70,7 +69,7 @@ answer is then `{ "repeated": true }`, and nothing was written. Without a key ev
 |---|---|---|
 | 400 | `INVALID_REQUEST` | This can never work: a field that Aether does not know, a wrong room id, an event over 64 KiB. |
 | 401 | `TOKEN_REFUSED` | No token, or one that has ended, or whose secret has leaked. Get a new one. |
-| 403 | `NOT_ALLOWED` | A user's token, a room that the token does not open, or an event that its role may not write. |
+| 403 | `NOT_ALLOWED` | A user's token, a room that the token does not open, or an event that an admin may not write. |
 | 503 | `UNAVAILABLE` | Not now, for example while the room moves to another server. Send it again, with the same key. |
 
 `aether_calls_total` counts them by backend and code. An answer can come without a code, as for tokens: then go by

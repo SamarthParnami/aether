@@ -377,11 +377,16 @@ func TestABackendsOwnToken(t *testing.T) {
 		return secret, e
 	}
 	all := []string{gateway.AllRooms}
-	admin, e1 := entry("night-jobs", 86400, []string{"student", "admin"}, all)
-	lessons, e2 := entry("lessons", 3600, []string{"student", "tutor"}, all) // what new-secret makes
-	short, e3 := entry("trials", 60, []string{"tutor"}, []string{"maths-7b", "physics"})
-	student, e4 := entry("sign-up", 3600, []string{"student"}, all)
-	s := newServer(t, c, []Key{NewKey(c.now())}, e1, e2, e3, e4)
+	var many []string
+	for i := range maxRooms + 1 {
+		many = append(many, fmt.Sprintf("room-%d", i))
+	}
+	jobs, e1 := entry("night-jobs", 86400, []string{"student", "admin"}, all)
+	club, e2 := entry("maths-club", 3600, []string{"admin"}, many[1:])
+	short, e3 := entry("trials", 60, []string{"admin"}, []string{"maths-7b"})
+	lessons, e4 := entry("lessons", 3600, []string{"student", "tutor"}, all) // what new-secret makes
+	tooMany, e5 := entry("school", 3600, []string{"admin"}, many)
+	s := newServer(t, c, []Key{NewKey(c.now())}, e1, e2, e3, e4, e5)
 	ask := func(secret, body string) answer {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodPost, PathServiceToken, strings.NewReader(body))
@@ -402,10 +407,9 @@ func TestABackendsOwnToken(t *testing.T) {
 		rooms                  []string
 		lasts                  int64
 	}{
-		{admin, `{"rooms":["*"]}`, "service:night-jobs", "admin", all, 300},
-		{admin, `{"rooms":["maths-7b"]}`, "service:night-jobs", "admin", []string{"maths-7b"}, 300},
-		{lessons, `{"rooms":["maths-7b","art"]}`, "service:lessons", "tutor", []string{"maths-7b", "art"}, 300},
-		{short, `{"rooms":["physics"]}`, "service:trials", "tutor", []string{"physics"}, 60},
+		{jobs, ``, "service:night-jobs", "admin", all, 300},
+		{club, `{}`, "service:maths-club", "admin", many[1:], 300},
+		{short, ``, "service:trials", "admin", []string{"maths-7b"}, 60},
 	} {
 		a := ask(g.secret, g.body)
 		if a.status != http.StatusOK || a.Expires > g.lasts || a.Expires < g.lasts*9/10 {
@@ -423,17 +427,12 @@ func TestABackendsOwnToken(t *testing.T) {
 		status       int
 		code         string
 	}{
-		"no secret":                      {"", `{"rooms":["art"]}`, 401, CodeSecretRefused},
-		"a secret that nobody has":       {newSecret(), `{"rooms":["art"]}`, 401, CodeSecretRefused},
-		"no body":                        {admin, ``, 400, CodeInvalidRequest},
-		"no rooms":                       {admin, `{}`, 400, CodeInvalidRequest},
-		"too many rooms":                 {admin, `{"rooms":["art"` + strings.Repeat(`,"art"`, maxRooms) + `]}`, 400, CodeInvalidRequest},
-		"not a room":                     {admin, `{"rooms":["an art room"]}`, 400, CodeInvalidRequest},
-		"for somebody":                   {admin, `{"rooms":["art"],"participantId":"asha"}`, 400, CodeInvalidRequest},
-		"with a role":                    {admin, `{"rooms":["art"],"role":"student"}`, 400, CodeInvalidRequest},
-		"students only":                  {student, `{"rooms":["art"]}`, 403, CodeNotAllowed},
-		"every room, not as admin":       {lessons, `{"rooms":["*"]}`, 403, CodeNotAllowed},
-		"a room that it may not ask for": {short, `{"rooms":["physics","art"]}`, 403, CodeNotAllowed},
+		"no secret":                     {"", ``, 401, CodeSecretRefused},
+		"a secret that nobody has":      {newSecret(), ``, 401, CodeSecretRefused},
+		"for somebody":                  {jobs, `{"participantId":"asha"}`, 400, CodeInvalidRequest},
+		"not an object":                 {jobs, `[]`, 400, CodeInvalidRequest},
+		"a secret without admins":       {lessons, ``, 403, CodeNotAllowed},
+		"more rooms than a token takes": {tooMany, ``, 403, CodeNotAllowed},
 	} {
 		if a := ask(b.secret, b.body); a.status != b.status || a.Code != b.code || a.Token != "" {
 			t.Errorf("%s = %d %s, want %d %s", name, a.status, a.Code, b.status, b.code)
@@ -444,8 +443,8 @@ func TestABackendsOwnToken(t *testing.T) {
 	}
 
 	// A leaked secret takes the backend's own token along too.
-	a := ask(lessons, `{"rooms":["art"]}`)
-	e2.Leaked = true
+	a := ask(jobs, ``)
+	e1.Leaked = true
 	if _, err := s.signIn(a.Token); err != nil {
 		t.Errorf("before the leak: %v", err)
 	}
