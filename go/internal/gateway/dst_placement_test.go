@@ -201,7 +201,7 @@ func (r *claimRecorder) claimants(room string, wonOnly bool) []string {
 type appendRecorder struct {
 	mu      sync.Mutex
 	writers map[string]map[uint64]string // room -> room_seq -> the node whose append succeeded
-	refused map[string]int               // node -> appends lost to ErrConflict
+	refused map[string]int               // node -> appends lost to ErrConflict or ErrFenced
 }
 
 // writerLog is one owner's handle on the shared log, tagging its appends with the owner's id.
@@ -221,7 +221,7 @@ func (w *writerLog) Append(ctx context.Context, roomID string, expectedSeq, epoc
 			w.rec.writers[roomID] = map[uint64]string{}
 		}
 		w.rec.writers[roomID][expectedSeq] = w.node
-	case errors.Is(err, logstore.ErrConflict):
+	case errors.Is(err, logstore.ErrConflict), errors.Is(err, logstore.ErrFenced):
 		w.rec.refused[w.node]++
 	}
 	return err
@@ -1444,8 +1444,9 @@ func TestDirectoryBrownoutFreezesAndNeverPlaces(t *testing.T) {
 	})
 }
 
-// rogueCoord is a node's lease view gone wrong: every claim it makes is granted, whatever the store
-// says, so the node believes it owns any room it is asked to serve.
+// rogueCoord is a node's lease view gone wrong: every claim and renewal it makes is granted, whatever the
+// store says, so the node believes it owns any room it is asked to serve. Its leases carry the real owner's
+// token. With a lower one the log's epoch would stop it before it reads a single event.
 type rogueCoord struct{ coord.Coordinator }
 
 func (r rogueCoord) Claim(
@@ -1455,7 +1456,24 @@ func (r rogueCoord) Claim(
 	if err != nil || ok {
 		return l, ok, err
 	}
-	return coord.Lease{Owner: owner, Addr: addr, Expiry: now.Add(ttl), Token: l.Token}, true, nil
+	return r.believe(ctx, roomID, owner, now, ttl)
+}
+
+func (r rogueCoord) Renew(
+	ctx context.Context, roomID, owner string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	l, ok, err := r.Coordinator.Renew(ctx, roomID, owner, now, ttl)
+	if err != nil || ok {
+		return l, ok, err
+	}
+	return r.believe(ctx, roomID, owner, now, ttl)
+}
+
+func (r rogueCoord) believe(
+	ctx context.Context, roomID, owner string, now time.Time, ttl time.Duration,
+) (coord.Lease, bool, error) {
+	l, _, err := r.Coordinator.Current(ctx, roomID, now)
+	return coord.Lease{Owner: owner, Addr: owner, Expiry: now.Add(ttl), Token: l.Token}, err == nil, err
 }
 
 // rogueDir is a gateway's directory gone wrong: it names one node as every room's owner.
@@ -1494,6 +1512,8 @@ func TestDST_PlacementTwoBelieversTheLogStillFences(t *testing.T) {
 				}
 				rt := roomruntime.New(&writerLog{LogStore: c.log, node: id, rec: c.appends}, fanout.NewMemory(),
 					roomruntime.WithNodeID(id), roomruntime.WithAddr(id), roomruntime.WithCoordinator(co))
+				rt.Start() // or the real owner loses the lease while nobody writes, and then only one believes
+				defer rt.Stop()
 				c.owners = append(c.owners, &placedOwner{id: id, rt: rt, stop: c.net.serve(id, rt), stopBeat: func() {}})
 			}
 			// The real owner holds the room's lease before the class starts.
@@ -1521,9 +1541,12 @@ func TestDST_PlacementTwoBelieversTheLogStillFences(t *testing.T) {
 				cl.connect(ctx, c.gws[i%2].srv, i%2)
 			}
 			n := uint64(3 + r.rng.Int64N(4)) // each presenter's commits; tick hands the limit over under the lock
+			// One more with each tick, so that the two write by turns. All at once, the first node would be
+			// done before the second one has the room, and nobody would ever write on what is stale.
+			sofar := uint64(0)
 			upTo := func(cl *dstClient) uint64 {
 				if cl == p0 || cl == p1 {
-					return n
+					return min(n, sofar)
 				}
 				return 0
 			}
@@ -1545,6 +1568,7 @@ func TestDST_PlacementTwoBelieversTheLogStillFences(t *testing.T) {
 				if done = converged(); done {
 					break
 				}
+				sofar++
 				for _, cl := range r.clients {
 					if !cl.connected() {
 						cl.connect(ctx, c.gws[cl.gw].srv, cl.gw)

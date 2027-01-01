@@ -10,11 +10,10 @@
 //     for the same room_seq only one wins; the loser gets ErrConflict.
 //   - Epoch fencing: every write carries the writer's epoch (its coord lease token). Each room
 //     stores a fencing epoch that only ever rises. A write below it fails with ErrFenced. A new
-//     owner will call Fence with its token before serving, so from that moment the old owner can
+//     owner calls Fence with its token before serving, so from that moment the old owner can
 //     write nothing — not even the next room_seq, which the sequence guard alone would allow
 //     if the new owner has not written yet. (This package provides the contract; roomruntime
-//     wires the token and the Fence-on-claim in separately. Until then it writes at epoch 0 and
-//     only the sequence guard is in force.)
+//     fences the log with its lease token before serving a new term, and writes at that token.)
 package logstore
 
 import (
@@ -41,6 +40,27 @@ var ErrFenced = errors.New("logstore: writer fenced by a newer epoch")
 // definite — nothing was written, and the same input is always refused, so it must not be retried
 // — and it is not a lost-ownership error.
 var ErrInvalidEvent = errors.New("logstore: invalid event")
+
+// ErrTooOld is returned by Read when events the reader needs are no longer stored. The cause is
+// retention: a store that expires rooms (dynamolog's WithRetention) has deleted them, or may have.
+// It is never a short read. A Read returns a contiguous range or ErrTooOld, and retrying the same
+// cursor can never succeed. A store with retention also returns it from a write to a room whose
+// oldest events may have expired while its META has not: the room can be neither replayed nor
+// restarted until it expires. Such a write is definite: nothing was written. (#123 extends this
+// to reads below the log floor.)
+var ErrTooOld = errors.New("logstore: events are no longer stored")
+
+// ErrCursorAhead is returned by Read when fromSeq is past the room's head. A cursor that came from this
+// log cannot be, so it is of a log that is gone, and the room started over at room_seq 1 (it expired, or
+// a store was replaced), unless somebody made it up. Answering "nothing new" would be the worst of
+// answers: the reader would wait while the new log grew up to its cursor, and then take the rest for its
+// own. Whoever holds the cursor has to start from a snapshot. Definite, like ErrTooOld.
+//
+// It cannot catch a log that has already grown past an old cursor. For that the owner remembers rooms
+// it saw start over (roomruntime.Reaches). What neither catches: a reader who comes to an owner that
+// did not see it, and a Subscribe from an old cursor that the new log has just passed, at any owner. That
+// needs an id for the log's lifetime, in Join and in Subscribe.
+var ErrCursorAhead = errors.New("logstore: the cursor is past the head: the room's log started over")
 
 // MaxEventBytes is the largest event, by the size of its protobuf encoding (proto.Size), that a
 // LogStore accepts. Every store enforces it, the in-memory one included, so a test against memory
@@ -88,8 +108,8 @@ var ErrUnavailable = errors.New("logstore: store unavailable")
 // The conformance suite in package logstoretest pins this contract for every implementation.
 type LogStore interface {
 	// Fence raises the room's fencing epoch to epoch. It fails with ErrFenced if the stored
-	// epoch is already higher, and is idempotent for an equal epoch. A new owner is meant to call
-	// it with its lease token before it serves the room (wired in roomruntime separately).
+	// epoch is already higher, and is idempotent for an equal epoch. roomruntime calls it with its
+	// lease token once per ownership term, before it serves the room, and then writes at that token.
 	Fence(ctx context.Context, roomID string, epoch uint64) error
 
 	// Append writes event as room_seq == expectedSeq on behalf of a writer at epoch. It fails
@@ -105,7 +125,8 @@ type LogStore interface {
 	// within one call is the store's to resolve (DynamoDB's idempotency token does it).
 	Append(ctx context.Context, roomID string, expectedSeq, epoch uint64, event *aetherv1.Event) error
 
-	// Read returns events with room_seq > fromSeq, in ascending order.
+	// Read returns events with room_seq > fromSeq, in ascending order: none if fromSeq is the head,
+	// ErrCursorAhead if it is past it.
 	Read(ctx context.Context, roomID string, fromSeq uint64) ([]*aetherv1.Event, error)
 
 	// Head returns the highest room_seq stored for a room (0 if the room is empty).

@@ -5,7 +5,7 @@
 //	aether-node -dev     # single node, in-memory store, dev auth, loopback listeners
 //
 // All wiring lives in internal/node so it is tested in-process; this file only hands it the
-// process's arguments, environment and stderr.
+// process's arguments, environment and output.
 package main
 
 import (
@@ -15,5 +15,5 @@ import (
 )
 
 func main() {
-	os.Exit(node.Main(os.Args[1:], os.LookupEnv, os.Stderr))
+	os.Exit(node.Main(os.Args[1:], os.LookupEnv, os.Stdout, os.Stderr))
 }

@@ -1,0 +1,17 @@
+// Checks the source of @aether-rt/react-native against the real types of react-native. The repo itself
+// has only a few declared by hand (packages/react-native/src/react-native.d.ts).
+{
+  "extends": "../../packages/react-native/tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "paths": {
+      "react-native": ["./node_modules/react-native/types_generated/index.d.ts"],
+      "react": ["./node_modules/@types/react"],
+      "react/jsx-runtime": ["./node_modules/@types/react/jsx-runtime"],
+      "@bufbuild/protobuf": ["./node_modules/@bufbuild/protobuf"],
+      "@aether-rt/*": ["./node_modules/@aether-rt/*"]
+    }
+  },
+  "include": [],
+  "files": ["../../packages/react-native/src/index.ts"]
+}

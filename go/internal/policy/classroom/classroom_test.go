@@ -142,6 +142,15 @@ func presenceEphemeral(r aetherv1.Role, leaving bool) func(string) proto.Message
 
 func presence(r aetherv1.Role) func(string) proto.Message { return presenceEphemeral(r, false) }
 
+// presenceBeat is a beat that states its interval (Presence.interval_seconds).
+func presenceBeat(seconds uint32) func(string) proto.Message {
+	return func(pid string) proto.Message {
+		b := presence(aetherv1.Role_ROLE_UNSPECIFIED)(pid).(*aetherv1.EphemeralBody)
+		b.GetPresence().IntervalSeconds = seconds
+		return b
+	}
+}
+
 // roleUndefined is a Role number events.proto does not define (a newer client, or a forged frame).
 const roleUndefined aetherv1.Role = 99
 
@@ -184,6 +193,12 @@ var decisionTable = []row{
 	{ActionBroadcast, "presence", "role-admin", targetOther, presence(aetherv1.Role_ROLE_ADMIN), want(false, false, true)},
 	{ActionBroadcast, "presence", "role-undefined-99", targetOther, presence(roleUndefined), want(false, false, false)},
 	{ActionBroadcast, "presence", "leaving", targetOther, presenceEphemeral(aetherv1.Role_ROLE_UNSPECIFIED, true), want(false, false, true)},
+	// A beat that states its interval is decided like any other presence: interval_seconds is not a
+	// policy input. Its range is the gateway's check (Nack INVALID), see TestPresenceIntervalIsNotAPolicyInput.
+	{ActionBroadcast, "presence", "interval-30", targetOwn, presenceBeat(30), want(true, true, true)},
+	{ActionBroadcast, "presence", "interval-60", targetOwn, presenceBeat(60), want(true, true, true)},
+	{ActionBroadcast, "presence", "interval-30", targetOther, presenceBeat(30), want(false, false, true)},
+	{ActionBroadcast, "presence", "interval-60", targetOther, presenceBeat(60), want(false, false, true)},
 }
 
 func subject(role string) Subject { return Subject{ID: me, Role: role, Rooms: []string{room}} }
@@ -268,6 +283,27 @@ func TestEveryBodyKindHasAnExplicitDecision(t *testing.T) {
 		for name := range tier.rules {
 			if !members[name] {
 				t.Errorf("%s rule %q is not a member of %s.%s (renamed or removed?)", tier.action, name, tier.body.Name(), kindOneof)
+			}
+		}
+	}
+}
+
+// TestPresenceIntervalIsNotAPolicyInput: every presence row decides the same whatever interval it
+// states, in range or not. The range is configurable and refused INVALID by the gateway; a deny here
+// would reach the client as PERMISSION_DENIED, which says "you may not", not "malformed". A rule that
+// starts reading interval_seconds fails this test.
+func TestPresenceIntervalIsNotAPolicyInput(t *testing.T) {
+	for _, r := range decisionTable {
+		if r.tier != ActionBroadcast || r.kind != "presence" {
+			continue
+		}
+		for _, sec := range []uint32{0, 1, 19, 20, 30, 60, 120, 121, 1 << 31, ^uint32(0)} {
+			body := r.body(r.target.pid()).(*aetherv1.EphemeralBody)
+			body.GetPresence().IntervalSeconds = sec
+			for _, role := range knownRoles {
+				if d := Decide(subject(role), room, r.tier, body); d.Allow != r.want[role] {
+					t.Errorf("%s with interval_seconds %d as %s: Allow = %v (%q), want %v", r.name(), sec, role, d.Allow, d.Reason, r.want[role])
+				}
 			}
 		}
 	}

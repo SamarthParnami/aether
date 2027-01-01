@@ -13,10 +13,16 @@ export default defineConfig({
   // covered separately by `yarn verify:dual-build`.
   resolve: {
     alias: {
-      '@aether/protocol': src('protocol'),
-      '@aether/client': src('client'),
-      '@aether/react': src('react'),
-      '@aether/media': src('media'),
+      '@aether-rt/protocol': src('protocol'),
+      '@aether-rt/client': src('client'),
+      '@aether-rt/react': src('react'),
+      '@aether-rt/react-native': src('react-native'),
+      '@aether-rt/server': src('server'),
+      '@aether-rt/media': src('media'),
+      // Only on a phone: the package's tests use a stand-in, and the sample app the real one.
+      'react-native': fileURLToPath(
+        new URL('./packages/react-native/src/testing/react-native.ts', import.meta.url),
+      ),
     },
   },
   test: {
