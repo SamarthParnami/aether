@@ -19,7 +19,7 @@ declare global {
   const lessonId: string;
   // an app's
   const api: { post: (path: string, body: object) => Promise<{ token: string; expiresInSeconds: number }> };
-  const fetchToken: (roomId: string) => Promise<string | undefined>;
+  const fetchToken: (roomId: string) => Promise<string | null>;
   const url: string;
   const getToken: ClientOptions['getToken'];
   const createClient: typeof import('@aether-rt/react-native').createClient;
