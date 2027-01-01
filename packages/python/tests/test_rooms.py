@@ -3,12 +3,15 @@
 import asyncio
 import base64
 import contextlib
+import json
+import time
 import traceback
+from threading import Lock
 from typing import Any
 
 import pytest
 
-from aether_rt import AetherError, _rooms
+from aether_rt import AetherError, AsyncAether, _rooms
 
 from .conftest import Enter, FakeAether
 
@@ -83,7 +86,7 @@ async def test_writes_each_kind_of_event_as_aether_reads_it(
     await room.set_muted("user-42", True)
     await room.set_hand("user-42", False)
     await room.set_value("title", "Brüche")
-    await room.set_value("bytes", b"\x00\xff")
+    await room.set_value("bytes", memoryview(b"\x00-\xff-")[::2])
     assert [call.body["event"] for call in fake.calls[1:]] == [
         {"muteSet": {"participantId": "user-42", "muted": True}},
         {"handRaise": {"participantId": "user-42", "raised": False}},
@@ -165,6 +168,79 @@ async def test_gets_a_new_token_when_aether_refuses_the_one_it_has_once(
     assert sent(fake)[4:] == ["sig2", TOKEN_PATH, "sig3"]
 
 
+def test_a_late_refusal_of_the_old_token_leaves_the_new_one_alone() -> None:
+    token = _rooms._OwnToken()
+    old = token.take(own(1), time.monotonic())
+    new = token.take(own(2), time.monotonic())
+    token.refused(old)
+    assert token.fresh() is new
+    token.refused(new)
+    assert token.fresh() is None
+
+
+async def test_calls_that_wait_for_a_token_together_fail_together(
+    fake: FakeAether, enter: Enter, secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("aether_rt._client.TRY", 0.3)
+    fake.never_answers()
+    room = enter(fake.url, secret)("maths-7b")
+    errors = await asyncio.gather(*(failure(room.set_slide(**SLIDE)) for _ in range(12)))
+    assert {(err.code, err.retryable) for err in errors} == {("UNAVAILABLE", True)}
+    assert sent(fake) == [TOKEN_PATH] * 2  # one try and a second one, for all of them
+    await failure(room.set_slide(**SLIDE))
+    assert len(fake.calls) > 2  # whoever comes later tries for themselves
+
+
+async def test_sends_hundreds_of_calls_a_few_at_a_time(
+    fake: FakeAether, secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_rooms, "AT_ONCE", 5)
+    at_once, most, lock = 0, 0, Lock()
+
+    def answer(handler: Any) -> None:
+        nonlocal at_once, most
+        with lock:
+            at_once += 1
+            most = max(most, at_once)
+        time.sleep(0.02)
+        with lock:
+            at_once -= 1
+        data = json.dumps(own(1) | WRITTEN).encode()
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    fake.answers.append(answer)
+    async with AsyncAether(fake.url, secret=secret) as aether:
+        room = aether.room("maths-7b")
+        await asyncio.gather(*(room.set_muted(f"user-{n}", True) for n in range(60)))
+    assert len(fake.calls) == 61
+    assert 1 < most <= 5
+
+
+async def test_a_call_does_not_wait_for_ever_for_its_turn(
+    fake: FakeAether, secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_rooms, "AT_ONCE", 1)
+    monkeypatch.setattr(_rooms, "TURN", 0.3)
+    fake.says(200, own(1)).says(200, WRITTEN).never_answers()
+    async with AsyncAether(fake.url, secret=secret) as aether:
+        room = aether.room("maths-7b")
+        await room.set_slide(**SLIDE)
+        first = asyncio.create_task(room.set_slide(**SLIDE))
+        await asyncio.sleep(0)
+        err = await failure(room.set_slide(**SLIDE))
+        assert (err.code, err.retryable) == ("UNAVAILABLE", True)
+        assert "behind other calls" in str(err)
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        fake.answers.clear()
+        fake.says(200, WRITTEN)
+        await room.set_slide(**SLIDE)  # the turn of the one that was cancelled is free again
+
+
 async def test_says_why_a_secret_cannot_act_in_a_room(
     fake: FakeAether, enter: Enter, secret: str
 ) -> None:
@@ -204,6 +280,7 @@ async def test_knows_an_answer_that_is_not_aethers_or_from_a_server_that_is_too_
         ("set_value", ["", "x"], {}),
         ("set_value", ["k", 7], {}),
         ("set_value", ["k", "\ud800"], {}),
+        ("set_value", ["k", "é" * (32 * 1024 + 1)], {}),
         ("set_slide", [], {**SLIDE, "idempotency_key": ""}),
         ("set_slide", [], {**SLIDE, "idempotency_key": 7}),
     ],
