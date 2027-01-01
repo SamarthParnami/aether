@@ -20,6 +20,7 @@ import (
 	coorddynamo "github.com/SamarthParnami/aether/go/internal/coord/dynamo"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore/dynamolog"
+	"github.com/SamarthParnami/aether/go/internal/membership"
 	membershipdynamo "github.com/SamarthParnami/aether/go/internal/membership/dynamo"
 )
 
@@ -131,6 +132,9 @@ func probeStore(ctx context.Context, b Backends, cfg Config) error {
 		}},
 		{fmt.Sprintf("membership table %q", cfg.DynamoDB.MembershipTable), func(ctx context.Context) error {
 			_, err := b.Members.View(ctx, now)
+			if errors.Is(err, membership.ErrFleetExpired) {
+				return nil // it answered: the whole fleet went down without a goodbye, and this node is the first back
+			}
 			return err
 		}},
 	}

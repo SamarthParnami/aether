@@ -236,6 +236,8 @@ func TestCallsThatAreRefused(t *testing.T) {
 		{"a person's token", good, []string{"Bearer person"}, 403, "NOT_ALLOWED"},
 		{"a room that is not the backend's", with(`"room"`, `"third"`), []string{"Bearer jobs"}, 403, "NOT_ALLOWED"},
 		{"no body", ``, lessons, 400, "INVALID_REQUEST"},
+		{"an empty key", with(`"k"`, `""`), lessons, 400, "INVALID_REQUEST"},
+		{"a key that is null", with(`"k"`, `null`), lessons, 400, "INVALID_REQUEST"},
 		{"not an object", `[]`, lessons, 400, "INVALID_REQUEST"},
 		{"cut short", good[:len(good)-1], lessons, 400, "INVALID_REQUEST"},
 		{"something after it", good + `{}`, lessons, 400, "INVALID_REQUEST"},
@@ -369,5 +371,54 @@ func TestACallDoesNotWaitForAnOwnerThatHangs(t *testing.T) {
 	a := setSlide(t, srv, "lessons", "room", "k", 1)
 	if took := time.Since(start); a.status != 503 || a.Code != "UNAVAILABLE" || took > 2*time.Second {
 		t.Errorf("after %v: %+v", took, a)
+	}
+}
+
+// slowStore takes its time over an Append, and counts the reads of a whole room.
+type slowStore struct {
+	logstore.LogStore
+	came  chan struct{}
+	whole atomic.Int64
+}
+
+func (l *slowStore) Append(ctx context.Context, room string, seq, epoch uint64, ev *aetherv1.Event) error {
+	l.came <- struct{}{}
+	select {
+	case <-time.After(50 * time.Millisecond):
+		return l.LogStore.Append(ctx, room, seq, epoch, ev)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *slowStore) Read(ctx context.Context, room string, from uint64) ([]*aetherv1.Event, error) {
+	if from == 0 {
+		l.whole.Add(1)
+	}
+	return l.LogStore.Read(ctx, room, from)
+}
+
+// The backend hangs up while its write is on the way to the store. The write is finished all the same: cut off,
+// nobody would know whether it got there, and the owner would have to read the whole room again to find out.
+func TestACallIsFinishedAfterItsCallerHasGone(t *testing.T) {
+	co, log := coord.NewMemory(), &slowStore{LogStore: logstore.NewMemory(), came: make(chan struct{}, 1)}
+	owner, _ := startOwnerWithLog(t, co, log, "owner")
+	if _, err := owner.Join(t.Context(), "room"); err != nil {
+		t.Fatal(err)
+	}
+	srv := gateway.NewServer(someBackends, gateway.NewOwnerLocator(co))
+	ctx, hangUp := context.WithCancel(t.Context())
+	go func() { <-log.came; hangUp() }()
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, gateway.PathCommit, strings.NewReader(
+		`{"roomId":"room","event":{"slideSet":{"deckId":"deck","slideIndex":3}},"idempotencyKey":"k"}`))
+	r.Header.Set("Authorization", "Bearer lessons")
+	srv.ServeCommit(httptest.NewRecorder(), r)
+	if got := slides(t, log.LogStore, "room"); len(got) != 1 || got[0] != 3 {
+		t.Errorf("the room has the slides %v, want 3", got)
+	}
+	go func() { <-log.came }()
+	wantRepeated(t, setSlide(t, srv, "lessons", "room", "k", 3))
+	if n := log.whole.Load(); n != 1 {
+		t.Errorf("the room was read as a whole %d times, want once, by the Join", n)
 	}
 }
