@@ -52,6 +52,15 @@ message Join {
   // so any (stateless) gateway re-derives the same id with zero shared state, and a client can
   // only mint ids within its own authenticated principal. See 05-design-gateway.md §5.
   string session_nonce = 3;
+  // shared says that this connection carries other rooms too, and must not be closed for this one alone. What
+  // would close it is then said with an Error that has the room_id, and the room is no longer joined:
+  // JOIN_AGAIN in place of 1012, and REMOVED in place of 4403. An older server closes the connection.
+  //
+  // All rooms of a connection have one client_id, so one session_nonce. Their Commits may also share one
+  // client_seq: in each room it only has to rise.
+  bool shared = 4;
+  // without_signals: send no Ephemeral of this room. An older server sends them.
+  bool without_signals = 5;
 }
 
 message Commit {
@@ -174,13 +183,19 @@ message Error {
   string message = 2;
   // Says more than the code does, which stays what it was for SDKs that do not know the reason.
   ErrorReason reason = 3;
+  // The room it is about. Empty: none, or an older server, which never says.
+  string room_id = 4;
 }
 
 enum ErrorReason {
   ERROR_REASON_UNSPECIFIED = 0;
   // With PERMISSION_DENIED, the answer to a Join: this participant was removed from the room
-  // (RemovalSet). A connection that is open when it happens is closed with 4403 instead.
+  // (RemovalSet). A connection that is open when it happens is closed with 4403 instead, or gets this
+  // Error if the room was joined with shared.
   ERROR_REASON_REMOVED = 1;
+  // With UNAVAILABLE, for a room that was joined with shared: it is joined no longer, because what the
+  // client has of it cannot be brought up to date. Join again from the same cursor: the answer has a Snapshot.
+  ERROR_REASON_JOIN_AGAIN = 2;
 }
 
 message Pong {

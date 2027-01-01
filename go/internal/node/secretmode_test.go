@@ -182,7 +182,7 @@ func TestProcessSecretSignIn(t *testing.T) {
 	if got := httpStatus(t, "http://"+c.addrs["tokens"]+"/v1/token"); got != http.StatusMethodNotAllowed {
 		t.Errorf("GET /v1/token = %d, want 405", got)
 	}
-	for _, path := range []string{PathWS, PathMetrics, "/"} {
+	for _, path := range []string{PathMetrics, "/"} {
 		if got := httpStatus(t, "http://"+c.addrs["tokens"]+path); got != http.StatusNotFound {
 			t.Errorf("GET %s on the token listener = %d, want 404", path, got)
 		}

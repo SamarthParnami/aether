@@ -21,6 +21,9 @@ import (
 // tokenBook is an Authenticator that takes the tokens it was given, each for a Principal or an error.
 type tokenBook map[string]any
 
+// slowToken is good, and the check takes a while.
+type slowToken struct{ Principal }
+
 func (b tokenBook) Authenticate(ctx context.Context, r *http.Request) (Principal, error) {
 	return b.Verify(ctx, r.Header.Get("X-Token"))
 }
@@ -29,6 +32,9 @@ func (b tokenBook) Verify(ctx context.Context, token string) (Principal, error) 
 	switch v := b[token].(type) {
 	case Principal:
 		return v, nil
+	case slowToken:
+		time.Sleep(time.Second)
+		return v.Principal, nil
 	case error:
 		return Principal{}, v
 	case time.Duration: // a check that takes that long
@@ -246,7 +252,7 @@ func TestRefreshBringsTheNewRoleAndRooms(t *testing.T) {
 	inRefreshScene(t, func(start time.Time) tokenBook {
 		return tokenBook{
 			"first":   asha(RoleStudent, start.Add(time.Minute), "maths-7b"),
-			"tutor":   asha(RoleTutor, start.Add(time.Hour), "maths-7b", "physics"),
+			"tutor":   slowToken{asha(RoleTutor, start.Add(time.Hour), "maths-7b", "physics")},
 			"student": asha(RoleStudent, start.Add(time.Hour), "maths-7b", "physics"),
 		}
 	}, func(s *refreshScene) {
@@ -270,7 +276,7 @@ func TestRefreshBringsTheNewRoleAndRooms(t *testing.T) {
 		if !slices.Equal(got, []uint64{2, 101, 103}) {
 			t.Fatalf("got %v, want write 2 alone to count (refused ones are shown as 100+)", got)
 		}
-		if j := s.join("physics"); j.GetTokenExpiresInSeconds() != 3600 {
+		if j := s.join("physics"); j.GetTokenExpiresInSeconds() != 3599 {
 			t.Fatalf("a room of the new token: %v", j)
 		}
 	}, WithAuthorizer(onlyTutorsWrite{}))

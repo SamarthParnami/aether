@@ -287,6 +287,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		mux.Handle("POST "+signin.PathToken, in.tokens)
 		mux.HandleFunc("POST "+signin.PathServiceToken, in.tokens.ServeService)
 		mux.HandleFunc("POST "+gateway.PathCommit, gw.ServeCommit)
+		mux.Handle("GET "+PathWS, n.ws) // so that a backend that stays in rooms needs no second address
 		// A backend sends a small body at once: whoever is slower than this holds a connection for nothing.
 		n.tokens = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10}
 	}

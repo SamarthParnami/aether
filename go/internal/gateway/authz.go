@@ -68,19 +68,13 @@ const (
 	codeUnavailable      = "UNAVAILABLE"
 )
 
-// authorize asks the server's Authorizer about an action in a room and returns "" when it is
+// authorizeAs asks the server's Authorizer about what p does in a room and returns "" when it is
 // allowed, codePermissionDenied when it is denied, or codeUnavailable when the Authorizer could not
 // decide (any error other than ErrForbidden — transient, so the client may retry).
 //
 // The call runs under the same deadline as an owner call (the locator's owner-call timeout,
-// DefaultOwnerCallTimeout unless configured): it runs on the connection's single ops worker, and a
-// roster lookup that hangs would otherwise park every later frame (the W16 failure #76 fixed for
-// owner calls). A timeout is transient: UNAVAILABLE. An Authorizer that does I/O must honour ctx.
-func (c *conn) authorize(ctx context.Context, roomID string, action Action, body proto.Message) string {
-	return c.authorizeAs(ctx, *c.who(), roomID, action, body)
-}
-
-// authorizeAs is authorize for a principal that is not, or not yet, this connection's own.
+// DefaultOwnerCallTimeout unless configured): a roster lookup that hangs would otherwise park every later
+// frame of the room (the W16 failure #76 fixed for owner calls). A timeout is transient: UNAVAILABLE. An Authorizer that does I/O must honour ctx.
 func (c *conn) authorizeAs(ctx context.Context, p Principal, roomID string, action Action, body proto.Message) string {
 	if d := c.srv.locator.callTimeout; d > 0 {
 		var cancel context.CancelFunc
