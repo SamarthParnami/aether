@@ -1,7 +1,7 @@
 # Releasing the SDK
 
-The SDK's packages (`protocol`, `client`, `react`, `react-native` and `server`) have one version number, and
-go out together. `packages/media` is not published. Aether's own server is not part of this.
+The SDK's packages (`protocol`, `client`, `react`, `react-native` and `server` on npm, and `aether-rt` on
+PyPI) have one version number, and go out together. `packages/media` is not published. Aether's own server is not part of this.
 
 **Nothing is published yet, and nothing can be:** the release workflow does nothing until the repository
 variable `SDK_RELEASES` is `on`, and npm does not know it yet.
@@ -12,10 +12,10 @@ variable `SDK_RELEASES` is `on`, and npm does not know it yet.
    keeps **one pull request open** with the next version and its changelog
    (`packages/CHANGELOG.md`). Only changes to something in `packages/` count.
 2. **You merge it. That is the decision to release.** The version is tagged, `sdk-v0.1.0`.
-3. Every check runs again on that commit. Then the packages go to npm, without a stored password: npm
-   knows the workflow itself.
-4. At last the new version is installed into empty projects, for the web, Node and a phone, and joins
-   a room with each.
+3. Every check runs again on that commit. Then the packages go to npm and PyPI, without a stored
+   password: both know the workflow itself.
+4. At last the new version is installed into empty projects, for the web, Node, a phone and Python, and
+   joins a room with each.
 
 Before 1.0, a change that breaks something raises the middle number (0.1 to 0.2), and everything else the
 last one or, for something new, the middle one as well.
@@ -27,6 +27,8 @@ If step 3 breaks off, start the `release` workflow by hand with the tag. What is
 ```bash
 npm deprecate @aether-rt/client@0.1.0 "Loses writes in Safari. Use 0.1.1."
 ```
+
+On PyPI that is "Yank", in the project's settings: pip then only installs it for those who ask for it by name.
 
 ## What has to be set up once, by the owner
 
@@ -41,13 +43,16 @@ npm deprecate @aether-rt/client@0.1.0 "Loses writes in Safari. Use 0.1.1."
    ```
 3. For each of the five packages, in its settings on npmjs.com under "Trusted publishing": GitHub Actions, this repository, workflow
    `release.yml`, environment `npm`. Then, under "Publishing access", disallow tokens.
-4. In this repository: an environment called `npm` (Settings, Environments); "Allow GitHub Actions to create
+4. An account on PyPI with two-factor sign-in, and there, under "Publishing", a **pending publisher**:
+   project `aether-rt`, this repository, workflow `release.yml`, environment `pypi`. PyPI needs no first
+   upload by hand. It does not hold the name until then, though.
+5. In this repository: two environments called `npm` and `pypi` (Settings, Environments); "Allow GitHub Actions to create
    and approve pull requests" (Settings, Actions, General); and the variable:
    ```bash
    gh variable set SDK_RELEASES --body on
    ```
    With it on, the workflow tags the release that you merged in step 2, runs the checks, finds the version on
-   npm already, and tries it out.
+   npm already, sends the Python package to PyPI, and tries both out.
 
 ## What is checked on every change
 

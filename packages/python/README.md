@@ -1,0 +1,97 @@
+# aether-rt
+
+Aether for your backend, on Python 3.11 or newer. For now it does one thing: it gets the tokens that sign
+your users in. Your backend has a secret, trades it for short-lived tokens, and the app never sees it.
+
+```bash
+pip install aether-rt
+```
+
+<!-- runs: backend.py -->
+
+```python
+import os
+from contextlib import asynccontextmanager
+from datetime import timedelta
+
+from aether_rt import AsyncAether, SignInToken
+from fastapi import FastAPI, Request
+from pydantic import BaseModel
+
+# Once, when your server starts.
+aether = AsyncAether(os.environ["AETHER_URL"], secret=os.environ["AETHER_SECRET"])
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with aether:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+class Join(BaseModel):
+    roomId: str
+
+
+@app.post("/aether-token")
+async def aether_token(join: Join, request: Request) -> SignInToken:
+    user = await require_user(request)  # yours: who is signed in?
+    await require_member(user, join.roomId)  # yours: are they in this class?
+    return await aether.tokens.create(
+        participant_id=user.id,
+        name=user.name,
+        role="tutor" if user.teaches else "student",
+        rooms=[join.roomId],
+        ttl=timedelta(hours=1),
+    )
+```
+
+The answer is a dict with `token` and `expiresInSeconds`, just what the app's `getToken` takes, so your
+endpoint returns it as it is. [The first page](../../docs/sdk.md) shows the app.
+
+Without asyncio it is the same, from a plain class that many threads can share:
+
+<!-- runs: plain.py -->
+
+```python
+import os
+
+from aether_rt import Aether
+
+with Aether(os.environ["AETHER_URL"], secret=os.environ["AETHER_SECRET"]) as aether:
+    token = aether.tokens.create(participant_id="user-42", role="student", rooms=["maths-7b"])
+    print(token["expiresInSeconds"])
+```
+
+- **`url`** is the address where Aether answers backends. It is not the one that apps connect to, and
+  should not be on the internet.
+- **`secret`** comes from whoever runs Aether ([how to make one](../../docs/sign-in.md)). A secret that is
+  missing or mistyped stops your server at the start, not at the first user.
+- **`role`** is `student`, `tutor` or `admin`. Your secret limits the roles, the rooms and the length you may
+  ask for.
+- **`ttl`** is a `timedelta` of whole seconds, 10 or more. Each token ends up to a tenth early, at random, so
+  that a class does not reconnect all at once.
+
+**Keep it on the server.** Whoever has the secret can sign in as anybody. The errors and objects of this
+package never show it when they are printed.
+
+## When it fails
+
+Every error is an `AetherError` with a `code` that stays the same, and `retryable`.
+
+| `code` | `retryable` | What to do |
+|---|---|---|
+| `UNAVAILABLE` | yes | Aether cannot be reached, or cannot answer now. |
+| `SECRET_REFUSED` | no | Aether does not know this secret, or no longer. Put the current one in the settings. |
+| `NOT_ALLOWED` | no | Your secret may not ask for that role, room or length. |
+| `INVALID_REQUEST` | no | This can never work, such as an empty user id. The message says why. |
+| `INVALID_OPTIONS` | no | The client got something it cannot use. |
+| `UNEXPECTED_ANSWER` | no | Something answered that is not Aether. Look at `url`. |
+
+**Answer your app with an error too**, such as a 503, and let its `getToken` throw. The app then goes on trying
+by itself. A `null` would mean that the user is signed out, and the room would close for good.
+
+While Aether is down, every browser asks for a new token about 16 times a minute, and a phone on screen up to
+60 times. The package tries a call a second time only while most calls succeed, so it does not add to that.

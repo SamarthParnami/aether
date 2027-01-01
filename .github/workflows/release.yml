@@ -49,7 +49,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           BRANCH: ${{ fromJSON(steps.release.outputs.pr || '{}').headBranchName }}
         run: |
-          for workflow in ci.yml e2e.yml security.yml; do gh workflow run "$workflow" --ref "$BRANCH"; done
+          for workflow in ci.yml e2e.yml python.yml security.yml; do gh workflow run "$workflow" --ref "$BRANCH"; done
 
   which:
     name: which release
@@ -81,10 +81,17 @@ jobs:
     with:
       ref: ${{ needs.which.outputs.tag }}
 
+  python:
+    needs: which
+    if: ${{ !cancelled() && needs.which.result == 'success' }}
+    uses: ./.github/workflows/python.yml
+    with:
+      ref: ${{ needs.which.outputs.tag }}
+
   npm:
     name: npm
-    needs: [which, ci, e2e]
-    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.e2e.result == 'success' }}
+    needs: [which, ci, e2e, python]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.e2e.result == 'success' && needs.python.result == 'success' }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -107,6 +114,23 @@ jobs:
       - run: yarn build
       - run: node scripts/publish-npm.mjs
 
+  pypi:
+    name: pypi
+    needs: [which, ci, e2e, python]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.e2e.result == 'success' && needs.python.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write # who this is, for PyPI
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.which.outputs.tag }}
+      - uses: astral-sh/setup-uv@v7
+      - run: uv build --project packages/python --out-dir dist packages/python
+      - run: uv publish --trusted-publishing always --check-url https://pypi.org/simple/ dist/*
+
   # What is out now, in projects that have never seen this repo.
   try-it:
     needs: [which, npm]
@@ -119,6 +143,13 @@ jobs:
     needs: [which, npm]
     if: ${{ !cancelled() && needs.npm.result == 'success' }}
     uses: ./.github/workflows/phone.yml
+    with:
+      ref: ${{ needs.which.outputs.tag }}
+      released: ${{ needs.which.outputs.version }}
+  try-it-in-python:
+    needs: [which, pypi]
+    if: ${{ !cancelled() && needs.pypi.result == 'success' }}
+    uses: ./.github/workflows/python.yml
     with:
       ref: ${{ needs.which.outputs.tag }}
       released: ${{ needs.which.outputs.version }}
