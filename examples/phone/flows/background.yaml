@@ -7,6 +7,7 @@ appId: ${APP_ID}
 - pressKey: Home
 - runScript: { file: tell.js, env: { STEP: a-moment } }
 - launchApp: { stopApp: false }
+- runScript: { file: tell.js, env: { STEP: returned } }
 - extendedWaitUntil: { visible: 'Status: live', timeout: 60000 }
 - runScript: { file: tell.js, env: { STEP: same-connection } }
 
@@ -14,6 +15,7 @@ appId: ${APP_ID}
 - runScript: { file: tell.js, env: { STEP: away } }
 - runScript: { file: tell.js, env: { STEP: returning } }
 - launchApp: { stopApp: false }
+- runScript: { file: tell.js, env: { STEP: returned } }
 - extendedWaitUntil: { visible: 'Status: live', timeout: 60000 }
 - extendedWaitUntil: { visible: 'Slide 9', timeout: 60000 }
 - runScript: { file: tell.js, env: { STEP: back } }

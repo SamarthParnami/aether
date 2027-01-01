@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +23,7 @@ export const OS = process.env.AETHER_PHONE === 'ios' ? 'ios' : 'android';
 const MACHINE = OS === 'android' ? '10.0.2.2' : '127.0.0.1';
 const APP_ID = OS === 'android' ? 'com.helloworld' : 'org.reactjs.native.example.HelloWorld';
 const FLOWS = fileURLToPath(new URL('../../../../examples/phone/flows/', import.meta.url));
+const RESULTS = fileURLToPath(new URL('../../../../examples/phone/results/', import.meta.url));
 
 type Kind = NonNullable<MessageInitShape<typeof EventBodySchema>['kind']>;
 export const event = (kind: Kind): EventBody => create(EventBodySchema, { kind });
@@ -111,6 +113,27 @@ export class Phone {
 
   /** Run a flow on the phone. It calls `steps` as it gets to them, and has to call each one. */
   async run(flow: string, steps: Steps, ttl = 3600): Promise<void> {
+    const { retry } = test.info();
+    const results = `${RESULTS}${flow}${retry > 0 ? '-again' : ''}`;
+    const ended = `${RESULTS}${flow}.ended-by-ios`;
+    if (retry > 0 && !existsSync(ended)) throw new Error('only run again if iOS ended the app');
+    rmSync(ended, { force: true });
+    rmSync(results, { recursive: true, force: true });
+    const unwatch = watchMachine(this.lesson.server.port);
+    try {
+      await this.play(flow, results, steps, ttl);
+    } catch (e) {
+      if (iosEndedTheApp(results)) {
+        note('iOS ended the app, as it was given no time to end a background task of UIKit’s own');
+        writeFileSync(ended, '');
+      }
+      throw e;
+    } finally {
+      unwatch();
+    }
+  }
+
+  private async play(flow: string, results: string, steps: Steps, ttl: number): Promise<void> {
     let broken: unknown;
     const todo = new Map(Object.entries(steps));
     const called = new Set<string>();
@@ -144,9 +167,6 @@ export class Phone {
       CONTROL: `http://127.0.0.1:${(control.address() as AddressInfo).port}`,
     };
     const env = Object.entries(values).flatMap(([k, v]) => ['-e', `${k}=${v}`]);
-    const results = fileURLToPath(
-      new URL(`../../../../examples/phone/results/${flow}`, import.meta.url),
-    );
     const args = ['test', '--debug-output', results, '--flatten-debug-output', ...env];
     const start = async (): Promise<number> => {
       const again = driverIsThere && OS === 'ios' ? ['--no-reinstall-driver'] : [];
@@ -213,6 +233,46 @@ export class Phone {
 
 const isMine = ({ body }: Event): boolean =>
   body?.kind.case === 'kvSet' && body.kind.value.key.startsWith('sam/');
+
+/**
+ * Whether iOS ended the app because a background task had not ended in time (0x2182BAD2). On a busy machine the
+ * app gets no time at all in the background, and then it is UIKit's own task for its drawing. Any other end of
+ * the app, a crash above all, is a finding.
+ */
+function iosEndedTheApp(results: string): boolean {
+  if (OS !== 'ios' || !existsSync(results)) return false;
+  return readdirSync(results, { recursive: true, encoding: 'utf8' })
+    .filter((file) => file.endsWith('device-simulator.log'))
+    .some((file) =>
+      readFileSync(`${results}/${file}`, 'latin1')
+        .split('\n')
+        .some((line) =>
+          ['Terminating with context', 'code:0x2182BAD2', `app<${APP_ID}`].every((s) =>
+            line.includes(s),
+          ),
+        ),
+    );
+}
+
+/** Says in the log when this process, or the server, stands still for seconds: then so does the phone. */
+function watchMachine(port: number): () => void {
+  let watching = true;
+  void (async () => {
+    while (watching) {
+      const start = Date.now();
+      await sleep(1000);
+      const late = Date.now() - start - 1000;
+      const asked = Date.now();
+      await fetch(`http://127.0.0.1:${port}/healthz`).catch(() => undefined);
+      const answer = Date.now() - asked;
+      if (late > 1500 || answer > 1500)
+        console.log(
+          `[${OS}] ${new Date().toISOString()} a busy machine: the test stood still for ${late} ms, and the server answered after ${answer} ms`,
+        );
+    }
+  })();
+  return () => (watching = false);
+}
 
 /** For the log of the run: what a phone did that the README tells of. */
 export function note(what: string): void {

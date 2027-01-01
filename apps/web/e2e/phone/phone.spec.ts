@@ -54,17 +54,38 @@ test('a class: join, slides, a raised hand, who is here, and leaving', async ({ 
 });
 
 /**
- * Whether the machine took so long to bring the app back, since it was `asked` to, that how many connections
- * there were says nothing. It was away for longer than the test meant, and may have hung up, or the server may
- * have given up on it, more than once.
+ * The way back on screen. Until the phone has brought the app back, the time is the machine's, and a busy one
+ * has taken 43 seconds. From then on it is the SDK's.
  */
-const wasSlow = (phone: Phone, asked: number): boolean => {
-  const took = Date.now() - asked;
-  if (took < 20_000) return false;
-  const { length } = phone.net.handshakes;
-  note(`it took ${Math.round(took / 1000)} s to bring the app back, on connection ${length}`);
-  return true;
-};
+class Return {
+  private asked = 0;
+  private there = 0;
+
+  constructor(private readonly phone: Phone) {}
+
+  ask(): void {
+    this.asked = Date.now();
+  }
+
+  /** The step right after `launchApp`. */
+  readonly returned = (): Promise<void> => Promise.resolve(void (this.there = Date.now()));
+
+  /**
+   * Once it is live. Says whether the machine was slow: then the app was away for longer than the test meant.
+   * The server may have given up on it, and it may have hung up, so there can be one more connection.
+   */
+  wasSlow(): boolean {
+    const took = this.there - this.asked;
+    const dialled = this.phone.connection().openedAt - this.there;
+    note(
+      dialled < -took
+        ? `the app was back after ${took} ms, on the connection that it had`
+        : `the app was back after ${took} ms, and dialled ${dialled} ms after that`,
+    );
+    expect(dialled, 'it connects at once when it is back, in ms').toBeLessThan(10_000);
+    return took > 20_000;
+  }
+}
 
 /**
  * Back on screen, the phone is still on its `nth` connection. iOS stops an app that plays no audio as soon
@@ -73,33 +94,33 @@ const wasSlow = (phone: Phone, asked: number): boolean => {
 const backOnConnection = async (
   phone: Phone,
   nth: number,
-  { asked, stays }: { asked: number; stays: boolean },
+  { back, stays }: { back: Return; stays: boolean },
 ): Promise<void> => {
-  const slow = wasSlow(phone, asked);
+  const slow = back.wasSlow();
   await sleep(4000); // it asks the server, and would replace a dead connection after 3 seconds
   if (!slow || stays) expect(phone.goodbyes, 'the app itself did not hang up').toBe(0);
-  const { handshakes } = phone.net;
-  const taken = OS === 'ios' && handshakes.length === nth + 1;
-  if (taken) note('iOS had taken the connection away; the app was back on a new one by itself');
-  else if (!slow) expect(handshakes).toHaveLength(nth);
+  const { length } = phone.net.handshakes;
+  const most = slow ? nth + 2 : OS === 'ios' ? nth + 1 : nth;
+  expect(length, 'the connections so far').toBeLessThanOrEqual(most);
+  if (length > nth) note('its connection was gone; the app was back on a new one by itself');
   expect(phone.connection().closedAt).toBeUndefined();
 };
 
 test('the background: a moment, and longer than 30 seconds', async ({ phone }) => {
-  let since = 0;
+  const back = new Return(phone);
   let before = 0;
-  let goodbyes = 0;
   await phone.run('background', {
     joined: joined(phone),
     'a-moment': async () => {
       await sleep(5000);
-      since = Date.now();
+      back.ask();
     },
-    'same-connection': () => backOnConnection(phone, 1, { asked: since, stays: false }),
+    returned: back.returned,
+    'same-connection': () => backOnConnection(phone, 1, { back, stays: false }),
     away: async () => {
-      since = Date.now();
+      const since = Date.now();
       before = phone.net.handshakes.length;
-      goodbyes = phone.goodbyes;
+      const goodbyes = phone.goodbyes;
       const writing = phone.ola.write(1, 38, 1000);
       await sleep(25_000);
       expect(phone.connection().closedAt, 'still there after 25 seconds').toBeUndefined();
@@ -128,12 +149,12 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       expect(phone.goodbyes, 'it hung up once').toBe(goodbyes + 1);
       before = handshakes.length;
     },
-    returning: () => Promise.resolve(void (since = Date.now())),
+    returning: () => Promise.resolve(back.ask()),
     back: async () => {
+      const most = back.wasSlow() ? before + 2 : before + 1;
       const { length } = phone.net.handshakes;
-      if (wasSlow(phone, since)) expect(length, 'a new connection').toBeGreaterThan(before);
-      else expect(length, 'one new connection').toBe(before + 1);
-      note(`it dialled ${phone.connection().openedAt - since} ms after it was asked back`);
+      expect(length, 'a new connection').toBeGreaterThan(before);
+      expect(length, 'and only one').toBeLessThanOrEqual(most);
       await expect.poll(() => phone.here).toBe(true);
     },
     'look-at-the-log': lookAtTheLog(phone, 100),
@@ -141,7 +162,7 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
 });
 
 test('the background, told to stay, as an app does while class audio plays', async ({ phone }) => {
-  let asked = 0;
+  const back = new Return(phone);
   await phone.run('audio', {
     joined: joined(phone),
     away: async () => {
@@ -149,9 +170,10 @@ test('the background, told to stay, as an app does while class audio plays', asy
       await phone.ola.room.commit(slideSet(8));
       expect(phone.connection().closedAt, 'it did not hang up').toBeUndefined();
       expect(phone.here).toBe(true);
-      asked = Date.now();
+      back.ask();
     },
-    'same-connection': () => backOnConnection(phone, 1, { asked, stays: true }),
+    returned: back.returned,
+    'same-connection': () => backOnConnection(phone, 1, { back, stays: true }),
     'look-at-the-log': lookAtTheLog(phone, 50),
   });
 });
@@ -168,7 +190,13 @@ test('the network: cut, refused, silent', async ({ phone }) => {
       return Promise.resolve();
     },
     'was-cut': async () => cutting,
-    refuse: () => Promise.resolve(phone.net.set('refuse')),
+    refuse: async () => {
+      const { accepted } = phone.net;
+      phone.net.set('refuse');
+      await expect
+        .poll(() => phone.net.accepted, { message: 'it notices, and tries again', timeout: 10_000 })
+        .toBeGreaterThan(accepted);
+    },
     silence: () => Promise.resolve(phone.net.set('blackhole')),
     'network-is-back': async () => {
       const seen = phone.net.handshakes.length;

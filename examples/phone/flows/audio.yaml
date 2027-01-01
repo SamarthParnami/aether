@@ -10,6 +10,7 @@ appId: ${APP_ID}
 - pressKey: Home
 - runScript: { file: tell.js, env: { STEP: away } }
 - launchApp: { stopApp: false }
+- runScript: { file: tell.js, env: { STEP: returned } }
 - extendedWaitUntil: { visible: 'Status: live', timeout: 60000 }
 - extendedWaitUntil: { visible: 'Slide 9', timeout: 60000 }
 - runScript: { file: tell.js, env: { STEP: same-connection } }
