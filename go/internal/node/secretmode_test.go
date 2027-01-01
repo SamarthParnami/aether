@@ -301,8 +301,10 @@ func TestSecretsAndKeysChangeWhileTheNodeRuns(t *testing.T) {
 	// alice's own first token is of a secret and a key that are both gone. She gets a new one on the
 	// connection she has, and the leak of the last secret then closes that.
 	_, token = askToken(t, tokens, lastSecret, "alice")
-	if r := alice.refresh(ctx, signedByNext); r.GetRefusal() != aetherv1.RefreshRefusal_REFRESH_REFUSAL_INVALID_TOKEN {
-		t.Errorf("a token of the leaked secret on alice's connection: %v", r)
+	for what, bad := range map[string]string{"a token of the leaked secret": signedByNext, "no token": ""} {
+		if r := alice.refresh(ctx, bad); r.GetRefusal() != aetherv1.RefreshRefusal_REFRESH_REFUSAL_INVALID_TOKEN {
+			t.Errorf("%s on alice's connection: %v", what, r)
+		}
 	}
 	if r := alice.refresh(ctx, token); r.GetRefusal() != 0 || r.GetTokenExpiresInSeconds() < 500 {
 		t.Fatalf("a good token on alice's connection: %v", r)
@@ -316,7 +318,7 @@ func TestSecretsAndKeysChangeWhileTheNodeRuns(t *testing.T) {
 	if m[`aether_tokens_total{backend="",secret="",code="SECRET_REFUSED"}`] < 2 {
 		t.Errorf("refusals are not counted: %v", m)
 	}
-	for result, want := range map[string]float64{"OK": 1, "INVALID_TOKEN": 1, "OTHER_PERSON": 0, "NO_ACCESS": 0, "UNAVAILABLE": 0} {
+	for result, want := range map[string]float64{"OK": 1, "INVALID_TOKEN": 2, "OTHER_PERSON": 0, "NO_ACCESS": 0, "UNAVAILABLE": 0} {
 		if got, there := m[`aether_token_refreshes_total{result="`+result+`"}`]; !there || got != want {
 			t.Errorf("refreshes counted as %s: %v, want %v", result, got, want)
 		}

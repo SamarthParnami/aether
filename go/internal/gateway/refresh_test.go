@@ -353,8 +353,14 @@ func TestRefreshWithoutAVerifier(t *testing.T) {
 		if _, err := c.owners[0].Join(t.Context(), "maths-7b"); err != nil {
 			t.Fatal(err)
 		}
-		client, stop := c.dial(t.Context(), gws[0], "asha")
-		defer stop()
+		client, server := newFramePipe()
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			newConn(gws[0], asha(RoleTutor, time.Now().Add(time.Minute), "maths-7b"), server).run(ctx)
+		}()
+		defer func() { cancel(); <-done }()
 		joinRoom(t.Context(), t, client, "maths-7b", "nonce")
 		if j := readPipe(t.Context(), t, client).GetJoined(); j == nil || j.GetTokenExpiresInSeconds() != 0 {
 			t.Fatalf("got %v, want a Joined that says 0", j)
