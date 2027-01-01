@@ -22,7 +22,6 @@ app.post('/aether-token', async (req, res) => {
         name: user.name,
         role: 'student',
         rooms: [req.body.roomId],
-        ttl: '1h',
       }),
     );
   } catch (err) {
@@ -49,8 +48,9 @@ const client = createClient({
   missing or mistyped stops your server at the start, not at the first user.
 - **`role`** is `student`, `tutor` or `admin`. Your secret limits the roles, the rooms and the length you may
   ask for.
-- **`ttl`** is `'90s'`, `'15m'` or `'1h'`. Each token ends up to a tenth early, at random, so that a class does not
-  reconnect all at once.
+- **`ttl`**, such as `'90s'`, `'15m'` or `'1h'`, is how long the token lasts: `'15m'` if you leave it out. The app
+  gets the next one in time and stays connected, so this is how soon somebody is out whom you stop signing in.
+  Each token ends up to a tenth early, at random, so that a class does not ask all at once.
 
 **Keep it on the server.** Whoever has the secret can sign in as anybody. So the package refuses to start in a
 browser, in React Native and in Electron, and its errors and objects never show the secret when they are

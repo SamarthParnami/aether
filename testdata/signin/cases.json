@@ -17,7 +17,7 @@
       "backend": "trial-lessons",
       "roles": ["student"],
       "rooms": ["*"],
-      "maxTtlSeconds": 900
+      "maxTtlSeconds": 600
     },
     "admin": {
       "backend": "night-jobs",
@@ -76,20 +76,20 @@
       "lasts": [539, 600]
     },
     {
-      "name": "no name and no length: an hour",
+      "name": "no name and no length: a quarter of an hour",
       "secret": "good",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"] },
       "code": "OK",
       "status": 200,
-      "lasts": [3239, 3600]
+      "lasts": [809, 900]
     },
     {
-      "name": "no length, with a secret that allows less than an hour",
+      "name": "no length, with a secret that allows less than that",
       "secret": "short",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["any-room"] },
       "code": "OK",
       "status": 200,
-      "lasts": [809, 900]
+      "lasts": [539, 600]
     },
     {
       "name": "the shortest token",

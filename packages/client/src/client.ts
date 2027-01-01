@@ -13,7 +13,7 @@ import {
   webSocketTransport,
 } from './transport.js';
 
-/** What {@link ClientOptions.getToken} may answer. `null` means that the user is signed out. */
+/** What {@link ClientOptions.getToken} may answer. `null` means that this user may not come in, or not any more. */
 export type TokenAnswer =
   | string
   | {
@@ -27,8 +27,10 @@ export interface ClientOptions {
   /** The server's WebSocket address, `wss://…/v1/ws`, without a token. */
   url: string;
   /**
-   * Ask your backend for a token that lets this user into `roomId`. Called before the first connect
-   * and again when the one in hand no longer serves. `null` closes the room with a
+   * Ask your backend for a token that lets this user into `roomId`. Called before the first connect,
+   * and again when the one in hand no longer serves: for a reconnect, or while the class goes on, after
+   * 70% to 85% of its life. The new one takes over on the open connection, so nobody is dropped. It has to
+   * be for the same user. If it fails or throws then, the old one serves until it ends. `null` closes the room with a
    * {@link SignInRefusedError}, and nothing is tried again; so does throwing one. If it throws anything
    * else, the room keeps trying. Give the request a timeout of its own, below 10 seconds: by then the
    * room has given up on that dial and asks again.
@@ -53,6 +55,7 @@ export interface Client {
 
 interface Token {
   value: string;
+  age: () => number;
   isFresh: () => boolean;
 }
 
@@ -75,7 +78,7 @@ export function createClient({ url, getToken, platform: own }: ClientOptions): C
       typeof answer === 'string' ? { token: answer } : answer;
     if (typeof token !== 'string' || token === '')
       throw new NoTokenError('getToken gave no token: return a string, { token }, or null');
-    return { value: token, isFresh: () => age() < (expiresInSeconds * 1000) / 2 };
+    return { value: token, age, isFresh: () => age() < (expiresInSeconds * 1000) / 2 };
   };
 
   const connect = (token: string, inHeader: boolean): Transport =>
@@ -121,6 +124,14 @@ export function createClient({ url, getToken, platform: own }: ClientOptions): C
           close: () => {
             closed = true;
             socket?.close();
+          },
+          tokens: {
+            age: () => offered?.age() ?? 0,
+            next: async () => {
+              token = offered = await ask(roomId);
+              return token.value;
+            },
+            refused: dropOffered,
           },
         };
       };

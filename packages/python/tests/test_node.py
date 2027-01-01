@@ -181,7 +181,7 @@ def test_the_plain_example_of_the_readme(
     run_example: Callable[..., dict[str, Any]], capsys: pytest.CaptureFixture[str]
 ) -> None:
     run_example("plain.py")
-    assert 3239 <= int(capsys.readouterr().out) <= 3600
+    assert 809 <= int(capsys.readouterr().out) <= 900
 
 
 def test_one_plain_client_for_many_threads(node: Node) -> None:

@@ -12,7 +12,6 @@ pip install aether-rt
 ```python
 import os
 from contextlib import asynccontextmanager
-from datetime import timedelta
 
 from aether_rt import AsyncAether, SignInToken
 from fastapi import FastAPI, Request
@@ -44,7 +43,6 @@ async def aether_token(join: Join, request: Request) -> SignInToken:
         name=user.name,
         role="tutor" if user.teaches else "student",
         rooms=[join.roomId],
-        ttl=timedelta(hours=1),
     )
 ```
 
@@ -71,8 +69,9 @@ with Aether(os.environ["AETHER_URL"], secret=os.environ["AETHER_SECRET"]) as aet
   missing or mistyped stops your server at the start, not at the first user.
 - **`role`** is `student`, `tutor` or `admin`. Your secret limits the roles, the rooms and the length you may
   ask for.
-- **`ttl`** is a `timedelta` of whole seconds, 10 or more. Each token ends up to a tenth early, at random, so
-  that a class does not reconnect all at once.
+- **`ttl`**, a `timedelta` of whole seconds, is how long the token lasts: 15 minutes if you leave it out. The app
+  gets the next one in time and stays connected, so this is how soon somebody is out whom you stop signing in.
+  Each token ends up to a tenth early, at random, so that a class does not ask all at once.
 
 **Keep it on the server.** Whoever has the secret can sign in as anybody. The errors and objects of this
 package never show it when they are printed. At level `DEBUG`, though, `httpcore` logs an answer that is not

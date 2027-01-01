@@ -162,23 +162,22 @@ test('the network: cut, refused, silent', async ({ phone }) => {
   expect(phone.net.handshakes.length).toBeGreaterThanOrEqual(5);
 });
 
-test('tokens that end in mid-class', async ({ phone }) => {
-  let dials: () => number[] = () => [];
+test('the token is replaced in mid-class', async ({ phone }) => {
   await phone.run(
     'token',
     {
       joined: joined(phone),
-      'watch-the-connections': () => Promise.resolve(void (dials = phone.watchDials())),
-      'token-ended-often': async () => {
+      'tokens-came-and-went': async () => {
         await phone.verify(150);
-        const at = dials();
-        note(`new connections, with tokens of 4 seconds, after ${at.join(', ')} of 150 writes`);
-        expect(at.length).toBeGreaterThan(1);
-        const between = at.filter((n) => n % 50 !== 0);
-        expect(between.length, 'some of them while it was writing').toBeGreaterThan(0);
+        const since = Date.now() - phone.connection().openedAt;
+        note(`on one connection for ${Math.round(since / 1000)} seconds, with tokens of 15`);
+        expect(since, 'longer than its first token lasted').toBeGreaterThan(16_000);
+        expect(phone.connection().closedAt).toBeUndefined();
+        expect(phone.net.handshakes, 'and never another one').toHaveLength(1);
       },
       'look-at-the-log': lookAtTheLog(phone, 200),
     },
-    4,
+    15,
   );
+  expect(phone.net.handshakes).toHaveLength(1);
 });

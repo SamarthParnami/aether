@@ -108,24 +108,6 @@ export class Phone {
     }
   }
 
-  /** From now on, for each new connection: how many of the phone's writes the log held then. */
-  watchDials(): () => number[] {
-    const seen: number[] = [];
-    let known = this.net.handshakes.length;
-    let over = false;
-    void (async () => {
-      for (; !over; await sleep(50))
-        if (this.net.handshakes.length > known) {
-          known = this.net.handshakes.length;
-          seen.push(await this.logged());
-        }
-    })();
-    return () => {
-      over = true;
-      return seen;
-    };
-  }
-
   /** Run a flow on the phone. It calls `steps` as it gets to them, and has to call each one. */
   async run(flow: string, steps: Steps, ttl = 3600): Promise<void> {
     let broken: unknown;

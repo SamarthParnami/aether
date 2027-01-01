@@ -49,7 +49,7 @@ browser tests.
 | `background` | a moment in the background, then longer than 30 seconds, while someone else writes |
 | `audio` | the same with `setBackground('stay')`, which an app says while class audio plays. On Android the connection stays. No audio plays in this test, so iOS stops the app, and it has to be back by itself |
 | `network` | cut twice in the middle of writes, each time with a new one in the log that the phone has not heard of; refused; silent |
-| `token` | tokens of four seconds, during 200 writes |
+| `token` | tokens of fifteen seconds, replaced on the open connection during 200 writes |
 
 At the end of each, every confirmed write is in the log exactly once, all from one client, and the
 phone stands at the end of the log. Every handshake must bring the token in the `Authorization` header,

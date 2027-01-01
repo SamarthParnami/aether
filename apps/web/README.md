@@ -31,7 +31,7 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | File | Cases |
 |---|---|
 | `network.spec.ts` | a long time offline, a slow and lossy link, the teacher drops out and returns |
-| `server.spec.ts` | the server killed during writes, tokens that expire, a crowd joining, no permission |
+| `server.spec.ts` | the server killed during writes, tokens replaced in mid-class, a crowd joining, no permission |
 | `sleep.spec.ts` | a sleeping laptop (not WebKit), a frozen background tab |
 | `presence.spec.ts` | how long someone who vanished stays listed, announcing every 30 and every 60 s (5 minutes; only with `AETHER_E2E_PRESENCE=1`) |
 | `hidden.spec.ts` | a hidden tab with slowed-down timers, and a server crash meanwhile (Chromium only) |
@@ -42,10 +42,10 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `roles.spec.ts` | an admin's holds through a crash and a reload, lowering a hand, the pointer |
 | `leak.spec.ts` | memory and listeners over many reconnects (Chromium only) |
 | `node/faults.spec.ts` | the SDK alone in Node: cut off, silence, refused connections, a slow link, the server killed, a token that ends |
-| `node/client.spec.ts` | `createClient` in Node: a token that ends in mid-class or while offline, in a header and in the address, and signing out |
+| `node/client.spec.ts` | `createClient` in Node: a new token on the open connection, one that ends in mid-class or while offline, in a header and in the address, and signing out |
 | `node/queue.spec.ts` | paging through slides offline: only the newest reaches the class |
 | `node/two-rooms.spec.ts` | the same way: two Rooms of one class in one app, and one reopened in mid-write |
-| `node/sign-in.spec.ts` | the real `aether-node` with secrets, and a small backend with `@aether-rt/server`: the secret and the signing key change in mid-class, a secret leaks (a minute), the shared sign-in cases, and 300 phones asking while Aether is down |
+| `node/sign-in.spec.ts` | the real `aether-node` with secrets, and a small backend with `@aether-rt/server`: the secret and the signing key change in mid-class, a secret leaks (a minute) and somebody has a new token in time, the shared sign-in cases, and 300 phones asking while Aether is down |
 
 `phone/phone.spec.ts` drives the sample app in an emulator or a simulator, with the same server and proxy.
 It has [a README of its own](../../examples/phone/README.md), and only runs with `yarn phone test`.
@@ -71,4 +71,4 @@ A test that passes on a second try is a finding, so there are no retries.
 `window.aether` in the browser console has the `room` and a `write(key, value)`
 (refused for students). The outermost
 element carries `data-status` and `data-seq`: two tabs with the same `data-seq` show the same state.
-Add `&ttl=10` to a link for tokens that expire after ten seconds.
+Add `&ttl=10` to a link for tokens of ten seconds: a new one takes over before each ends.

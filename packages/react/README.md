@@ -10,7 +10,7 @@ import { AetherProvider, RoomProvider, useConnection, useRoomState } from '@aeth
 // Once per app, outside the components.
 const client = createClient({
   url: 'wss://rt.example.com/v1/ws',
-  // Your backend decides who may enter `roomId`. Return null when the user is signed out.
+  // Your backend decides who may enter `roomId`. Return null for somebody who may not come in.
   getToken: async ({ roomId }) => (await fetchToken(roomId)) ?? null,
 });
 
@@ -67,11 +67,15 @@ function Lesson() {
 - **The server decides who may do what.** A refused write rejects with a `NackError`. `role` in
   `useParticipants()` is only what that person's client claims.
 - **Signing in.** `getToken` may answer a string, or `{ token, expiresInSeconds }`. A room uses its
-  token again for each reconnect, for the first half of the time you named. When the token ends in
-  mid-class, the server closes with code 4401 and the room reconnects with a new one. A dial that
+  token again for each reconnect, for the first half of the time you named. After 70% to 85% of its
+  life it calls `getToken` for the next one and hands that over on the open connection, so nobody is
+  dropped. If that fails, the old one serves until it ends, and there is time to try again. Only then
+  does the server close with code 4401, and the room reconnects with a new token. A dial that
   failed costs the token too, because a refused token looks the same as no network. So while the
   server can't be reached, `getToken` is called for every try, about 16 times a minute.
-  - `null` means signed out. The room closes, `useConnection().error` is a `SignInRefusedError`, and
+  - The new token has to be for the same user, and for this room. If the server refuses one,
+    `options.onError` hears why, as `token_refused`. Its role counts from then on.
+  - `null` means that this user may not come in, or not any more. The room closes, also in mid-class, `useConnection().error` is a `SignInRefusedError`, and
     nothing is tried again. Once the user has signed in again, change the `RoomProvider`'s `key`.
   - Throwing a `SignInRefusedError` does the same. Anything else it throws counts as "not now": the
     room keeps trying. Give the request a timeout below 10 seconds; after that the room asks again.

@@ -1,4 +1,10 @@
-import { type Client, createClient, isSignInRefused, type TokenAnswer } from '@aether-rt/client';
+import {
+  type Client,
+  createClient,
+  type Dialer,
+  isSignInRefused,
+  type TokenAnswer,
+} from '@aether-rt/client';
 
 import { sleep } from '../faultProxy.js';
 import { mint } from '../roomLog.js';
@@ -10,11 +16,11 @@ import { expect, type Lesson, test } from './fixtures.js';
 function clientFor(
   lesson: Lesson,
   name: string,
-  { ttl = 3600, saysTtl = true, inHeader = true } = {},
+  { ttl = 3600, saysTtl = true, inHeader = true, refreshes = true } = {},
 ) {
   const seen = { asked: 0, signedOut: false };
-  const make = (port: number): Client =>
-    createClient({
+  const make = (port: number): Client => {
+    const client = createClient({
       url: `ws://127.0.0.1:${port}/v1/ws`,
       platform: { sendsHeaders: () => inHeader },
       getToken: async ({ roomId }): Promise<TokenAnswer> => {
@@ -24,14 +30,31 @@ function clientFor(
         return saysTtl ? { token, expiresInSeconds: ttl } : token;
       },
     });
+    if (refreshes) return client;
+    const dialer = (roomId: string): Dialer => {
+      const dial = client.dialer(roomId);
+      return (context) => ({ ...dial(context), tokens: undefined });
+    };
+    return { ...client, dialer };
+  };
   return { seen, make };
 }
 
+test('a new token takes over on the open connection, again and again', async ({ lesson }) => {
+  const { seen, make } = clientFor(lesson, 'nora', { ttl: 10 });
+  const nora = await lesson.join('nora', { client: make });
+  await nora.write(1, 250, 100);
+  await lesson.verify();
+  expect(seen.asked).toBeGreaterThanOrEqual(3); // 25 seconds, and each serves for 8.5 at most
+  expect(nora.drops).toEqual([]);
+  expect(nora.net.accepted).toBe(1);
+});
+
 for (const inHeader of [true, false])
-  test(`the token ends in mid-class; it travels in the ${inHeader ? 'header' : 'address'}`, async ({
+  test(`no new token comes, and the old one ends in mid-class; it travels in the ${inHeader ? 'header' : 'address'}`, async ({
     lesson,
   }) => {
-    const { seen, make } = clientFor(lesson, 'nora', { ttl: 3, inHeader });
+    const { seen, make } = clientFor(lesson, 'nora', { ttl: 3, inHeader, refreshes: false });
     const nora = await lesson.join('nora', { client: make });
     const ola = await lesson.join('ola');
     await Promise.all([nora.write(1, 80, 100), ola.write(1, 80, 100)]);
