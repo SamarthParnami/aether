@@ -51,8 +51,8 @@ const (
 )
 
 // The outbound queue's split (see sendEvent): relayed Events and Ephemerals together hold at most
-// streamOutLimit slots, so controlReserve slots always stay free for Joined, Nack, RoomStatus, Pong
-// and Error frames. Ephemerals drop at ephemeralOutLimit, below streamOutLimit, so they drop first.
+// streamOutLimit slots, together with the other frames about a room (tell), so controlReserve slots always
+// stay free for the rest (Pong, Refreshed and an Error about no room). Ephemerals drop at ephemeralOutLimit, below streamOutLimit, so they drop first.
 const (
 	controlReserve = 8
 	streamOutLimit = outQueue - controlReserve
@@ -240,44 +240,54 @@ func newConn(s *Server, principal Principal, ft frameConn) *conn {
 		ft:      ft,
 		out:     make(chan *aetherv1.ServerMessage, outQueue),
 		slots:   make(chan struct{}, streamOutLimit),
-		ops:     make(chan *aetherv1.ClientMessage, opsQueue),
-		rooms:   map[string]context.CancelFunc{},
+		lines:   map[string]*line{},
+
+		readDone: make(chan struct{}),
 	}
 	c.principal.Store(&principal)
+	c.token = &reign{begun: make(chan struct{}), who: &principal}
+	close(c.token.begun)
 	return c
 }
 
-// conn is one client WebSocket: a read loop decoding ClientMessage frames, an ops worker that
-// serves room frames off the read loop, a single writer goroutine encoding ServerMessage frames (a
+// conn is one client WebSocket: a read loop decoding ClientMessage frames, a line for each room whose
+// frames are served off the read loop (lines.go), a single writer goroutine encoding ServerMessage frames (a
 // WS permits only one concurrent writer), and a ping keepalive. The read loop, writer, ping
 // keepalive and relays share a context that any one cancels on exit, so the whole connection tears
-// down together instead of leaking a goroutine, the socket, or the TCP conn. The ops worker alone
-// runs under its own context, so that it can finish what the client asked for before it left.
+// down together instead of leaking a goroutine, the socket, or the TCP conn. The lines alone
+// run under their own context, so that they can finish what the client asked for before it left.
 //
-// The read loop only decodes and ENQUEUES room frames (answering Ping inline); the ops worker
-// drains that queue and runs the handlers. This keeps the read loop draining the socket — so WS
-// keepalive and the app Ping stay responsive — even while a handler blocks on a slow owner RPC.
-// One worker preserves per-connection arrival order (a client's commits stay client_seq ordered).
+// The read loop only decodes and ENQUEUES room frames (answering Ping inline). This keeps it draining the
+// socket — so WS keepalive and the app Ping stay responsive — even while a handler blocks on a slow owner RPC.
 type conn struct {
 	srv       *Server
 	away      atomic.Bool               // removed from a room, and about to be closed (sendAway)
-	principal atomic.Pointer[Principal] // who(); the ops worker replaces it on a Refresh, for the same ID
+	principal atomic.Pointer[Principal] // who(); a Refresh replaces it, under mu, for the same ID
 	renewed   chan struct{}             // tells closeWithCredential that principal was replaced
-	clientID  string                    // derived at Join (HMAC of principal+nonce); the dedup identity for commits
+	clientID  string                    // derived at the first Join (HMAC of principal+nonce), and then never changed; the dedup identity for commits
 	ft        frameConn
 	out       chan *aetherv1.ServerMessage
-	slots     chan struct{}                // one token per relayed Event/Ephemeral in out (see sendEvent)
-	ops       chan *aetherv1.ClientMessage // decoded room frames awaiting the worker (Ping excluded)
+	slots     chan struct{}   // one token per frame of a room in out (see sendEvent)
+	live      context.Context // ends the moment the client is gone; set by run
 	cancel    context.CancelFunc
 
-	wg    sync.WaitGroup                // writeLoop + pingLoop + opsLoop + per-room relays
-	rooms map[string]context.CancelFunc // joined room -> its relay's cancel (ops-worker goroutine only)
+	wg      sync.WaitGroup // writeLoop + pingLoop + per-room relays
+	serving sync.WaitGroup // the goroutines that work through a line; the read loop and nobody else adds to it
+
+	mu          sync.Mutex // held for a moment only, never across a call; guards what follows, and a write of clientID and principal
+	lines       map[string]*line
+	rooms       int // joined, or being joined
+	queued      int // frames in all lines
+	queuedBytes int
+
+	token    *reign        // that the next frame counts on (read loop only)
+	readDone chan struct{} // closed once no frame will be read any more
 
 	slowOnce   sync.Once // reports a slow-client disconnect to the observer once, not per dropped frame
 	expireOnce sync.Once // the close for a credential that ended runs once (authz.go: endCredential)
 
 	// drainUntil is when the drain after a hang-up ends (see finishOps). run writes it before it
-	// closes readDone, and the ops worker reads it only after it has seen readDone closed.
+	// closes readDone, and the lines read it only after they have seen readDone closed.
 	drainUntil time.Time
 }
 
@@ -286,55 +296,55 @@ func (c *conn) who() *Principal { return c.principal.Load() }
 
 func (c *conn) run(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
-	c.cancel = cancel
+	c.live, c.cancel = ctx, cancel
 	defer cancel()
-	// The ops worker's owner calls run under opsCtx: a child of parent (the server's lifetime —
+	// The lines' owner calls run under opsCtx: a child of parent (the server's lifetime —
 	// request context, node drain, shutdown), NOT of ctx. A failed write to the departed client, a
 	// missed pong or its closed socket cancels ctx, and must not cancel a call the client already made.
 	opsCtx, cancelOps := context.WithCancel(parent)
 	defer cancelOps()
-	readDone, opsDone := make(chan struct{}), make(chan struct{})
 
 	// The writer and the ping keepalive cancel the shared context on exit: a wedged writer or a
 	// missed pong then unblocks the read loop (and any send) rather than deadlocking it.
-	c.wg.Add(3)
+	c.wg.Add(2)
 	go func() { defer c.wg.Done(); defer cancel(); c.writeLoop(ctx) }()
 	go func() { defer c.wg.Done(); defer cancel(); c.pingLoop(ctx) }()
-	go func() { defer c.wg.Done(); defer close(opsDone); c.opsLoop(opsCtx, ctx, readDone) }()
 	if who := c.who(); c.srv.tokens != nil || !who.ExpiresAt.IsZero() || who.Revoked != nil {
 		c.wg.Add(1)
 		go func() { defer c.wg.Done(); c.closeWithCredential(ctx) }()
 	}
 
-	c.readLoop(ctx) // blocks until the client disconnects, errors, or the context is cancelled
-	cancel()        // stop the writer, the pinger and every relay: nothing more can reach the client
+	c.readLoop(ctx, opsCtx) // blocks until the client disconnects, errors, or the context is cancelled
+	cancel()                // stop the writer, the pinger and every relay: nothing more can reach the client
 	c.drainUntil = time.Now().Add(drainTimeout)
-	close(readDone) // no frame will be queued again; the worker serves those that are, then exits
-	c.finishOps(opsDone, cancelOps)
+	close(c.readDone) // no frame will be queued again; the lines serve those that are, then end
+	c.finishOps(cancelOps)
 	c.wg.Wait() // every loop and relay has exited before we close the socket
 	_ = c.ft.Close()
 }
 
 // drainTimeout bounds how long a connection whose client has gone keeps serving the room frames it
 // had already queued (see finishOps). A healthy owner answers in milliseconds, so it only fires on a
-// hung one. Cost: nothing in steady state; at most two goroutines per closed connection (run and
-// the ops worker) for ≤1s, running owner calls the client had asked for anyway.
+// hung one. Cost: nothing in steady state; for a closed connection at most one goroutine, and one for each
+// room with frames waiting, for ≤1s, running owner calls the client had asked for anyway.
 const drainTimeout = time.Second
 
-// finishOps gives the ops worker at most drainTimeout to serve the frames the client queued before
-// it left, then cancels whatever owner call is still running. A client's last actions are usually
+// finishOps gives the lines at most drainTimeout to serve the frames the client queued before
+// it left, then cancels whatever owner call is still running, and returns when they have all ended. A client's last actions are usually
 // still queued, or in flight, when its socket closes: "Leave" sends a presence goodbye Broadcast and
 // then closes; a tab closes right after a Commit. Cancelling at once lost them, so the person stayed
 // in everyone's presence list until their entry expired. Each owner call keeps its own unary bound
 // (WithOwnerCallTimeout) as well. Server shutdown cancels run's parent context, and with it opsCtx,
 // so it ends the drain at once.
 //
-// The bound is a deadline, c.drainUntil, which the worker checks before it starts each frame
+// The bound is a deadline, c.drainUntil, which a line checks before it starts each frame
 // (drainOver). The cancel below only ends the call in flight. On its own it bounded nothing:
 // when an owner call's own deadline fell due at the same instant as this timer, and its goroutine
 // ran first, the worker returned, found opsCtx still live, and started the next queued frame at the
 // bound.
-func (c *conn) finishOps(opsDone <-chan struct{}, cancelOps context.CancelFunc) {
+func (c *conn) finishOps(cancelOps context.CancelFunc) {
+	opsDone := make(chan struct{})
+	go func() { c.serving.Wait(); close(opsDone) }()
 	t := time.NewTimer(time.Until(c.drainUntil))
 	defer t.Stop()
 	select {
@@ -345,10 +355,12 @@ func (c *conn) finishOps(opsDone <-chan struct{}, cancelOps context.CancelFunc) 
 		}
 	}
 	cancelOps()
+	<-opsDone
 }
 
-// readLoop decodes inbound frames until the connection closes or the context is cancelled.
-func (c *conn) readLoop(ctx context.Context) {
+// readLoop decodes inbound frames until the connection closes or the context is cancelled. The lines serve
+// them under ops.
+func (c *conn) readLoop(ctx, ops context.Context) {
 	for {
 		data, err := c.ft.ReadFrame(ctx)
 		if err != nil {
@@ -367,88 +379,21 @@ func (c *conn) readLoop(ctx context.Context) {
 			c.send(errorFrame("INVALID", "malformed ClientMessage"))
 			continue
 		}
-		// Answer Ping INLINE so app-level keepalive stays responsive even while the worker is busy
-		// on a slow owner RPC; hand every other frame to the worker so the read loop keeps draining
+		// Answer Ping INLINE so app-level keepalive stays responsive even while a line is busy
+		// on a slow owner RPC; hand every other frame to its line so the read loop keeps draining
 		// the socket (WS keepalive, slow-owner isolation).
 		if ping := m.GetPing(); ping != nil {
 			c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Pong{Pong: &aetherv1.Pong{Id: ping.GetId()}}})
 			continue
 		}
-		c.enqueue(&m)
+		c.enqueue(ops, ctx, &m, len(data))
 	}
 }
 
-// enqueue hands a decoded room frame to the ops worker without blocking the read loop. The outcome
-// under pressure depends on the tier:
-//
-//   - An ephemeral Broadcast is droppable (design §9: ephemerals are dropped first under load). It is
-//     dropped once ephemeralOpsLimit frames are waiting, well before the queue is full: otherwise a
-//     cursor stream against a frozen owner fills the whole queue, one 1s Broadcast at a time, and
-//     the client's next Commit finds it full and is disconnected. So a cursor flood is dropped,
-//     never fatal, and a Broadcast never reaches a full queue.
-//   - A durable frame is not droppable. One that finds the queue full disconnects the client (it
-//     resumes from lastSeq on reconnect), rather than blocking the read loop and starving WS
-//     keepalive.
-func (c *conn) enqueue(m *aetherv1.ClientMessage) {
-	if _, ok := m.GetBody().(*aetherv1.ClientMessage_Broadcast); ok {
-		if len(c.ops) >= ephemeralOpsLimit { // only this read loop sends, so the check holds
-			return // drop the ephemeral broadcast
-		}
-	}
-	select {
-	case c.ops <- m:
-	default:
-		c.cancel() // a durable frame and a full queue (a Broadcast cannot get here: see above)
-	}
-}
-
-// opsLoop serves room frames in arrival order, OFF the read loop, so a slow owner RPC (a Join
-// snapshot, a Commit) can't stall frame reading. A single worker preserves per-connection order.
-// Owner calls run under ctx (run's opsCtx); relays started by a Join run under live, the
-// connection's context, which ends the moment the client is gone. Once readDone is closed it serves
-// the frames already queued — the read loop is the only producer, so no new one can arrive — and
-// returns.
-func (c *conn) opsLoop(ctx, live context.Context, readDone <-chan struct{}) {
-	for ctx.Err() == nil {
-		select {
-		case <-ctx.Done():
-			return
-		case m := <-c.ops:
-			// Checked here too: once readDone is closed, select may still pick this case.
-			if c.drainOver(readDone) {
-				return
-			}
-			c.dispatch(ctx, live, m)
-		case <-readDone:
-			select {
-			case m := <-c.ops:
-				if c.drainOver(readDone) {
-					return // the drain bound has passed: what is still queued is abandoned
-				}
-				c.dispatch(ctx, live, m)
-			default:
-				return // queue empty: everything the client sent has been served
-			}
-		}
-	}
-}
-
-// drainOver reports whether the client has gone and the drain bound (c.drainUntil) has passed, so
-// the worker must start no more frames. Reading drainUntil is safe once readDone is closed: run
-// writes it before the close.
-func (c *conn) drainOver(readDone <-chan struct{}) bool {
-	select {
-	case <-readDone:
-		return !time.Now().Before(c.drainUntil)
-	default:
-		return false
-	}
-}
-
-// dispatch serves one room frame on the ops worker. Ping is handled inline on the read loop, so it
-// does not appear here. The expiry check comes first, so the drain after a hang-up (opsLoop) can't
+// dispatch serves one frame of the line l, which counts on the token of who. Ping is handled inline on the read loop, so it
+// does not appear here. The expiry check comes first, so the drain after a hang-up can't
 // serve a frame past the credential's grace either.
-func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
+func (c *conn) dispatch(ctx, live context.Context, l *line, who *Principal, m *aetherv1.ClientMessage) {
 	if c.pastExpiryGrace(c.srv.clock.Now()) {
 		c.expire() // read before expiry, but queued past the grace: not served (authz.go: expire)
 		return
@@ -458,13 +403,13 @@ func (c *conn) dispatch(ctx, live context.Context, m *aetherv1.ClientMessage) {
 	}
 	switch b := m.GetBody().(type) {
 	case *aetherv1.ClientMessage_Join:
-		c.handleJoin(ctx, live, b.Join)
+		c.handleJoin(ctx, live, l, who, b.Join)
 	case *aetherv1.ClientMessage_Leave:
-		c.handleLeave(b.Leave)
+		c.unseat(b.Leave.GetRoomId(), c.seatIn(l))
 	case *aetherv1.ClientMessage_Commit:
-		c.handleCommit(ctx, b.Commit)
+		c.handleCommit(ctx, live, l, who, b.Commit)
 	case *aetherv1.ClientMessage_Broadcast:
-		c.handleBroadcast(ctx, b.Broadcast)
+		c.handleBroadcast(ctx, live, l, who, b.Broadcast)
 	case *aetherv1.ClientMessage_Refresh:
 		c.handleRefresh(ctx, b.Refresh)
 	default:
@@ -483,44 +428,26 @@ const resumeCheckTimeout = time.Second
 //     and relay only the gap (events > from_seq) then live — the cheap reconnect path. The owner's
 //     Subscribe replays the gap from the log, so it's correct even across a gateway change or
 //     re-home. The owner is asked first whether the client can go on from its cursor (one RPC, one
-//     small read): if not, the room started over, and the client gets a snapshot like a fresh join.
-//     (Once compaction exists, also for a from_seq below the log floor.)
+//     small read): if not, the room started over, or the log no longer goes back that far, and the client
+//     gets a snapshot like a fresh join.
 //
 // FROZEN/retry on no-owner lands with routing (G10). The relay runs under live, so it ends as soon
 // as the client is gone; a Join served while the queue drains starts none.
-func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
-	// Authorize first: a denied Join must not pin the connection's client_id, register the room (the
-	// drained-Join path below) or reach the owner.
-	if code := c.authorize(ctx, join.GetRoomId(), ActionJoin, nil); code != "" {
-		c.send(errorFrame(code, "join not permitted"))
-		return
-	}
-	if join.GetSessionNonce() == "" {
-		// Without a nonce, all of a principal's sessions collapse onto one client_id and their
-		// client_seq counters collide in the owner's dedup space — silently dropping commits. Make
-		// the session-separation contract a server-enforced requirement, not a client courtesy.
-		c.send(errorFrame("INVALID", "session_nonce required"))
-		return
-	}
-	clientID := deriveClientID(c.srv.secret, c.who().ID, join.GetSessionNonce())
-	// Pin the dedup identity on the FIRST Join. A later Join with a different nonce would shift
-	// c.clientID mid-session, so a subsequent commit (even to an earlier room) would go out under a
-	// different identity and a replay wouldn't dedup — breaking exactly-once. Reject the mismatch
-	// rather than letting last-Join-win.
-	if c.clientID == "" {
-		c.clientID = clientID
-	} else if clientID != c.clientID {
-		c.send(errorFrame("INVALID", "session_nonce must match the connection's first Join"))
-		return
-	}
-
+func (c *conn) handleJoin(ctx, live context.Context, l *line, who *Principal, join *aetherv1.Join) {
 	room := join.GetRoomId()
+	if code, why := c.admit(ctx, l, who, join); code != "" {
+		c.tell(live, roomErrorFrame(room, code, why))
+		return
+	}
+	defer c.joinOver(l)
+	s := &seat{shared: join.GetShared(), signals: !join.GetWithoutSignals()}
 	if live.Err() != nil {
 		// The client is gone and this Join is being drained: nobody will read the Joined or the
 		// relay's events, so do no owner work (no snapshot read, no stream, no placement). Register
 		// the room all the same, so a Commit or Broadcast queued behind this Join is still served.
-		if _, ok := c.rooms[room]; !ok {
-			c.rooms[room] = func() {}
+		if c.seatIn(l) == nil {
+			s.leave = func() {}
+			c.sit(l, s)
 		}
 		return
 	}
@@ -534,7 +461,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 	fromSeq := join.GetFromSeq()
 	checked := true  // that the client can go on from fromSeq
 	var mark *uint64 // of the log that fromSeq is in
-	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: clientID, FromSeq: fromSeq, ParticipantId: c.who().ID}
+	ask := &aetherv1.GetSnapshotRequest{RoomId: room, ClientId: c.clientID, FromSeq: fromSeq, ParticipantId: c.who().ID}
 	var snap *aetherv1.GetSnapshotResponse // nil: resume
 	if fromSeq == 0 {
 		// The snapshot fetch is what claims an unowned room: it goes to the placed node, whose
@@ -548,14 +475,14 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			return err
 		}); err != nil {
 			if isRemoved(err) {
-				c.send(removedFrame())
+				c.tell(live, removedFrame(room))
 				return
 			}
 			msg := "could not fetch room snapshot"
 			if isResolveError(err) {
 				msg = "room has no reachable owner"
 			}
-			c.send(errorFrame("UNAVAILABLE", msg))
+			c.tell(live, roomErrorFrame(room, codeUnavailable, msg))
 			return
 		}
 	} else {
@@ -576,18 +503,18 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 			return err
 		})
 		if isRemoved(err) {
-			c.send(removedFrame())
+			c.tell(live, removedFrame(room))
 			return
 		}
 		if isResolveError(err) {
-			c.send(errorFrame("UNAVAILABLE", "room has no reachable owner"))
+			c.tell(live, roomErrorFrame(room, codeUnavailable, "room has no reachable owner"))
 			return
 		}
 		checked = err == nil
 	}
 	joined := &aetherv1.Joined{
 		RoomId:                  room,
-		ClientId:                clientID,
+		ClientId:                c.clientID,
 		PresenceIntervalSeconds: c.srv.presence.DefaultSeconds(),
 		TokenExpiresInSeconds:   c.secondsLeft(),
 	}
@@ -599,21 +526,19 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		joined.LastClientSeq = snap.GetLastClientSeq()
 	}
 	joined.CurrentSeq = fromSeq
-	c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: joined}})
+	c.tell(live, &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Joined{Joined: joined}})
 
 	// Relay events strictly after fromSeq — no gap (Subscribe replays from the cursor), no dup
 	// (fresh: snapshot is state ≤ fromSeq; resume: client already holds ≤ fromSeq). A re-Join
 	// replaces the prior relay.
-	if cancel, ok := c.rooms[room]; ok {
-		cancel()
-	}
 	relayCtx, cancel := context.WithCancel(live)
-	c.rooms[room] = cancel
+	s.leave = cancel
+	c.sit(l, s)
 	// One supervisor goroutine owns the room's live feed: it (re)subscribes the event stream and the
 	// PAIRED ephemeral stream, and on an owner-side failure re-resolves the owner and re-subscribes
 	// both from the cursor — signalling FROZEN→LIVE. A single Leave/re-Join cancels it.
 	c.wg.Add(1)
-	go func() { defer c.wg.Done(); c.relay(relayCtx, room, fromSeq, checked, mark) }()
+	go func() { defer c.wg.Done(); c.relay(relayCtx, room, s, fromSeq, checked, mark) }()
 }
 
 // relay supervises a room's live feed with auto-recovery, until ctx is cancelled (client Leave or
@@ -629,12 +554,12 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 // keeps up through its log poll, and there is nothing to recover from. The ephemeral feed is re-subscribed as a unit with the event feed each attempt (it
 // has no independent re-home signal — see roomruntime.TailEphemeral).
 //
-// If the room started over, the client has to join again, for a snapshot (sendBackToJoin). checked says
+// If the room started over, the client has to join again, for a snapshot (endSeat). checked says
 // that the Join could rule that out for fromSeq; if not, the owner is asked here before anything is
 // streamed. Once the relay knows, it does not subscribe again: the new log may have reached the cursor by
 // then, and an owner that has not seen the room start over would take it. mark is the owner's for the log
 // that fromSeq is in, and goes with every Subscribe.
-func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked bool, mark *uint64) {
+func (c *conn) relay(ctx context.Context, roomID string, s *seat, fromSeq uint64, checked bool, mark *uint64) {
 	cursor := fromSeq
 	startedOver := false
 	frozen := false
@@ -674,20 +599,25 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 		}
 		if checked && !startedOver {
 			var why error
-			cursor, confirmed, why = c.streamRoom(ctx, roomID, owner, cursor, mark, &frozen)
+			cursor, confirmed, why = c.streamRoom(ctx, roomID, s.signals, owner, cursor, mark, &frozen)
 			startedOver, removed = outOfRange(why), isRemoved(why)
 		}
 		if ctx.Err() != nil {
 			return // clean shutdown — client left
 		}
 		if removed {
+			if c.endSeat(roomID, s, removedFrame(roomID)) {
+				return
+			}
 			c.sendAway()
 			return
 		}
 		if startedOver {
 			c.freeze(ctx, roomID, &frozen) // what the client shows is no longer live
 			if c.snapshotReady(ctx, roomID, owner, cursor) {
-				c.sendBackToJoin()
+				if !c.endSeat(roomID, s, joinAgainFrame(roomID)) {
+					c.sendBackToJoin()
+				}
 				return
 			}
 		}
@@ -723,7 +653,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64, checked
 // comes, so spawning the ephemeral relay after it would stall cursors/presence until the first
 // commit. Starting it first lets ephemerals flow immediately on join.
 func (c *conn) streamRoom(
-	ctx context.Context, roomID string, owner aetherv1connect.RoomServiceClient, cursor uint64, mark *uint64, frozen *bool,
+	ctx context.Context, roomID string, signals bool, owner aetherv1connect.RoomServiceClient, cursor uint64, mark *uint64, frozen *bool,
 ) (reached uint64, confirmed bool, why error) {
 	// Pair the ephemeral relay to this attempt: re-subscribed with the event stream, torn down with it.
 	attemptCtx, attemptCancel := context.WithCancel(ctx)
@@ -732,9 +662,11 @@ func (c *conn) streamRoom(
 	// here on the relay goroutine: its draws then never interleave with this relay's, and a seeded
 	// DST run replays the same retry cadence (invariant 7). If the owner refuses its stream, it ends
 	// this whole attempt (attemptCancel) so the supervisor re-resolves both streams.
-	jitter := newAttemptJitter(c.srv.rng)
-	c.wg.Add(1)
-	go func() { defer c.wg.Done(); c.ephemeralRelay(attemptCtx, roomID, owner, jitter, attemptCancel) }()
+	if signals {
+		jitter := newAttemptJitter(c.srv.rng)
+		c.wg.Add(1)
+		go func() { defer c.wg.Done(); c.ephemeralRelay(attemptCtx, roomID, owner, jitter, attemptCancel) }()
+	}
 
 	stream, err := owner.Subscribe(attemptCtx, connect.NewRequest(&aetherv1.SubscribeRequest{
 		RoomId: roomID, FromSeq: cursor, WantReady: true, ParticipantId: c.who().ID, LogMark: mark,
@@ -794,6 +726,17 @@ func (c *conn) snapshotReady(
 		RoomId: roomID, FromSeq: cursor, ParticipantId: c.who().ID,
 	}))
 	return err == nil || isRemoved(err) // the Join says so
+}
+
+// endSeat ends one room on a connection that carries others as well, and has the client told with m. It
+// returns false if the room has the connection for itself: then the connection is closed instead.
+func (c *conn) endSeat(roomID string, s *seat, m *aetherv1.ServerMessage) bool {
+	if !s.shared {
+		return false
+	}
+	c.unseat(roomID, s) // first, so that nothing more is served for it. It ends the relay's context too
+	c.tell(c.live, m)
+	return true
 }
 
 // sendBackToJoin drops the connection because a room on it started over: what the client holds of that
@@ -883,7 +826,7 @@ func (c *conn) signalRoomStatus(ctx context.Context, roomID string, status aethe
 	if ctx.Err() != nil {
 		return
 	}
-	c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_RoomStatus{RoomStatus: &aetherv1.RoomStatus{
+	c.tell(ctx, &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_RoomStatus{RoomStatus: &aetherv1.RoomStatus{
 		RoomId: roomID,
 		Status: status,
 	}}})
@@ -950,25 +893,17 @@ func nextBackoff(d time.Duration) time.Duration {
 	return relayRetryCap
 }
 
-// handleLeave stops the live relay for a room — the client no longer wants its events.
-func (c *conn) handleLeave(leave *aetherv1.Leave) {
-	if cancel, ok := c.rooms[leave.GetRoomId()]; ok {
-		cancel()
-		delete(c.rooms, leave.GetRoomId())
-	}
-}
-
 // handleCommit forwards a durable commit to the room's owner. The committed Event returns to the
 // client via its relay (fan-out is the ack), so success is silent here — only a rejection or a
 // failure produces a frame. A commit to a room the client hasn't joined is refused NOT_JOINED.
-func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
+func (c *conn) handleCommit(ctx, live context.Context, l *line, who *Principal, commit *aetherv1.Commit) {
 	room := commit.GetRoomId()
-	if code := c.authorize(ctx, room, ActionCommit, commit.GetBody()); code != "" {
-		c.send(nackFrame(room, commit.GetClientSeq(), nackReasonFor(code)))
+	if code := c.authorizeAs(ctx, *who, room, ActionCommit, commit.GetBody()); code != "" {
+		c.tell(live, nackFrame(room, commit.GetClientSeq(), nackReasonFor(code)))
 		return
 	}
-	if _, joined := c.rooms[room]; !joined {
-		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_NOT_JOINED))
+	if c.seatIn(l) == nil {
+		c.tell(live, nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_NOT_JOINED))
 		return
 	}
 
@@ -987,11 +922,11 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 		}))
 		return err
 	}); err != nil {
-		c.send(nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_UNAVAILABLE))
+		c.tell(live, nackFrame(room, commit.GetClientSeq(), aetherv1.NackReason_NACK_REASON_UNAVAILABLE))
 		return
 	}
 	if nack := resp.Msg.GetNack(); nack != nil {
-		c.send(&aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Nack{Nack: nack}})
+		c.tell(live, &aetherv1.ServerMessage{Body: &aetherv1.ServerMessage_Nack{Nack: nack}})
 	}
 	// committed / duplicate: the Event reaches the client via its relay; nothing to send here.
 }
@@ -1001,7 +936,7 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 // A broadcast to a room the client hasn't joined is a usage error and gets an Error frame. The
 // committed Event is fanned to subscribers by the owner; this connection sees it via its own
 // ephemeral relay (set up at Join), like any other subscriber.
-func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
+func (c *conn) handleBroadcast(ctx, live context.Context, l *line, who *Principal, b *aetherv1.Broadcast) {
 	room := b.GetRoomId()
 	// A Presence beat stating an interval outside the configured range is refused INVALID (client_seq
 	// 0: a broadcast has none). The check is here, not in the Authorizer, because an Authorizer can
@@ -1010,17 +945,17 @@ func (c *conn) handleBroadcast(ctx context.Context, b *aetherv1.Broadcast) {
 	// costs no authorization work (which may do I/O). 0 means not stated and is always accepted, and
 	// a leave is never refused for its interval: losing it would keep the person listed until expiry.
 	if p := b.GetBody().GetPresence(); p != nil && !p.GetLeaving() && !c.srv.presence.Accepts(p.GetIntervalSeconds()) {
-		c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_INVALID))
+		c.tell(live, nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_INVALID))
 		return
 	}
-	if code := c.authorize(ctx, room, ActionBroadcast, b.GetBody()); code != "" {
+	if code := c.authorizeAs(ctx, *who, room, ActionBroadcast, b.GetBody()); code != "" {
 		if code == codePermissionDenied { // client_seq 0: a broadcast has none
-			c.send(nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED))
+			c.tell(live, nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_PERMISSION_DENIED))
 		} // a transient authorization failure just drops the ephemeral (best-effort tier)
 		return
 	}
-	if _, joined := c.rooms[room]; !joined {
-		c.send(errorFrame("INVALID", "broadcast to a room the client has not joined"))
+	if c.seatIn(l) == nil {
+		c.tell(live, roomErrorFrame(room, "INVALID", "broadcast to a room the client has not joined"))
 		return
 	}
 
@@ -1053,7 +988,7 @@ func (c *conn) writeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case m := <-c.out:
-			if m.GetEvent() != nil || m.GetEphemeral() != nil {
+			if ofRoom(m) {
 				c.releaseSlot()
 			}
 			data, err := proto.Marshal(m)
@@ -1104,6 +1039,28 @@ func (c *conn) send(m *aetherv1.ServerMessage) {
 	}
 }
 
+// ofRoom reports whether a frame is about one room, and so has a stream slot while it is in the queue.
+func ofRoom(m *aetherv1.ServerMessage) bool {
+	switch b := m.GetBody().(type) {
+	case *aetherv1.ServerMessage_Pong, *aetherv1.ServerMessage_Refreshed, nil:
+		return false
+	case *aetherv1.ServerMessage_Error:
+		return b.Error.GetRoomId() != ""
+	}
+	return true
+}
+
+// tell enqueues a frame about one room, from that room's own goroutine. It waits for its turn like an Event
+// (sendEvent): with hundreds of rooms joined at once, their answers alone are more than the queue holds, and
+// that is not a slow client. Nobody but the room waits meanwhile.
+func (c *conn) tell(ctx context.Context, m *aetherv1.ServerMessage) {
+	if !ofRoom(m) {
+		c.send(m)
+		return
+	}
+	c.sendEvent(ctx, m)
+}
+
 // sendEvent enqueues a relayed durable Event, WAITING for one of the streamOutLimit stream slots
 // instead of disconnecting on a full queue. It is the relay's only enqueue path, and it is what
 // paces a resumed client's catch-up to the client's own socket. It reports whether the event was
@@ -1138,11 +1095,10 @@ func (c *conn) send(m *aetherv1.ServerMessage) {
 //
 // A client that stops draining altogether is still cut: the writer gives up after writeTimeout on a
 // single frame and the ping loop after pingTimeout, and either tears the connection down, which
-// cancels ctx and releases this wait. The controlReserve slots above streamOutLimit keep room for a
-// connection's control frames (Joined, Nack, RoomStatus, Pong, Error) beside waiting relays. The
-// reserve is per connection, not per room: a client that resumes more rooms at once than the
-// reserve holds can be cut by its own Joined frames while the relays wait. The SDK opens one
-// transport per Room, so it never does.
+// cancels ctx and releases this wait. The controlReserve slots above streamOutLimit keep room for what the
+// read loop itself answers (Pong, and an Error about no room), and for a Refreshed: it cannot wait. Whoever
+// waits gets the next slot in turn, so a room with a long backlog does not hold up the others: the queue
+// takes one frame of each.
 func (c *conn) sendEvent(ctx context.Context, m *aetherv1.ServerMessage) bool {
 	if ctx.Err() != nil {
 		return false // checked first: with a slot also free, the select below would pick at random
@@ -1198,6 +1154,18 @@ func errorFrame(code, msg string) *aetherv1.ServerMessage {
 	return &aetherv1.ServerMessage{
 		Body: &aetherv1.ServerMessage_Error{Error: &aetherv1.Error{Code: code, Message: msg}},
 	}
+}
+
+func roomErrorFrame(roomID, code, msg string) *aetherv1.ServerMessage {
+	m := errorFrame(code, msg)
+	m.GetError().RoomId = roomID
+	return m
+}
+
+func joinAgainFrame(roomID string) *aetherv1.ServerMessage {
+	m := roomErrorFrame(roomID, codeUnavailable, "this room started over, or you were away for too long: join again")
+	m.GetError().Reason = aetherv1.ErrorReason_ERROR_REASON_JOIN_AGAIN
+	return m
 }
 
 func nackFrame(roomID string, clientSeq uint64, reason aetherv1.NackReason) *aetherv1.ServerMessage {

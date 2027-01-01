@@ -47,9 +47,9 @@ func (c *conn) sendAway() {
 	c.cancel()
 }
 
-// removedFrame answers the Join of somebody who was removed.
-func removedFrame() *aetherv1.ServerMessage {
-	m := errorFrame(codePermissionDenied, "removed from this room")
+// removedFrame tells somebody that they were removed: the answer to their Join, or the end of a shared seat.
+func removedFrame(roomID string) *aetherv1.ServerMessage {
+	m := roomErrorFrame(roomID, codePermissionDenied, "removed from this room")
 	m.GetError().Reason = aetherv1.ErrorReason_ERROR_REASON_REMOVED
 	return m
 }

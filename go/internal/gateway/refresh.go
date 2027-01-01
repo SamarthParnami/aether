@@ -16,8 +16,8 @@ type TokenVerifier interface {
 	Verify(ctx context.Context, token string) (Principal, error)
 }
 
-// handleRefresh answers a Refresh. It runs on the ops worker, so a frame that came before it is decided
-// by the old token and one that comes after it by the new.
+// handleRefresh answers a Refresh. In whatever room, a frame that came before it is decided by the old token
+// and one that comes after it by the new (reign).
 func (c *conn) handleRefresh(ctx context.Context, r *aetherv1.Refresh) {
 	refusal := c.refresh(ctx, r.GetToken())
 	if h := c.srv.obs.TokenRefresh; h != nil {
@@ -53,16 +53,29 @@ func (c *conn) refresh(ctx context.Context, token string) aetherv1.RefreshRefusa
 	}
 	// A room is checked when it is joined, and its events then flow with no further check. So a token
 	// that would not get them in may not keep them in either.
-	for room := range c.rooms {
-		switch c.authorizeAs(ctx, p, room, ActionJoin, nil) {
-		case "":
-		case codePermissionDenied:
-			return aetherv1.RefreshRefusal_REFRESH_REFUSAL_NO_ACCESS
-		default:
-			return aetherv1.RefreshRefusal_REFRESH_REFUSAL_UNAVAILABLE
+	checked := map[string]bool{}
+	for {
+		// The swap and the last look at the rooms are one step: see admit.
+		c.mu.Lock()
+		rooms := c.uncheckedLocked(checked)
+		if len(rooms) == 0 {
+			c.principal.Store(&p)
+		}
+		c.mu.Unlock()
+		if len(rooms) == 0 {
+			break
+		}
+		for _, room := range rooms {
+			switch c.authorizeAs(ctx, p, room, ActionJoin, nil) {
+			case "":
+				checked[room] = true
+			case codePermissionDenied:
+				return aetherv1.RefreshRefusal_REFRESH_REFUSAL_NO_ACCESS
+			default:
+				return aetherv1.RefreshRefusal_REFRESH_REFUSAL_UNAVAILABLE
+			}
 		}
 	}
-	c.principal.Store(&p)
 	select {
 	case c.renewed <- struct{}{}:
 	default: // closeWithCredential has yet to hear of the one before and will find this one, or it has ended
