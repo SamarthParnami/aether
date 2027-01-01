@@ -1,8 +1,8 @@
-import { randomUUID } from 'node:crypto';
-
-import { AetherError } from './error.js';
+import { AetherError, invalid } from './error.js';
 import type { Http } from './http.js';
-import { createServiceToken } from './tokens.js';
+import { type JoinOptions, type LiveRoom, LiveRooms } from './live.js';
+import { createServiceToken, type SignInToken } from './tokens.js';
+import { type RoomWrites, writes } from './writes.js';
 
 export interface CallOptions {
   /**
@@ -22,23 +22,12 @@ export interface CallOptions {
  *
  * Calls that are under way at the same time may arrive in either order: `await` the first if it matters.
  */
-export interface RoomCalls {
-  /** Turns the room to a slide. `slideIndex` counts from 0. */
-  setSlide(slide: { deckId: string; slideIndex: number }, options?: CallOptions): Promise<void>;
-  /** Mutes somebody, or lets them speak again. */
-  setMuted(participantId: string, muted: boolean, options?: CallOptions): Promise<void>;
-  /** Raises somebody's hand, or lowers it. */
-  setHand(participantId: string, raised: boolean, options?: CallOptions): Promise<void>;
+export interface RoomCalls extends RoomWrites<[options?: CallOptions]> {
   /**
-   * Takes somebody out of the room: their connections are closed, and the room refuses them from then
-   * on, whatever token they have. Their app gets a `RemovedError`. Stop making tokens for them as well,
-   * or they can still enter other rooms.
+   * Goes into the room and stays there, for a backend that needs to know what happens in it. All rooms that
+   * one `Aether` joins share one connection, up to 1,000 of them. Tries for half a minute.
    */
-  removeParticipant(participantId: string, options?: CallOptions): Promise<void>;
-  /** Lets somebody back in who was removed. Their app has to open the room again. */
-  readmitParticipant(participantId: string, options?: CallOptions): Promise<void>;
-  /** Sets a value of your own, which everybody in the room can read. A text is stored as UTF-8. */
-  setValue(key: string, value: string | Uint8Array, options?: CallOptions): Promise<void>;
+  join(options?: JoinOptions): Promise<LiveRoom>;
 }
 
 /** A new token is fetched this long before the old one ends, while calls still go out with the old one. */
@@ -52,7 +41,7 @@ class OwnToken {
   #token = '';
   #ends = 0;
   #ahead = 0;
-  #next: Promise<string> | undefined;
+  #next: Promise<SignInToken> | undefined;
 
   constructor(http: Http) {
     this.#http = http;
@@ -61,10 +50,15 @@ class OwnToken {
   get(): string | Promise<string> {
     const left = this.#ends - performance.now();
     if (left > this.#ahead) return this.#token;
-    const next = (this.#next ??= this.#fetch().finally(() => (this.#next = undefined)));
-    if (left <= Math.min(LEAST_MS, this.#ahead)) return next;
+    const next = this.fresh();
+    if (left <= Math.min(LEAST_MS, this.#ahead)) return next.then(({ token }) => token);
     next.catch(() => undefined); // the old one is still good, and the next call asks again
     return this.#token;
+  }
+
+  /** A new one, or the one that is on its way. */
+  fresh(): Promise<SignInToken> {
+    return (this.#next ??= this.#fetch().finally(() => (this.#next = undefined)));
   }
 
   /** Aether did not take this token. Another call may have got a new one since. */
@@ -72,14 +66,14 @@ class OwnToken {
     if (token === this.#token) this.#ends = 0;
   }
 
-  async #fetch(): Promise<string> {
+  async #fetch(): Promise<SignInToken> {
     const asked = performance.now(); // its time runs from before the answer, never from after it
-    const { token, expiresInSeconds } = await createServiceToken(this.#http);
-    const lasts = expiresInSeconds * 1000;
-    this.#token = token;
+    const answer = await createServiceToken(this.#http);
+    const lasts = answer.expiresInSeconds * 1000;
+    this.#token = answer.token;
     this.#ends = asked + lasts;
     this.#ahead = Math.min(AHEAD_MS, lasts / 5);
-    return token;
+    return answer;
   }
 }
 
@@ -87,53 +81,27 @@ class OwnToken {
 export class Calls {
   readonly #http: Http;
   readonly #own: OwnToken;
+  readonly #live: LiveRooms;
 
-  constructor(http: Http) {
+  constructor(url: string, http: Http) {
     this.#http = http;
     this.#own = new OwnToken(http);
+    this.#live = new LiveRooms(url, () => this.#own.fresh());
   }
 
   room(roomId: string): RoomCalls {
-    const commit = (event: object, options?: CallOptions): Promise<void> =>
-      this.#commit(roomId, event, options?.idempotencyKey);
     return {
-      setSlide: async ({ deckId, slideIndex }, options) => {
-        // Aether takes a field that is not there for its zero value: the wrong slide, and no error.
-        if (typeof deckId !== 'string') throw invalid('deckId must be a string');
-        if (!Number.isInteger(slideIndex) || slideIndex < 0 || slideIndex > 0xffff_ffff)
-          throw invalid('slideIndex must be a whole number from 0 up');
-        await commit({ slideSet: { deckId, slideIndex } }, options);
-      },
-      setMuted: async (participantId, muted, options) => {
-        about(participantId, muted);
-        await commit({ muteSet: { participantId, muted } }, options);
-      },
-      setHand: async (participantId, raised, options) => {
-        about(participantId, raised);
-        await commit({ handRaise: { participantId, raised } }, options);
-      },
-      removeParticipant: async (participantId, options) => {
-        about(participantId, true);
-        await commit({ removalSet: { participantId, removed: true } }, options);
-      },
-      readmitParticipant: async (participantId, options) => {
-        about(participantId, false);
-        await commit({ removalSet: { participantId, removed: false } }, options);
-      },
-      setValue: async (key, value, options) => {
-        if (typeof key !== 'string' || key === '') throw invalid('key must be a text');
-        if (typeof value !== 'string' && !(value instanceof Uint8Array))
-          throw invalid('value must be a string or a Uint8Array');
-        await commit({ kvSet: { key, value: Buffer.from(value).toString('base64') } }, options);
-      },
+      ...writes((event, options?: CallOptions) =>
+        this.#commit(roomId, event, options?.idempotencyKey),
+      ),
+      join: (options) => this.#live.join(roomId, options),
     };
   }
 
   async #commit(roomId: string, event: object, key?: string): Promise<void> {
-    // Aether takes an empty one for none.
     if (key !== undefined && (typeof key !== 'string' || key === ''))
       throw invalid('idempotencyKey must be a text, or left out');
-    const call = { roomId, event, idempotencyKey: key ?? randomUUID() };
+    const call = { roomId, event, idempotencyKey: key ?? crypto.randomUUID() };
     for (let second = false; ; second = true) {
       const token = await this.#own.get();
       try {
@@ -152,12 +120,4 @@ export class Calls {
       }
     }
   }
-}
-
-const invalid = (message: string): AetherError => new AetherError('INVALID_REQUEST', message);
-
-function about(participantId: string, value: boolean): void {
-  if (typeof participantId !== 'string' || participantId === '')
-    throw invalid('participantId is missing');
-  if (typeof value !== 'boolean') throw invalid('it takes true or false');
 }

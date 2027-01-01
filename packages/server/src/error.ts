@@ -36,3 +36,6 @@ export class AetherError extends Error {
     this.retryable = retryable;
   }
 }
+
+export const invalid = (message: string): AetherError =>
+  new AetherError('INVALID_REQUEST', message);

@@ -6,6 +6,10 @@
     "rootDir": "src",
     "tsBuildInfoFile": "dist/esm/.tsbuildinfo"
   },
+  "references": [
+    { "path": "../protocol/tsconfig.esm.json" },
+    { "path": "../client/tsconfig.esm.json" }
+  ],
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"]
 }

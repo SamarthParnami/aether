@@ -67,6 +67,8 @@ __metadata:
   resolution: "@aether-rt/server@workspace:packages/server"
   dependencies:
     "@aether-rt/client": "workspace:*"
+    "@aether-rt/protocol": "workspace:*"
+    "@bufbuild/protobuf": "npm:^2.12.1"
   languageName: unknown
   linkType: soft
 

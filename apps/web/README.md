@@ -44,6 +44,7 @@ every write was confirmed, every page shows exactly the state the log gives, and
 | `node/faults.spec.ts` | the SDK alone in Node: cut off, silence, refused connections, a slow link, the server killed, a token that ends |
 | `node/client.spec.ts` | `createClient` in Node: a new token on the open connection, one that ends in mid-class or while offline, in a header and in the address, and signing out |
 | `node/queue.spec.ts` | paging through slides offline: only the newest reaches the class |
+| `node/many-rooms.spec.ts` | a backend in 500 rooms on one connection: it outlives its tokens, is cut again and again, and the memory stays flat (a minute); and the server is killed |
 | `node/two-rooms.spec.ts` | the same way: two Rooms of one class in one app, and one reopened in mid-write |
 | `node/sign-in.spec.ts` | the real `aether-node` with secrets, and a small backend with `@aether-rt/server`: the secret and the signing key change in mid-class, a secret leaks (a minute) and somebody has a new token in time, the shared sign-in cases, and 300 phones asking while Aether is down |
 

@@ -99,7 +99,8 @@ class Return {
 
 /**
  * Back on screen, the phone is still on its `nth` connection. iOS stops an app that plays no audio as soon
- * as it leaves the screen, and may take its connection away: there, one new one will do.
+ * as it leaves the screen, and may take its connection away: there, one new one will do. After a longer time
+ * away the server may have given up on it, and on a busy machine the first dial can run out of time.
  */
 const backOnConnection = async (
   phone: Phone,
@@ -110,7 +111,7 @@ const backOnConnection = async (
   await sleep(4000); // it asks the server, and would replace a dead connection after 3 seconds
   if (!slow || stays) expect(phone.goodbyes, 'the app itself did not hang up').toBe(0);
   const { length } = phone.net.handshakes;
-  const most = slow ? nth + 2 : OS === 'ios' ? nth + 1 : nth;
+  const most = slow || (OS === 'ios' && stays) ? nth + 2 : OS === 'ios' ? nth + 1 : nth;
   expect(length, 'the connections so far').toBeLessThanOrEqual(most);
   if (length > nth) note('its connection was gone; the app was back on a new one by itself');
   expect(phone.connection().closedAt).toBeUndefined();
@@ -132,38 +133,39 @@ test('the background: a moment, and longer than 30 seconds', async ({ phone }) =
       const since = Date.now();
       before = phone.net.handshakes.length;
       const goodbyes = phone.goodbyes;
+      const had = phone.connection();
       const writing = phone.ola.write(1, 38, 1000);
       await sleep(25_000);
-      if (!wasGivenUp(phone.connection()))
+      if (!wasGivenUp(had))
         expect(phone.connection().closedAt, 'still there after 25 seconds').toBeUndefined();
       await phone.ola.room.commit(slideSet(8));
       await writing;
-      const { heardAt, droppedAt = 0, closedAt } = phone.connection();
+      const { closedAt } = phone.connection();
       if (closedAt === undefined) {
         note(
           'it was still connected after 38 seconds: the system stopped the app before it could hang up',
         );
         expect(OS, 'only iOS stops the whole app').toBe('ios');
+        expect(phone.goodbyes, 'nor did it hang up and come back').toBe(goodbyes);
         return;
       }
-      if (wasGivenUp(phone.connection())) {
+      if (wasGivenUp(had)) {
         // iOS stops it, or gives it hardly any time on a busy machine: then it does not answer the server.
-        const silent = ((droppedAt - heardAt) / 1000).toFixed(1);
+        const silent = (((had.droppedAt ?? 0) - had.heardAt) / 1000).toFixed(1);
         note(`the server heard nothing of it for ${silent} s and gave up on it`);
         expect(OS, 'only iOS keeps an app from answering').toBe('ios');
-        return; // it did not hang up, so there is no goodbye either
+        return; // there is a goodbye only if it had dialled again, and was in, by the time it hung up
       }
       note(`it hung up after ${((closedAt - since) / 1000).toFixed(1)} s in the background`);
       // Counted from when the flow says so, a second or two after the app went.
       expect(closedAt - since).toBeGreaterThan(26_000);
       expect(closedAt - since).toBeLessThan(34_000);
       expect(phone.here, 'and said goodbye').toBe(false);
-      // That was its last connection, so it did not come back by itself. But iOS can hold an app still for
-      // longer than the server waits for a sign of life (40 seconds). Then it finds its connection gone when
-      // it may run again, and if that is before it is time to hang up, it makes one more.
+      // That was its last connection, so it did not come back by itself. But iOS may take the connection away
+      // from an app in the background. If it may run again before it is time to hang up, it makes one more.
       const { handshakes } = phone.net;
       if (OS === 'ios' && handshakes.length === before + 1)
-        note('the server had given up on it, and it came back once before it hung up');
+        note('its connection was gone, and it came back once before it hung up');
       else expect(handshakes, 'on the connection that it had all along').toHaveLength(before);
       expect(phone.goodbyes, 'it hung up once').toBe(goodbyes + 1);
       before = handshakes.length;
@@ -193,8 +195,9 @@ test('the background, told to stay, as an app does while class audio plays', asy
     away: async () => {
       await phone.ola.write(1, 38, 1000);
       await phone.ola.room.commit(slideSet(8));
-      if (!wasGivenUp(phone.connection()))
-        expect(phone.connection().closedAt, 'it did not hang up').toBeUndefined();
+      if (wasGivenUp(phone.connection()))
+        expect(OS, 'only iOS keeps an app from answering').toBe('ios');
+      else expect(phone.connection().closedAt, 'it did not hang up').toBeUndefined();
       expect(phone.here, 'nor say goodbye').toBe(true);
       back.ask();
     },

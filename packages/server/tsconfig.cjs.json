@@ -10,6 +10,10 @@
     "moduleResolution": "Node10",
     "verbatimModuleSyntax": false
   },
+  "references": [
+    { "path": "../protocol/tsconfig.cjs.json" },
+    { "path": "../client/tsconfig.cjs.json" }
+  ],
   "include": ["src"],
   "exclude": ["src/**/*.test.ts"]
 }

@@ -30,7 +30,7 @@ service binaries are not written yet.
 | DST failover chaos test | ✅ (owner-layer) | [go/internal/roomruntime/dst_failover_test.go](go/internal/roomruntime/dst_failover_test.go) |
 | TS `protocol` — generated types + reducer parity | ✅ | [packages/protocol/](packages/protocol/) |
 | TS `client`, `react`, `react-native` | ✅ SDK (join, resume, commit, recovery), React hooks, and both for phones | `packages/client`, `packages/react`, `packages/react-native` |
-| TS `server` | ✅ tokens for backends; no calls and no rooms yet | [packages/server/](packages/server/) |
+| TS `server` | ✅ for backends: tokens, calls into a room, and live rooms, many on one connection | [packages/server/](packages/server/) |
 | TS `media` — provider-neutral media, LiveKit + Dyte adapters, failover controller | 🟡 tested on fakes only | [packages/media/](packages/media/) |
 | TS `apps/web` | ✅ demo classroom (teacher, student, admin) | [apps/web/](apps/web/) |
 | Service binaries (`cmd/aether-node`) | ❌ not started | |
@@ -289,7 +289,8 @@ The first layer that faces the client. Holds **no durable state**.
 - [examples/phone/](examples/phone/): a sample app on React Native, outside the workspaces, and the flows
   that drive it in an Android emulator and an iOS simulator. See its [README](examples/phone/README.md).
 - [packages/server/](packages/server/): for backends, on Node: `tokens.create` asks the token address for what signs
-  a user in. See its [README](packages/server/README.md).
+  a user in, `room(id)` writes into a room, and `room(id).join()` stays in it (`live.ts`, on the client's
+  `Room`s, which share one connection: `packages/client/src/shared.ts`). See its [README](packages/server/README.md).
 - [packages/protocol/src/reducer.ts](packages/protocol/src/reducer.ts): the **client-side mirror** of Go's
   `roomcore` fold — `MaterializedState = Map<string, Uint8Array>`, `fold`, `replay`. It is an independent
   implementation kept in lockstep with Go by the shared golden vectors (`.slice()` mirrors Go's defensive copy).
