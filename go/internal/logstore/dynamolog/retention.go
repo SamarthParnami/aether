@@ -14,7 +14,7 @@ package dynamolog
 //	ret_s       the retention, in seconds, the room was last stamped with. A store configured with
 //	            retention 0 keeps stamping a room that already has an expiry with this value,
 //	            rather than letting it expire under a writer that stopped refreshing it.
-//	live_exp    a lower bound on the expiry of every event of the room: the oldest live expiry.
+//	live_exp    a lower bound on the expiry of every event above the floor: the oldest live expiry.
 //	ref_to,     a refresh pass in progress: the expiry being stamped, and the next room_seq to
 //	ref_next    stamp (the pass walks down from the head).
 //
@@ -32,6 +32,9 @@ package dynamolog
 // re-stamps the room's events, newest first, in transactions of up to WithRefreshChunk events, each
 // together with META's progress and, on the last one, the newest live snapshot. Newest first, and
 // each chunk atomic, keeps the expired part a prefix even if a pass stops half way.
+//
+// The pass ends at the floor (compaction.go). What is below it keeps the expiry it has, and so goes
+// while the room is in use: that is what keeps the table of a class that meets every week from growing.
 //
 // An Append does at most refreshChunksPerWrite of them, so a commit is never held up for long, and the
 // next Append continues the pass. But it may be the only write for weeks (one message in an old
@@ -607,12 +610,15 @@ func (s *Store) refreshChunkOnce(ctx context.Context, room string, m meta, now u
 		mx.n("#rt", attrRefTo).v(":t", to).v(":rn", hi)
 		mx.cond = append(mx.cond, "#rn = :rn", "#rt = :t")
 	}
-	lo := uint64(1)
-	if hi > uint64(s.refreshChunk) {
+	// What is below the floor is let go. The floor may have passed hi since the pass began: then only META
+	// and the snapshot are left to stamp.
+	first := m.floor + 1
+	lo := first
+	if hi >= first+uint64(s.refreshChunk) {
 		lo = hi - uint64(s.refreshChunk) + 1
 	}
 	var keys []map[string]types.AttributeValue
-	if lo == 1 {
+	if lo == first {
 		// The last chunk also stamps the newest live snapshot, its manifest and every part it
 		// names, all within one transaction's maxTransactItems: META, the events, the snapshot.
 		var err error
@@ -625,11 +631,11 @@ func (s *Store) refreshChunkOnce(ctx context.Context, room string, m meta, now u
 			// of its own. A class's snapshot is ≈ 4 KB.
 			return m, fmt.Errorf("dynamolog: %s: the newest snapshot has %d items, too many to refresh", op, len(keys))
 		}
-		if hi > uint64(fit) {
+		if hi >= first+uint64(fit) {
 			lo, keys = hi-uint64(fit)+1, nil // the snapshot goes with the next chunk
 		}
 	}
-	done := lo == 1
+	done := lo == first
 	switch {
 	case done && m.inPass:
 		mx.set = append(mx.set, "#l = :t")
@@ -676,9 +682,9 @@ func (s *Store) refreshChunkOnce(ctx context.Context, room string, m meta, now u
 		if reasonCode(reasons, 0) == codeConditionalCheckFailed {
 			return decodeMeta(reasons[0].Item)
 		}
-		for i := 1; i <= int(hi-lo+1) && i < len(reasons); i++ {
+		for seq, i := hi, 1; seq >= lo && i < len(reasons); seq, i = seq-1, i+1 {
 			if reasonCode(reasons, i) == codeConditionalCheckFailed {
-				return m, fmt.Errorf("dynamolog: %s: event %d is missing: %w", op, hi-uint64(i-1), logstore.ErrTooOld)
+				return m, fmt.Errorf("dynamolog: %s: event %d is missing: %w", op, seq, logstore.ErrTooOld)
 			}
 		}
 		return m, nil // the snapshot went away in between: the caller tries again

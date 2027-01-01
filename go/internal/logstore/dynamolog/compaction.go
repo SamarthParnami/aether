@@ -15,14 +15,11 @@ import (
 // snapshot's seq (written in the snapshot's own transaction, see snapshots.go). Compact's guard,
 // "never above the newest snapshot, never above the head", is then a condition on that one item.
 //
-// Compaction deletes no event. Events at or below the floor stay until the retention TTL (D-RET)
-// removes them, and Read refuses a fromSeq below the floor and checks that what it returns has no
-// hole, so it never matters when that happens.
+// Compaction deletes no event. Events at or below the floor are no longer refreshed (retention.go), so the
+// retention TTL (D-RET) removes them. Read checks that what it returns has no hole, so it never matters
+// when that happens.
 
-// readMeta reads and decodes META with one strongly consistent GetItem (1 RRU). Read starts with
-// it, which is what makes Read exact below the floor: +1 RRU per Read, ≈ $39/mo at 1,000 classes
-// for the recommended Tail reads of docs/09-cost.md §3.1 (1,525 per class-hour). A cheaper Read
-// cannot tell a compacted fromSeq from a live one while the compacted events are still stored.
+// readMeta reads and decodes META with one strongly consistent GetItem (1 RRU).
 func (s *Store) readMeta(ctx context.Context, roomID string) (meta, error) {
 	ctx, cancel := s.bounded(ctx)
 	defer cancel()
@@ -57,7 +54,7 @@ func (s *Store) Floor(ctx context.Context, roomID string) (uint64, error) {
 var errCompactNoop = errors.New("dynamolog: the floor is already there")
 
 // Compact implements logstore.Compaction. It is one conditional UpdateItem of META, an owner write
-// like Fence (retention.go: the same epoch and lifetime conditions, and the same refresh):
+// like Fence (retention.go: the same epoch and lifetime conditions; like a Fence, it refreshes nothing):
 //
 //	SET floor = :f, epoch = :e
 //	IF (no epoch OR epoch <= :e) AND snap_max >= :f AND head >= :f AND (no floor OR floor < :f)
@@ -70,8 +67,7 @@ var errCompactNoop = errors.New("dynamolog: the floor is already there")
 // cannot share the SET. snap_max is cleared when a lifetime starts over, so a cover is always a
 // snapshot of this lifetime, and the newest snapshot is kept alive with the events (retention.go).
 //
-// Cost: 1 WRU (META is under 1 KB), 2 for a no-op (a failed condition is billed as a write). At
-// the runtime's 7 passes per class-hour that is ≈ $0.9/mo at 1,000 classes.
+// Cost: 1 WRU (META is under 1 KB), 2 for a no-op (a failed condition is billed as a write).
 func (s *Store) Compact(ctx context.Context, roomID string, floor, epoch uint64) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -104,7 +100,7 @@ func (s *Store) Compact(ctx context.Context, roomID string, floor, epoch uint64)
 	return err
 }
 
-// compactExpr is Compact's META update: metaExpr's (epoch, lifetime, refresh), plus the floor.
+// compactExpr is Compact's META update: metaExpr's (epoch, lifetime), plus the floor.
 func (s *Store) compactExpr(floor, epoch uint64, p plan, now uint64) *expr {
 	x := s.metaExpr(opCompact, 0, epoch, p, now)
 	x.n("#sm", attrSnapMax, "#fl", attrFloor).v(":f", floor)
