@@ -24,7 +24,7 @@ can run all of it in-process.
 | client | `AETHER_HTTP_ADDR` (`:8080`; dev `127.0.0.1:8080`) | `/v1/ws` (WebSocket), `/healthz`, `/readyz`. The only listener the client load balancer targets. |
 | owner RPC | `AETHER_RPC_ADDR` (`:9090`; dev `127.0.0.1:9090`) | Connect `RoomService` over h2c (HTTP/1.1 also accepted) |
 | metrics | `AETHER_METRICS_ADDR` (`:9091`; dev `127.0.0.1:9091`; `off` disables) | `/metrics`. Every interface outside dev so Prometheus can scrape the pod IP; admit only the scraper with a NetworkPolicy. |
-| tokens | `AETHER_TOKEN_ADDR` (`:9092`; dev `127.0.0.1:9092`; `off` disables) | `POST /v1/token`, with `AETHER_AUTH_MODE=secret` only. For your backends: keep it off the internet. |
+| tokens | `AETHER_TOKEN_ADDR` (`:9092`; dev `127.0.0.1:9092`; `off` disables) | `POST /v1/token`, `/v1/service-token` and `/v1/commit`, with `AETHER_AUTH_MODE=secret` only. For your backends: keep it off the internet. |
 | admin | `AETHER_ADMIN_ADDR` (`127.0.0.1:6060`, `off` disables) | `/debug/pprof/*`, `/metrics`, `/node` (this process's identity as JSON: `node_id`, `configured_id`, `advertise_rpc`, `zone`, `version`); `/chaos/*` in chaos builds only |
 
 - `/healthz` reports only that the process is alive. It never checks the store, so a store outage
@@ -38,9 +38,9 @@ can run all of it in-process.
   `aether_membership_*` (including `_registrations_total`, which counts rejoins), `aether_redis_enabled`,
   `aether_relay_frozen_total`/`_live_total`, `aether_ws_slow_disconnects_total`,
   `aether_rpc_handled_total{procedure,code}`, `aether_rpc_streams_active`, `aether_ready`,
-  `aether_draining`, and with secrets `aether_tokens_total{backend,secret,code}` and
-  `aether_sign_in_file_ok{file}`. Memory figures come from `runtime/metrics`, which does not stop the world
-  (`runtime.ReadMemStats` does).
+  `aether_draining`, and with secrets `aether_tokens_total{backend,secret,code}`,
+  `aether_calls_total{backend,code}` and `aether_sign_in_file_ok{file}`. Memory figures come from
+  `runtime/metrics`, which does not stop the world (`runtime.ReadMemStats` does).
 
 ## Configuration
 

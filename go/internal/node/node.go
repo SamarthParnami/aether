@@ -249,6 +249,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 			RoomStatus:   n.m.observeRoomStatus,
 			SlowClient:   func() { n.m.wsSlowDisconnects.Add(1) },
 			TokenRefresh: n.m.countRefresh,
+			Call:         n.m.countCall,
 		}),
 		gateway.WithExpiryClock(expiryClock{now: now}),
 		gateway.WithPresenceIntervals(cfg.PresenceIntervals()),
@@ -265,7 +266,8 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	if in.clientIDSecret != nil {
 		gwOpts = append(gwOpts, gateway.WithClientIDSecret(in.clientIDSecret))
 	}
-	n.ws = newWSTracker(gateway.NewServer(in.auth, locator, gwOpts...), n.m)
+	gw := gateway.NewServer(in.auth, locator, gwOpts...)
+	n.ws = newWSTracker(gw, n.m)
 	n.locator = locator
 	placeCtx, stopPlacement := context.WithCancel(context.Background())
 	n.stopPlacement = stopPlacement
@@ -282,6 +284,8 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	if lnTokens != nil {
 		mux := http.NewServeMux()
 		mux.Handle("POST "+signin.PathToken, in.tokens)
+		mux.HandleFunc("POST "+signin.PathServiceToken, in.tokens.ServeService)
+		mux.HandleFunc("POST "+gateway.PathCommit, gw.ServeCommit)
 		// A backend sends a small body at once: whoever is slower than this holds a connection for nothing.
 		n.tokens = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10}
 	}

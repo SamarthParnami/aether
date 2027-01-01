@@ -102,6 +102,9 @@ type Observer struct {
 	// TokenRefresh is called for every Refresh: with why the new token was refused, or UNSPECIFIED if it
 	// was accepted.
 	TokenRefresh func(refusal aetherv1.RefreshRefusal)
+	// Call is called for every one-off call: which backend asked ("" if it is not known to be one) and the
+	// code of the answer, "OK" for a write that the room has.
+	Call func(backend, code string)
 }
 
 // jitterRand is the randomness the relay backoff jitter draws from. Production uses the global
@@ -532,7 +535,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		// The snapshot fetch is what claims an unowned room: it goes to the placed node, whose
 		// acquire takes the lease (withOwner re-resolves onto the winner if another gateway's
 		// placement got there first).
-		if err := c.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
+		if err := c.srv.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
 			resp, err := owner.GetSnapshot(ctx, connect.NewRequest(ask))
 			if err == nil {
 				snap = resp.Msg
@@ -551,7 +554,7 @@ func (c *conn) handleJoin(ctx, live context.Context, join *aetherv1.Join) {
 		// rooms: the client keeps what it has for now, and the relay asks again before it streams anything.
 		// Only a Join that has nowhere to go is refused, so that the client tries again instead of sitting on
 		// a relay that cannot start. Like the snapshot above, the question claims an unowned room.
-		err := c.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
+		err := c.srv.withOwner(ctx, room, rideOutGap, func(owner aetherv1connect.RoomServiceClient) error {
 			cctx, cancel := context.WithTimeout(ctx, resumeCheckTimeout)
 			defer cancel()
 			resp, err := owner.GetSnapshot(cctx, connect.NewRequest(ask))
@@ -881,12 +884,6 @@ func (c *conn) waitRetry(ctx context.Context, d time.Duration) bool {
 	return sleepFor(ctx, lo+time.Duration(c.srv.rng.Int64N(int64(d-lo)+1)))
 }
 
-// rideOut waits out a brief placement gap on a Join (see rideOutGap): half jitter around
-// relayRetryBase, so the attempts of one Join span at least relayRetryBase in all.
-func (c *conn) rideOut(ctx context.Context) bool {
-	return sleepJittered(ctx, relayRetryBase, c.srv.rng)
-}
-
 // sleepJittered sleeps within [d/2, d] (half jitter), the jitter drawn from r, returning false if
 // ctx is cancelled first. The ephemeral relay's re-dial and the Join ride-out use it; the event
 // relay's first retry is fully jittered instead (waitRetry).
@@ -945,7 +942,7 @@ func (c *conn) handleCommit(ctx context.Context, commit *aetherv1.Commit) {
 	// permanent rejection and buffer + resubmit this commit when the room's relay signals LIVE again.
 	// The write-side mirror of the relay's read-side FROZEN/LIVE recovery.
 	var resp *connect.Response[aetherv1.CommitResponse]
-	if err := c.withOwner(ctx, room, failFast, func(owner aetherv1connect.RoomServiceClient) (err error) {
+	if err := c.srv.withOwner(ctx, room, failFast, func(owner aetherv1connect.RoomServiceClient) (err error) {
 		resp, err = owner.Commit(ctx, connect.NewRequest(&aetherv1.CommitRequest{
 			RoomId:    room,
 			ClientId:  c.clientID,

@@ -18,12 +18,11 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 )
 
-// PathToken is where a backend asks for a token.
-const PathToken = "/v1/token"
-
-// ServicePrefix starts the user id of a backend that acts for itself. Nobody can be signed in under
-// such an id, so that a person is never mistaken for a backend.
-const ServicePrefix = "service:"
+// Where a backend asks for a token for a person, and where for one of its own (for gateway.PathCommit).
+const (
+	PathToken        = "/v1/token"
+	PathServiceToken = "/v1/service-token"
+)
 
 const (
 	issuer      = "aether" // who signs, and for whom: Aether itself, both times
@@ -33,6 +32,10 @@ const (
 	// SDKs get the next one without a reconnect, so a short one costs little. Somebody whom a backend stops
 	// signing in is out when theirs ends.
 	DefaultTTL = 15 * time.Minute
+
+	// ServiceTTL is how long a backend's own token lasts, unless its secret allows less. The secret itself
+	// is sent only to get one.
+	ServiceTTL = 5 * time.Minute
 
 	maxIDBytes   = 256 // what gateway.JWTAuthenticator accepts
 	maxRooms     = 50
@@ -130,9 +133,23 @@ func notAllowed(format string, args ...any) *refusal {
 // ServeHTTP answers POST /v1/token. It looks at the secret first: somebody without one learns nothing
 // about the rest.
 func (t *Tokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	t.answer(w, r, t.forPerson)
+}
+
+// ServeService answers POST /v1/service-token: a token for the backend itself, in the rooms it names and
+// with the highest role that its secret may ask for. It gives a backend nothing new, as it could sign
+// somebody in with as much.
+func (t *Tokens) ServeService(w http.ResponseWriter, r *http.Request) {
+	t.answer(w, r, t.forBackend)
+}
+
+// issueFunc reads the body of a request, and returns the token that it asks for.
+type issueFunc func(Caller, []byte) (tokenAnswer, *refusal)
+
+func (t *Tokens) answer(w http.ResponseWriter, r *http.Request, issue issueFunc) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	caller, answer, no := t.serve(w, r)
+	caller, answer, no := t.serve(w, r, issue)
 	code, status, body := codeOK, http.StatusOK, any(answer)
 	if no != nil {
 		code, status, body = no.Code, no.status, no
@@ -142,7 +159,7 @@ func (t *Tokens) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-func (t *Tokens) serve(w http.ResponseWriter, r *http.Request) (Caller, tokenAnswer, *refusal) {
+func (t *Tokens) serve(w http.ResponseWriter, r *http.Request, issue issueFunc) (Caller, tokenAnswer, *refusal) {
 	caller, err := t.adapter.Authenticate(r.Context(), r)
 	switch {
 	case errors.Is(err, ErrRefused):
@@ -158,16 +175,44 @@ func (t *Tokens) serve(w http.ResponseWriter, r *http.Request) (Caller, tokenAns
 	if err != nil {
 		return caller, tokenAnswer{}, invalid("the body is cut short, or over %d bytes", maxBodyBytes)
 	}
+	answer, no := issue(caller, data)
+	return caller, answer, no
+}
+
+func (t *Tokens) forPerson(caller Caller, data []byte) (tokenAnswer, *refusal) {
 	var ask tokenRequest
 	if err := strictJSON(data, &ask, "participantId", "name", "role", "rooms", "ttlSeconds"); err != nil {
-		return caller, tokenAnswer{}, invalid("the body must be a JSON object with participantId, name, role, rooms and ttlSeconds: %v", err)
+		return tokenAnswer{}, invalid("the body must be a JSON object with participantId, name, role, rooms and ttlSeconds: %v", err)
 	}
 	ttl, no := checkAsk(caller, &ask)
 	if no != nil {
-		return caller, tokenAnswer{}, no
+		return tokenAnswer{}, no
 	}
-	answer, no := t.issue(caller, ask, ttl)
-	return caller, answer, no
+	return t.issue(caller, ask, ttl)
+}
+
+func (t *Tokens) forBackend(caller Caller, data []byte) (tokenAnswer, *refusal) {
+	var ask struct {
+		Rooms []string `json:"rooms"`
+	}
+	if err := strictJSON(data, &ask, "rooms"); err != nil {
+		return tokenAnswer{}, invalid("the body must be a JSON object with rooms: %v", err)
+	}
+	role := gateway.RoleTutor
+	switch {
+	case slices.Contains(caller.Roles, gateway.RoleAdmin):
+		role = gateway.RoleAdmin
+	case !slices.Contains(caller.Roles, gateway.RoleTutor):
+		return tokenAnswer{}, notAllowed("this secret may sign in students only, so its backend has no say in a room")
+	case slices.Contains(ask.Rooms, gateway.AllRooms):
+		return tokenAnswer{}, notAllowed("every room takes a secret that may ask for the role admin: name the rooms")
+	}
+	if no := checkRooms(caller, role, ask.Rooms); no != nil {
+		return tokenAnswer{}, no
+	}
+	return t.issue(caller, tokenRequest{
+		ParticipantID: gateway.ServicePrefix + caller.Name, Role: role, Rooms: ask.Rooms,
+	}, min(ServiceTTL, caller.MaxTTL))
 }
 
 // checkAsk returns how long the token is to last, or why there is none.
@@ -180,14 +225,10 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 		return 0, invalid("participantId is over %d bytes", maxIDBytes)
 	case !plainID(id):
 		return 0, invalid("participantId has a character in it that nobody can see, broken text, or a space at one end")
-	case len(id) >= len(ServicePrefix) && strings.EqualFold(id[:len(ServicePrefix)], ServicePrefix):
-		return 0, invalid("participantId starts with %q, which is for backends", ServicePrefix)
+	case len(id) >= len(gateway.ServicePrefix) && strings.EqualFold(id[:len(gateway.ServicePrefix)], gateway.ServicePrefix):
+		return 0, invalid("participantId starts with %q, which is for backends", gateway.ServicePrefix)
 	case ask.Role == "": // gateway.ParseRole would read it as student
 		return 0, invalid("role is missing")
-	case len(ask.Rooms) == 0:
-		return 0, invalid("rooms is empty: the token would open nothing")
-	case len(ask.Rooms) > maxRooms:
-		return 0, invalid("rooms has over %d entries", maxRooms)
 	}
 	if _, err := gateway.ParseRole(ask.Role); err != nil {
 		return 0, invalid("role must be student, tutor or admin")
@@ -195,20 +236,8 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 	if !slices.Contains(c.Roles, ask.Role) {
 		return 0, notAllowed("this secret may not ask for the role %s", ask.Role)
 	}
-	for _, room := range ask.Rooms {
-		switch {
-		case room == gateway.AllRooms:
-			if ask.Role != gateway.RoleAdmin {
-				return 0, invalid(`rooms has "*", which only an admin can have`)
-			}
-			if !slices.Contains(c.Rooms, gateway.AllRooms) {
-				return 0, notAllowed("this secret may not ask for every room")
-			}
-		case !gateway.ValidRoomID(room):
-			return 0, invalid("rooms has an entry that is not a room id: %.40q", room)
-		case !slices.Contains(c.Rooms, gateway.AllRooms) && !slices.Contains(c.Rooms, room):
-			return 0, notAllowed("this secret may not ask for the room %q", room)
-		}
+	if no := checkRooms(c, ask.Role, ask.Rooms); no != nil {
+		return 0, no
 	}
 	if ask.TTLSeconds == nil {
 		return min(DefaultTTL, c.MaxTTL), nil
@@ -222,6 +251,32 @@ func checkAsk(c Caller, ask *tokenRequest) (ttl time.Duration, no *refusal) {
 		return 0, notAllowed("this secret may ask for %d seconds at most", int64(c.MaxTTL/time.Second))
 	}
 	return time.Duration(s) * time.Second, nil
+}
+
+// checkRooms returns why there is no token for these rooms in this role, or nil.
+func checkRooms(c Caller, role string, rooms []string) *refusal {
+	switch {
+	case len(rooms) == 0:
+		return invalid("rooms is empty: the token would open nothing")
+	case len(rooms) > maxRooms:
+		return invalid("rooms has over %d entries", maxRooms)
+	}
+	for _, room := range rooms {
+		switch {
+		case room == gateway.AllRooms:
+			if role != gateway.RoleAdmin {
+				return invalid(`rooms has "*", which only an admin can have`)
+			}
+			if !slices.Contains(c.Rooms, gateway.AllRooms) {
+				return notAllowed("this secret may not ask for every room")
+			}
+		case !gateway.ValidRoomID(room):
+			return invalid("rooms has an entry that is not a room id: %.40q", room)
+		case !slices.Contains(c.Rooms, gateway.AllRooms) && !slices.Contains(c.Rooms, room):
+			return notAllowed("this secret may not ask for the room %q", room)
+		}
+	}
+	return nil
 }
 
 // plainID: two different ids must never become the same one on the way (broken text turns into
