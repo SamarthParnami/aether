@@ -115,7 +115,7 @@ describe('tokens.create', () => {
   it('sends only what it was given', async () => {
     fake.says(200, TOKEN);
     const request = { participantId: 'u', role: 'tutor', rooms: ['a', 'b'] } as const;
-    await new Aether({ url, secret }).tokens.create({ ...request, rooms: [...request.rooms] });
+    await new Aether({ url, secret }).tokens.create(request);
     expect(fake.calls[0]?.body).toEqual(request);
   });
 
@@ -208,23 +208,39 @@ describe('when Aether does not answer as it should', () => {
     expect(await ask()).toBe(2);
   }, 20_000);
 
+  it('does not try twice for long while every other call fails', async () => {
+    const aether = new Aether({ url, secret });
+    for (let i = 0; i < 60; i++) fake.says(503, {}).says(200, TOKEN);
+    for (let i = 0; i < 60; i++) await aether.tokens.create(ASHA).catch(() => undefined);
+    expect(fake.calls.length).toBeLessThanOrEqual(67);
+  }, 20_000);
+
+  it('sends nothing that it cannot write down, and does not blame Aether', async () => {
+    const participantId = 42n as unknown as string; // as some databases give an id
+    const err = await failure(
+      new Aether({ url, secret }).tokens.create({ ...ASHA, participantId }),
+    );
+    expect(err).toMatchObject({ code: 'INVALID_REQUEST', retryable: false });
+    expect(fake.calls).toEqual([]);
+  });
+
   it('gives up on a server that never answers', async () => {
     const aether = new Aether({ url, secret });
     const started = performance.now();
     const err = await failure(aether.tokens.create(ASHA));
     expect(err).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
-    expect(err.cause).toMatchObject({ name: 'TimeoutError' });
+    expect(err.message).toMatch(/^could not reach Aether: .*timeout/);
     // An app gives its getToken ten seconds.
     expect(performance.now() - started).toBeLessThan(6_000);
   }, 10_000);
 
-  it('says so when nothing listens, with the cause', async () => {
+  it('says so when nothing listens, and why', async () => {
     const gone = new FakeAether();
     const nowhere = await gone.listen();
     await gone.close();
     const err = await failure(new Aether({ url: nowhere, secret }).tokens.create(ASHA));
     expect(err).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
-    expect(inspect(err.cause)).toContain('ECONNREFUSED');
+    expect(err.message).toMatch(/^could not reach Aether: fetch failed: .*ECONNREFUSED/);
   });
 
   it.each([
@@ -235,6 +251,7 @@ describe('when Aether does not answer as it should', () => {
     ['no length', 200, { token: 'a.b.c' }],
     ['not found', 404, '404 page not found'],
     ['a login page', 401, 'who are you?'],
+    ['a gateway with codes of its own', 404, { code: 'route_not_found', message: 'no' }],
   ])('%s is not Aether', async (_, status, body) => {
     fake.says(status, body);
     const err = await failure(new Aether({ url, secret }).tokens.create(ASHA));
@@ -324,6 +341,7 @@ describe('new Aether', () => {
     ['a browser, with a bundler’s process', { env: {}, versions: {} }],
     ['React Native', { env: { NODE_ENV: 'production' } }],
     ['Electron', { versions: { node: '24.1.0', electron: '40.0.0' } }],
+    ['NW.js', { versions: { node: '24.1.0', nw: '0.100.0' } }],
   ])('does not run in %s', (_, process) => {
     vi.stubGlobal('process', process);
     let message: string;
@@ -332,7 +350,7 @@ describe('new Aether', () => {
     } finally {
       vi.unstubAllGlobals();
     }
-    expect(message).toMatch(/only runs on a server/);
+    expect(message).toMatch(/needs a server with Node 22/);
   });
 });
 
@@ -345,20 +363,39 @@ describe('the secret', () => {
     fake.answers = [];
     fake.says(502, `<pre>Authorization: Bearer ${secret}</pre>`);
     const proxied = await failure(aether.tokens.create(ASHA));
+    fake.answers = [];
+    fake.says(400, { code: `NO_${secret}` });
+    const inTheCode = await failure(aether.tokens.create(ASHA));
+    fake.answers = [];
+    fake.says(400, { code: 'INVALID_REQUEST', message: `you sent ${secret.slice(0, 40)}` });
+    const cutShort = await failure(aether.tokens.create(ASHA));
+    // Not HTTP at all. Node's own error then has all of it.
+    fake.answers = [(res) => res.socket?.end(`You sent: Bearer ${secret}\r\n`)];
+    const notHttp = await failure(aether.tokens.create(ASHA));
+    expect(notHttp).toMatchObject({ code: 'UNAVAILABLE', retryable: true });
     await fake.close();
     const gone = await failure(aether.tokens.create(ASHA));
     fake = new FakeAether(); // for afterEach
     await fake.listen();
 
-    for (const thing of [aether, aether.tokens, echoed, proxied, gone]) {
+    const things = {
+      aether,
+      tokens: aether.tokens,
+      echoed,
+      proxied,
+      inTheCode,
+      cutShort,
+      notHttp,
+      gone,
+    };
+    for (const [name, thing] of Object.entries(things)) {
       const printed = [
         inspect(thing, { depth: 20, showHidden: true }),
         JSON.stringify(thing),
         JSON.stringify(thing, Object.getOwnPropertyNames(thing)),
         format('%s', thing),
       ].join('\n');
-      expect(printed).not.toContain(secret);
-      expect(printed).not.toContain(secret.slice(10, 30));
+      expect.soft(printed.includes(secret.slice(10, 30)), name).toBe(false);
     }
     expect(echoed.message).toBe('bad header: Bearer aether_sk_…');
   });
