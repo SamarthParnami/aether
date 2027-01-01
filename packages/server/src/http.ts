@@ -66,30 +66,43 @@ export class Http {
       });
       status = res.status;
       text = await res.text();
-    } catch (cause) {
-      throw new AetherError('UNAVAILABLE', 'could not reach Aether', { retryable: true, cause });
+    } catch (err) {
+      const why = withoutSecrets(reasons(err).join(': '));
+      throw new AetherError('UNAVAILABLE', `could not reach Aether: ${why}`, { retryable: true });
     }
-    const answer = jsonObject(text);
+    // Whatever answered was sent the secret, so make sure that it is not in what it says.
+    const answer = jsonObject(withoutSecrets(text));
     if (status === 200 && answer) return answer;
     // 502 to 504 and 429 come from something in between, mostly as a page of HTML.
     if (status >= 500 || status === 429)
-      throw new AetherError('UNAVAILABLE', this.#say(answer, `Aether answered ${status}`), {
+      throw new AetherError('UNAVAILABLE', said(answer, `Aether answered ${status}`), {
         retryable: true,
       });
     if (answer && typeof answer.code === 'string')
-      throw new AetherError(answer.code, this.#say(answer, answer.code));
+      throw new AetherError(answer.code, said(answer, answer.code));
     throw new AetherError(
       'UNEXPECTED_ANSWER',
       `got ${status} from something that is not Aether’s token address: check url`,
     );
   }
-
-  /** What the server said. Whatever answered was sent the secret, so make sure that it is not in there. */
-  #say(answer: Record<string, unknown> | undefined, otherwise: string): string {
-    const said = typeof answer?.message === 'string' ? answer.message : otherwise;
-    return said.replaceAll(this.#secret, 'aether_sk_…').slice(0, 500);
-  }
 }
+
+/**
+ * What went wrong, from the outside in: `fetch failed`, and then why. Only the texts: the error itself can
+ * hold everything that came back, and whatever answered may have sent our own request back.
+ */
+function reasons(err: unknown): string[] {
+  if (!(err instanceof Error)) return [String(err)];
+  const { code } = err as { code?: unknown };
+  const own = err.message || (typeof code === 'string' ? code : err.name);
+  return err.cause === undefined ? [own] : [own, ...reasons(err.cause)];
+}
+
+/** Any secret, also one that is cut short. */
+const withoutSecrets = (text: string): string => text.replace(/aether_sk_\w*/g, 'aether_sk_…');
+
+const said = (answer: Record<string, unknown> | undefined, otherwise: string): string =>
+  (typeof answer?.message === 'string' ? answer.message : otherwise).slice(0, 500);
 
 function jsonObject(text: string): Record<string, unknown> | undefined {
   try {
