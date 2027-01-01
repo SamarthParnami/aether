@@ -1,173 +1,273 @@
 {
   "description": "What the token address (POST /v1/token) answers. The Go tests send each case to the server's handler; the server SDKs send it with tokens.create. The secrets are made when a test runs: none is in this repo.",
   "secrets": {
-    "good": { "backend": "lesson-service", "roles": ["student", "tutor"], "rooms": ["maths-7b", "physics-101"], "maxTtlSeconds": 3600 },
-    "next": { "backend": "lesson-service", "roles": ["student", "tutor"], "rooms": ["maths-7b", "physics-101"], "maxTtlSeconds": 3600 },
-    "short": { "backend": "trial-lessons", "roles": ["student"], "rooms": ["*"], "maxTtlSeconds": 900 },
-    "admin": { "backend": "night-jobs", "roles": ["admin"], "rooms": ["*"], "maxTtlSeconds": 86400 },
-    "one-room-admin": { "backend": "maths-club", "roles": ["admin"], "rooms": ["maths-7b"], "maxTtlSeconds": 3600 },
-    "removed": { "backend": "lesson-service", "roles": ["student", "tutor"], "rooms": ["*"], "maxTtlSeconds": 3600, "state": "removed" },
-    "leaked": { "backend": "lesson-service", "roles": ["student", "tutor"], "rooms": ["*"], "maxTtlSeconds": 3600, "state": "leaked" }
+    "good": {
+      "backend": "lesson-service",
+      "roles": ["student", "tutor"],
+      "rooms": ["maths-7b", "physics-101"],
+      "maxTtlSeconds": 3600
+    },
+    "next": {
+      "backend": "lesson-service",
+      "roles": ["student", "tutor"],
+      "rooms": ["maths-7b", "physics-101"],
+      "maxTtlSeconds": 3600
+    },
+    "short": {
+      "backend": "trial-lessons",
+      "roles": ["student"],
+      "rooms": ["*"],
+      "maxTtlSeconds": 900
+    },
+    "admin": {
+      "backend": "night-jobs",
+      "roles": ["admin"],
+      "rooms": ["*"],
+      "maxTtlSeconds": 86400
+    },
+    "one-room-admin": {
+      "backend": "maths-club",
+      "roles": ["admin"],
+      "rooms": ["maths-7b"],
+      "maxTtlSeconds": 3600
+    },
+    "removed": {
+      "backend": "lesson-service",
+      "roles": ["student", "tutor"],
+      "rooms": ["*"],
+      "maxTtlSeconds": 3600,
+      "state": "removed"
+    },
+    "leaked": {
+      "backend": "lesson-service",
+      "roles": ["student", "tutor"],
+      "rooms": ["*"],
+      "maxTtlSeconds": 3600,
+      "state": "leaked"
+    }
   },
   "cases": [
     {
       "name": "a student for an hour",
       "secret": "good",
-      "ask": { "participantId": "user-42", "name": "Asha", "role": "student", "rooms": ["maths-7b"], "ttlSeconds": 3600 },
-      "code": "OK", "status": 200, "lasts": [3239, 3600]
+      "ask": {
+        "participantId": "user-42",
+        "name": "Asha",
+        "role": "student",
+        "rooms": ["maths-7b"],
+        "ttlSeconds": 3600
+      },
+      "code": "OK",
+      "status": 200,
+      "lasts": [3239, 3600]
     },
     {
       "name": "a tutor for both rooms, with the backend's other secret",
       "secret": "next",
-      "ask": { "participantId": "user-7", "name": "Zoë 😀", "role": "tutor", "rooms": ["maths-7b", "physics-101"], "ttlSeconds": 600 },
-      "code": "OK", "status": 200, "lasts": [539, 600]
+      "ask": {
+        "participantId": "user-7",
+        "name": "Zoë 😀",
+        "role": "tutor",
+        "rooms": ["maths-7b", "physics-101"],
+        "ttlSeconds": 600
+      },
+      "code": "OK",
+      "status": 200,
+      "lasts": [539, 600]
     },
     {
       "name": "no name and no length: an hour",
       "secret": "good",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"] },
-      "code": "OK", "status": 200, "lasts": [3239, 3600]
+      "code": "OK",
+      "status": 200,
+      "lasts": [3239, 3600]
     },
     {
       "name": "no length, with a secret that allows less than an hour",
       "secret": "short",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["any-room"] },
-      "code": "OK", "status": 200, "lasts": [809, 900]
+      "code": "OK",
+      "status": 200,
+      "lasts": [809, 900]
     },
     {
       "name": "the shortest token",
       "secret": "good",
-      "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"], "ttlSeconds": 10 },
-      "code": "OK", "status": 200, "lasts": [8, 10]
+      "ask": {
+        "participantId": "user-42",
+        "role": "student",
+        "rooms": ["maths-7b"],
+        "ttlSeconds": 10
+      },
+      "code": "OK",
+      "status": 200,
+      "lasts": [8, 10]
     },
     {
       "name": "an admin for every room, for a day",
       "secret": "admin",
       "ask": { "participantId": "head-1", "role": "admin", "rooms": ["*"], "ttlSeconds": 86400 },
-      "code": "OK", "status": 200, "lasts": [77759, 86400]
+      "code": "OK",
+      "status": 200,
+      "lasts": [77759, 86400]
     },
 
     {
       "name": "a secret that was never in the list",
       "secret": "unknown",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"] },
-      "code": "SECRET_REFUSED", "status": 401
+      "code": "SECRET_REFUSED",
+      "status": 401
     },
     {
       "name": "a removed secret",
       "secret": "removed",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"] },
-      "code": "SECRET_REFUSED", "status": 401
+      "code": "SECRET_REFUSED",
+      "status": 401
     },
     {
       "name": "a leaked secret",
       "secret": "leaked",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"] },
-      "code": "SECRET_REFUSED", "status": 401
+      "code": "SECRET_REFUSED",
+      "status": 401
     },
     {
       "name": "a wrong secret hears nothing about what else is wrong",
       "secret": "unknown",
       "ask": { "participantId": "", "role": "teacher", "rooms": [] },
-      "code": "SECRET_REFUSED", "status": 401
+      "code": "SECRET_REFUSED",
+      "status": 401
     },
 
     {
       "name": "a role above the limit",
       "secret": "good",
       "ask": { "participantId": "user-42", "role": "admin", "rooms": ["maths-7b"] },
-      "code": "NOT_ALLOWED", "status": 403
+      "code": "NOT_ALLOWED",
+      "status": 403
     },
     {
       "name": "a role beside the limit",
       "secret": "admin",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"] },
-      "code": "NOT_ALLOWED", "status": 403
+      "code": "NOT_ALLOWED",
+      "status": 403
     },
     {
       "name": "one room too many",
       "secret": "good",
-      "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b", "chemistry-9"] },
-      "code": "NOT_ALLOWED", "status": 403
+      "ask": {
+        "participantId": "user-42",
+        "role": "student",
+        "rooms": ["maths-7b", "chemistry-9"]
+      },
+      "code": "NOT_ALLOWED",
+      "status": 403
     },
     {
       "name": "every room, with a secret for one",
       "secret": "one-room-admin",
       "ask": { "participantId": "head-1", "role": "admin", "rooms": ["*"] },
-      "code": "NOT_ALLOWED", "status": 403
+      "code": "NOT_ALLOWED",
+      "status": 403
     },
     {
       "name": "a second longer than allowed",
       "secret": "good",
-      "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"], "ttlSeconds": 3601 },
-      "code": "NOT_ALLOWED", "status": 403
+      "ask": {
+        "participantId": "user-42",
+        "role": "student",
+        "rooms": ["maths-7b"],
+        "ttlSeconds": 3601
+      },
+      "code": "NOT_ALLOWED",
+      "status": 403
     },
 
     {
       "name": "no user id",
       "secret": "good",
       "ask": { "participantId": "", "role": "student", "rooms": ["maths-7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "a user id that belongs to a backend",
       "secret": "good",
       "ask": { "participantId": "service:lesson-service", "role": "tutor", "rooms": ["maths-7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "the same in capitals",
       "secret": "admin",
       "ask": { "participantId": "SERVICE:x", "role": "admin", "rooms": ["maths-7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "a user id with a space at the end",
       "secret": "good",
       "ask": { "participantId": "user-42 ", "role": "student", "rooms": ["maths-7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "a user id with a line break",
       "secret": "good",
       "ask": { "participantId": "user\n42", "role": "student", "rooms": ["maths-7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "a role that there is not",
       "secret": "good",
       "ask": { "participantId": "user-42", "role": "teacher", "rooms": ["maths-7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "no role",
       "secret": "good",
       "ask": { "participantId": "user-42", "role": "", "rooms": ["maths-7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "no room",
       "secret": "good",
       "ask": { "participantId": "user-42", "role": "student", "rooms": [] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "not a room id",
       "secret": "short",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths 7b"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "every room, for a student",
       "secret": "short",
       "ask": { "participantId": "user-42", "role": "student", "rooms": ["*"] },
-      "code": "INVALID_REQUEST", "status": 400
+      "code": "INVALID_REQUEST",
+      "status": 400
     },
     {
       "name": "too short a token: hours or minutes meant, perhaps",
       "secret": "good",
-      "ask": { "participantId": "user-42", "role": "student", "rooms": ["maths-7b"], "ttlSeconds": 1 },
-      "code": "INVALID_REQUEST", "status": 400
+      "ask": {
+        "participantId": "user-42",
+        "role": "student",
+        "rooms": ["maths-7b"],
+        "ttlSeconds": 1
+      },
+      "code": "INVALID_REQUEST",
+      "status": 400
     }
   ]
 }
