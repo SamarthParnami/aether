@@ -54,6 +54,10 @@ func (r *Runtime) Admits(ctx context.Context, roomID, participantID string) erro
 type roomCopy struct {
 	*roomcore.Room
 	removed map[string]bool
+	// unsure: an Append after the copy's last event was not answered, and the event may be in the log. Nothing is
+	// done with the copy before catchUp has looked. removalUnsure: it removes somebody or lets them back in, so
+	// removed may be wrong too. Both guarded by r.mu.
+	unsure, removalUnsure bool
 }
 
 func copyOf(room *roomcore.Room) *roomCopy {
@@ -64,28 +68,25 @@ func copyOf(room *roomcore.Room) *roomCopy {
 	return c
 }
 
-// noteRemoval brings roomCopy.removed up to date with an event that is in the log. Caller must hold the room's
-// lock, and not r.mu.
-func (r *Runtime) noteRemoval(roomID string, body *aetherv1.EventBody) {
-	rm := body.GetRemovalSet()
-	if rm == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if c := r.rooms[roomID]; c != nil {
+// follow adds an event that is in the log. Caller must hold the room's lock and r.mu.
+func (c *roomCopy) follow(ev *aetherv1.Event) {
+	c.Follow(ev)
+	if rm := ev.GetBody().GetRemovalSet(); rm != nil {
 		c.removed[rm.GetParticipantId()] = rm.GetRemoved()
 	}
 }
 
 // removedLocked reports whether the participant was removed from the room, and whether this node can say so:
-// it cannot without a copy of the room. Caller must hold r.mu.
+// it cannot without a copy of the room, nor while a removal may or may not be in the log. Caller must hold r.mu.
 func (r *Runtime) removedLocked(roomID, participantID string) (removed, known bool) {
 	if participantID == "" {
 		return false, true // an older gateway
 	}
 	c := r.rooms[roomID]
-	return c != nil && c.removed[participantID], c != nil
+	if c == nil || c.removalUnsure {
+		return false, false
+	}
+	return c.removed[participantID], true
 }
 
 // admitted does not put the participant into the error: errors reach logs.

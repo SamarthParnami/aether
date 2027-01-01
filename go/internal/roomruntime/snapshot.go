@@ -126,6 +126,9 @@ type snapRecord struct {
 	writing bool   // one is being written. Never two at once
 }
 
+// count adds an event that came after the newest snapshot.
+func (s *snapRecord) count(ev *aetherv1.Event) { s.bytes += proto.Size(ev) }
+
 // snapshot is one on its way to the store.
 type snapshot struct {
 	roomID string
@@ -145,7 +148,7 @@ func (r *Runtime) snapshotIfDue(roomID string, token uint64, room *roomcore.Room
 		return nil
 	}
 	rec, seq := &r.owned[roomID].snap, ev.GetRoomSeq()
-	rec.bytes += proto.Size(ev)
+	rec.count(ev)
 	s := &r.snaps
 	due := s.every > 0 && seq-rec.seq >= s.every || s.bytes > 0 && rec.bytes >= s.bytes
 	if !due || rec.writing || seq < rec.retryAt {
@@ -256,7 +259,7 @@ func (r *Runtime) restore(ctx context.Context, roomID string) (*roomcore.Room, s
 		}
 		rec := snapRecord{seq: from.RoomSeq}
 		for _, ev := range events {
-			rec.bytes += proto.Size(ev)
+			rec.count(ev)
 		}
 		return roomcore.RestoreAndReplay(from, events), rec, nil
 	}

@@ -208,12 +208,17 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
 - [runtime.go](go/internal/roomruntime/runtime.go): `Runtime` owns a set of rooms on a node.
   - `Commit`: confirm ownership (claim-on-serve lease) → dedup → assign seq → **`Append` (ack-after-persist)**
     → fan out *outside the lock* (fan-out is the ack). On `ErrConflict`, drop the in-mem room so it rebuilds.
+    An Append that was not answered leaves the room as it is, and the next request reads what came after it.
   - `Join`: claim + return a snapshot clone (never the live mutable state).
   - `Release`: graceful lease release + drop the room so a survivor claims instantly.
   - `acquire`/`ensureRoom`: the ownership gate + the rebuild from the newest snapshot and the log after it.
   - Two ownership guards: **soft** = the coord lease (`ErrNotOwner`); **hard** = the log's conditional
     `Append`. Each room has its own lock ([roomlock.go](go/internal/roomruntime/roomlock.go)), held across
     its store calls, so a slow store call in one room stalls no other; a runtime-wide mutex guards the maps only.
+- [pause.go](go/internal/roomruntime/pause.go): what a node asks of a store in trouble. After three unanswered calls
+  in a row a room makes no such call for TTL/48, then twice as long each time up to TTL/6 (1 s), for Claims, log
+  reads and log writes apart. Writes and joins wait for the end of that, cursors are refused. At most 32 rooms are read
+  from the log at once (`WithRebuildParallelism`).
 - [snapshot.go](go/internal/roomruntime/snapshot.go): a snapshot every 100 events or 1 MiB of them, in the
   background, fenced with the lease token; then prune to three and compact below the oldest. `restore` falls back to
   an older one if the newest cannot be read, and serves nothing rather than part of a room (`ErrRoomUnrecoverable`).

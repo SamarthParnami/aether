@@ -64,7 +64,7 @@ func TestProp_RestoreAndReplayReconstructsRoom(t *testing.T) {
 		// Build the room up to the split, snapshot it, then restore + replay the tail.
 		partial := New()
 		for _, e := range events[:k] {
-			partial.applyEvent(e)
+			partial.Follow(e)
 		}
 		rebuilt := RestoreAndReplay(partial.Snapshot(), events[k:])
 

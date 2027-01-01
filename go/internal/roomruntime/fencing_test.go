@@ -173,6 +173,7 @@ func TestNothingIsServedUntilTheTermsFenceLands(t *testing.T) {
 	}
 
 	log.failing.Store(false)
+	clk.advance(testTTL / 6) // the longest the room waits before it asks the log again (pause.go)
 	mustCommit(t, a, "room", "x", 1)
 	before := log.fences.Load()
 	for i := range 5 {
