@@ -365,3 +365,91 @@ func TestATokenMustNameItsSecret(t *testing.T) {
 		}
 	}
 }
+
+// A backend's own token (POST /v1/service-token).
+func TestABackendsOwnToken(t *testing.T) {
+	c := &clock{t: time.Unix(1_800_000_000, 0)}
+	entry := func(backend string, ttl int64, roles, rooms []string) (string, Entry) {
+		secret, e, err := NewEntry(Entry{Backend: backend, Roles: roles, Rooms: rooms, MaxTTLSeconds: ttl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return secret, e
+	}
+	all := []string{gateway.AllRooms}
+	var many []string
+	for i := range maxRooms + 1 {
+		many = append(many, fmt.Sprintf("room-%d", i))
+	}
+	jobs, e1 := entry("night-jobs", 86400, []string{"student", "admin"}, all)
+	club, e2 := entry("maths-club", 3600, []string{"admin"}, many[1:])
+	short, e3 := entry("trials", 60, []string{"admin"}, []string{"maths-7b"})
+	lessons, e4 := entry("lessons", 3600, []string{"student", "tutor"}, all) // what new-secret makes
+	tooMany, e5 := entry("school", 3600, []string{"admin"}, many)
+	s := newServer(t, c, []Key{NewKey(c.now())}, e1, e2, e3, e4, e5)
+	ask := func(secret, body string) answer {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, PathServiceToken, strings.NewReader(body))
+		if secret != "" {
+			r.Header.Set("Authorization", "Bearer "+secret)
+		}
+		w := httptest.NewRecorder()
+		s.ServeService(w, r)
+		a := answer{status: w.Code, header: w.Header()}
+		if err := json.Unmarshal(w.Body.Bytes(), &a); err != nil {
+			t.Fatalf("the answer is not JSON: %v", err)
+		}
+		return a
+	}
+
+	for _, g := range []struct {
+		secret, body, id, role string
+		rooms                  []string
+		lasts                  int64
+	}{
+		{jobs, ``, "service:night-jobs", "admin", all, 300},
+		{club, `{}`, "service:maths-club", "admin", many[1:], 300},
+		{short, ``, "service:trials", "admin", []string{"maths-7b"}, 60},
+	} {
+		a := ask(g.secret, g.body)
+		if a.status != http.StatusOK || a.Expires > g.lasts || a.Expires < g.lasts*9/10 {
+			t.Errorf("%s: %d %s, lasts %d s, want %d at most", g.id, a.status, a.Code, a.Expires, g.lasts)
+			continue
+		}
+		p, err := s.signIn(a.Token)
+		if err != nil || p.ID != g.id || p.Role != g.role || !reflect.DeepEqual(p.Rooms, g.rooms) {
+			t.Errorf("%s: the token is for %+v, %v", g.id, p, err)
+		}
+	}
+
+	for name, b := range map[string]struct {
+		secret, body string
+		status       int
+		code         string
+	}{
+		"no secret":                     {"", ``, 401, CodeSecretRefused},
+		"a secret that nobody has":      {newSecret(), ``, 401, CodeSecretRefused},
+		"for somebody":                  {jobs, `{"participantId":"asha"}`, 400, CodeInvalidRequest},
+		"not an object":                 {jobs, `[]`, 400, CodeInvalidRequest},
+		"a secret without admins":       {lessons, ``, 403, CodeNotAllowed},
+		"more rooms than a token takes": {tooMany, ``, 403, CodeNotAllowed},
+	} {
+		if a := ask(b.secret, b.body); a.status != b.status || a.Code != b.code || a.Token != "" {
+			t.Errorf("%s = %d %s, want %d %s", name, a.status, a.Code, b.status, b.code)
+		}
+	}
+	if got := s.asked[0] + ", " + s.asked[len(s.asked)-1]; !strings.HasPrefix(got, "night-jobs OK, ") {
+		t.Errorf("the hook heard %q", s.asked)
+	}
+
+	// A leaked secret takes the backend's own token along too.
+	a := ask(jobs, ``)
+	e1.Leaked = true
+	if _, err := s.signIn(a.Token); err != nil {
+		t.Errorf("before the leak: %v", err)
+	}
+	load(t, s.secrets, e1, e2)
+	if _, err := s.signIn(a.Token); !errors.Is(err, gateway.ErrUnauthenticated) {
+		t.Errorf("the token of a leaked secret still counts: %v", err)
+	}
+}

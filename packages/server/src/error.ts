@@ -2,7 +2,8 @@
  * What went wrong, for a program to act on. These never change their meaning; new ones may come.
  *
  * - `SECRET_REFUSED`: Aether does not know this secret, or no longer. Put the current one in the settings.
- * - `NOT_ALLOWED`: this secret may not ask for that role, one of those rooms, or that long a token.
+ * - `NOT_ALLOWED`: this secret may not ask for that role, one of those rooms, or that long a token. For a call
+ *   into a room, it has to allow the role `admin`, and that room.
  * - `INVALID_REQUEST`: this can never work, such as an empty user id.
  * - `INVALID_OPTIONS`: `new Aether()` got something it cannot use, or runs where it must not.
  * - `UNAVAILABLE`: Aether could not be reached, or cannot answer now. Try again later.

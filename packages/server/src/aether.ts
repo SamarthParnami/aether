@@ -1,5 +1,6 @@
 import { AetherError } from './error.js';
 import { Http } from './http.js';
+import { Calls, type RoomCalls } from './rooms.js';
 import { createToken, type Tokens } from './tokens.js';
 
 export interface AetherOptions {
@@ -24,6 +25,7 @@ export interface AetherOptions {
  */
 export class Aether {
   readonly tokens: Tokens;
+  readonly #calls: Calls;
 
   constructor(options: AetherOptions) {
     refuseOutsideAServer();
@@ -31,6 +33,18 @@ export class Aether {
     // error with it, does not show it.
     const http = new Http(address(options.url), checkedSecret(options.secret));
     this.tokens = { create: (request) => createToken(http, request) };
+    this.#calls = new Calls(http);
+  }
+
+  /**
+   * A room to act in without joining it. This asks nobody yet. Your secret must allow the role `admin`.
+   *
+   * ```ts
+   * await aether.room('maths-7b').setSlide({ deckId: 'algebra-1', slideIndex: 0 });
+   * ```
+   */
+  room(roomId: string): RoomCalls {
+    return this.#calls.room(roomId);
   }
 }
 

@@ -10,8 +10,10 @@ import { AetherProvider, RoomProvider, useConnection, useRoomState } from '@aeth
 // Once per app, outside the components.
 const client = createClient({
   url: 'wss://rt.example.com/v1/ws',
-  // Your backend decides who may enter `roomId`. Return null for somebody who may not come in.
-  getToken: async ({ roomId }) => (await fetchToken(roomId)) ?? null,
+  // Yours: it asks your backend, which decides who may enter `roomId`. It is called again and again, also
+  // in mid-class, so it must throw if there is no token just now: the room then tries again. `null` means
+  // that this user may not come in, and closes the room.
+  getToken: ({ roomId }) => fetchToken(roomId),
 });
 
 export const App = () => (

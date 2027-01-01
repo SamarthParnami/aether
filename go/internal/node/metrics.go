@@ -90,6 +90,7 @@ type metrics struct {
 
 	tokensMu sync.Mutex
 	tokens   map[tokenKey]uint64 // answers of the token address
+	calls    map[callKey]uint64  // one-off calls; tokensMu guards this too
 
 	refreshes [len(refreshResults)]atomic.Uint64 // new tokens on open connections, by refusal
 }
@@ -101,6 +102,8 @@ type rpcKey struct{ procedure, code string }
 
 type tokenKey struct{ backend, secret, code string }
 
+type callKey struct{ backend, code string }
+
 func newMetrics(nodeID string, now func() time.Time) *metrics {
 	return &metrics{
 		nodeID: nodeID,
@@ -109,6 +112,7 @@ func newMetrics(nodeID string, now func() time.Time) *metrics {
 		owned:  map[string]time.Time{},
 		rpc:    map[rpcKey]uint64{},
 		tokens: map[tokenKey]uint64{},
+		calls:  map[callKey]uint64{},
 	}
 }
 
@@ -117,6 +121,13 @@ func newMetrics(nodeID string, now func() time.Time) *metrics {
 func (m *metrics) countToken(c signin.Caller, code string) {
 	m.tokensMu.Lock()
 	m.tokens[tokenKey{c.Name, c.Credential, code}]++
+	m.tokensMu.Unlock()
+}
+
+// countCall counts one answer to a one-off call. The backend is "" unless its token was good.
+func (m *metrics) countCall(backend, code string) {
+	m.tokensMu.Lock()
+	m.calls[callKey{backend, code}]++
 	m.tokensMu.Unlock()
 }
 
@@ -340,6 +351,14 @@ func (m *metrics) writeSignIn(b *strings.Builder) {
 	})
 	for _, k := range keys {
 		fmt.Fprintf(b, "aether_tokens_total{backend=%q,secret=%q,code=%q} %d\n", k.backend, k.secret, k.code, m.tokens[k])
+	}
+	b.WriteString("# HELP aether_calls_total One-off writes of backends, by backend and answer (OK = the room has it). backend is empty for a token that was refused.\n" +
+		"# TYPE aether_calls_total counter\n")
+	calls := slices.SortedFunc(maps.Keys(m.calls), func(x, y callKey) int {
+		return cmp.Or(cmp.Compare(x.backend, y.backend), cmp.Compare(x.code, y.code))
+	})
+	for _, k := range calls {
+		fmt.Fprintf(b, "aether_calls_total{backend=%q,code=%q} %d\n", k.backend, k.code, m.calls[k])
 	}
 }
 

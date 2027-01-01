@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -391,4 +392,32 @@ func TestAWildcardRefusedInARefreshIsLogged(t *testing.T) {
 	if got := logs.String(); !strings.Contains(got, "gateway: refresh refused: "+ErrWildcardNotAdmin.Error()) || strings.Contains(got, "secret-token") {
 		t.Fatalf("logged %q", got)
 	}
+}
+
+// roster is an Authorizer that looks things up, and cannot when it is down.
+type roster struct{ down atomic.Bool }
+
+func (r *roster) Authorize(context.Context, Principal, string, Action, proto.Message) error {
+	if r.down.Load() {
+		return errors.New("the roster does not answer")
+	}
+	return nil
+}
+
+// Nobody knows if the new token opens the rooms they are in. That is not a yes.
+func TestARefreshWhenNobodyCanSayIfTheyMayStay(t *testing.T) {
+	r := &roster{}
+	inRefreshScene(t, func(start time.Time) tokenBook {
+		return tokenBook{
+			"first":  asha(RoleTutor, start.Add(time.Minute), "maths-7b"),
+			"second": asha(RoleTutor, start.Add(time.Hour), "maths-7b"),
+		}
+	}, func(s *refreshScene) {
+		s.join("maths-7b")
+		r.down.Store(true)
+		if got := s.refresh("second"); got.GetRefusal() != aetherv1.RefreshRefusal_REFRESH_REFUSAL_UNAVAILABLE || got.GetTokenExpiresInSeconds() != 60 {
+			s.Errorf("Refreshed = %v, want UNAVAILABLE and the 60 s of the old token", got)
+		}
+		s.closesAt(time.Minute, CloseTokenExpiredReason)
+	}, WithAuthorizer(r))
 }

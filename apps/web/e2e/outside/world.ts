@@ -5,6 +5,7 @@
 export const WORLD_TYPES = `
 import type { NativeClient } from '@aether-rt/react-native';
 import type { ClientOptions } from '@aether-rt/client';
+import type { Aether } from '@aether-rt/server';
 import type { Express, Request } from 'express';
 
 interface User { id: string; name: string; teaches: boolean }
@@ -14,9 +15,11 @@ declare global {
   const app: Express;
   const currentUser: (req: Request) => Promise<User | undefined>;
   const isMember: (user: User, roomId: string) => Promise<boolean>;
+  const aether: Aether;
+  const lessonId: string;
   // an app's
   const api: { post: (path: string, body: object) => Promise<{ token: string; expiresInSeconds: number }> };
-  const fetchToken: (roomId: string) => Promise<string | undefined>;
+  const fetchToken: (roomId: string) => Promise<string | null>;
   const url: string;
   const getToken: ClientOptions['getToken'];
   const createClient: typeof import('@aether-rt/react-native').createClient;

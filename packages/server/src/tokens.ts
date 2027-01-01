@@ -42,17 +42,22 @@ export interface Tokens {
 
 export async function createToken(http: Http, request: TokenRequest): Promise<SignInToken> {
   const { participantId, name, role, rooms, ttl } = request;
-  const { token, expiresInSeconds } = await http.post('/v1/token', {
-    participantId,
-    name,
-    role,
-    rooms,
-    ttlSeconds: ttl === undefined ? undefined : seconds(ttl),
-  });
+  const ttlSeconds = ttl === undefined ? undefined : seconds(ttl);
+  return signInToken(
+    await http.post('/v1/token', { participantId, name, role, rooms, ttlSeconds }),
+  );
+}
+
+/** A token for the backend itself: an admin in all the rooms of its secret. */
+export async function createServiceToken(http: Http): Promise<SignInToken> {
+  return signInToken(await http.post('/v1/service-token', {}));
+}
+
+function signInToken({ token, expiresInSeconds }: Record<string, unknown>): SignInToken {
   if (typeof token !== 'string' || token === '' || typeof expiresInSeconds !== 'number')
     throw new AetherError(
       'UNEXPECTED_ANSWER',
-      'the answer has no token in it: check that url is Aether’s token address',
+      'the answer has no token in it: check that url is Aether’s address for backends',
     );
   return { token, expiresInSeconds };
 }

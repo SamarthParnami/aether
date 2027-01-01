@@ -27,7 +27,7 @@ func TestRelayFirstRetryIsFullyJittered(t *testing.T) {
 	retry := func(d time.Duration) func(*conn) bool {
 		return func(c *conn) bool { return c.waitRetry(context.Background(), d) }
 	}
-	rideOut := func(c *conn) bool { return c.rideOut(context.Background()) }
+	rideOut := func(c *conn) bool { return c.srv.rideOut(context.Background()) }
 	cases := []struct {
 		name    string
 		wait    func(*conn) bool
@@ -69,7 +69,7 @@ func TestRelayRetryStopsOnCancel(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		start := time.Now()
-		if c.waitRetry(ctx, relayRetryCap) || c.rideOut(ctx) {
+		if c.waitRetry(ctx, relayRetryCap) || c.srv.rideOut(ctx) {
 			t.Fatal("a wait on a cancelled context reported success")
 		}
 		if waited := time.Since(start); waited != 0 {

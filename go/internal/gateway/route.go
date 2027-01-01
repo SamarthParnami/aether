@@ -50,7 +50,7 @@ const (
 //
 // Resolve errors (ErrDirectoryUnavailable, ErrNoOwner, ErrNoPlacement) are returned unwrapped so
 // callers can tell "could not find a node" from "the node failed the request" (isResolveError).
-func (c *conn) withOwner(
+func (s *Server) withOwner(
 	ctx context.Context, roomID string, policy resolvePolicy, call func(aetherv1connect.RoomServiceClient) error,
 ) error {
 	var err error
@@ -60,10 +60,10 @@ func (c *conn) withOwner(
 	// started after that one.
 	rctx := ctx
 	for attempt := 1; attempt <= maxResolveAttempts; attempt++ {
-		owner, addr, rerr := c.srv.locator.OwnerOrPlace(rctx, roomID)
+		owner, addr, rerr := s.locator.OwnerOrPlace(rctx, roomID)
 		if rerr != nil {
 			gap := errors.Is(rerr, ErrNoOwner) || errors.Is(rerr, ErrNoPlacement)
-			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !c.rideOut(ctx) {
+			if policy != rideOutGap || !gap || attempt == maxResolveAttempts || !s.rideOut(ctx) {
 				return rerr
 			}
 			continue
@@ -74,11 +74,11 @@ func (c *conn) withOwner(
 		if connect.IsWireError(err) && connect.CodeOf(err) == connect.CodeFailedPrecondition {
 			// "Not me": the directory names whoever is — re-resolve onto it, from a read that started
 			// after this refusal (a shared read from before it would name the refuser again).
-			rctx = withReadsAfter(ctx, c.srv.locator.readMark())
+			rctx = withReadsAfter(ctx, s.locator.readMark())
 			continue
 		}
 		if !connect.IsWireError(err) && ctx.Err() == nil {
-			c.srv.locator.Invalidate(addr)
+			s.locator.Invalidate(addr)
 		}
 		return err
 	}
@@ -90,4 +90,10 @@ func (c *conn) withOwner(
 func isResolveError(err error) bool {
 	return errors.Is(err, ErrNoOwner) || errors.Is(err, ErrDirectoryUnavailable) ||
 		errors.Is(err, ErrNoPlacement)
+}
+
+// rideOut waits out a brief placement gap (see rideOutGap): half jitter around relayRetryBase, so the
+// attempts of one Join span at least relayRetryBase in all.
+func (s *Server) rideOut(ctx context.Context) bool {
+	return sleepJittered(ctx, relayRetryBase, s.rng)
 }

@@ -27,7 +27,8 @@ const (
 
 // Authorizer decides whether a principal may perform an action in a room. The gateway asks it on
 // every Join, Commit and Broadcast, before anything reaches the room's owner; a denial is answered
-// PERMISSION_DENIED and never forwarded. body is the frame's payload — the *aetherv1.EventBody of a
+// PERMISSION_DENIED and never forwarded. On every Refresh it asks about ActionJoin again, for each room that
+// the connection is in already: a rule such as "the room is full" must not count those who are inside. body is the frame's payload — the *aetherv1.EventBody of a
 // Commit, the *aetherv1.EphemeralBody of a Broadcast, nil for a Join — so content rules (e.g. only
 // a tutor moves the slide; a student lowers only their own hand) can be layered in behind this hook
 // without transport changes.
