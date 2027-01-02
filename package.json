@@ -13,10 +13,13 @@
   },
   "scripts": {
     "build": "tsc -b && node scripts/write-dist-type-markers.mjs",
-    "typecheck": "tsc -p packages/protocol/tsconfig.json && tsc -p packages/client/tsconfig.json && tsc -p packages/react/tsconfig.json && tsc -p packages/media/tsconfig.json && tsc -p apps/web/tsconfig.json",
+    "typecheck": "tsc -p packages/protocol/tsconfig.json && tsc -p packages/client/tsconfig.json && tsc -p packages/react/tsconfig.json && tsc -p packages/react-native/tsconfig.json && tsc -p packages/server/tsconfig.json && tsc -p packages/media/tsconfig.json && tsc -p apps/web/tsconfig.json",
     "demo": "node scripts/demo.mjs",
     "e2e": "node scripts/demo.mjs e2e",
+    "phone": "node scripts/phone.mjs",
     "check:size": "node scripts/check-bundle-size.mjs",
+    "check:sdk-size": "node scripts/sdk-size.mjs",
+    "baseline": "yarn build && node --expose-gc scripts/sdk-baseline.mjs",
     "verify:dual-build": "yarn build && node scripts/check-dual-build.mjs",
     "test": "vitest run",
     "test:cov": "vitest run --coverage",
@@ -33,6 +36,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-simple-import-sort": "^12.1.1",
     "prettier": "^3.4.2",
+    "rolldown": "^1.6.0",
     "typescript": "^5.7.2",
     "typescript-eslint": "^8.18.1",
     "vitest": "^3.2.4"

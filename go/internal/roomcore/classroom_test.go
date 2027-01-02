@@ -107,7 +107,32 @@ func fullState() *aetherv1.RoomState {
 		handBody("p2", true),
 		pinSlideBody("d2", 2, "exam"),
 		pinMuteBody("p2", true, "noise"),
+		removalBody("p3", true),
 	))
+}
+
+func removalBody(participantID string, removed bool) *aetherv1.EventBody {
+	return &aetherv1.EventBody{Kind: &aetherv1.EventBody_RemovalSet{
+		RemovalSet: &aetherv1.RemovalSet{ParticipantId: participantID, Removed: removed},
+	}}
+}
+
+// What the owner goes by, also once the room was rebuilt from a snapshot and the events after it.
+func TestRemovedSaysWhoMayNotBeHere(t *testing.T) {
+	r := New()
+	r.Apply("c", 1, removalBody("p1", true))
+	r.Apply("c", 2, removalBody("p2", true))
+	rebuilt := Restore(r.Snapshot())
+	rebuilt.Apply("c", 3, removalBody("p1", false))
+	for _, c := range []struct {
+		room *Room
+		who  string
+		want bool
+	}{{New(), "p1", false}, {r, "p1", true}, {r, "p2", true}, {r, "P1", false}, {r, "", false}, {rebuilt, "p1", false}, {rebuilt, "p2", true}} {
+		if got := c.room.Removed(c.who); got != c.want {
+			t.Errorf("at event %d, Removed(%q) = %v, want %v", c.room.Seq(), c.who, got, c.want)
+		}
+	}
 }
 
 // --- golden vectors ---

@@ -1,0 +1,12 @@
+# guarantee: I4 one owner writing: a lost claim is answered with ErrNotOwner (a second guard, ErrZeroToken, still refuses the room)
+# run: NotOwner|SecondNode|NonOwner|AnotherOwner
+# pkgs: ./internal/roomruntime/
+diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
+index d8432b6..7162814 100644
+--- a/go/internal/roomruntime/runtime.go
++++ b/go/internal/roomruntime/runtime.go
+@@ -1051,3 +1051,3 @@ func (r *Runtime) claimed(
+ 	r.noteLocked(ctx, roomID, claims, nil)
+-	if !ok {
++	if !ok && false { // MUTANT: write without holding the lease
+ 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy

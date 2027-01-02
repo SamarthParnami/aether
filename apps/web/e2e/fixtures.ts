@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 
-import { effectiveSlide, type Event, isMuted } from '@aether/protocol';
+import { effectiveSlide, type Event, isMuted } from '@aether-rt/protocol';
 import {
   type Browser,
   type BrowserContext,
@@ -12,7 +12,7 @@ import { preview } from 'vite';
 
 import { AetherServer, freePort } from './aetherServer.js';
 import { FaultProxy } from './faultProxy.js';
-import { foldEntries, foldLog, openLog, readLog, writtenBy } from './roomLog.js';
+import { askRoom, foldEntries, foldLog, openLog, readLog, writtenBy } from './roomLog.js';
 
 type Role = 'student' | 'tutor' | 'admin';
 
@@ -100,6 +100,8 @@ interface E2EWindow {
 
 export interface JoinOptions {
   ttl?: number;
+  /** Seconds between presence announcements. */
+  presence?: number;
   browser?: Browser;
   /** Open as another tab of this client's browser window. */
   tabOf?: Client;
@@ -131,6 +133,7 @@ export class Class {
     client.page.on('pageerror', (e) => expect.soft(e, `${name}'s page threw`).toBeUndefined());
     const query = new URLSearchParams({ name, role, room: this.room });
     if (opts.ttl) query.set('ttl', String(opts.ttl));
+    if (opts.presence) query.set('presence', String(opts.presence));
     await client.page.goto(`http://127.0.0.1:${net.port}/?${query}`);
     await client.page.getByRole('button', { name: 'Join' }).click();
     this.clients.push(client);
@@ -189,6 +192,11 @@ export class Class {
     const state = foldLog(log);
     const entries = foldEntries(log);
     const seq = String(log.length + 1);
+    expect(await askRoom(this.server.port, this.room), 'what a newcomer gets').toEqual({
+      seq: BigInt(seq),
+      entries,
+      classroom: state,
+    });
     for (const c of this.clients) {
       await expect(c.root(), `${c.name} is at the end of the log`).toHaveAttribute(
         'data-seq',

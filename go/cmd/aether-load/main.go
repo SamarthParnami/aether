@@ -5,6 +5,11 @@
 // check: every client must see its room's room_seq gap-free, with no duplicate and no reordering.
 // With -pid and -metrics it also samples the node. A failed gap check exits 1, a breached limit 2.
 //
+// For a long run (a soak), -sample-every and -csv write one row per interval: the node's RSS, Go
+// heap and CPU, the load average, counters, and that interval's latency percentiles; the report
+// then fits memory growth after -warmup. -audit-rpc reads every room's log from the owner along
+// with the run and checks it against what the clients saw (see Audit); a failed audit exits 1 too.
+//
 // A burst is a short window at one commit per window: -commits-per-min 60 -duration 1s makes every
 // client commit exactly once within the same second.
 //
@@ -13,6 +18,10 @@
 // and it retries UNAVAILABLE and NOT_JOINED. So under overload this tool queues more than real
 // clients would, and its Nack count is what a client would have had to retry. It refuses a
 // non-loopback -url unless -allow-remote is given.
+//
+// With -token-url it loads the token address instead (see tokenLoad):
+//
+//	aether-load -token-url http://127.0.0.1:9092/v1/token -token-secret-file secret.txt -tokens-per-sec 2000
 package main
 
 import (
@@ -46,6 +55,10 @@ type Config struct {
 	Seed                     uint64
 	PID                      int
 	MaxErrorRate, MaxMemMiB  float64
+	PresenceEvery            time.Duration // presence beat per client; 0 = off
+	SampleEvery, Warmup      time.Duration // series interval (0 = off); growth fit skips the warm-up
+	CSV, LockFile, AuditRPC  string        // series file; lock to report as held; owner RPC base URL
+	AuditIdle                time.Duration
 
 	commitEvery, ephEvery time.Duration // derived; 0 = off
 }
@@ -53,6 +66,7 @@ type Config struct {
 func main() {
 	var c Config
 	jsonOut := flag.Bool("json", false, "print the report as JSON")
+	jsonFile := flag.String("json-out", "", "also write the report as JSON to this file")
 	flag.StringVar(&c.URL, "url", "", "gateway WebSocket URL, e.g. ws://127.0.0.1:8080/v1/ws (required)")
 	flag.IntVar(&c.Clients, "clients", 100, "WebSocket clients")
 	flag.IntVar(&c.Rooms, "rooms", 0, "rooms, filled round-robin (0 = one per 30 clients)")
@@ -68,21 +82,50 @@ func main() {
 	flag.DurationVar(&c.MaxP99, "max-p99", time.Second, "limit: p99 commit→ack")
 	flag.Float64Var(&c.MaxErrorRate, "max-error-rate", 0.01, "limit: nacked / commits (any unacked commit is a breach)")
 	flag.Float64Var(&c.MaxMemMiB, "max-mem-mib", 2048, "limit: node peak RSS + swap")
+	flag.DurationVar(&c.PresenceEvery, "presence-every", 0, "presence beat per client (0 = off)")
+	flag.DurationVar(&c.SampleEvery, "sample-every", 0, "write a series row this often (0 = off; needs -csv)")
+	flag.StringVar(&c.CSV, "csv", "", "series CSV path")
+	flag.DurationVar(&c.Warmup, "warmup", 10*time.Minute, "memory growth fit ignores samples before this")
+	flag.StringVar(&c.LockFile, "lock-file", "", "report in the series whether some process holds a lock on this file (/proc/locks)")
+	flag.StringVar(&c.AuditRPC, "audit-rpc", "", "owner RPC base URL, e.g. http://127.0.0.1:9090: read every room's log along with the run, and check it at the end")
+	flag.DurationVar(&c.AuditIdle, "audit-idle", 2*time.Second, "audit: quiet time after the last seen room_seq before a room's log counts as read")
+	var tokens tokenLoad
+	flag.StringVar(&tokens.URL, "token-url", "", "ask this token address for tokens instead, e.g. http://127.0.0.1:9092/v1/token")
+	flag.BoolVar(&tokens.Calls, "calls", false, "write one-off events instead: -token-url is then the node's /v1/service-token, and its secret may ask for an admin")
+	flag.StringVar(&tokens.SecretFile, "token-secret-file", "", "file with a secret that may sign in students for an hour, in any room")
+	flag.StringVar(&tokens.BaselineURL, "baseline-url", "", "ask this address first, at the same rate, to see what the machine itself adds, e.g. the node's /healthz")
+	flag.Float64Var(&tokens.PerSec, "tokens-per-sec", 2000, "tokens to ask for per second")
+	flag.DurationVar(&tokens.MaxP95, "max-token-p95", 10*time.Millisecond, "limit: p95 of a token")
 	allowRemote := flag.Bool("allow-remote", false, "allow a -url or -metrics host that is not loopback")
 	flag.Parse()
-	if c.URL == "" || c.Clients <= 0 || c.Duration <= 0 {
+	tokens.Duration = c.Duration
+	if (c.URL == "") == (tokens.URL == "") || c.Clients <= 0 || c.Duration <= 0 || tokens.PerSec <= 0 || (c.SampleEvery > 0) != (c.CSV != "") {
 		flag.Usage()
 		os.Exit(64)
 	}
-	for _, raw := range []string{c.URL, c.MetricsURL} {
+	if tokens.URL != "" && (c.CSV != "" || c.AuditRPC != "" || *jsonFile != "") {
+		fmt.Fprintln(os.Stderr, "aether-load: -csv, -audit-rpc and -json-out are for a run with -url")
+		os.Exit(64)
+	}
+	for _, raw := range []string{c.URL, c.MetricsURL, c.AuditRPC, tokens.URL, tokens.BaselineURL} {
 		if u, err := url.Parse(raw); raw != "" && !*allowRemote && (err != nil || !isLoopback(u.Hostname())) {
 			fmt.Fprintf(os.Stderr, "aether-load: %q is not a loopback address; pass -allow-remote to load it\n", raw)
 			os.Exit(64)
 		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if tokens.URL != "" {
+		code := tokensMain(ctx, tokens, *jsonOut, os.Stdout)
+		stop()
+		os.Exit(code)
+	}
 	r := run(ctx, c)
 	stop()
+	if *jsonFile != "" {
+		if b, err := json.MarshalIndent(r, "", "  "); err != nil || os.WriteFile(*jsonFile, append(b, '\n'), 0o644) != nil {
+			fmt.Fprintf(os.Stderr, "aether-load: could not write %s\n", *jsonFile)
+		}
+	}
 	if *jsonOut {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
@@ -91,7 +134,7 @@ func main() {
 		fmt.Print(r)
 	}
 	switch {
-	case !r.GapCheckOK:
+	case !r.GapCheckOK || (r.Audit != nil && !r.Audit.OK):
 		os.Exit(1)
 	case len(r.Breaches) > 0:
 		os.Exit(2)
@@ -112,6 +155,8 @@ type Report struct {
 	GapCheckOK                  bool               // all four are zero
 	Behind                      int                // seqs clients had not reached when the drain ended: a breach
 	Node                        map[string]float64 `json:",omitempty"` // filled at the end of run
+	Growth                      map[string]float64 `json:",omitempty"` // memory slope after warm-up, MiB/h
+	Audit                       *Audit             `json:",omitempty"` // the log audit, with -audit-rpc
 	Breaches                    []string
 }
 
@@ -136,6 +181,15 @@ func run(ctx context.Context, cfg Config) *Report {
 			smp.sample(ctx)
 		}
 	}()
+
+	var aud *auditor
+	if cfg.AuditRPC != "" {
+		rooms := make([]string, min(cfg.Rooms, cfg.Clients)) // the others stay empty
+		for i := range rooms {
+			rooms[i] = fmt.Sprintf("%s-%d", cfg.RoomPrefix, i)
+		}
+		aud = startAudit(ctx, cfg.AuditRPC, rooms)
+	}
 
 	// Connect everyone first, so the load window measures steady state rather than the join storm.
 	clients, links := make([]*client, cfg.Clients), make([]*link, cfg.Clients)
@@ -173,6 +227,19 @@ func run(ctx context.Context, cfg Config) *Report {
 	joined := smp.sample(ctx)
 
 	start := time.Now().Add(100 * time.Millisecond)
+	var ser *series
+	serDone := make(chan struct{})
+	if cfg.SampleEvery > 0 {
+		var err error
+		if ser, err = newSeries(&cfg, clients, smp); err != nil {
+			fmt.Fprintf(os.Stderr, "aether-load: series: %v\n", err)
+		}
+	}
+	if ser != nil {
+		go func() { defer close(serDone); ser.loop(ctx, start) }()
+	} else {
+		close(serDone)
+	}
 	var drivers, sending sync.WaitGroup
 	for i, c := range clients {
 		if links[i] != nil {
@@ -183,7 +250,7 @@ func run(ctx context.Context, cfg Config) *Report {
 	sent := make(chan struct{})
 	go func() { sending.Wait(); close(sent) }()
 	sleepUntil(ctx, start)
-	cpu0 := cpuSeconds(cfg.PID)
+	cpu0, tool0 := cpuSeconds(cfg.PID), cpuSeconds(os.Getpid())
 	sleepUntil(ctx, start.Add(cfg.Duration))
 	loadWall := time.Since(start)
 	// Drain: once every scheduled send is out (a slow machine fires timers late), wait until every
@@ -200,11 +267,22 @@ drain:
 		sleepUntil(ctx, time.Now().Add(50*time.Millisecond))
 	}
 	cpu1, active := cpuSeconds(cfg.PID), time.Since(start)
+	tool1 := cpuSeconds(os.Getpid())
 	abort()
 	drivers.Wait() // each driver returns once its connection's reader has stopped
 	<-smpDone
+	<-serDone
 
 	r := report(cfg, clients, links, loadWall, active)
+	if ser != nil {
+		r.Growth = growth(ser.mem, cfg.Warmup)
+	}
+	if aud != nil {
+		// The run's context is done by now; the audit gets its own.
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		r.Audit = aud.finish(actx, cfg.AuditIdle, clients, ledgers)
+		cancel()
+	}
 	if cfg.PID > 0 || cfg.MetricsURL != "" {
 		// Memory is RSS + swap (a loaded box swaps the node out) and, separately, what the Go runtime
 		// got from the OS, which swapping does not change.
@@ -218,7 +296,9 @@ drain:
 		n["cpu_cores"] = (cpu1 - cpu0) / active.Seconds()
 		if c := r.Counts["commits"]; c > 0 {
 			n["cores_per_1k_commits_per_s"] = (cpu1 - cpu0) * 1000 / float64(c)
+			n["cpu_ms_per_commit"] = (cpu1 - cpu0) * 1000 / float64(c)
 		}
+		n["tool_cpu_cores"] = (tool1 - tool0) / active.Seconds()
 		if m := r.Counts["events"] + r.Counts["eph_received"]; m > 0 {
 			n["cpu_ms_per_message"] = (cpu1 - cpu0) * 1000 / float64(m)
 		}
@@ -340,6 +420,19 @@ func (r *Report) String() string {
 			n["mem_base_mib"], n["mem_joined_mib"], n["kib_per_conn"], n["go_sys_kib_per_conn"], n["rss_mib"], n["swap_mib"])
 		fmt.Fprintf(w, "            CPU %.2f cores, %.2f per 1k commits/s, %.3f ms per message; peak goroutines %.0f, fds %.0f, ws %.0f\n",
 			n["cpu_cores"], n["cores_per_1k_commits_per_s"], n["cpu_ms_per_message"], n["go_goroutines"], n["process_open_fds"], n["aether_ws_connections"])
+		fmt.Fprintf(w, "            %.3f ms CPU per commit (all traffic included); load tool %.2f cores\n", n["cpu_ms_per_commit"], n["tool_cpu_cores"])
+	}
+	if g := r.Growth; g != nil && g["growth_hours"] == 0 {
+		fmt.Fprintf(w, "growth      %.0f samples after warm-up: too short for a slope\n", g["growth_samples"])
+	} else if g != nil {
+		fmt.Fprintf(w, "growth      %.0f samples over %.2f h after warm-up: RSS+swap %.1f -> %.1f MiB, %.2f MiB/h (halves %.2f, %.2f); heap %.2f MiB/h (halves %.2f, %.2f)\n",
+			g["growth_samples"], g["growth_hours"], g["rss_mib_after_warmup"], g["rss_mib_at_end"], g["rss_mib_per_h"],
+			g["rss_mib_per_h_first_half"], g["rss_mib_per_h_second_half"], g["heap_mib_per_h"], g["heap_mib_per_h_first_half"], g["heap_mib_per_h_second_half"])
+	}
+	if a := r.Audit; a != nil {
+		fmt.Fprintf(w, "log audit   %s: %d rooms, %d events in the log, %d acked commits; missing %d, log holes %d, mismatch %d, duplicate in log %d, acked not in log %d; unseen %d, nacked in log %d %v\n",
+			map[bool]string{true: "PASS", false: "FAIL"}[a.OK], a.Rooms, a.LogEvents, a.Acked, a.Missing, a.LogHoles, a.Mismatch,
+			a.DuplicateInLog, a.AckedNotInLog, a.Unseen, a.NackedInLog, a.Errors)
 	}
 	limits := "PASS"
 	if len(r.Breaches) > 0 {

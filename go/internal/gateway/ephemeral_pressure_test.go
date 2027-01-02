@@ -62,17 +62,17 @@ func TestCursorFloodOnAFrozenOwnerNeitherDisconnectsNorLosesACommit(t *testing.T
 		// Literals, not the constants, so a mutated bound or limit fails here: 9 Broadcasts × 1s,
 		// then the frozen Commit's 5s bound.
 		const wantServed = 9*time.Second + 5*time.Second
+		if ev := readWithin(t, client, time.Second).GetEvent(); ev.GetRoomId() != "room-b" || ev.GetRoomSeq() != 2 || time.Since(start) != 0 {
+			t.Fatalf("first frame = %v after %v, want the healthy room's Commit, applied at once: it waits for no other room", ev, time.Since(start))
+		}
 		nack := readWithin(t, client, 2*wantServed).GetNack()
 		if nack == nil || nack.GetRoomId() != "room-a" || nack.GetClientSeq() != 1 ||
 			nack.GetReason() != aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
-			t.Fatalf("first frame nack = %v, want Nack{room-a, client_seq 1, UNAVAILABLE}", nack)
+			t.Fatalf("next frame nack = %v, want Nack{room-a, client_seq 1, UNAVAILABLE}", nack)
 		}
 		if took := time.Since(start); took != wantServed {
 			t.Fatalf("frozen room's Commit answered after %v, want exactly %v (9 bounded Broadcasts, then its own bound)",
 				took, wantServed)
-		}
-		if ev := readWithin(t, client, time.Minute).GetEvent(); ev.GetRoomId() != "room-b" || ev.GetRoomSeq() != 2 {
-			t.Fatalf("next frame event = %v, want room-b room_seq 2 (the healthy room's Commit, applied)", ev)
 		}
 		// 9 Broadcasts (the other 191 dropped at the gateway) + the frozen Commit reached owner A.
 		if got := ownerA.parked.Load(); got != 10 {
@@ -89,7 +89,7 @@ func TestCursorFloodOnAFrozenOwnerNeitherDisconnectsNorLosesACommit(t *testing.T
 }
 
 // The 1s Broadcast bound holds even with the owner-call bound switched off (WithOwnerCallTimeout(0)):
-// an ephemeral is never worth a stalled ops worker, so the op queued behind it is served at 1s.
+// an ephemeral is never worth a stalled room, so the op queued behind it is served at 1s.
 func TestBroadcastBoundHoldsWithTheOwnerCallBoundDisabled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		co := coord.NewMemory()
@@ -109,7 +109,8 @@ func TestBroadcastBoundHoldsWithTheOwnerCallBoundDisabled(t *testing.T) {
 		owner.freeze()
 		start := time.Now()
 		drainSendBroadcast(t, client, "room", "1")
-		sendCommit(t, client, "elsewhere", 1, "v") // queued behind the broadcast
+		sendLeave(t, client, "room") // queued behind the broadcast
+		sendCommit(t, client, "room", 1, "v")
 
 		if nack := readWithin(t, client, time.Minute).GetNack(); nack.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED {
 			t.Fatalf("op after the frozen broadcast = %v, want Nack NOT_JOINED", nack)

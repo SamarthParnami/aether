@@ -352,10 +352,10 @@ func TestDrain_HungOwnerIsBounded(t *testing.T) {
 		defer stop()
 		joinFresh(t, leaver, "room")
 		synctest.Wait()
-		// run (which is also the read loop), the writer, the pinger, the ops worker, and the room's
-		// relay and ephemeral relay.
-		if n := drainConnGoroutines(t); n != 6 {
-			t.Fatalf("%d connection goroutines before the hang-up, want 6: the count is not seeing them", n)
+		// run (which is also the read loop), the writer, the pinger, and the room's relay and ephemeral
+		// relay. Nobody waits for frames in the room's line.
+		if n := drainConnGoroutines(t); n != 5 {
+			t.Fatalf("%d connection goroutines before the hang-up, want 5: the count is not seeing them", n)
 		}
 
 		owner.freeze()
@@ -373,6 +373,59 @@ func TestDrain_HungOwnerIsBounded(t *testing.T) {
 		}
 		if got := owner.parked.Load(); got != 1 {
 			t.Fatalf("%d calls reached the frozen owner, want 1: the queued Commit is abandoned at the bound", got)
+		}
+	})
+}
+
+// Test 3b (W33). The drain bound holds whichever timer runs first. The goodbye Broadcast's own
+// bound (broadcastCallTimeout) and the drain bound fall due at the same instant, and the scheduler
+// picks which of their goroutines runs first. When the Broadcast's deadline ran first, the worker
+// returned, found its context still live, and started the queued Commit at the bound. That is
+// TestDrain_HungOwnerIsBounded's flake. This test forces that order every time: the drain's cancel
+// lands only after every other goroutine has run at that instant, so the Broadcast has returned and
+// the worker has decided what to do with the Commit. The Commit must still be abandoned.
+func TestDrain_BoundHoldsWhenTheCallDeadlineFiresFirst(t *testing.T) {
+	if broadcastCallTimeout != drainTimeout {
+		t.Fatalf("broadcastCallTimeout %v != drainTimeout %v: this test needs the two to fall due together",
+			broadcastCallTimeout, drainTimeout)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		owner := &freezableOwner{}
+		_, srv, stopOwner := newDrainCluster(t, func(s *ownerrpc.Server) aetherv1connect.RoomServiceHandler {
+			owner.Server = s
+			return owner
+		})
+		defer func() { owner.thaw(); stopOwner() }()
+		var reached atomic.Int32
+		srv.drainBoundReached = func() {
+			reached.Add(1)
+			synctest.Wait() // everything else due at this instant runs first: the Broadcast's deadline, then the worker
+		}
+		leaver, server := newFramePipe()
+		stop, done := drainStartConn(t, srv, "user-1", server)
+		defer stop()
+		joinFresh(t, leaver, "room")
+		synctest.Wait()
+
+		owner.freeze()
+		drainSendBroadcast(t, leaver, "room", "bye")
+		sendCommit(t, leaver, "room", 1, "last")
+		synctest.Wait()
+		hungUp := time.Now()
+		_ = leaver.Close()
+		drainWaitDone(t, done, time.Minute)
+		// 0: everything else due at this instant ran first all by itself, and nothing was left to cancel.
+		if n := reached.Load(); n > 1 {
+			t.Fatalf("the drain bound fired %d times", n)
+		}
+		if took := time.Since(hungUp); took != drainTimeout {
+			t.Fatalf("connection ended %v after the hang-up, want exactly the %v drain bound", took, drainTimeout)
+		}
+		if n := drainConnGoroutines(t); n != 0 {
+			t.Fatalf("%d connection goroutines left after the drain, want 0", n)
+		}
+		if got := owner.parked.Load(); got != 1 {
+			t.Fatalf("%d calls reached the frozen owner, want 1: the Commit queued behind the Broadcast was started at the drain bound", got)
 		}
 	})
 }
@@ -449,10 +502,10 @@ func (o *drainCountingOwner) counts() (snapshots, subs, ephSubs int32) {
 	return o.snapshots.Load(), o.subs.Load(), o.ephSubs.Load()
 }
 
-// Test 5. While a connection drains, only run and the ops worker are left: the relays end with the
-// client. A Join drained from the queue does no owner work (no snapshot read, no stream) but still
-// registers its room, so the Commit queued behind it is served and lands once.
-func TestDrain_OnlyRunAndWorkerRemainAndAJoinDoesNoOwnerWork(t *testing.T) {
+// Test 5. While a connection drains, only run, its wait for the lines, and the room's line are left: the
+// relays end with the client. A Join drained from the line does no owner work (no snapshot read, no stream)
+// but still registers its room, so the Commit queued behind it is served and lands once.
+func TestDrain_OnlyTheLineRemainsAndAJoinDoesNoOwnerWork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := &drainGatedOwner{}
 		owner := &drainCountingOwner{drainGatedOwner: g}
@@ -472,15 +525,16 @@ func TestDrain_OnlyRunAndWorkerRemainAndAJoinDoesNoOwnerWork(t *testing.T) {
 
 		g.hold()
 		drainSendBroadcast(t, leaver, "room", "bye") // in flight at the owner
+		sendLeave(t, leaver, "room")                 // queued behind it
 		writePipe(context.Background(), t, leaver, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{
-			Join: &aetherv1.Join{RoomId: "room-2", SessionNonce: "n"},
-		}}) // queued behind it
-		sendCommit(t, leaver, "room-2", 1, "last") // queued behind the Join
+			Join: &aetherv1.Join{RoomId: "room", SessionNonce: "n"},
+		}})
+		sendCommit(t, leaver, "room", 1, "last")
 		synctest.Wait()
 		_ = leaver.Close()
 		synctest.Wait()
-		if n := drainConnGoroutines(t); n != 2 {
-			t.Errorf("%d connection goroutines while draining, want 2 (run and the ops worker)", n)
+		if n := drainConnGoroutines(t); n != 3 {
+			t.Errorf("%d connection goroutines while draining, want 3 (run, its wait, and the line)", n)
 		}
 
 		g.release()
@@ -489,7 +543,7 @@ func TestDrain_OnlyRunAndWorkerRemainAndAJoinDoesNoOwnerWork(t *testing.T) {
 			t.Errorf("after the drain: %d snapshots, %d event streams, %d ephemeral streams; want 1 each: "+
 				"the drained Join did owner work", s, e, ep)
 		}
-		events, err := log.Read(context.Background(), "room-2", 0)
+		events, err := log.Read(context.Background(), "room", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -524,8 +578,9 @@ func TestDrain_FullOutboundQueueStillEnds(t *testing.T) {
 
 		g.hold()
 		drainSendBroadcast(t, client, "room", "bye") // in flight at the owner
-		sendCommit(t, client, "other-room", 1, "x")  // queued; answered with Nack NOT_JOINED
-		sendCommit(t, client, "other-room", 2, "y")  // queued; answered with Nack NOT_JOINED
+		sendLeave(t, client, "room")
+		sendCommit(t, client, "room", 1, "x") // queued; answered with Nack NOT_JOINED
+		sendCommit(t, client, "room", 2, "y") // queued; answered with Nack NOT_JOINED
 		synctest.Wait()
 		// Stop reading and send Pings: the writer holds the first Pong (never read), the next outQueue
 		// fill the outbound queue, and the one after that cuts the client.

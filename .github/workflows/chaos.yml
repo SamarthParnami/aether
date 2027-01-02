@@ -1,12 +1,14 @@
 name: chaos
 
-# The real-services chaos harness (test/chaos): fault proxies, history checker, client drivers and,
-# once the aether-node binary lands, the scenario suite. Not a required check: `chaos-smoke` runs
-# on PRs that touch the backbone, `chaos-nightly` runs the wider sweep on a schedule.
+# The real-services chaos harness (test/chaos): fault proxies, history checker, client drivers and the
+# scenarios, which run real aether-node processes. Not a required check: `chaos-smoke` runs
+# on PRs that touch the backbone, `chaos-nightly` runs the wider sweep on a schedule. Both build
+# the TypeScript SDK first: the TS and old-revision client drivers run real SDK builds.
 on:
   pull_request:
     paths:
       - "test/chaos/**"
+      - "testdata/**" # the golden vectors pin the checker's reducer copy
       - "go/**"
       - "proto/**"
       - "packages/client/**"
@@ -30,10 +32,17 @@ permissions:
 
 jobs:
   chaos-smoke:
-    name: chaos-smoke
+    name: chaos-smoke (${{ matrix.part }})
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Several nodes on one DynamoDB Local take minutes a seed, so they have a runner of their own.
+        include:
+          - { part: one node, tests: "-skip '^TestCluster_' ./..." }
+          - { part: cluster, tests: "-run '^TestCluster_' ./scenario" }
     # Real services. The harness finds them through AETHER_TEST_*; AETHER_REQUIRE_INTEGRATION
     # turns "service missing" into a failure, so a broken container can't make this green.
     # This DynamoDB Local container runs the image's own command, so without -sharedDb and without
@@ -59,14 +68,35 @@ jobs:
       AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
       AETHER_TEST_REDIS_ADDR: localhost:6379
       AETHER_REQUIRE_INTEGRATION: "1"
+      # A failing scenario writes its histories and node logs here (scenario/class.go), and the
+      # step after the tests uploads them, so a failed seed can be read without re-running it.
+      AETHER_CHAOS_ARTIFACTS: ${{ github.workspace }}/chaos-artifacts
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the old-SDK client builds a pinned older revision from git history
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      # The TypeScript driver runs the real @aether-rt/client dist; the old-client driver builds the
+      # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - name: Build the TypeScript SDK
+        run: |
+          yarn install --immutable
+          yarn build
       - name: Wait for DynamoDB Local
         run: |
           for _ in $(seq 1 60); do
@@ -75,12 +105,26 @@ jobs:
           done
           echo "DynamoDB Local did not come up" >&2
           exit 1
+      - name: Copy redis-server out of the Redis service image
+        # As in ci.yml: a scenario that wipes and kills Redis needs one of its own.
+        run: |
+          docker cp "${{ job.services.redis.id }}:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+          echo "AETHER_TEST_REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
       - name: Build + vet
         working-directory: test/chaos
         run: go build ./... && go vet ./...
       - name: Test (race)
         working-directory: test/chaos
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout=25m ${{ matrix.tests }}
+      - name: Upload the failing scenarios' histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-smoke-artifacts-${{ strategy.job-index }}
+          path: chaos-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Lint
         working-directory: test/chaos
         run: |
@@ -88,10 +132,18 @@ jobs:
           golangci-lint run
 
   chaos-nightly:
-    name: chaos-nightly
+    name: chaos-nightly (${{ matrix.part }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Flaky = bug: repeat every test so an intermittent failure shows up here, not on a PR.
+          - { part: one node x20, tests: "-count=20 -skip '^TestCluster_' ./..." }
+          # Every real-process scenario, with more seeds, and the race detector in the node too.
+          - { part: seeds, tests: "-count=1 -run '^Test(Cluster_)?W' ./scenario", seeds: "1-5", node_race: "1" }
     services:
       dynamodb:
         image: amazon/dynamodb-local:3.3.2 # the version ci.yml pins
@@ -110,14 +162,35 @@ jobs:
       AETHER_TEST_DYNAMODB_ENDPOINT: http://localhost:8000
       AETHER_TEST_REDIS_ADDR: localhost:6379
       AETHER_REQUIRE_INTEGRATION: "1"
+      # A failing scenario writes its histories and node logs here (scenario/class.go), and the
+      # step after the tests uploads them, so a failed seed can be read without re-running it.
+      AETHER_CHAOS_ARTIFACTS: ${{ github.workspace }}/chaos-artifacts
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the old-SDK client builds a pinned older revision from git history
       - uses: actions/setup-go@v5
         with:
           go-version-file: go/go.mod
           cache-dependency-path: |
             go/go.sum
             test/chaos/go.sum
+      # The checker and the drivers import go/gen (gitignored): generate it as ci.yml's go lane does.
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate protobuf code
+        run: buf generate
+      # The TypeScript driver runs the real @aether-rt/client dist; the old-client driver builds the
+      # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - run: corepack enable
+      - name: Build the TypeScript SDK
+        run: |
+          yarn install --immutable
+          yarn build
       - name: Wait for DynamoDB Local
         run: |
           for _ in $(seq 1 60); do
@@ -126,7 +199,23 @@ jobs:
           done
           echo "DynamoDB Local did not come up" >&2
           exit 1
-      # Flaky = bug: repeat every test so an intermittent failure shows up here, not on a PR.
-      - name: Test (race, repeated)
+      - name: Copy redis-server out of the Redis service image
+        # As in ci.yml: a scenario that wipes and kills Redis needs one of its own.
+        run: |
+          docker cp "${{ job.services.redis.id }}:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+          echo "AETHER_TEST_REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
+      - name: Test (race)
         working-directory: test/chaos
-        run: go test -race -count=20 -timeout=100m ./...
+        env:
+          AETHER_CHAOS_SEEDS: ${{ matrix.seeds }}
+          AETHER_CHAOS_NODE_RACE: ${{ matrix.node_race }}
+        run: go test -race -timeout=100m ${{ matrix.tests }}
+      - name: Upload the failing scenarios' histories
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-nightly-artifacts-${{ strategy.job-index }}
+          path: chaos-artifacts/
+          if-no-files-found: ignore
+          retention-days: 14

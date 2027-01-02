@@ -129,7 +129,8 @@ func TestSlowClientResumeCatchesUp(t *testing.T) {
 				co := coord.NewMemory()
 				lg := &readCountingLog{LogStore: logstore.NewMemory()}
 				rt := roomruntime.New(lg, fanout.NewMemory(),
-					roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co))
+					roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co),
+					roomruntime.WithSnapshotEvery(0)) // the whole backlog stays to be resumed from
 				httpClient, stop := serveInMemOwner(rt)
 				defer stop()
 				for i := 1; i <= tc.backlog; i++ {
@@ -305,7 +306,8 @@ func TestStuckClientIsStillCut(t *testing.T) {
 				defer stopAll()
 				co := coord.NewMemory()
 				rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-					roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co))
+					roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co),
+					roomruntime.WithSnapshotEvery(0)) // the whole backlog stays to be resumed from
 				httpClient, stop := serveInMemOwner(rt)
 				defer stop()
 				for i := 1; i <= 2000; i++ { // a backlog far past the queue, so the relay waits
@@ -359,7 +361,8 @@ func TestControlFramesPassAWaitingRelay(t *testing.T) {
 				defer stopAll()
 				co := coord.NewMemory()
 				rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-					roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co))
+					roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co),
+					roomruntime.WithSnapshotEvery(0)) // the whole backlog stays to be resumed from
 				httpClient, stop := serveInMemOwner(rt)
 				defer stop()
 				const backlog = 500

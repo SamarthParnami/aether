@@ -27,6 +27,25 @@ export default tseslint.config(
     },
   },
 
+  // The SDK also runs where there is no page. What it needs of one goes through platform.ts.
+  {
+    files: [
+      'packages/client/src/**/*.ts',
+      'packages/react/src/**/*.{ts,tsx}',
+      'packages/react-native/src/**/*.ts',
+    ],
+    ignores: ['packages/client/src/platform.ts', '**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        ...['window', 'document', 'navigator', 'crypto', 'performance'].map((name) => ({
+          name,
+          message: 'Not on every platform: go through platform.ts.',
+        })),
+      ],
+    },
+  },
+
   // The React rules, for the code that uses React.
   {
     files: ['packages/react/**/*.{ts,tsx}', 'apps/**/*.{ts,tsx}'],

@@ -1,0 +1,34 @@
+{
+  "why": "There are no tokens for now: the join goes on trying for 30 s. If there never will be any, it fails at once.",
+  "do": [
+    {"tokens":"UNAVAILABLE"},
+    {"join":"a"},
+    {"wait":31000},
+    {"tokens":"NOT_ALLOWED"},
+    {"join":"a"},
+    {"wait":6000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [76,"asks for a token"],
+    [227,"asks for a token"],
+    [528,"asks for a token"],
+    [1129,"asks for a token"],
+    [2330,"asks for a token"],
+    [4731,"asks for a token"],
+    [8482,"asks for a token"],
+    [12233,"asks for a token"],
+    [15984,"asks for a token"],
+    [19735,"asks for a token"],
+    [23486,"asks for a token"],
+    [27237,"asks for a token"],
+    [31000,"asks for a token"]
+  ],
+  "rooms": {
+    "a": [
+      [30000,{"not in":"UNAVAILABLE"}],
+      [31000,{"not in":"NOT_ALLOWED"}]
+    ]
+  },
+  "end": {}
+}
