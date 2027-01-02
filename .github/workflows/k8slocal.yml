@@ -1,0 +1,50 @@
+name: k8slocal
+
+# test/k8slocal runs by hand: a rolling update takes a whole machine for minutes. This only keeps it building:
+# nothing else on GitHub compiles its two modules, and one of them uses the chaos clients and the checker.
+on:
+  pull_request:
+    paths:
+      - 'test/k8slocal/**'
+      - 'test/chaos/clients/goclient/**'
+      - 'test/chaos/check/**'
+      - 'test/chaos/history/**'
+      - 'test/chaos/reducer/**'
+      - 'test/chaos/go.mod' # the class driver's go.mod has to follow these two
+      - 'go/go.mod'
+      - 'proto/**'
+      - '.github/workflows/k8slocal.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: k8slocal (build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: test/k8slocal/**/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - run: buf generate
+      - name: The process kubelet and the load balancer
+        working-directory: test/k8slocal
+        run: go vet ./... && go test -race ./...
+      - name: The class driver
+        working-directory: test/k8slocal/classes
+        run: go vet ./...
+      - name: The scripts
+        working-directory: test/k8slocal
+        run: shellcheck --version && shellcheck -x -a run.sh
