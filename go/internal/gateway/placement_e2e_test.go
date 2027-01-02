@@ -333,12 +333,13 @@ func TestResumeIntoAnUnownedRoomIsPlacedByTheRelay(t *testing.T) {
 }
 
 // outsiderRoom sets up a room owned by a node OUTSIDE the fleet view, with a client joined to it
-// through gw and its relay provably subscribed (a warm-up event was delivered), then has the outsider
-// drain and the room's lease released. The room is now unowned while the client's relay keeps reading from
-// the outsider (which, draining, never takes it back). Returns the outsider and the client.
+// through gw and its relay provably subscribed (a warm-up event was delivered), then releases the room's
+// lease in the directory. The room is now unowned while the client's relay keeps reading from the outsider.
+// Returns the outsider and the client.
 //
-// The lease goes in the directory only, and the outsider does not hear of it. Its own Release would end the
-// relay's streams, and the relay, coming back after a short random wait, would place the room by itself.
+// The outsider does not hear of it: its own Release would end the relay's streams, and the relay, coming back
+// after a short random wait, would place the room by itself. So the outsider still takes itself for the owner,
+// but nothing here asks it (the directory no longer names it), and no renewal loop runs that would tell it.
 func outsiderRoom(ctx context.Context, t *testing.T, f *fleet, gw *httptest.Server, room string) (*node, *websocket.Conn) {
 	t.Helper()
 	bg := context.Background()
@@ -358,7 +359,6 @@ func outsiderRoom(ctx context.Context, t *testing.T, f *fleet, gw *httptest.Serv
 	}
 	awaitEvent(ctx, t, ws, 2)
 
-	x.rt.SetDraining(true)
 	if err := f.co.Release(bg, room, x.id); err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +421,7 @@ func TestBroadcastToAnUnownedRoomDoesNotPlace(t *testing.T) {
 	}
 }
 
-// The relay's re-subscribe places too. The owner dies after handing the room back; with nobody to
+// The relay's re-subscribe places too. The owner dies once its lease is gone; with nobody to
 // claim it the relay used to stay FROZEN forever. Now its re-resolve places the room on the ranked
 // node, whose Subscribe claims it, and the feed comes back LIVE with no client action.
 func TestRelayRePlacesARoomWhoseOwnerDied(t *testing.T) {

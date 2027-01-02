@@ -326,7 +326,7 @@ func TestAuthzCustomAuthorizerHook(t *testing.T) {
 	}
 	writeFrame(ctx, t, ws, broadcastMsg("class-a")) // allowed: forwarded, no reply frame
 
-	// The ops worker serves frames in order; poll until it has consulted the hook for the broadcast.
+	// Every frame before it has been answered; poll until the hook has been consulted for the broadcast.
 	deadline := time.Now().Add(authzBudget)
 	want := []string{
 		"student:class-b:join:nil", "student:class-a:join:nil", "student:class-a:commit:event:slide",
