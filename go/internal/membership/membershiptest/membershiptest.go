@@ -599,8 +599,13 @@ func testSupersededByGoneSuccessor(t *testing.T, r membership.Registry) {
 		t.Fatalf("MayReclaim must turn true exactly when the successor lapses (half-open, like View)")
 	}
 
-	// Drained: the successor deregistered.
+	// Drained: the successor deregistered. A late Deregister of the old epoch is still refused as
+	// superseded — the row now holds a drained registration under ANOTHER epoch — and the refusal
+	// says Drained, so the old process knows nobody is serving under the id. It changes nothing:
+	// the heartbeat below still sees the successor's drain, at the successor's epoch.
 	deregister(t, r, nodeA.ID, current, ms(1000))
+	expectSuperseded(t, r.Deregister(t.Context(), nodeA.ID, old, ms(1000)), "deregister of the old epoch after the successor drained",
+		nodeA.ID, old, successor, current, true)
 	se = expectSuperseded(t, r.Heartbeat(t.Context(), nodeA.ID, old, ms(1000), ttl), "heartbeat after the successor drained",
 		nodeA.ID, old, successor, current, true)
 	// Asked from a clock 100ms behind the drainer's, the drained row's expiry (the drain instant)
@@ -869,8 +874,8 @@ type model map[string]*modelRow
 // checkSuperseded fails unless err is the *SupersededError for a call naming epoch on this row.
 func (row *modelRow) checkSuperseded(rt *rapid.T, what, id string, epoch uint64, err error) {
 	var se *membership.SupersededError
-	if !errors.As(err, &se) || !errors.Is(err, membership.ErrNotRegistered) {
-		rt.Fatalf("%s(%s, epoch %d) on %+v = %v, want a *SupersededError", what, id, epoch, row, err)
+	if !errors.As(err, &se) || !errors.Is(err, membership.ErrSuperseded) || !errors.Is(err, membership.ErrNotRegistered) {
+		rt.Fatalf("%s(%s, epoch %d) on %+v = %v, want a *SupersededError matching ErrSuperseded and ErrNotRegistered", what, id, epoch, row, err)
 	}
 	want := membership.Registration{Node: row.node, Epoch: row.epoch, Expiry: row.expiry, Drained: row.drained}
 	if se.NodeID != id || se.Epoch != epoch || se.Current.Node != want.Node || se.Current.Epoch != want.Epoch ||
