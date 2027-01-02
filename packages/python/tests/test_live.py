@@ -295,6 +295,7 @@ async def test_a_network_that_keeps_failing_loses_and_doubles_nothing(
         *(outside(i, n) for i in ids for n in range(writes)),
     )
     cutting.cancel()
+    net.cut()  # what was lost while it was deaf comes only on a new connection
     net.deaf = False
     await until(lambda: all(len(its) >= 2 * writes for its in heard))
     for its in heard:
