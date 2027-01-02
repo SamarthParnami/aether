@@ -5,8 +5,8 @@
 # c7g.xlarge ($18/pod) would save ≈ $107/mo at the floor of 6; it needs the anti-affinity and the
 # hostname spread dropped, and it triples a node failure's blast radius, so it is not taken.
 # There is no CPU limit, so a pod can use its node's spare vCPU; sizing the request to the node
-# (≈ 1.5 vCPU) waits for the capacity test (docs/09-cost.md §1 assumes 8,000 connections per
-# c7g.xlarge at ≤ 60% CPU; replace with a measured number). infra/README.md, follow-ups.
+# (≈ 1.5 vCPU) is still to be done; docs/10-capacity.md has the measured number (≈ 18 classes of 31 per
+# c7g.xlarge at 60% CPU). infra/README.md, follow-ups.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

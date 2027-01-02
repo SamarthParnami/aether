@@ -61,6 +61,7 @@ aether/
 ├── 04-phase1-implementation-plan.md  # the PR-by-PR build plan + tooling/testing choices
 ├── 05-design-gateway.md          # gateway architecture (the G1–G11 PR plan)
 ├── docs/09-cost.md               # running-cost model, per-component $/month, cost decisions + knobs
+├── docs/10-capacity.md           # one-node capacity: method, results, where the CPU goes, sizing
 ├── docs/sdk-baseline.md          # the TypeScript SDK's size, time per message and memory per reconnect
 │
 ├── proto/aether/v1/              # THE contract. buf lint + buf breaking gate every change.

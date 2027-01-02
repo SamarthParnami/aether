@@ -138,9 +138,8 @@ module, keeping blast radii apart. The design's sharded pub/sub across shards (c
 not used: the client speaks to one primary. `cache.m7g.large` is the default and `cache.t4g.small`
 is for dev and staging only. At about 5,000 classes with gateway-side subscriptions, the limit is
 the primary's **network bandwidth, not its CPU**: [docs/09-cost.md](../docs/09-cost.md) works out
-≈ 116 MB/s of pushes from one m7g.large primary (≈ 25,833 publishes/s × 19.5 gateways × ≈ 230 B),
-close to its ≈ 0.94 Gbps baseline. Check it with the capacity lane's test before relying on one
-primary at that scale (its write-up is not on `main` yet).
+≈ 178 MB/s of pushes from one m7g.large primary (≈ 25,833 publishes/s × 29.9 gateways × ≈ 230 B),
+over its ≈ 0.94 Gbps baseline. So one such primary is not enough at that scale.
 
 ### DynamoDB gateway VPC endpoint — mandatory ([modules/dynamodb-endpoint](terraform/modules/dynamodb-endpoint/))
 
@@ -431,8 +430,10 @@ Not done here, each owned elsewhere or waiting on a decision:
 2. **`AETHER_ZONE`**: `""` until the cluster enables KEP-4742 (`PodTopologyLabelsAdmission`), then
    the existing downward-API env carries the AZ with no change here. Before that, the binary can
    fall back to IMDS (`placement/availability-zone`) when the variable is empty.
-3. **Capacity number**: replace the cost model's 8,000-connections-per-c7g.xlarge assumption with
-   the capacity test's result and re-derive the HPA ceiling.
+3. **HPA ceiling**: the capacity test is done ([docs/10-capacity.md](../docs/10-capacity.md)): ≈ 18 classes of
+   31 on a c7g.xlarge at 60% CPU. A pod that scales on 60% of 1 vCPU gets less out of each vCPU than a full
+   node: about 3 classes, so 24 pods carry about 70 (*extrapolation*, not measured on 2 vCPUs). Raise the
+   ceiling before more are expected.
 4. **Alarms** (cache evictions/memory/connections, DynamoDB throttles and system errors) and an
    optional S3 gateway endpoint for image pulls; an optional STS interface endpoint (≈ $24/mo).
 5. **Pod CPU request vs node**: one pod per c7g.large leaves ≈ 0.9 vCPU of its node unrequested
