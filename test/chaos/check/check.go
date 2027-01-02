@@ -18,8 +18,8 @@
 //   - each client applies room_seq strictly cursor+1 — never twice, never past a gap (re-applied,
 //     out-of-order) — and ends at the log head with the log's folded state (not-caught-up,
 //     state-divergence);
-//   - a client recovers by resuming from its cursor, never by reloading from zero or rewinding
-//     (reload), keeps one client_id across reconnects (client-id-changed), and any snapshot it
+//   - a client recovers by resuming from its cursor, never by reloading from zero, rewinding, or being
+//     sent back to a snapshot (reload), keeps one client_id across reconnects (client-id-changed), and any snapshot it
 //     adopts is the log's state at that seq (snapshot-mismatch);
 //   - every row carries its writer's fencing epoch, and epochs never go backwards along a room's
 //     log (epoch-regression). That is all of I4 the log alone can show: two writers holding the SAME
@@ -33,6 +33,8 @@
 //     scenario refuses it on purpose ([Options.Denied]);
 //   - no node panicked, hit a fatal runtime error or a data race (node-crash), and every client
 //     joined the rooms it was meant to (never-joined) and finished its run (missing-final);
+//   - nobody is judged on a removal: that a person whom a RemovalSet removes commits and receives nothing
+//     after it is for the scenario that removes somebody to check. There is none yet;
 //   - the input itself is well-formed (harness): no unknown record kind, no options naming a
 //     client that does not exist, no log body the harness reducer cannot fold. A checker that
 //     skipped what it cannot read would pass what it never judged.
@@ -173,14 +175,10 @@ func (v Violation) String() string {
 // Options tune what the checker demands. The zero value is the strictest setting except for
 // StrictAttribution; every excuse must be spelled out by the scenario.
 type Options struct {
-	// AllowMissingEpoch accepts log rows without an `epoch` attribute. By default such a row is a
-	// violation (epoch-regression): the log store writes the writer's fencing epoch on every row
-	// (#61), so a row without one was written around the fence. Set it only for a build that
-	// predates #61.
-	//
-	// The epoch checks (epoch-regression, Stats.Takeovers) are only as strong as the epochs the
-	// node writes. The runtime passes the lease token (#118). On a node from before that every row
-	// has epoch 0: epoch-regression cannot fire and Takeovers stays 0, and I4 shows only as
+	// AllowMissingEpoch accepts log rows without an `epoch` attribute, or with epoch 0. By default such
+	// a row is a violation (epoch-regression): an owner writes with the token of its lease (#118), which
+	// starts at 1, so a row without one was written around the fence. Set it only for a build that
+	// predates #118. There epoch-regression cannot fire and Takeovers stays 0, and I4 shows only as
 	// duplicate-seq or as divergent/phantom events.
 	AllowMissingEpoch bool
 	// Abandoned names clients expected not to finish normally — deliberately killed and never
@@ -490,7 +488,7 @@ func (c *checker) indexLog(room string, entries []LogEntry) *roomLog {
 		}
 
 		switch {
-		case e.HasEpoch:
+		case e.HasEpoch && (e.Epoch != 0 || c.opts.AllowMissingEpoch):
 			if hadEpoch && e.Epoch < lastEpoch {
 				c.add(withKind(v, EpochRegression, fmt.Sprintf("epoch %d written after epoch %d: two owners interleaved writes",
 					e.Epoch, lastEpoch)))
@@ -517,7 +515,7 @@ func (c *checker) indexLog(room string, entries []LogEntry) *roomLog {
 				}
 			}
 		case !c.opts.AllowMissingEpoch && e.Problem == "": // a corrupt row is already reported
-			c.add(withKind(v, EpochRegression, "row has no epoch: written around the fence (set AllowMissingEpoch only for a pre-#61 build)"))
+			c.add(withKind(v, EpochRegression, "row has no epoch: written around the fence (set AllowMissingEpoch only for a pre-#118 build)"))
 		}
 	}
 	c.stats.Epochs += len(epochs)
@@ -586,7 +584,7 @@ func clientStateDiff(r *history.Record, want *aetherv1.RoomState) string {
 	if d := stateDiff(r.State, want.GetEntries()); d != "" {
 		return d
 	}
-	if len(r.RoomState) == 0 {
+	if r.RoomState == nil {
 		return ""
 	}
 	got := &aetherv1.RoomState{}
@@ -615,8 +613,12 @@ func roomStateDiff(got, want *aetherv1.RoomState) string {
 		return field("mutes", &aetherv1.RoomState{Mutes: g.GetMutes()}, &aetherv1.RoomState{Mutes: w.GetMutes()})
 	case !slices.Equal(g.GetRaisedHands(), w.GetRaisedHands()):
 		return fmt.Sprintf("raised_hands = %q, log has %q", g.GetRaisedHands(), w.GetRaisedHands())
-	default:
+	case !slices.Equal(g.GetRemoved(), w.GetRemoved()):
+		return fmt.Sprintf("removed = %q, log has %q", g.GetRemoved(), w.GetRemoved())
+	case !proto.Equal(&aetherv1.RoomState{Overrides: g.GetOverrides()}, &aetherv1.RoomState{Overrides: w.GetOverrides()}):
 		return field("overrides", g.GetOverrides(), w.GetOverrides())
+	default:
+		return fmt.Sprintf("the states differ: %s, log has %s", compactJSON(g), compactJSON(w))
 	}
 }
 
@@ -1022,8 +1024,13 @@ func (c *checker) checkJoined(st *clientRoom, r *history.Record, v Violation) {
 		return
 	}
 	c.stats.Snapshots++
-	if r.Seq < st.cursor {
+	switch {
+	case r.Seq < st.cursor:
 		c.add(withKind(v, Reload, fmt.Sprintf("adopted a snapshot at %d, below its applied cursor %d (rewind)", r.Seq, st.cursor)))
+	case st.cursor > 0:
+		// The log is whole, so the owner could have gone on from the cursor. What is between the two never
+		// reaches the client as events.
+		c.add(withKind(v, Reload, fmt.Sprintf("was sent back to a snapshot at %d after room_seq %d", r.Seq, st.cursor)))
 	}
 	switch {
 	case r.Seq > head:

@@ -201,7 +201,7 @@ func TestTakeoversCountNewOwners(t *testing.T) {
 		{[]uint64{1, 1, 2, 2, 3}, 3, 2, false},
 		{[]uint64{1, 2, 1, 2}, 2, 1, true},
 		{[]uint64{5, 5}, 1, 0, false},
-		{[]uint64{0, 4}, 2, 1, false},
+		{[]uint64{3, 7}, 2, 1, false},
 		// A row of an epoch lower than an earlier one is a regression, never a new owner.
 		{[]uint64{2, 1}, 2, 0, true},
 		{[]uint64{1, 3, 2}, 3, 1, true},
