@@ -179,9 +179,9 @@ type Options struct {
 	// predates #61.
 	//
 	// The epoch checks (epoch-regression, Stats.Takeovers) are only as strong as the epochs the
-	// node writes. Until the runtime passes the lease token as the fencing epoch (#118; today
-	// roomruntime appends with epoch 0), every REAL row has epoch 0: epoch-regression cannot fire
-	// and Takeovers stays 0. I4 then shows only as duplicate-seq or as divergent/phantom events.
+	// node writes. The runtime passes the lease token (#118). On a node from before that every row
+	// has epoch 0: epoch-regression cannot fire and Takeovers stays 0, and I4 shows only as
+	// duplicate-seq or as divergent/phantom events.
 	AllowMissingEpoch bool
 	// Abandoned names clients expected not to finish normally — deliberately killed and never
 	// brought back, or refused on purpose (a forged sign-in): they are excused from finishing
