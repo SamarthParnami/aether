@@ -181,7 +181,7 @@ a route table without the endpoint) into a write outage instead of a NAT bill.
   | log       | `GetItem` `PutItem` `Query` `UpdateItem` | `Append` = one `TransactWriteItems` of an Update of the room's META row (`room_seq` 0) + a Put of the event; `Fence` updates META; `Head` gets META; reads are Queries |
   | snapshots | `DeleteItem` `PutItem` `Query` `UpdateItem` | `WriteSnapshot` = `TransactWriteItems` (Update META on the log + Put here); `ReadSnapshot` is a Query; `PruneSnapshots` deletes the older ones; the refresh pass re-stamps the newest |
   | leases    | `GetItem` `UpdateItem` | `Claim`/`Renew`/`Release` are conditional UpdateItems; `Current` is a GetItem. No Put/Delete: the token must never be reset. |
-  | members   | `DeleteItem` `GetItem` `PutItem` `Scan` `UpdateItem` | heartbeat, deregister, fleet view |
+  | members   | `DeleteItem` `GetItem` `PutItem` `Scan` `UpdateItem` | heartbeat, deregister, fleet view, the hourly sweep of dead rows |
 
   There is no `dynamodb:TransactWriteItems` IAM action: a transaction is authorised item by item,
   as the Put, Update, Delete or ConditionCheck it contains. There is no table management, no streams
@@ -209,7 +209,7 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
   *Not tested against a real scheduler here* (no cluster on this machine); `policy_check.py`
   enforces the fields.
 - **Clean drain, no preStop.** The binary drains on SIGTERM (deregister → `/readyz` false → wait
-  2 × view refresh → close sockets over `AETHER_DRAIN_CLOSE_SPREAD` → release leases).
+  4 × view refresh → close sockets over `AETHER_DRAIN_CLOSE_SPREAD` → release leases).
   `terminationGracePeriodSeconds: 40` ≥ `AETHER_DRAIN_TIMEOUT` (25 s) + 5 s, as NODE-CONTRACT
   asks. Readiness is `/readyz`, liveness `/healthz` with ≥ 20 s of tolerance (a GC pause must not
   turn into a restart, which is a re-home).
@@ -414,8 +414,8 @@ offline, with AWS credentials stripped from the environment:
    policy re-balances the hard zone spread in `aether`, may evict the emptyDir pods, evicts with
    no existing fit (`nodeFit`/`topologyBalanceNodeFit` false), evicts at most one pod per run, and
    is mounted (`k8s/descheduler_check.py`).
-6. `policy_check_test.py`: the prod rendering passes, and 17 + 33 in-memory mutations (one
-   guarantee each; 29 come from the #104 review's mutants, 4 from the delta review's toleration) each make the matching rule fire —
+6. `policy_check_test.py`: the prod rendering passes, and 17 + 34 in-memory mutations (one
+   guarantee each; 29 come from the #104 review's mutants, 4 from the delta review's toleration, 1 from the room cap) each make the matching rule fire —
    so a rule that silently stopped checking fails CI. A Pod Identity ServiceAccount (no IRSA
    annotation, declared with `aether.example.com/aws-auth: pod-identity`) passes.
 
@@ -431,19 +431,16 @@ Not done here, each owned elsewhere or waiting on a decision:
 2. **`AETHER_ZONE`**: `""` until the cluster enables KEP-4742 (`PodTopologyLabelsAdmission`), then
    the existing downward-API env carries the AZ with no change here. Before that, the binary can
    fall back to IMDS (`placement/availability-zone`) when the variable is empty.
-3. **Redis TLS/AUTH env** in the binary (`AETHER_REDIS_TLS`, `AETHER_REDIS_PASSWORD_FILE`,
-   proposed) before `redis_enabled = true` is useful.
-4. **Capacity number**: replace the cost model's 8,000-connections-per-c7g.xlarge assumption with
+3. **Capacity number**: replace the cost model's 8,000-connections-per-c7g.xlarge assumption with
    the capacity test's result and re-derive the HPA ceiling.
-5. **Log retention** (`AETHER_LOG_RETENTION`, the inert `expires_at` TTL): a product decision.
-6. **Alarms** (cache evictions/memory/connections, DynamoDB throttles and system errors) and an
+4. **Alarms** (cache evictions/memory/connections, DynamoDB throttles and system errors) and an
    optional S3 gateway endpoint for image pulls; an optional STS interface endpoint (≈ $24/mo).
-7. **Pod CPU request vs node**: one pod per c7g.large leaves ≈ 0.9 vCPU of its node unrequested
+5. **Pod CPU request vs node**: one pod per c7g.large leaves ≈ 0.9 vCPU of its node unrequested
    (the pod may burst into it: there is no CPU limit, but the HPA scales on the request). Size
    the request to the node (≈ 1.5 vCPU) once the capacity test gives a number.
-8. **IPv6 clusters**: `AETHER_ADVERTISE_RPC_URL=http://$(POD_IP):9090` is IPv4-only (an IPv6 pod
+6. **IPv6 clusters**: `AETHER_ADVERTISE_RPC_URL=http://$(POD_IP):9090` is IPv4-only (an IPv6 pod
    IP needs brackets: `http://[$(POD_IP)]:9090`). EKS clusters are IPv4 unless created IPv6.
-9. **Scheduler test of the AZ-outage spread** on a real cluster (kind/kwok): not run here.
+7. **Scheduler test of the AZ-outage spread** on a real cluster (kind/kwok): not run here.
 
 ## Before the first apply (owner only)
 
@@ -480,17 +477,3 @@ direct push and the log poll, which the cost model recommends at launch.
 The prod overlay runs on Graviton, so the release must publish a `linux/arm64` (ideally multi-arch)
 image. The Dockerfile (`go/cmd/aether-node`) cross-compiles for both, and CI builds both without
 pushing them.
-
-#74's binary does not serve this deployment yet: it parses and validates, then refuses with
-`errNotWired` ("not available in this build yet"), `AETHER_AUTH_MODE=jwt`, `AETHER_STORE=dynamodb`
-and a non-empty `AETHER_REDIS_ADDR` — all three of which these manifests set or allow. The pods
-would crash-loop at start until the JWT authenticator and the DynamoDB adapters (#102, #108) are
-wired into the binary.
-
-The prod overlay runs on Graviton, so the release must publish a `linux/arm64` (ideally
-multi-arch) image. The Dockerfile (`go/cmd/aether-node`, from the binary lane's PR) builds for the
-build host's architecture (`GOOS=linux`, no `GOARCH`). The fix belongs with it: a
-`FROM --platform=$BUILDPLATFORM golang:… AS build` stage, `ARG TARGETOS TARGETARCH`,
-`GOOS=$TARGETOS GOARCH=$TARGETARCH go build`, and
-`docker buildx build --platform linux/arm64,linux/amd64` in the pipeline (CI can build both without
-pushing anywhere).

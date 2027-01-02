@@ -35,7 +35,6 @@ KNOWN_ENV = {
     "AETHER_RPC_MAX_STREAMS", "AETHER_LOG_LEVEL", "AETHER_LOG_FORMAT", "AETHER_LOG_RETENTION",
     "AETHER_METRICS_ADDR", "AETHER_REDIS_TLS", "AETHER_REDIS_PASSWORD_FILE", "AETHER_ALLOWED_ORIGINS",
     "AETHER_PRESENCE_INTERVAL", "AETHER_PRESENCE_INTERVAL_MIN", "AETHER_PRESENCE_INTERVAL_MAX",
-    "AETHER_SECRETS_FILE", "AETHER_SIGNING_KEYS_FILE", "AETHER_SIGN_IN_REFRESH", "AETHER_TOKEN_ADDR",
     "POD_NAME", "POD_IP", "GOMEMLIMIT",
 }
 METRICS_PORT = 9091
@@ -309,10 +308,14 @@ class Checker:
         for name in sorted(REQUIRED_ENV - config.keys()):
             self.fail("env", f"required env {name} is missing")
         if config.get("AETHER_AUTH_MODE") != "jwt":
+            # The sign-in built into the node ("secret", docs/sign-in.md) needs more than these manifests
+            # have: port 9092 in the Deployment, a Service for it and a NetworkPolicy rule.
             self.fail("auth", f"AETHER_AUTH_MODE must be jwt, got {config.get('AETHER_AUTH_MODE')!r}")
         keys = [k for k in JWT_KEY_SOURCES if config.get(k)]
         if len(keys) != 1:
             self.fail("auth", f"exactly one JWT key source must be set, got {keys}")
+        if config.get("AETHER_MAX_ROOMS", "0") != "0":
+            self.fail("env", "AETHER_MAX_ROOMS over 0 is refused at start (not in this build yet)")
         if config.get("AETHER_STORE") != "dynamodb":
             self.fail("store", "AETHER_STORE must be dynamodb (memory is single-node, no durability)")
         if config.get("AETHER_DYNAMODB_ENDPOINT"):

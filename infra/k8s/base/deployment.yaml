@@ -40,7 +40,7 @@ spec:
       automountServiceAccountToken: false
       # ≥ AETHER_DRAIN_TIMEOUT (25 s) + 5 s (NODE-CONTRACT), plus margin: the drain must finish
       # before the kubelet's SIGKILL, or leases are left to expire (a 6 s freeze per room). No
-      # preStop hook: the binary itself turns /readyz false and waits 2 × AETHER_VIEW_REFRESH
+      # preStop hook: the binary itself turns /readyz false and waits 4 × AETHER_VIEW_REFRESH
       # before it closes sockets, so load-balancer deregistration overlaps the drain. Sockets that
       # still arrive get 503 + Retry-After and the SDK reconnects elsewhere.
       terminationGracePeriodSeconds: 40
