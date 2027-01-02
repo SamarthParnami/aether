@@ -988,6 +988,7 @@ func (r *Runtime) admit(roomID string) (token uint64, now time.Time, claim bool,
 			}
 		}
 	}
+	// There is no such pause while the lease still runs: see claimed.
 	if err := r.pausedLocked(roomID, claims, now); err != nil {
 		return 0, now, false, err
 	}

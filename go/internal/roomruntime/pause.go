@@ -29,12 +29,15 @@ import (
 //   - No pause of the Claims while the room's lease still runs. If it runs out, the room moves to another node or has
 //     to be fenced again, and everybody's stream ends: that costs the class a good deal more than the pause spares the
 //     table. A request needs a Claim only once the lease has TTL/2 or less left, so that is how long a class may ask at
-//     its own pace, which is some 200 times a second if it is refused in 5 ms.
+//     its own pace, which is some 200 times a second if it is refused in 5 ms. With a table that refuses everything that
+//     happens once. With one that lets some calls through it happens again each time the lease has been extended.
 //   - What a request does in a pause. A write, a join or a new stream waits for the end of it, and of the next, for TTL/6
 //     in all, if its caller has the time (patiently). To send it away at once would cost it more: its client comes back
 //     after 2 s. On the connection of whoever writes, their cursors for that room wait behind it. Any other cursor is
 //     refused at once with the store's last error. Later it is worth nothing. While the lease runs, it is the same
-//     after each Claim that was not answered, with TTL/96 to wait (askAgain).
+//     after each Claim that was not answered, with TTL/96 to wait (askAgain). The TTL/6 are what it waits. The calls come
+//     on top, and there can be 17: a write that is refused each time takes 1 s in all if a refusal takes 5 ms, and
+//     some 3 s if it takes 300 ms, and the writer's cursors wait as long.
 //   - A room keeps its copy when an Append goes unanswered (persist). It used to drop it and read the whole log
 //     again at the next write, from the very table that had just refused one. Now it reads what comes after
 //     the copy, which is that event or nothing (catchUp).
@@ -122,7 +125,8 @@ func (e *pausedError) Unwrap() error { return e.err }
 // up; the request itself asks again in a moment if it is one that waits (patiently).
 func (r *Runtime) askAgain(err error) error { return &pausedError{left: max(r.ttl/96, 1), err: err} }
 
-// patiently runs a request, and while that meets a pause, waits until it is over and runs it again, for TTL/6 in all.
+// patiently runs a request, and while that meets a pause, waits until it is over and runs it again, for TTL/6 in all,
+// not counting what the calls take: one slow call would use that up.
 // A request that met one has made no write yet, so none is made twice, and nor has one that got askAgain. Those that
 // waited come all at once, one after the other under the room's lock: if the first gets through, so do the others, and if
 // not, they meet the next pause. It does not wait if the caller will be gone by then, nor in a simulation (manualRenewal).

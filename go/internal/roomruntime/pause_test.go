@@ -546,9 +546,38 @@ func TestAWriteAsksAgainWhileTheRoomIsOurs(t *testing.T) {
 			t.Fatalf("a write = %v after %v, want ErrCoordUnavailable after 4 s", err, time.Since(began))
 		}
 		ctx, leave := context.WithCancel(bg)
+		write = async(func() error { return commitErr(ctx, rt, "room", "student", 3) })
+		parked(t, "a write while the room is ours", write)
 		leave()
-		if err := commitErr(ctx, rt, "room", "student", 3); !errors.Is(err, context.Canceled) {
+		if err := settled(t, "a write whose caller left", write); !errors.Is(err, context.Canceled) {
 			t.Fatalf("a write whose caller left = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// silentRelease is a lease table that does not answer a Release either.
+type silentRelease struct{ silentLeases }
+
+func (c *silentRelease) Release(context.Context, string, string) error {
+	return errors.New("no answer")
+}
+
+// TestARoomThatIsHandedBackIsNotOurs: its Release was not answered. The lease may still run, but the node does not serve
+// the room any more, and its Claims are paused like those of any other.
+func TestARoomThatIsHandedBackIsNotOurs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := &silentRelease{silentLeases{Coordinator: coord.NewMemory()}}
+		rt, _ := pauseRig(t, roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(24*time.Second))
+		if err := rt.Release(bg, "room"); err == nil {
+			t.Fatal("the Release was answered")
+		}
+		co.silent.Store(true)
+		co.claims.Store(0)
+		for range 9 {
+			_ = rt.Broadcast(bg, "room", "c", cursor(1))
+		}
+		if n := co.claims.Load(); n != 3 {
+			t.Fatalf("nine cursors made %d Claims, want 3 and then a pause", n)
 		}
 	})
 }
