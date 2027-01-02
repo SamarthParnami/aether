@@ -163,7 +163,8 @@ same second.
 | idle-1000 / idle-2000 | | 0.12 / 0.26 → 0.22 / 0.44 | | |
 
 - **The steps are short**, the bursts a second or two, so a single stall of the machine decides a burst.
-  Repeated three times in turns with December's node, 99% of the commits were confirmed within:
+  Three more runs each, in turns with December's node, and the single ones from before: 99% of the commits
+  were confirmed within
 
   | | December's node | today's |
   |---|---|---|
