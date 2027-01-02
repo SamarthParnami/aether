@@ -1,6 +1,6 @@
-# guarantee: I4 one owner writing: a node that loses the claim stops writing
-# run: ^TestDST_Matrix$
-# pkgs: ./internal/gateway/
+# guarantee: I4 one owner writing: a node that loses the claim does not serve the room
+# run: NotOwner|SecondNode|NonOwner|AnotherOwner
+# pkgs: ./internal/roomruntime/
 diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
 index d8432b6..7162814 100644
 --- a/go/internal/roomruntime/runtime.go

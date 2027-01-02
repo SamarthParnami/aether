@@ -1,5 +1,6 @@
 # guarantee: I4 one owner writing: the log append is conditional (no overwrite, no gap)
-# run: ^TestDST_Matrix$
+# run: ^Test(MemoryConformance|AppendConditionalRejectsGapAndDuplicate)$
+# pkgs: ./internal/logstore/
 diff --git a/go/internal/logstore/memory.go b/go/internal/logstore/memory.go
 index 4757d99..8fbb594 100644
 --- a/go/internal/logstore/memory.go

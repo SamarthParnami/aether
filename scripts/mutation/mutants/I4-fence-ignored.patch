@@ -1,0 +1,20 @@
+# guarantee: I4 one owner writing: the log refuses the append of an owner that was replaced (the fencing token)
+# run: ^TestMemoryConformance$
+# pkgs: ./internal/logstore/
+diff --git a/go/internal/logstore/memory.go b/go/internal/logstore/memory.go
+index 4757d99..652b8d4 100644
+--- a/go/internal/logstore/memory.go
++++ b/go/internal/logstore/memory.go
+@@ -179,6 +179,3 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
+ 	r := m.room(roomID)
+-	if epoch < r.epoch {
+-		return ErrFenced // checked before the seq: being deposed outranks a seq mismatch
+-	}
+-	if m.broken(r) {
++	if m.broken(r) { // MUTANT: an owner that was replaced still writes
+ 		return ErrTooOld
+@@ -192,3 +189,3 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
+ 	})
+-	r.epoch = epoch
++	r.epoch = max(r.epoch, epoch)
+ 	m.refresh(r)
