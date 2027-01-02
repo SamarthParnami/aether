@@ -27,7 +27,8 @@ const (
 
 // Authorizer decides whether a principal may perform an action in a room. The gateway asks it on
 // every Join, Commit and Broadcast, before anything reaches the room's owner; a denial is answered
-// PERMISSION_DENIED and never forwarded. body is the frame's payload — the *aetherv1.EventBody of a
+// PERMISSION_DENIED and never forwarded. On every Refresh it asks about ActionJoin again, for each room that
+// the connection is in already: a rule such as "the room is full" must not count those who are inside. body is the frame's payload — the *aetherv1.EventBody of a
 // Commit, the *aetherv1.EphemeralBody of a Broadcast, nil for a Join — so content rules (e.g. only
 // a tutor moves the slide; a student lowers only their own hand) can be layered in behind this hook
 // without transport changes.
@@ -67,21 +68,20 @@ const (
 	codeUnavailable      = "UNAVAILABLE"
 )
 
-// authorize asks the server's Authorizer about an action in a room and returns "" when it is
+// authorizeAs asks the server's Authorizer about what p does in a room and returns "" when it is
 // allowed, codePermissionDenied when it is denied, or codeUnavailable when the Authorizer could not
 // decide (any error other than ErrForbidden — transient, so the client may retry).
 //
 // The call runs under the same deadline as an owner call (the locator's owner-call timeout,
-// DefaultOwnerCallTimeout unless configured): it runs on the connection's single ops worker, and a
-// roster lookup that hangs would otherwise park every later frame (the W16 failure #76 fixed for
-// owner calls). A timeout is transient: UNAVAILABLE. An Authorizer that does I/O must honour ctx.
-func (c *conn) authorize(ctx context.Context, roomID string, action Action, body proto.Message) string {
+// DefaultOwnerCallTimeout unless configured): a roster lookup that hangs would otherwise park every later
+// frame of the room (the W16 failure #76 fixed for owner calls). A timeout is transient: UNAVAILABLE. An Authorizer that does I/O must honour ctx.
+func (c *conn) authorizeAs(ctx context.Context, p Principal, roomID string, action Action, body proto.Message) string {
 	if d := c.srv.locator.callTimeout; d > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, d)
 		defer cancel()
 	}
-	err := c.srv.authz.Authorize(ctx, c.principal, roomID, action, body)
+	err := c.srv.authz.Authorize(ctx, p, roomID, action, body)
 	switch {
 	case err == nil:
 		return ""
@@ -103,10 +103,19 @@ func nackReasonFor(code string) aetherv1.NackReason {
 // CloseTokenExpired is the WebSocket close code sent, with reason CloseTokenExpiredReason, when a
 // connection's credentials expire (private range 4000–4999; mirrors HTTP 401). The client should
 // obtain a fresh token, then reconnect and resume from its cursor — nothing durable is lost.
+//
+// A revoked credential (Principal.Revoked) is closed with the same code, because the client has to do
+// the same, and with the reason CloseTokenRevokedReason, for logs.
 const (
 	CloseTokenExpired       websocket.StatusCode = 4401
 	CloseTokenExpiredReason                      = "token expired"
+	CloseTokenRevokedReason                      = "token revoked"
 )
+
+// DefaultRevokeSpread is the time over which the connections of a revoked credential are closed. One
+// secret can be behind every connection of a server, and each of them asks its backend for a new token
+// and comes straight back: 1,000 connections over a minute are 17 a second.
+const DefaultRevokeSpread = time.Minute
 
 // ExpiryClock is the time source for closing a connection at Principal.ExpiresAt.
 type ExpiryClock interface {
@@ -129,25 +138,61 @@ type statusCloser interface {
 // ExpiresAt is never served, and nothing at all is served once the grace has passed.
 const expiryGrace = time.Second
 
-// closeAtExpiry closes the connection when its principal's credentials expire (Principal.ExpiresAt),
-// so a token's lifetime bounds the session it opened rather than only the handshake.
-func (c *conn) closeAtExpiry(ctx context.Context) {
-	select {
-	case <-ctx.Done():
-		return
-	case <-c.srv.clock.After(c.principal.ExpiresAt.Sub(c.srv.clock.Now())):
+// closeWithCredential closes the connection when its principal's credentials expire
+// (Principal.ExpiresAt) or are revoked (Principal.Revoked), so a token's lifetime bounds the session it
+// opened rather than only the handshake. After a Refresh it goes by the new ones.
+func (c *conn) closeWithCredential(ctx context.Context) {
+	for {
+		reason := c.untilCredentialEnds(ctx, c.who())
+		if ctx.Err() != nil {
+			return
+		}
+		if reason != "" {
+			c.endCredential(reason)
+			return
+		}
 	}
-	c.expire()
+}
+
+// untilCredentialEnds waits for the end of who's credentials and returns why they ended, or "" if they
+// are no longer the ones that count, or ctx is over.
+func (c *conn) untilCredentialEnds(ctx context.Context, who *Principal) string {
+	var expired, myTurn <-chan time.Time // nil: not yet, or never
+	if !who.ExpiresAt.IsZero() {
+		expired = c.srv.clock.After(who.ExpiresAt.Sub(c.srv.clock.Now()))
+	}
+	revoked := who.Revoked
+	for {
+		reason := ""
+		select {
+		case <-ctx.Done():
+		case <-c.renewed:
+		case <-revoked:
+			revoked = nil // it stays closed: do not come here again
+			myTurn = c.srv.clock.After(time.Duration(c.srv.rng.Int64N(int64(c.srv.revokeSpread) + 1)))
+			continue
+		case <-expired:
+			reason = CloseTokenExpiredReason
+		case <-myTurn:
+			reason = CloseTokenRevokedReason
+		}
+		if c.who() != who {
+			return "" // also if both came at the same moment
+		}
+		return reason
+	}
 }
 
 // expiredAt reports whether a frame read at t arrived at or after the credential's expiry.
 func (c *conn) expiredAt(t time.Time) bool {
-	return !c.principal.ExpiresAt.IsZero() && !t.Before(c.principal.ExpiresAt)
+	ends := c.who().ExpiresAt
+	return !ends.IsZero() && !t.Before(ends)
 }
 
 // pastExpiryGrace reports whether, at t, even a frame read before expiry may no longer be served.
 func (c *conn) pastExpiryGrace(t time.Time) bool {
-	return !c.principal.ExpiresAt.IsZero() && !t.Before(c.principal.ExpiresAt.Add(expiryGrace))
+	ends := c.who().ExpiresAt
+	return !ends.IsZero() && !t.Before(ends.Add(expiryGrace))
 }
 
 // expire ends a session whose credential has expired. It sends close code CloseTokenExpired where the
@@ -158,13 +203,15 @@ func (c *conn) pastExpiryGrace(t time.Time) bool {
 // gets no answer. The client reconnects with a fresh token and re-sends any commit that was never
 // acknowledged; dedup keeps that exactly-once. A PERMISSION_DENIED Nack would instead be final and
 // make the SDK drop a write that was merely late.
-func (c *conn) expire() {
+func (c *conn) expire() { c.endCredential(CloseTokenExpiredReason) }
+
+func (c *conn) endCredential(reason string) {
 	c.expireOnce.Do(func() {
 		// The order is load-bearing: close first, then cancel. coder/websocket closes the connection
 		// (context.AfterFunc) as soon as a Read's context is cancelled, so cancelling first races the
 		// 4401 close frame and the client may see an abnormal close instead of "token expired".
 		if sc, ok := c.ft.(statusCloser); ok {
-			_ = sc.closeWithStatus(CloseTokenExpired, CloseTokenExpiredReason)
+			_ = sc.closeWithStatus(CloseTokenExpired, reason)
 		}
 		c.cancel()
 	})

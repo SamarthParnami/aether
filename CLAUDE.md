@@ -56,13 +56,15 @@ cd go && go test -race ./internal/roomruntime/...  # one package
 cd go && go test -run TestDST_FailoverConvergence ./internal/roomruntime/  # the chaos sweep
 yarn install --immutable && yarn test              # TS (needs `buf generate` first)
 yarn lint && yarn typecheck && yarn format:check   # TS checks (mirror CI)
+yarn demo                                          # the demo classroom on a real local server
+yarn e2e                                           # its browser tests (see apps/web/README.md)
 yarn verify:dual-build                             # build both formats + load each via require()/import()
 ```
 
 ### TS packages ship ESM **and** CommonJS
 
 Each package builds twice — `dist/esm` (the `import` condition) and `dist/cjs` (the `require`
-condition) — so Node tooling can `require('@aether/client')`. Three pieces make it work, and all
+condition) — so Node tooling can `require('@aether-rt/client')`. Three pieces make it work, and all
 three are load-bearing:
 
 - **`tsconfig.esm.json` / `tsconfig.cjs.json`** per package do the emitting; the package's plain
@@ -110,24 +112,52 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
 - **`fanout`** — live-only delivery bus, separate durable + ephemeral tiers, in-memory impl. (Redis pending.)
 - **`roomruntime`** — the owner: the write journey (ownership → dedup → seq → **ack-after-persist** →
   fan-out-is-the-ack), `Tail` (in-order gap-free event stream), ephemeral `Broadcast`/`TailEphemeral`.
+  It also writes a snapshot of a room every 100 events, in the background, keeps three, and compacts the log
+  below the oldest (`snapshot.go`, format in [snapshot.proto](proto/aether/storage/v1/snapshot.proto)). A cursor
+  from before that is answered with a snapshot, like one of a room that started over (`Reaches`).
 - **`ownerrpc`** — Connect `RoomService` server over a `Runtime`; maps `ErrNotOwner`/`ErrConflict`/`ErrFenced` →
   `FAILED_PRECONDITION`.
 - **`gateway`** — client WS terminator + `OwnerLocator` (pooled RPC clients) + per-room `relay`
-  supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`.
+  supervisor (FROZEN/LIVE failover re-subscribe) + `deriveClientID` (HMAC) + `Authenticator`, and a new
+  token on the open connection (`refresh.go`: same person, still allowed in every joined room). Also one event
+  from a backend that joins nothing (`calls.go`, `POST /v1/commit`): each idempotency key is a client_id whose only
+  write has client_seq 1, so the owner's own dedup makes a repeat count once. See [docs/calls.md](docs/calls.md).
+  Each room of a connection has a line of its own (`lines.go`): a room that is slow holds up no other, and a frame goes
+  by the token that counted when it came. If its Joins say `shared`, one room that ends gets an `Error` with its
+  `room_id`, where the whole connection would be closed otherwise.
+  And it closes whoever was removed from a room (`removal.go`, 4403): the event (`RemovalSet`) only makes it ask,
+  the owner decides by the room's state (`roomruntime.ErrRemoved`, the one meaning of PERMISSION_DENIED there).
 - **`sim`** — deterministic discrete-event simulator + fault-injecting network (drop/dup/delay/reorder/partition).
+- **`presence`** — pure: the beat-interval settings (`Intervals`: default 30 s, accepted 20–120 s, 20 s
+  hard floor) and the owner's per-room leave table (`Tracker`: per connection, keyed by the beat's
+  origin client id as clients key peers; gone after 3 × interval + 10 s). The gateway range-checks
+  beats and advertises the default in `Joined`; `roomruntime` runs one timer per room on the injected
+  clock and broadcasts the owner's `Presence{leaving}` with the silent connection's id as its origin.
+  Memory only.
 - **`policy/classroom`** — pure, deny-by-default role policy: who may join a room, commit which event and
   broadcast which ephemeral (student / tutor / admin). The decision table is in its package doc.
+- **`signin`** — sign-in with secrets (`AETHER_AUTH_MODE=secret`): which backend asks for a token and the
+  most it may get (the `Adapter` slot; `Secrets` is the first), the tokens themselves (`POST /v1/token`, on a
+  listener of its own) and the keys that sign them. Both files are read again while the node runs. A
+  leaked secret closes its connections through `gateway.Principal.Revoked`. What the address answers is
+  pinned by `testdata/signin/cases.json`, which the server SDKs share. See [docs/sign-in.md](docs/sign-in.md).
+- **`protocol`** — helpers over the wire types, and the size caps in `limits.go`: encoded event body
+  64 KiB, ephemeral body 16 KiB, client WS frame 128 KiB (over it the gateway closes 1009). Over a body
+  cap the answer is a definite `INVALID`, never a retryable code; the owner re-checks the event cap
+  itself, and owners mount `ownerrpc.NewHandler` (512 KiB request limit). The TS SDK's cap must match.
 
 ## Load-bearing invariants (do not break these)
 
 1. **The per-room log is the only truth.** Gateways and Redis hold nothing unrecoverable. Any state
-   can be rebuilt by replaying the log (`roomcore.RestoreAndReplay`).
+   can be rebuilt from the newest snapshot and the log after it (`roomcore.RestoreAndReplay`). A snapshot only
+   ever holds what the log held, and the log is shortened only once a durable snapshot covers it.
 2. **Ack-after-persist.** A durable event becomes "real" only when `logstore.Append` succeeds; only
    then is it fanned out. Never ack a commit before the append. Fan-out *is* the ack (matched by
    `origin_client_seq`) — or, for commits a snapshot Join already holds, `Joined.last_client_seq`.
 3. **Exactly-once via dedup.** `(client_id, client_seq)` high-water in `roomcore` makes replays no-ops.
    `client_id` must be stable across reconnects — hence HMAC derivation from principal + session nonce,
-   never a per-connection server assignment.
+   never a per-connection server assignment. The one thing forgotten are one-off calls, after the room has seen
+   another 1,000 of them (`roomcore.MaxCalls`).
 4. **At-most-one effective owner.** Two guards: the coord lease (soft) **and** the log's conditional
    `Append` (hard). Correctness must not rest on the lease alone.
 5. **In-order, gap-free delivery.** `roomruntime.Tail` always reads events from the log (fan-out is
@@ -163,20 +193,28 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   unset. Production must inject a shared cluster secret (every gateway must share it).
 - **`ErrNotOwner` is expected**, not exceptional — the gateway re-resolves the owner and retries; the
   owner-side single-threaded DST can't reach it, but the gateway path can.
-- **`Runtime` uses one global mutex** across all rooms and holds it across the append — a Phase-1
-  simplification. Fan-out happens *outside* the lock on purpose (a slow subscriber must not stall
-  commits or deadlock a re-entrant call).
+- **`Runtime` has one lock per room, held across that room's store calls, plus `r.mu`, which guards the
+  maps and is NEVER held across a store call.** Order: room lock, then `r.mu`. State read under `r.mu`
+  may be stale once a store call has answered; check again (`servesLocked`). Fan-out happens *outside*
+  both on purpose (a slow subscriber must not stall commits or deadlock a re-entrant call).
+- **A node's copy of a room holds only what is in the log.** An event is added after its Append has succeeded
+  (`roomcore.Next`, then `Follow`), never before. After an Append that was not answered the copy is kept as
+  `unsure`, and the room is not served from it until `catchUp` has read what came after it. What a room asks of a
+  store that does not answer is in `roomruntime/pause.go`; keep new store calls on the request path inside it.
 - **The status in `01-design-backbone.md` header ("pre-build") is stale** — Phase 1 is well underway.
   Trust the code and [REPO-INDEX.md](REPO-INDEX.md) for current state.
 
 ## Where to change what
 
 - **New event type** → add an additive oneof member in [events.proto](proto/aether/v1/events.proto),
-  regenerate, extend `roomcore.fold` (`classroom.go`) **and** the TS `classroom.ts`, add a case to
-  `testdata/golden/classroom.json` — both reducers must stay in lockstep. Also give it a rule in
+  regenerate, extend `roomcore.fold` (`classroom.go`), the TS `classroom.ts` **and** Python's `_wire.py` and `_state.py`, add a case to
+  `testdata/golden/classroom.json` — all three reducers must stay in lockstep. Also give it a rule in
   `policy/classroom` (until you do, it is denied and `TestEveryBodyKindHasAnExplicitDecision` fails).
   The policy denies any body with fields it does not know, so a new type or field must reach every
   gateway **before** clients send it (servers first, then clients).
+- **How live rooms of a backend behave** (joins, resends, tokens, timing) → `packages/client/src/{shared,room,refresh}.ts` **and**
+  `packages/python/src/aether_rt/_session.py`. Record the sessions again (`packages/server/src/sessions.test.ts` says how), read
+  what changed in `testdata/sessions`, and make Python do the same. A message or a field that they read also goes into `_wire.py`.
 - **New wire message / RPC** → [aether.proto](proto/aether/v1/aether.proto) /
   [owner.proto](proto/aether/v1/owner.proto) (additive only), regenerate, wire the handler in
   `gateway` / `ownerrpc`.

@@ -7,5 +7,5 @@
     "tsBuildInfoFile": "dist/esm/.tsbuildinfo"
   },
   "include": ["src"],
-  "exclude": ["src/**/*.test.ts"]
+  "exclude": ["src/**/*.test.ts", "src/gen/aether/storage"] // what the server keeps in its store
 }

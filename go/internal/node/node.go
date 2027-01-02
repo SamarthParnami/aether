@@ -16,12 +16,12 @@ import (
 
 	"connectrpc.com/connect"
 
-	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/buildinfo"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
 	"github.com/SamarthParnami/aether/go/internal/membership"
 	"github.com/SamarthParnami/aether/go/internal/ownerrpc"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
+	"github.com/SamarthParnami/aether/go/internal/signin"
 )
 
 // chaosClockSkewEnv names the chaos-build clock offset (see chaos_on.go). The name lives here so the
@@ -48,7 +48,9 @@ type options struct {
 	getenv   Getenv
 
 	onDrainClose func(paced bool) // test seam: called as the drain closes each client socket
-	reapEvery    time.Duration    // test seam: the in-memory registry's sweep interval (0 = default)
+	reapEvery    time.Duration    // test seam: how often dead member rows are deleted (0 = the store's default)
+	viewBound    time.Duration    // test seam: how long Start waits to see itself (0 = Config.startViewBound)
+	revokeSpread time.Duration    // test seam: over how long a leaked secret's connections close (0 = default)
 }
 
 // WithBackends injects the store and buses instead of opening the configured ones. Several nodes
@@ -81,12 +83,16 @@ type Node struct {
 	httpSrv      *http.Server
 	rpcSrv       *http.Server
 	metrics      *http.Server
+	tokens       *http.Server // nil unless AuthSecret
 	admin        *http.Server
 
 	rpcStreamsCancel context.CancelFunc // ends every owner RPC request context (streams included)
+	locator          *gateway.OwnerLocator
+	stopPlacement    context.CancelFunc // ends the fleet-view refresh loop (finish, Close)
 	rpcStopping      atomic.Bool        // set by stopRPC: refuse new RPCs, even on open connections
+	stopWatching     context.CancelFunc // ends the re-reading of the sign-in files
 
-	httpAddr, rpcAddr, metricsAddr, adminAddr net.Addr
+	httpAddr, rpcAddr, metricsAddr, tokenAddr, adminAddr net.Addr
 
 	serveErr  chan error // fatal errors: a listener failed, or another process holds this node id
 	drainOnce sync.Once
@@ -94,8 +100,9 @@ type Node struct {
 	closeOnce sync.Once
 }
 
-// Start binds the listeners, wires the node and begins serving. It returns once the node is ready;
-// /readyz reports ready from then until Drain begins.
+// Start binds the listeners, wires the node and begins serving. It returns once the node is ready:
+// it is registered and sees itself in its own placement view (awaitSelfInView). /readyz reports
+// ready from then until Drain begins.
 func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	o := options{log: slog.Default(), clock: time.Now, getenv: func(string) (string, bool) { return "", false }}
 	for _, opt := range opts {
@@ -115,7 +122,8 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
-	auth, secret, err := buildAuth(cfg)
+	m := newMetrics(cfg.NodeID, now)
+	in, err := buildAuth(cfg, now, m)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
@@ -123,23 +131,24 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	var b Backends
 	if o.backends != nil {
 		b = *o.backends
-	} else if b, err = openBackends(ctx, cfg, cmp.Or(o.reapEvery, memoryReapInterval)); err != nil {
+	} else if b, err = openBackends(ctx, cfg, o.reapEvery, log); err != nil {
 		if errors.Is(err, errNotWired) {
 			err = fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
 		return nil, err
 	}
 
-	n := &Node{cfg: cfg, configuredID: configuredID, log: log, now: now, b: b, serveErr: make(chan error, 3)}
-	n.m = newMetrics(cfg.NodeID, now)
+	n := &Node{cfg: cfg, configuredID: configuredID, log: log, now: now, m: m, b: b, serveErr: make(chan error, 3)}
 	n.m.redisEnabled = cfg.RedisAddr != ""
+	n.m.redis = b.Redis
+	n.m.signInFiles = in.files
 
 	// Bind every listener before wiring anything that publishes an address: the advertised RPC
 	// address goes into every lease this node claims, so it has to be known — and, with port 0,
 	// resolved — first.
-	var lnHTTP, lnRPC, lnMetrics, lnAdmin net.Listener
+	var lnHTTP, lnRPC, lnMetrics, lnTokens, lnAdmin net.Listener
 	closeAll := func() {
-		for _, ln := range []net.Listener{lnHTTP, lnRPC, lnMetrics, lnAdmin} {
+		for _, ln := range []net.Listener{lnHTTP, lnRPC, lnMetrics, lnTokens, lnAdmin} {
 			if ln != nil {
 				_ = ln.Close()
 			}
@@ -170,6 +179,13 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		}
 		n.metricsAddr = lnMetrics.Addr()
 	}
+	if cfg.TokenAddr != "" {
+		if lnTokens, err = listen("AETHER_TOKEN_ADDR", cfg.TokenAddr); err != nil {
+			closeAll()
+			return nil, err
+		}
+		n.tokenAddr = lnTokens.Addr()
+	}
 	if cfg.AdminAddr != "" {
 		if lnAdmin, err = listen("AETHER_ADMIN_ADDR", cfg.AdminAddr); err != nil {
 			closeAll()
@@ -195,6 +211,8 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		roomruntime.WithClock(now),
 		roomruntime.WithLeaseTTL(cfg.LeaseTTL),
 		roomruntime.WithMaxRooms(cfg.MaxRooms),
+		roomruntime.WithLogger(log),
+		roomruntime.WithPresenceIntervals(cfg.PresenceIntervals()),
 		// Tail's log poll keeps roomruntime's default (3s) and is deliberately not tightened. It runs
 		// per SUBSCRIBER stream, so against DynamoDB it is the largest read cost in the system: a
 		// quiet room's subscriber issues one Query (≥0.5 RCU) per poll, so 1,000 rooms × 30 watchers
@@ -206,23 +224,56 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		rtOpts = append(rtOpts, roomruntime.WithEphemeralFanout(b.Ephemeral))
 	}
 	n.rt = roomruntime.New(countingLog{LogStore: b.Log, m: n.m}, b.Fanout, rtOpts...)
+	// The per-room lease renewal loop: without it a room that only readers hold lapses one lease TTL
+	// after its last write while this node keeps streaming it. The drain's rt.Shutdown stops it, and
+	// Close (the crash shape) stops it without releasing anything. /readyz is false while it is not
+	// running, and aether_lease_renewal_loop_running says so.
+	n.rt.Start()
+	n.m.renewal = func() (bool, roomruntime.RenewCounters) { return n.rt.RenewalRunning(), n.rt.RenewCounters() }
+	n.m.snapshots = n.rt.SnapshotCounters
+	n.m.storeUse = n.rt.StoreCounters
 
-	// The gateway. Its directory is the lease directory with local placement until
-	// gateway.WithPlacement lands (see localPlacement).
+	// The gateway. It resolves owners through the lease directory and places a room nobody owns on
+	// the room's rendezvous primary in the live fleet (07-design-placement; gateway.WithPlacement):
+	// the same node from every gateway with the same view, whichever node its first client reached.
+	// Placement only picks whom to ask; that node's own claim decides. The view is refreshed every
+	// AETHER_VIEW_REFRESH for the node's whole life, drain included, because this node's gateway
+	// keeps serving its clients (and placing their rooms elsewhere) until the drain closes them.
 	locator := gateway.NewOwnerLocator(
-		localPlacement{Coordinator: leaseCoord, claim: claimVia(n.rt), now: now},
+		leaseCoord,
+		gateway.WithPlacement(b.Members, cfg.ViewRefresh),
 		gateway.WithLocatorClock(now),
 		gateway.WithLocatorHTTPClient(newOwnerHTTPClient(cfg.LeaseTTL)),
 		gateway.WithOwnerCallTimeout(cfg.RPCTimeout),
 	)
-	gwOpts := []gateway.ServerOption{gateway.WithObserver(gateway.Observer{
-		RoomStatus: n.m.observeRoomStatus,
-		SlowClient: func() { n.m.wsSlowDisconnects.Add(1) },
-	})}
-	if secret != nil {
-		gwOpts = append(gwOpts, gateway.WithClientIDSecret(secret))
+	gwOpts := []gateway.ServerOption{
+		gateway.WithObserver(gateway.Observer{
+			RoomStatus:   n.m.observeRoomStatus,
+			SlowClient:   func() { n.m.wsSlowDisconnects.Add(1) },
+			TokenRefresh: n.m.countRefresh,
+			Call:         n.m.countCall,
+		}),
+		gateway.WithExpiryClock(expiryClock{now: now}),
+		gateway.WithPresenceIntervals(cfg.PresenceIntervals()),
 	}
-	n.ws = newWSTracker(gateway.NewServer(auth, locator, gwOpts...), n.m)
+	if o.revokeSpread > 0 {
+		gwOpts = append(gwOpts, gateway.WithRevokeSpread(o.revokeSpread))
+	}
+	if len(cfg.AllowedOrigins) > 0 {
+		gwOpts = append(gwOpts, gateway.WithOriginPatterns(cfg.AllowedOrigins...))
+	}
+	if az := authorizerFor(cfg); az != nil {
+		gwOpts = append(gwOpts, gateway.WithAuthorizer(az))
+	}
+	if in.clientIDSecret != nil {
+		gwOpts = append(gwOpts, gateway.WithClientIDSecret(in.clientIDSecret))
+	}
+	gw := gateway.NewServer(in.auth, locator, gwOpts...)
+	n.ws = newWSTracker(gw, n.m)
+	n.locator = locator
+	placeCtx, stopPlacement := context.WithCancel(context.Background())
+	n.stopPlacement = stopPlacement
+	go locator.RunPlacement(placeCtx)
 	n.ws.onDrainClose = o.onDrainClose
 
 	n.httpSrv = n.newHTTPServer()
@@ -231,6 +282,15 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		mux := http.NewServeMux()
 		mux.Handle(PathMetrics, n.m)
 		n.metrics = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	}
+	if lnTokens != nil {
+		mux := http.NewServeMux()
+		mux.Handle("POST "+signin.PathToken, in.tokens)
+		mux.HandleFunc("POST "+signin.PathServiceToken, in.tokens.ServeService)
+		mux.HandleFunc("POST "+gateway.PathCommit, gw.ServeCommit)
+		mux.Handle("GET "+PathWS, n.ws) // so that a backend that stays in rooms needs no second address
+		// A backend sends a small body at once: whoever is slower than this holds a connection for nothing.
+		n.tokens = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 16 << 10}
 	}
 	if lnAdmin != nil {
 		n.admin = n.newAdminServer()
@@ -241,17 +301,37 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	if n.metrics != nil {
 		n.serve("metrics", n.metrics, lnMetrics)
 	}
+	if n.tokens != nil {
+		n.serve("tokens", n.tokens, lnTokens)
+	}
 	if n.admin != nil {
 		n.serve("admin", n.admin, lnAdmin)
 	}
 
+	watching, stopWatching := context.WithCancel(context.Background())
+	n.stopWatching = stopWatching
+	for _, f := range in.files {
+		go f.Run(watching, cfg.SignIn.Refresh, log)
+	}
+
 	n.hb = startHeartbeat(b.Members, n.self, cfg.HeartbeatInterval, cfg.MembershipTTL, now, log, n.m, n.fail)
+	if err := n.awaitSelfInView(ctx, cmp.Or(o.viewBound, cfg.startViewBound())); err != nil {
+		// Leave the fleet before failing: a registration left behind would be ranked for new rooms
+		// until it lapsed (one membership TTL), with nothing serving them.
+		lctx, lcancel := context.WithTimeout(context.Background(), 2*drainStoreBound)
+		epoch, _ := n.hb.stop(lctx)
+		_ = callBounded(lctx, drainStoreBound, func(ctx context.Context) error { return n.deregister(ctx, epoch) })
+		lcancel()
+		n.Close()
+		return nil, err
+	}
 	n.m.ready.Store(true)
 
 	log.Info("aether-node serving", "configured_id", configuredID,
 		"version", buildinfo.Version, "dev", cfg.Dev, "zone", cfg.Zone, "store", cfg.Store, "auth", cfg.AuthMode,
+		"jwt_issuer", cfg.JWT.Issuer, "allowed_origins", cfg.AllowedOrigins,
 		"http", n.httpAddr.String(), "rpc", n.rpcAddr.String(), "advertise_rpc", advertise,
-		"metrics", addrString(n.metricsAddr), "admin", addrString(n.adminAddr),
+		"metrics", addrString(n.metricsAddr), "tokens", addrString(n.tokenAddr), "admin", addrString(n.adminAddr),
 		"lease_ttl", cfg.LeaseTTL, "drain_timeout", cfg.DrainTimeout, "chaos_build", chaosBuild)
 	if cfg.Store == StoreMemory && !cfg.Dev {
 		log.Warn("AETHER_STORE=memory: state is lost on exit and not shared with other nodes; single-node use only")
@@ -260,12 +340,12 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 		log.Warn("AETHER_AUTH_MODE=dev: every client names its own identity (?principal= or " +
 			DevPrincipalHeader + "); never expose this node to untrusted clients")
 	}
-	if secret == nil {
+	if in.clientIDSecret == nil {
 		log.Warn("AETHER_CLIENT_ID_SECRET_FILE unset: client ids are derived with the public dev key, " +
 			"so anyone can forge another session's client_id; set a cluster secret outside development")
 	}
 	if cfg.DrainTimeout < cfg.drainFloor() {
-		log.Warn("AETHER_DRAIN_TIMEOUT is shorter than 2×AETHER_VIEW_REFRESH + AETHER_DRAIN_CLOSE_SPREAD; the drain will be cut short",
+		log.Warn("AETHER_DRAIN_TIMEOUT is shorter than 4×AETHER_VIEW_REFRESH + AETHER_DRAIN_CLOSE_SPREAD; the drain will be cut short",
 			"drain_timeout", cfg.DrainTimeout, "floor", cfg.drainFloor())
 	}
 	return n, nil
@@ -284,6 +364,12 @@ func (n *Node) newHTTPServer() *http.Server {
 			http.Error(w, "draining", http.StatusServiceUnavailable)
 			return
 		}
+		if !n.m.renewalRunning() {
+			// A node that serves readers without renewing their rooms loses each one a lease TTL
+			// after its last write, to whichever node is asked next: keep clients off it.
+			http.Error(w, "lease renewal loop not running", http.StatusServiceUnavailable)
+			return
+		}
 		_, _ = w.Write([]byte("ready\n"))
 	})
 	// /metrics is deliberately NOT here: this is the listener the client load balancer exposes, and
@@ -294,8 +380,8 @@ func (n *Node) newHTTPServer() *http.Server {
 
 func (n *Node) newRPCServer() *http.Server {
 	mux := http.NewServeMux()
-	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(n.rt),
-		connect.WithInterceptors(rpcInterceptor{m: n.m})))
+	// NewHandler, not the raw RoomService handler: it carries the owner's request size limit.
+	mux.Handle(ownerrpc.NewHandler(n.rt, connect.WithInterceptors(rpcInterceptor{m: n.m})))
 
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
@@ -351,6 +437,9 @@ func (n *Node) RPCAddr() net.Addr { return n.rpcAddr }
 // MetricsAddr is the bound metrics listener, or nil when disabled.
 func (n *Node) MetricsAddr() net.Addr { return n.metricsAddr }
 
+// TokenAddr is the bound listener for backends, or nil when the node makes no tokens.
+func (n *Node) TokenAddr() net.Addr { return n.tokenAddr }
+
 // AdminAddr is the bound admin listener, or nil when disabled.
 func (n *Node) AdminAddr() net.Addr { return n.adminAddr }
 
@@ -396,10 +485,13 @@ func (n *Node) fail(err error) {
 func (n *Node) Close() {
 	n.closeOnce.Do(func() {
 		n.m.ready.Store(false)
+		n.stopPlacement()
+		n.rt.Stop()                       // a crashed node renews nothing; its leases lapse on their TTL
 		_, _ = n.hb.stop(closedContext()) // abrupt: do not wait for a call in flight
 		n.rpcStopping.Store(true)
 		n.rpcStreamsCancel()
-		for _, srv := range []*http.Server{n.httpSrv, n.rpcSrv, n.metrics, n.admin} {
+		n.stopWatching()
+		for _, srv := range []*http.Server{n.httpSrv, n.rpcSrv, n.metrics, n.tokens, n.admin} {
 			if srv != nil {
 				_ = srv.Close()
 			}

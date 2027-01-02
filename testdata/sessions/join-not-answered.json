@@ -1,0 +1,32 @@
+{
+  "why": "A join that nobody answers is tried again after 10 s, then 20 s, and the other room does not notice.",
+  "do": [
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"join":"a"},
+    {"wait":11000},
+    {"says":{"event":{"roomId":"b","roomSeq":"1","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"5","snapshot":{"roomSeq":"5","state":{}}}}},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"7","snapshot":{"roomSeq":"7","state":{}}}}},
+    {"wait":1000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [10000,{"sends":{"leave":{"roomId":"a"}}}],
+    [10075,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "b": [
+      [0,"in"],
+      [11000,{"slide":{"seq":1,"own":false,"deckId":"d","slideIndex":1}}]
+    ],
+    "a": [
+      [11100,"in"]
+    ]
+  },
+  "end": {"b":{"status":"live","slide":{"deckId":"d","slideIndex":1},"muted":[],"raisedHands":[],"removed":[]},"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}
