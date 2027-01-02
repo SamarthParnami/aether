@@ -1,0 +1,73 @@
+{
+  "why": "The secret was taken back: every room ends, and so does each write.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}},"tokenExpiresInSeconds":300}}},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"tokens":"SECRET_REFUSED"},
+    {"write":"b","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"wait":240000},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"wait":60000},
+    {"join":"c"},
+    {"tokens":300},
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [5000,{"sends":{"ping":{"id":"1"}}}],
+    [10000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [10000,{"sends":{"ping":{"id":"2"}}}],
+    [15000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [15000,{"sends":{"ping":{"id":"3"}}}],
+    [20000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [20000,{"sends":{"ping":{"id":"4"}}}],
+    [25000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [25000,{"sends":{"ping":{"id":"5"}}}],
+    [30000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [30000,{"sends":{"ping":{"id":"6"}}}],
+    [35000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [35000,{"sends":{"ping":{"id":"7"}}}],
+    [40000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [40000,{"sends":{"ping":{"id":"8"}}}],
+    [45000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [45000,{"sends":{"ping":{"id":"9"}}}],
+    [50000,{"sends":{"commit":{"roomId":"b","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [50000,{"sends":{"ping":{"id":"10"}}}],
+    [90000,{"sends":{"ping":{"id":"11"}}}],
+    [150000,{"sends":{"ping":{"id":"12"}}}],
+    [210000,{"sends":{"ping":{"id":"13"}}}],
+    [232500,"asks for a token"],
+    [232500,"hangs up"],
+    [232576,"asks for a token"],
+    [300000,"asks for a token"],
+    [300000,"asks for a token"],
+    [300000,{"dials":"t2"}],
+    [300000,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [232500,"waiting"],
+      [232576,{"closed":"SECRET_REFUSED"}],
+      [240000,{"w2 is not in":"SECRET_REFUSED"}],
+      [300000,"in"]
+    ],
+    "b": [
+      [0,"in"],
+      [55000,{"w1 is not in":"UNAVAILABLE"}],
+      [232500,"waiting"],
+      [232576,{"closed":"SECRET_REFUSED"}]
+    ],
+    "c": [
+      [300000,{"not in":"SECRET_REFUSED"}]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]},"b":{"status":"closed","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}
