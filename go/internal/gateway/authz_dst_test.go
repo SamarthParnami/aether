@@ -138,11 +138,11 @@ func (c *stalledClock) Now() time.Time                       { return *c.now.Loa
 func (c *stalledClock) After(time.Duration) <-chan time.Time { return make(chan time.Time) }
 func (c *stalledClock) set(t time.Time)                      { c.now.Store(&t) }
 
-// holdRoom allows everything, but holds the Join to room "slow" until release is closed.
-type holdRoom struct{ entered, release chan struct{} }
+// holdBroadcast allows everything, but holds the one Broadcast until release is closed.
+type holdBroadcast struct{ entered, release chan struct{} }
 
-func (h *holdRoom) Authorize(_ context.Context, _ Principal, room string, a Action, _ proto.Message) error {
-	if a == ActionJoin && room == "slow" {
+func (h *holdBroadcast) Authorize(_ context.Context, _ Principal, _ string, a Action, _ proto.Message) error {
+	if a == ActionBroadcast {
 		close(h.entered)
 		<-h.release
 	}
@@ -167,7 +167,7 @@ func TestAuthzDrainAfterHangUpServesNothingPastGrace(t *testing.T) {
 		t0 := time.Now()
 		clk := &stalledClock{}
 		clk.set(t0)
-		hold := &holdRoom{entered: make(chan struct{}), release: make(chan struct{})}
+		hold := &holdBroadcast{entered: make(chan struct{}), release: make(chan struct{})}
 		srv := NewServer(DevAuthenticator{Header: "X"}, NewOwnerLocator(co, WithLocatorHTTPClient(n.httpClient())),
 			WithAuthorizer(hold), WithExpiryClock(clk))
 		client, server := newFramePipe()
@@ -178,10 +178,10 @@ func TestAuthzDrainAfterHangUpServesNothingPastGrace(t *testing.T) {
 		}()
 
 		joinFresh(t, client, "room-a")
-		writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{RoomId: "slow", SessionNonce: "n"}}})
-		<-hold.entered // the ops worker is held
+		drainSendBroadcast(t, client, "room-a", "1")
+		<-hold.entered // the room's line is held
 		sendCommit(t, client, "room-a", 1, "queued")
-		synctest.Wait() // read at t0 (valid) and queued behind the held Join
+		synctest.Wait() // read at t0 (valid) and queued behind the held Broadcast
 		commitsBefore := own.commits.Load()
 
 		clk.set(t0.Add(time.Minute + expiryGrace)) // past the grace; no timer has fired

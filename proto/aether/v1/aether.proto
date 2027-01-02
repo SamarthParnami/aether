@@ -25,6 +25,7 @@ message ClientMessage {
     Broadcast broadcast = 3; // ephemeral tier
     Leave leave = 4;
     Ping ping = 5; // app-level keepalive
+    Refresh refresh = 6; // a new token for this connection; only once a Joined stated token_expires_in_seconds
   }
 }
 
@@ -37,6 +38,7 @@ message ServerMessage {
     RoomStatus room_status = 5; // LIVE | FROZEN
     Error error = 6;
     Pong pong = 7;
+    Refreshed refreshed = 8; // the answer to a Refresh
   }
 }
 
@@ -50,6 +52,15 @@ message Join {
   // so any (stateless) gateway re-derives the same id with zero shared state, and a client can
   // only mint ids within its own authenticated principal. See 05-design-gateway.md §5.
   string session_nonce = 3;
+  // shared says that this connection carries other rooms too, and must not be closed for this one alone. What
+  // would close it is then said with an Error that has the room_id, and the room is no longer joined:
+  // JOIN_AGAIN in place of 1012, and REMOVED in place of 4403. An older server closes the connection.
+  //
+  // All rooms of a connection have one client_id, so one session_nonce. Their Commits may also share one
+  // client_seq: in each room it only has to rise.
+  bool shared = 4;
+  // without_signals: send no Ephemeral of this room. An older server sends them.
+  bool without_signals = 5;
 }
 
 message Commit {
@@ -69,6 +80,18 @@ message Leave {
 
 message Ping {
   string id = 1; // echoed in Pong; for liveness / RTT
+}
+
+// Refresh hands over a new token on the open connection, before the one it was opened with ends, so
+// that nobody has to reconnect. It must be for the same person and let them into every room that this
+// connection has joined. From then on its role, rooms and end count for the whole connection.
+// Every Refresh gets one Refreshed. One that is refused changes nothing: the old token stays in force
+// until its own end, when the connection closes with 4401 as it does without any Refresh.
+//
+// Send it only if a Joined on this connection had a token_expires_in_seconds. An older server answers
+// INVALID to a frame it does not know.
+message Refresh {
+  string token = 1;
 }
 
 // ===== Server -> Client =====
@@ -101,6 +124,11 @@ message Joined {
   // 0, because an older gateway refuses the unknown field (PERMISSION_DENIED). Decide again on
   // every Joined, fresh or resume: a reconnect can land on an older gateway.
   uint32 presence_interval_seconds = 6;
+  // token_expires_in_seconds is how long the token of this connection still counts here: the connection
+  // closes (4401) when it is over. The server says so because a phone's own clock can be wrong. Non-zero
+  // also says that the server takes a Refresh. 0: an older server, or a connection that does not end by
+  // itself; then send no Refresh. Decide again on every Joined, as above.
+  uint32 token_expires_in_seconds = 7;
 }
 
 message Event {
@@ -153,8 +181,39 @@ message Snapshot {
 message Error {
   string code = 1;
   string message = 2;
+  // Says more than the code does, which stays what it was for SDKs that do not know the reason.
+  ErrorReason reason = 3;
+  // The room it is about. Empty: none, or an older server, which never says.
+  string room_id = 4;
+}
+
+enum ErrorReason {
+  ERROR_REASON_UNSPECIFIED = 0;
+  // With PERMISSION_DENIED, the answer to a Join: this participant was removed from the room
+  // (RemovalSet). A connection that is open when it happens is closed with 4403 instead, or gets this
+  // Error if the room was joined with shared.
+  ERROR_REASON_REMOVED = 1;
+  // With UNAVAILABLE, for a room that was joined with shared: it is joined no longer, because what the
+  // client has of it cannot be brought up to date. Join again from the same cursor: the answer has a Snapshot.
+  ERROR_REASON_JOIN_AGAIN = 2;
 }
 
 message Pong {
   string id = 1;
+}
+
+// Refreshed answers a Refresh.
+message Refreshed {
+  // How long the token that counts now still does: the new one, or the old one if the new was refused.
+  uint32 token_expires_in_seconds = 1;
+  // Why the new token was refused. Unset: it was accepted. Treat a value you do not know as a refusal.
+  RefreshRefusal refusal = 2;
+}
+
+enum RefreshRefusal {
+  REFRESH_REFUSAL_UNSPECIFIED = 0;
+  REFRESH_REFUSAL_INVALID_TOKEN = 1; // not a token this server takes, or one that has ended or was revoked
+  REFRESH_REFUSAL_OTHER_PERSON = 2; // it is for somebody else
+  REFRESH_REFUSAL_NO_ACCESS = 3; // it does not let them into a room that this connection has joined
+  REFRESH_REFUSAL_UNAVAILABLE = 4; // the server could not decide just now: try again
 }

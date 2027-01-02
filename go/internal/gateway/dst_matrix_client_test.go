@@ -111,7 +111,7 @@ const (
 )
 
 // mxMaxEventBody is the event body cap a commit must stay under (protocol.MaxEventBodyBytes, 64 KiB,
-// decided for W27 and enforced once #126 lands). Legal big commits are padded to well below it.
+// decided for W27, enforced since #126). Legal big commits are padded to well below it.
 const mxMaxEventBody = 64 << 10
 
 func newMXClient(cl *mxCluster, name, room string, presenter bool) *mxClient {

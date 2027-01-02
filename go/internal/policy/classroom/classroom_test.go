@@ -94,6 +94,25 @@ func handEvent(raised bool) func(string) proto.Message {
 	}
 }
 
+func removal(removed bool) func(string) proto.Message {
+	return func(pid string) proto.Message {
+		return &aetherv1.EventBody{Kind: &aetherv1.EventBody_RemovalSet{
+			RemovalSet: &aetherv1.RemovalSet{ParticipantId: pid, Removed: removed},
+		}}
+	}
+}
+
+// A backend that was removed could not let itself back in.
+func TestNobodyRemovesABackend(t *testing.T) {
+	for id, want := range map[string]bool{"service:lessons": false, "service:": false, "serviceman": true, "a service:": true, "": false} {
+		for _, removed := range []bool{true, false} {
+			if d := Decide(subject(RoleAdmin), room, ActionCommit, removal(removed)(id)); d.Allow != want {
+				t.Errorf("removal of %q (%v): %+v, want allow %v", id, removed, d, want)
+			}
+		}
+	}
+}
+
 func overrideEvent(o *aetherv1.AdminOverride) *aetherv1.EventBody {
 	return &aetherv1.EventBody{Kind: &aetherv1.EventBody_AdminOverride{AdminOverride: o}}
 }
@@ -173,6 +192,10 @@ var decisionTable = []row{
 	{ActionCommit, "admin_override", "release-slide", targetNone, releaseSlide, want(false, false, true)},
 	{ActionCommit, "admin_override", "release-mute", targetOwn, releaseMute, want(false, false, true)},
 	{ActionCommit, "admin_override", "release-mute", targetOther, releaseMute, want(false, false, true)},
+	{ActionCommit, "removal_set", "remove", targetOwn, removal(true), want(false, false, true)},
+	{ActionCommit, "removal_set", "remove", targetOther, removal(true), want(false, false, true)},
+	{ActionCommit, "removal_set", "let-back-in", targetOwn, removal(false), want(false, false, true)},
+	{ActionCommit, "removal_set", "let-back-in", targetOther, removal(false), want(false, false, true)},
 
 	// Broadcast (EphemeralBody).
 	{ActionBroadcast, "kv_set", "set", targetNone, kvEphemeral, want(false, true, true)},
@@ -604,12 +627,14 @@ func TestDecideIsDeterministic(t *testing.T) {
 }
 
 // TestPackageIsPure keeps this package free of I/O, clocks and randomness: its non-test files may
-// import only protobuf and the generated aether types.
+// import only protobuf, the generated aether types, and roomcore, which is as pure.
 func TestPackageIsPure(t *testing.T) {
 	allowed := map[string]bool{
 		"google.golang.org/protobuf/proto":                  true,
 		"google.golang.org/protobuf/reflect/protoreflect":   true,
 		"github.com/SamarthParnami/aether/go/gen/aether/v1": true,
+
+		"github.com/SamarthParnami/aether/go/internal/roomcore": true,
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {

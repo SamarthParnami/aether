@@ -107,7 +107,7 @@ func (b *AppendBook) fenced(room string, epoch uint64) {
 
 // LogOp names the operation a Log hook is called for.
 type LogOp struct {
-	Kind    string // "append" | "read" | "head" | "write-snapshot" | "read-snapshot"
+	Kind    string // "append" | "fence" | "read" | "head" | "floor" | "write-snapshot" | "read-snapshot" | "prune-snapshots" | "compact"
 	Room    string
 	Seq     uint64 // append: expected seq; read: fromSeq
 	Rebuild bool   // read from 0: a node materialising a room from the log
@@ -311,6 +311,50 @@ func (l *Log) WriteSnapshot(ctx context.Context, roomID string, seq, epoch uint6
 		return ErrRefused
 	}
 	return l.inner.WriteSnapshot(ctx, roomID, seq, epoch, data)
+}
+
+// ReadSnapshotBefore implements logstore.LogStore. It fails like a read: a rebuild begins with it.
+func (l *Log) ReadSnapshotBefore(ctx context.Context, roomID string, beforeSeq uint64) ([]byte, uint64, bool, error) {
+	if _, _, err := l.before(LogOp{Kind: "read-snapshot", Room: roomID}); err != nil {
+		return nil, 0, false, err
+	}
+	if l.rng.Chance(l.prof.Log().ReadErrProb) {
+		l.book.count(func(s *LogStats) { s.ReadErrs++ })
+		return nil, 0, false, ErrThrottled
+	}
+	return l.inner.ReadSnapshotBefore(ctx, roomID, beforeSeq)
+}
+
+// PruneSnapshots implements logstore.LogStore.
+func (l *Log) PruneSnapshots(ctx context.Context, roomID string, keep int, epoch uint64) ([]uint64, error) {
+	if _, _, err := l.before(LogOp{Kind: "prune-snapshots", Room: roomID}); err != nil {
+		return nil, err
+	}
+	if l.prof.Log().RefuseWrites {
+		return nil, ErrRefused
+	}
+	return l.inner.PruneSnapshots(ctx, roomID, keep, epoch)
+}
+
+// Floor implements logstore.LogStore.
+func (l *Log) Floor(ctx context.Context, roomID string) (uint64, error) {
+	if _, _, err := l.before(LogOp{Kind: "floor", Room: roomID}); err != nil {
+		return 0, err
+	}
+	return l.inner.Floor(ctx, roomID)
+}
+
+// Compact implements logstore.LogStore, but drops nothing: the oracle judges a run by the room's whole
+// log. So no client of these harnesses is ever told that its cursor is too old; the tests of compaction
+// are roomruntime's and the log adapters'.
+func (l *Log) Compact(_ context.Context, roomID string, floor, _ uint64) error {
+	if _, _, err := l.before(LogOp{Kind: "compact", Room: roomID, Seq: floor}); err != nil {
+		return err
+	}
+	if l.prof.Log().RefuseWrites {
+		return ErrRefused
+	}
+	return nil
 }
 
 // Fence implements logstore.LogStore. It is a write, so it fails like one: on a dead or cut node,

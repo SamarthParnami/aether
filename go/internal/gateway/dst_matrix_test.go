@@ -252,21 +252,11 @@ func (cl *mxCluster) startOwner(o *mxOwner) {
 		roomruntime.WithNodeID(o.node), roomruntime.WithAddr(o.addr),
 		roomruntime.WithCoordinator(o.co), roomruntime.WithEphemeralFanout(cl.efan),
 		roomruntime.WithClock(cl.clocks.Func(o.node)))
-	// A runtime with a lease-renewal loop (#101) runs it, as the binary does; on a runtime without
-	// one (main today: claim-on-serve only) this is a no-op.
-	if l, ok := any(o.rt).(renewalLoop); ok {
-		l.Start()
-	}
+	o.rt.Start() // the lease-renewal loop, as the binary runs it
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(o.rt)))
 	o.stop = cl.net.Serve(o.addr, mux, o.gate)
 	o.alive, o.draining = true, false
-}
-
-// renewalLoop is the runtime's background lease renewal, where it has one.
-type renewalLoop interface {
-	Start()
-	Stop()
 }
 
 // killOwnerLocked is a hard crash: nothing the process does afterwards reaches the store or the
@@ -280,12 +270,11 @@ func (cl *mxCluster) killOwnerLocked(o *mxOwner, why string) {
 	o.log.Kill()
 	o.co.Kill()
 	o.stop()
-	if l, ok := any(o.rt).(renewalLoop); ok {
-		// Stop waits for an in-flight renewal pass, which can need the runtime mutex an armed kill
-		// is running under: stop the dead process's loop off this goroutine.
-		cl.wg.Add(1)
-		go func() { defer cl.wg.Done(); l.Stop() }()
-	}
+	// Stop waits for an in-flight renewal pass, which can need the runtime mutex an armed kill is
+	// running under: stop the dead process's loop off this goroutine.
+	rt := o.rt
+	cl.wg.Add(1)
+	go func() { defer cl.wg.Done(); rt.Stop() }()
 	switch why {
 	case "chaos":
 		cl.counters["owner.kills"]++
@@ -751,6 +740,7 @@ type mxScenario struct {
 	cfg   mxConfig
 	chaos func(cl *mxCluster)
 	teeth []string // counters that must be > 0 summed over a sweep (the faults actually fired)
+	never []string // counters that must be 0 in every seed
 	seeds int      // default seed count (AETHER_DST_SEEDS overrides); 0 = mxDefaultSeeds
 }
 
@@ -923,14 +913,6 @@ func (cl *mxCluster) allSettled() bool {
 	return true
 }
 
-// mxRequireEpochs makes every append carry its writer's lease token (CheckInput.RequireEpochs).
-// main's roomruntime still writes every append at epoch 0 (the log's fencing is in place, the
-// runtime does not use it yet: PR #118 threads the lease token through as the epoch and fences on
-// every new term). Until that lands, an unfenced write's term is its writer's latest grant, and
-// RequireFencing judges zombie writes by grants (AppendRecord.Superseded). Set this to true in the
-// change that makes the runtime fence: the matrix then refuses any unfenced write outright.
-const mxRequireEpochs = false
-
 // stuckReport describes every client that has not settled and every node, for a seed that did not
 // converge. It must be read before the clients are cancelled.
 func (cl *mxCluster) stuckReport(settledAt time.Duration) string {
@@ -997,7 +979,7 @@ func (cl *mxCluster) verdict(converged bool, stuck string) mxResult {
 		res.heads = append(res.heads, uint64(len(events)))
 		in := chaostest.CheckInput{
 			Room: room, Log: events, TagOf: tagOf, Epochs: epochs, Grants: cl.co.Grants(room),
-			RequireFencing: true, RequireEpochs: mxRequireEpochs,
+			RequireFencing: true, RequireEpochs: true, // the runtime fences with its lease token (#118)
 		}
 		after := 0
 		for i, a := range appends {

@@ -1,0 +1,60 @@
+{
+  "why": "The next token takes over on the open connection, at 77.5% of its life here. One that is not taken is replaced soon.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}},"tokenExpiresInSeconds":300}}},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}},"tokenExpiresInSeconds":299}}},
+    {"wait":232000},
+    {"wait":1000},
+    {"says":{"refreshed":{"tokenExpiresInSeconds":300}}},
+    {"wait":232000},
+    {"wait":1000},
+    {"says":{"refreshed":{"tokenExpiresInSeconds":60,"refusal":"REFRESH_REFUSAL_OTHER_PERSON"}}},
+    {"wait":23000},
+    {"says":{"refreshed":{"tokenExpiresInSeconds":100}}},
+    {"tokens":"UNAVAILABLE"},
+    {"wait":77500},
+    {"tokens":100},
+    {"wait":11000},
+    {"says":{"refreshed":{"tokenExpiresInSeconds":0}}},
+    {"wait":300000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [60000,{"sends":{"ping":{"id":"1"}}}],
+    [120000,{"sends":{"ping":{"id":"2"}}}],
+    [180000,{"sends":{"ping":{"id":"3"}}}],
+    [232500,"asks for a token"],
+    [232500,{"sends":{"refresh":{"token":"t2"}}}],
+    [270000,{"sends":{"ping":{"id":"4"}}}],
+    [330000,{"sends":{"ping":{"id":"5"}}}],
+    [390000,{"sends":{"ping":{"id":"6"}}}],
+    [450000,{"sends":{"ping":{"id":"7"}}}],
+    [465387,"asks for a token"],
+    [465387,{"sends":{"refresh":{"token":"t3"}}}],
+    [487924,"asks for a token"],
+    [487924,{"sends":{"refresh":{"token":"t4"}}}],
+    [540000,{"sends":{"ping":{"id":"8"}}}],
+    [566257,"asks for a token"],
+    [576257,"asks for a token"],
+    [576257,{"sends":{"refresh":{"token":"t5"}}}],
+    [630000,{"sends":{"ping":{"id":"9"}}}],
+    [690000,{"sends":{"ping":{"id":"10"}}}],
+    [750000,{"sends":{"ping":{"id":"11"}}}],
+    [810000,{"sends":{"ping":{"id":"12"}}}],
+    [870000,{"sends":{"ping":{"id":"13"}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"]
+    ],
+    "b": [
+      [0,"in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]},"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

@@ -645,22 +645,13 @@ func combine(fs ...func(*mxCluster)) func(*mxCluster) {
 // mxScenarios is the matrix: one scenario per worst case (named after it), each runnable alone, plus
 // combinations. teeth name counters that must be > 0 summed over a sweep — proof the faults fired —
 // or "counter>=N".
-// mxEventCapEnforced registers the over-cap scenario (W26-cap): commits over the 64 KiB event body
-// cap must be refused with Nack INVALID and never land. main has no cap yet (frames up to 1 MiB, no
-// event limit), so the scenario would fail there by design; flip this in the change that lands the
-// caps (#126). Proved both ways on a local merge: it passes on #126 and fails on main.
-const mxEventCapEnforced = false
-
 func mxScenarios() []mxScenario {
-	scs := mxBaseScenarios()
-	if mxEventCapEnforced {
-		scs = append(scs, mxScenario{
-			name: "oversized-commit", rows: "W26-cap", chaos: faultOwnerKillMidWrite,
-			cfg:   mxConfig{overCap: true},
-			teeth: []string{"client.overCapSent", "client.overCapRefused", "owner.kills"},
-		})
-	}
-	return scs
+	// W26-cap: commits over the 64 KiB event body cap (#126) are refused with Nack INVALID and never land.
+	return append(mxBaseScenarios(), mxScenario{
+		name: "oversized-commit", rows: "W26-cap", chaos: faultOwnerKillMidWrite,
+		cfg:   mxConfig{overCap: true},
+		teeth: []string{"client.overCapSent", "client.overCapRefused", "owner.kills"},
+	})
 }
 
 func mxBaseScenarios() []mxScenario {
@@ -791,15 +782,16 @@ func mxBaseScenarios() []mxScenario {
 		},
 		{
 			name: "very-slow-client", rows: "W19",
-			// The slow readers fall far enough behind to overflow the gateway's queue and a small
-			// socket buffer, so the server cuts them and they re-read from their cursor: the teeth
-			// prove that path ran, and I5 that they still converge without a reload.
+			// The slow readers fall far enough behind to overflow the gateway's queue and a small socket
+			// buffer. The server paces them and does not cut them (#91): a cut one resumes from the same
+			// cursor, and may never catch up. I5 is that they converge without a reload.
 			cfg: mxConfig{
 				presenters: 2, watchers: 4, slowWatchers: 2, slowDelay: 100 * time.Millisecond,
 				quota: 200, sockBuf: 16, chaos: 20 * time.Second, converge: 8 * time.Minute,
 			},
 			chaos: faultLinkCuts,
-			teeth: []string{"client.slowLagAtHeal>=100", "client.slowServerDrops", "client.slowRereads"},
+			teeth: []string{"client.slowLagAtHeal>=100", "link.cuts"},
+			never: []string{"client.slowServerDrops"},
 		},
 		{
 			name: "one-very-busy-room", rows: "W20",
@@ -1016,6 +1008,11 @@ func runMXSweep(t *testing.T, sc mxScenario, seeds []uint64) {
 		if ok, got := toothHolds(tooth, total); !ok {
 			t.Errorf("%s (%s): tooth %q did not hold over %d seeds (got %d) — the fault never fired, so the sweep proved nothing",
 				sc.name, sc.rows, tooth, len(seeds), got)
+		}
+	}
+	for _, k := range sc.never {
+		if total[k] > 0 {
+			t.Errorf("%s (%s): %s = %d over %d seeds, want none", sc.name, sc.rows, k, total[k], len(seeds))
 		}
 	}
 	keys := make([]string, 0, len(total))

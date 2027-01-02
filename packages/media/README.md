@@ -1,4 +1,4 @@
-# @aether/media
+# @aether-rt/media
 
 One interface for live audio and video, with LiveKit and Dyte adapters and a controller that keeps a
 standby provider ready.
@@ -15,7 +15,7 @@ standby provider ready.
 The vendor SDKs are not dependencies. The app installs them and passes a factory in:
 
 ```ts
-import { liveKitProvider, dyteProvider, RedundantMedia } from '@aether/media';
+import { liveKitProvider, dyteProvider, RedundantMedia } from '@aether-rt/media';
 
 const media = new RedundantMedia({
   primary: liveKitProvider({ createRoom: () => new Room() }),

@@ -1,14 +1,17 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"runtime"
 	rtmetrics "runtime/metrics"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,8 +24,10 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/buildinfo"
 	"github.com/SamarthParnami/aether/go/internal/coord"
+	"github.com/SamarthParnami/aether/go/internal/fanout/redisfanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/roomruntime"
+	"github.com/SamarthParnami/aether/go/internal/signin"
 )
 
 // metrics is the node's Prometheus surface, hand-rolled in the text exposition format (0.0.4). It
@@ -66,11 +71,14 @@ type metrics struct {
 	heartbeatErrors atomic.Uint64
 	registrations   atomic.Uint64
 
-	redisEnabled bool // set once at Start
+	redisEnabled bool                // set once at Start
+	redis        *redisfanout.Client // nil without Redis; set once at Start
 
 	// renewal reads the runtime's renewal loop: running, and its counters. Set once at Start; nil in
 	// tests that build metrics without a runtime.
-	renewal func() (running bool, c roomruntime.RenewCounters)
+	renewal   func() (running bool, c roomruntime.RenewCounters)
+	snapshots func() roomruntime.SnapshotCounters // as well
+	storeUse  func() roomruntime.StoreCounters    // as well
 
 	rpcActiveStreams atomic.Int64
 
@@ -79,9 +87,24 @@ type metrics struct {
 
 	rpcMu sync.Mutex
 	rpc   map[rpcKey]uint64 // completed RPCs by procedure and code
+
+	signInFiles map[string]*signin.Watched // by name; set once at Start, nil unless AuthSecret
+
+	tokensMu sync.Mutex
+	tokens   map[tokenKey]uint64 // answers of the token address
+	calls    map[callKey]uint64  // one-off calls; tokensMu guards this too
+
+	refreshes [len(refreshResults)]atomic.Uint64 // new tokens on open connections, by refusal
 }
 
+// refreshResults are the names of what came of a Refresh, by aetherv1.RefreshRefusal.
+var refreshResults = [...]string{"OK", "INVALID_TOKEN", "OTHER_PERSON", "NO_ACCESS", "UNAVAILABLE"}
+
 type rpcKey struct{ procedure, code string }
+
+type tokenKey struct{ backend, secret, code string }
+
+type callKey struct{ backend, code string }
 
 func newMetrics(nodeID string, now func() time.Time) *metrics {
 	return &metrics{
@@ -90,8 +113,27 @@ func newMetrics(nodeID string, now func() time.Time) *metrics {
 		start:  time.Now(),
 		owned:  map[string]time.Time{},
 		rpc:    map[rpcKey]uint64{},
+		tokens: map[tokenKey]uint64{},
+		calls:  map[callKey]uint64{},
 	}
 }
+
+// countToken counts one answer of the token address. Backends and secrets are few, and a caller that
+// was refused has neither, so the map stays small.
+func (m *metrics) countToken(c signin.Caller, code string) {
+	m.tokensMu.Lock()
+	m.tokens[tokenKey{c.Name, c.Credential, code}]++
+	m.tokensMu.Unlock()
+}
+
+// countCall counts one answer to a one-off call. The backend is "" unless its token was good.
+func (m *metrics) countCall(backend, code string) {
+	m.tokensMu.Lock()
+	m.calls[callKey{backend, code}]++
+	m.tokensMu.Unlock()
+}
+
+func (m *metrics) countRefresh(refusal aetherv1.RefreshRefusal) { m.refreshes[refusal].Add(1) }
 
 func (m *metrics) setOwned(roomID string, expiry time.Time) {
 	m.ownedMu.Lock()
@@ -202,6 +244,11 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		m.wsDrainHurried.Load())
 	counter("aether_ws_slow_disconnects_total", "Client connections dropped because their outbound queue was full.",
 		m.wsSlowDisconnects.Load())
+	b.WriteString("# HELP aether_token_refreshes_total New tokens that clients handed over on an open connection, by result (OK = it took the place of the old one).\n" +
+		"# TYPE aether_token_refreshes_total counter\n")
+	for i, name := range refreshResults {
+		fmt.Fprintf(&b, "aether_token_refreshes_total{result=%q} %d\n", name, m.refreshes[i].Load())
+	}
 	counter("aether_relay_frozen_total", "RoomStatus FROZEN frames sent to clients (relay lost its owner feed).",
 		m.relayFrozen.Load())
 	counter("aether_relay_live_total", "RoomStatus LIVE frames sent to clients (relay recovered).", m.relayLive.Load())
@@ -234,8 +281,36 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 			"aether_lease_renewals_total{outcome=\"renewed\"} %d\n"+
 			"aether_lease_renewals_total{outcome=\"lost\"} %d\n"+
 			"aether_lease_renewals_total{outcome=\"unknown\"} %d\n"+
-			"aether_lease_renewals_total{outcome=\"expired\"} %d\n",
-			rc.Renewed, rc.Lost, rc.Unknown, rc.Expired)
+			"aether_lease_renewals_total{outcome=\"expired\"} %d\n"+
+			"aether_lease_renewals_total{outcome=\"ended\"} %d\n",
+			rc.Renewed, rc.Lost, rc.Unknown, rc.Expired, rc.Ended)
+	}
+	if m.snapshots != nil {
+		sc := m.snapshots()
+		fmt.Fprintf(&b, "# HELP aether_room_snapshots_total Snapshots of rooms that were due. A failed one is tried again after more events; "+
+			"a withheld one is of a room with something in it that this version does not know; "+
+			"an untidied one is among the written, but the room's log did not get shorter.\n"+
+			"# TYPE aether_room_snapshots_total counter\n"+
+			"aether_room_snapshots_total{outcome=\"written\"} %d\n"+
+			"aether_room_snapshots_total{outcome=\"failed\"} %d\n"+
+			"aether_room_snapshots_total{outcome=\"withheld\"} %d\n"+
+			"aether_room_snapshots_total{outcome=\"untidied\"} %d\n",
+			sc.Written, sc.Failed, sc.Withheld, sc.Untidied)
+	}
+	if m.storeUse != nil {
+		sc := m.storeUse()
+		fmt.Fprintf(&b, "# HELP aether_room_store_pauses_total Times a room waited before it asked a store again that had not answered it "+
+			"three times in a row; one a second or more for each room that waits for the store.\n"+
+			"# TYPE aether_room_store_pauses_total counter\n"+
+			"aether_room_store_pauses_total{call=\"lease_claim\"} %d\n"+
+			"aether_room_store_pauses_total{call=\"log_read\"} %d\n"+
+			"aether_room_store_pauses_total{call=\"log_write\"} %d\n",
+			sc.ClaimPauses, sc.LogReadPauses, sc.LogWritePauses)
+		counter("aether_room_requests_spared_total",
+			"Calls to a store that were not made because of such a pause.", sc.Spared)
+		counter("aether_room_rebuilds_total", "Rooms read from the log, from the newest snapshot on.", sc.Rebuilds)
+		counter("aether_room_catch_ups_total",
+			"Rooms that kept their state after a write that was not answered, and read only what came after it.", sc.CaughtUp)
 	}
 	counter("aether_lease_release_errors_total", "Lease releases that failed (the lease lapses on its TTL instead).",
 		m.releaseErrors.Load())
@@ -246,6 +321,16 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		m.registrations.Load())
 	gauge("aether_redis_enabled", "1 when the Redis fan-out is configured (AETHER_REDIS_ADDR); 0 = direct push only.",
 		boolGauge(m.redisEnabled))
+	if m.redis != nil {
+		st := m.redis.Stats()
+		gauge("aether_redis_up", "1 while the Redis subscription connection is up (cross-node wake-ups flowing). Alert on it, never gate on it.",
+			boolGauge(m.redis.Healthy()))
+		counter("aether_redis_published_total", "Fan-out messages Redis accepted.", st.Published)
+		counter("aether_redis_publish_dropped_total", "Fan-out messages never sent to Redis (queue full, too big, Redis error).", st.PublishDropped)
+		counter("aether_redis_event_publish_dropped_total", "Durable wake-ups among aether_redis_publish_dropped_total.", st.EventPublishDropped)
+		counter("aether_redis_received_total", "Fan-out messages from other nodes delivered here.", st.Received)
+		counter("aether_redis_sessions_total", "Redis subscription connections that came up (1 + reconnects).", st.Sessions)
+	}
 
 	gauge("aether_rpc_streams_active", "Owner RPC server streams (Subscribe, SubscribeEphemeral) in flight.",
 		float64(m.rpcActiveStreams.Load()))
@@ -266,9 +351,44 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 		fmt.Fprintf(&b, "aether_rpc_handled_total{procedure=%q,code=%q} %d\n", k.procedure, k.code, m.rpc[k])
 	}
 	m.rpcMu.Unlock()
+	m.writeSignIn(&b)
 
 	n, err := io.WriteString(out, b.String())
 	return int64(n), err
+}
+
+func (m *metrics) writeSignIn(b *strings.Builder) {
+	if m.signInFiles == nil {
+		return
+	}
+	b.WriteString("# HELP aether_sign_in_file_ok 1 while the file is in use as it is now; 0 = it cannot be read or has a mistake, and the last good one is in use. Alert on 0.\n" +
+		"# TYPE aether_sign_in_file_ok gauge\n")
+	for _, name := range slices.Sorted(maps.Keys(m.signInFiles)) {
+		ok := 1
+		if m.signInFiles[name].Err() != nil {
+			ok = 0
+		}
+		fmt.Fprintf(b, "aether_sign_in_file_ok{file=%q} %d\n", name, ok)
+	}
+
+	b.WriteString("# HELP aether_tokens_total Answers of the token address, by backend, secret id and code (OK = a token). Remove an old secret once its OK count stands still.\n" +
+		"# TYPE aether_tokens_total counter\n")
+	m.tokensMu.Lock()
+	defer m.tokensMu.Unlock()
+	keys := slices.SortedFunc(maps.Keys(m.tokens), func(x, y tokenKey) int {
+		return cmp.Or(cmp.Compare(x.backend, y.backend), cmp.Compare(x.secret, y.secret), cmp.Compare(x.code, y.code))
+	})
+	for _, k := range keys {
+		fmt.Fprintf(b, "aether_tokens_total{backend=%q,secret=%q,code=%q} %d\n", k.backend, k.secret, k.code, m.tokens[k])
+	}
+	b.WriteString("# HELP aether_calls_total One-off writes of backends, by backend and answer (OK = the room has it). backend is empty for a token that was refused.\n" +
+		"# TYPE aether_calls_total counter\n")
+	calls := slices.SortedFunc(maps.Keys(m.calls), func(x, y callKey) int {
+		return cmp.Or(cmp.Compare(x.backend, y.backend), cmp.Compare(x.code, y.code))
+	})
+	for _, k := range calls {
+		fmt.Fprintf(b, "aether_calls_total{backend=%q,code=%q} %d\n", k.backend, k.code, m.calls[k])
+	}
 }
 
 // fmtFloat renders without an exponent so scrapers and humans read the same number.

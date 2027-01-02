@@ -1,7 +1,7 @@
 'use client';
 
-import type { Room } from '@aether/client';
-import { type EphemeralBody, EphemeralBodySchema, NackReason, Role } from '@aether/protocol';
+import type { Room } from '@aether-rt/client';
+import { type EphemeralBody, EphemeralBodySchema, NackReason, Role } from '@aether-rt/protocol';
 import { create } from '@bufbuild/protobuf';
 import {
   createContext,
@@ -46,6 +46,7 @@ export class PresenceTracker {
   private readonly listeners = new Set<() => void>();
   private snapshot: readonly Participant[];
   private beatTimer: ReturnType<typeof setTimeout> | undefined;
+  private beatDueAt = 0;
   private sweptAt = 0;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private answerTimer: ReturnType<typeof setTimeout> | undefined;
@@ -65,19 +66,20 @@ export class PresenceTracker {
 
   start(): void {
     const { room } = this;
+    let left = false;
     this.stops = [
       room.subscribeEphemeral((from, body) => this.receive(from, body)),
       room.subscribeConnection(() => this.onConnection()),
       room.subscribeBroadcastRefused((reason) => this.onRefused(reason)),
+      room.platform.onClosing(() => {
+        left = true;
+        this.announce(true);
+      }),
+      room.platform.onForeground(() => {
+        if (left) this.announce(); // the page came back after all
+        left = false;
+      }),
     ];
-    const leave = (): void => this.announce(true);
-    const back = (): void => this.announce();
-    window.addEventListener('pagehide', leave);
-    window.addEventListener('pageshow', back);
-    this.stops.push(() => {
-      window.removeEventListener('pagehide', leave);
-      window.removeEventListener('pageshow', back);
-    });
     this.onConnection();
   }
 
@@ -165,10 +167,14 @@ export class PresenceTracker {
     // Uneven, or everyone who answered the same newcomer would keep announcing at the same moment.
     const wait = this.interval() * 1000 * (0.8 + Math.random() * 0.4);
     this.beatTimer = setTimeout(() => this.beat(), wait);
+    this.beatDueAt = Date.now() + wait;
     this.announce();
   }
 
   private receive(from: string, body: EphemeralBody): void {
+    // Timers can stand still while messages arrive: React Native on Android does that in the
+    // background. Then someone who listens there would seem to have left.
+    if (this.joined && Date.now() > this.beatDueAt + 1000) this.beat();
     if (body.kind.case !== 'presence' || from === this.room.clientId()) return;
     const { participantId, displayName, role, leaving, intervalSeconds } = body.kind.value;
     if (participantId === '') return;

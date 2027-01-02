@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
-import { SignInRefusedError, type Transport } from '@aether/client';
+import {
+  CLOSE_TOKEN_ENDED,
+  type Dialer,
+  SignInRefusedError,
+  type Transport,
+} from '@aether-rt/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { createDialer, loadSession, saveSession, type Session } from './session.js';
+import { createSessionClient, loadSession, saveSession, type Session } from './session.js';
 
 const session: Session = {
   room: 'demo',
@@ -41,6 +46,7 @@ afterEach(() => {
   sessionStorage.clear();
 });
 
+const createDialer = (s: Session): Dialer => createSessionClient(s).dialer(s.room);
 const open = (dial: () => Transport): Promise<void> =>
   dial().open({ onMessage: () => undefined, onClose: () => undefined });
 const tokens = (): (string | null)[] =>
@@ -76,6 +82,16 @@ it('gets a new token after a dial that failed, since the token may be why', asyn
   FakeWebSocket.opens = true;
   await open(dial);
   expect(tokens()).toEqual(['t1', 't2']);
+});
+
+it('gets a new token once the server says that this one ended, whatever our clock says', async () => {
+  const dial = createDialer(session);
+  await open(dial);
+  const after = (code: number) => (): Transport => dial({ lastClose: { code, reason: '' } });
+  await open(after(1006));
+  await open(after(CLOSE_TOKEN_ENDED));
+  await open(after(1006));
+  expect(tokens()).toEqual(['t1', 't1', 't2', 't2']);
 });
 
 it.each([400, 401, 403])('sign-in answered with %i is refused for good', async (status) => {

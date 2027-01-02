@@ -1,0 +1,28 @@
+{
+  "why": "A token comes when its dial was just given up. The next dial takes it, and its time still runs from when it was asked for.",
+  "do": [
+    {"tokens":"later"},
+    {"join":"a"},
+    {"wait":10050},
+    {"tokens":300},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}},"tokenExpiresInSeconds":290}}},
+    {"wait":230000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [10076,{"dials":"t1"}],
+    [10076,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [70076,{"sends":{"ping":{"id":"1"}}}],
+    [130076,{"sends":{"ping":{"id":"2"}}}],
+    [190076,{"sends":{"ping":{"id":"3"}}}],
+    [232616,"asks for a token"],
+    [232616,{"sends":{"refresh":{"token":"t2"}}}]
+  ],
+  "rooms": {
+    "a": [
+      [10150,"in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

@@ -17,10 +17,9 @@ func sizeCases() []suiteCase {
 	return []suiteCase{
 		{"EventAtSizeLimitAppends", plain(testEventAtSizeLimit)},
 		{"EventOverSizeLimitIsTooLarge", plain(testEventOverSizeLimit)},
-		// TODO(chunking): once snapshots of any size are stored in parts, the over-limit case
-		// becomes "a snapshot over MaxEventBytes round-trips".
 		{"SnapshotAtSizeLimitRoundTrips", plain(testSnapshotAtSizeLimit)},
-		{"SnapshotOverSizeLimitIsTooLarge", plain(testSnapshotOverSizeLimit)},
+		// MaxEventBytes caps events only: a snapshot over it is stored in parts (see Compaction).
+		{"SnapshotOverSizeLimitRoundTrips", plain(testSnapshotOverSizeLimit)},
 	}
 }
 
@@ -91,18 +90,22 @@ func testSnapshotAtSizeLimit(t *testing.T, s logstore.LogStore) {
 	mustSnapshot(t, s, "r", 1, data)
 }
 
+// One byte over MaxEventBytes is still a snapshot: it round-trips whole. The fence is checked as
+// for any snapshot (a fenced write changes nothing), and a later small snapshot replaces it.
 func testSnapshotOverSizeLimit(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
 	fill(t, s, "r", 2)
 	mustWriteSnap(t, s, "r", 1, []byte("small"))
 	mustFence(t, s, "r", 3)
 	big := incompressible(8, logstore.MaxEventBytes+1)
-	wantTooLarge(t, writeSnapAt(ctx, s, "r", 2, 5, big), "WriteSnapshot(1 byte over MaxEventBytes)")
-	wantTooLarge(t, writeSnapAt(ctx, s, "r", 2, 2, big), "WriteSnapshot(over the limit, at a fenced epoch)")
-
+	wantFenced(t, writeSnapAt(ctx, s, "r", 2, 2, big), "WriteSnapshot(over the limit, at a fenced epoch)")
 	mustSnapshot(t, s, "r", 1, []byte("small"))
-	if err := writeSnapAt(ctx, s, "r", 2, 4, []byte("after")); err != nil {
-		t.Fatalf("WriteSnapshot(epoch 4) after refused over-limit writes at epoch 5: %v", err)
+	if err := writeSnapAt(ctx, s, "r", 2, 5, big); err != nil {
+		t.Fatalf("WriteSnapshot(1 byte over MaxEventBytes): %v", err)
+	}
+	mustSnapshot(t, s, "r", 2, big)
+	if err := writeSnapAt(ctx, s, "r", 2, 5, []byte("after")); err != nil {
+		t.Fatalf("WriteSnapshot(small, same seq): %v", err)
 	}
 	mustSnapshot(t, s, "r", 2, []byte("after"))
 }
