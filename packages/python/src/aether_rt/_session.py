@@ -149,7 +149,8 @@ class Link:
         self._redial: Timer | None = None
         self._answer: Timer | None = None  # for the dial, or for any sign of life
         self._quiet: Timer | None = None
-        self._offer: _Offer | None = None
+        self._offer: _Offer | None = None  # for the next dial, while it is any good
+        self._shown: _Offer | None = None  # the last one that the server was shown
         self._refresh = _Refresh(self)
         self._refreshing = False
 
@@ -213,6 +214,7 @@ class Link:
         self._answer = self.world.later(patience, self._dial_took_too_long)
         offer = self._offer
         if offer and self.world.now() - offer.asked < offer.lasts / 2:
+            self._shown = offer
             self._socket = self.world.dial(offer.token, self)
             return
 
@@ -221,6 +223,7 @@ class Link:
                 self._offer = offer = _Offer(new, asked)  # also for the next dial, if this is over
                 self.trouble = None
                 if dial == self._dial and self._busy:
+                    self._shown = offer
                     self._socket = self.world.dial(offer.token, self)
             elif dial == self._dial and self._busy:
                 self.trouble = str(new)
@@ -265,7 +268,7 @@ class Link:
             self._dial_failed(None)
             return
         if code == CLOSE_TOKEN_ENDED:
-            self._offer = None
+            self.drop_shown()
         self.drop()
 
     def drop(self) -> None:
@@ -286,7 +289,7 @@ class Link:
     def _hang_up(self) -> None:
         socket, self._socket = self._socket, None
         if socket and not self._up:
-            self._offer = None  # it got nobody in, and a refused token looks like no network
+            self.drop_shown()  # it got nobody in, and a refused token looks like no network
         self._busy = self._up = self._refreshing = False
         self._dial += 1
         self._refresh.stop()
@@ -409,7 +412,8 @@ class Link:
     # ===== the next token, on the open connection =====
 
     def token_age(self) -> float:
-        return self.world.now() - self._offer.asked if self._offer else 0.0
+        """Return how long ago the token was asked for that the server was shown last."""
+        return self.world.now() - self._shown.asked if self._shown else 0.0
 
     def ask_for_next(self, then: Callable[[AetherError | None], None]) -> None:
         """Get the next token, and hand it over if ``then`` is not told otherwise."""
@@ -419,18 +423,20 @@ class Link:
             if isinstance(new, AetherError):
                 then(new)
                 return
-            self._offer = _Offer(new, asked)
+            self._offer = self._shown = _Offer(new, asked)
             then(None)
 
         self.world.ask(got)
 
     def hand_over(self) -> None:
-        if self._offer:
-            token = self._offer.token.reveal()
+        if self._shown:
+            token = self._shown.token.reveal()
             self.send(_wire.ClientMessage(refresh=_wire.Refresh(token)))
 
-    def drop_offer(self) -> None:
-        self._offer = None
+    def drop_shown(self) -> None:
+        """The server did not take the last one, or it ended. There may be a newer one already."""
+        if self._offer is self._shown:
+            self._offer = None
 
 
 class _Refresh:
@@ -475,7 +481,7 @@ class _Refresh:
         if not refreshed.refusal:
             self.plan(refreshed.token_expires_in_seconds)
         else:
-            self._link.drop_offer()
+            self._link.drop_shown()
 
     def _arm(self, seconds: float) -> None:
         if self._timer:

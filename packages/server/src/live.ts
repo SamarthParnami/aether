@@ -3,6 +3,7 @@ import {
   CommitUnconfirmedError,
   type ConnectionStatus,
   JoinRejectedError,
+  MAX_BODY_BYTES,
   NackError,
   QueueFullError,
   RemovedError,
@@ -171,6 +172,10 @@ export class LiveRooms {
 
   async join(roomId: string, { signals = false }: JoinOptions = {}): Promise<LiveRoom> {
     if (typeof roomId !== 'string' || roomId === '') throw invalid('the id of the room is missing');
+    // The server hangs up on a frame that is far too big, and all our rooms are on that connection.
+    const id = Buffer.from(roomId);
+    if (id.length > MAX_BODY_BYTES || id.toString() !== roomId)
+      throw invalid('this cannot be the id of a room');
     if (this.#rooms.has(roomId)) throw invalid('this Aether is in that room already');
     let refusal: string | undefined;
     const room = new Room({

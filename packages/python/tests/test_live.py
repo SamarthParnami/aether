@@ -53,6 +53,7 @@ class Network:
         self._writers: set[asyncio.StreamWriter] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self.sockets = 0  # WebSockets that were opened
+        self.open_sockets = 0  # and those that are open now
         self.deaf = False  # Aether hears us, and its answers are lost
         self.url = ""
 
@@ -82,17 +83,23 @@ class Network:
             return
         self._writers |= {writer, out}
 
+        ours = 0
+
         async def pump(a: asyncio.StreamReader, b: asyncio.StreamWriter, *, back: bool) -> None:
+            nonlocal ours
             with contextlib.suppress(OSError):
                 while data := await a.read(65536):
                     if not back and b"GET /v1/ws" in data:
+                        ours = 1
                         self.sockets += 1
+                        self.open_sockets += 1
                     if not (back and self.deaf):
                         b.write(data)
                         await b.drain()
             b.close()
 
         await asyncio.gather(pump(reader, out, back=False), pump(there, writer, back=True))
+        self.open_sockets -= ours
         self._writers -= {writer, out}
 
 
@@ -363,6 +370,28 @@ async def test_a_listener_that_is_too_slow_is_told_so(
     await live.leave()
     assert [getattr(event, "slide_index", event) async for event in slow] == [Reset(), 6, 7]
     assert len(quick) == 8
+
+
+async def test_values_that_are_too_big_for_a_slow_listener(
+    bot: AsyncAether, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_live, "MAX_EVENT_BYTES", 100)
+    live = await bot.room(name()).join()
+    slow = live.events()
+    for size in (60, 30, 60, 30):
+        await live.set_value("key", "x" * size)
+    await live.leave()
+    left = [len(e.value) if isinstance(e, ValueChanged) else e async for e in slow]
+    assert left == [Reset(), 30]
+
+
+async def test_the_connection_is_closed_with_the_last_room(bot: AsyncAether, net: Network) -> None:
+    rooms = [await bot.room(name()).join() for _ in range(2)]
+    await rooms[0].leave()
+    await asyncio.sleep(0.2)
+    assert net.open_sockets == 1
+    await rooms[1].leave()
+    await until(lambda: net.open_sockets == 0, 3)
 
 
 async def test_keeps_nothing_for_a_listener_that_is_gone(bot: AsyncAether) -> None:

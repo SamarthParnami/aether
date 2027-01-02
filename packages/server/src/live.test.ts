@@ -231,6 +231,20 @@ describe('join', () => {
     expect(vi.getTimerCount()).toBe(0); // or the process would not end
   });
 
+  it.each([
+    ['nothing', ''],
+    ['half a character', '\ud83d'],
+    // The server would hang up on a frame of that size, and so on all rooms, again and again.
+    ['far too long', 'x'.repeat(200_000)],
+  ])('refuses a room id that is %s, and sends nothing of it', async (_, id) => {
+    await join();
+    const before = fake.frames.length;
+    expect(await failure(within(10, aether.room(id).join()))).toMatchObject({
+      code: 'INVALID_REQUEST',
+    });
+    expect(fake.frames).toHaveLength(before);
+  });
+
   it('is refused for a room that it is in, and works again after leave', async () => {
     const room = await join();
     expect(await failure(join())).toMatchObject({ code: 'INVALID_REQUEST', retryable: false });
@@ -575,6 +589,7 @@ describe('a write', () => {
 
   it.each([
     [NackReason.PERMISSION_DENIED, 'NOT_ALLOWED', false],
+    [NackReason.OVERRIDDEN, 'NOT_ALLOWED', false],
     [NackReason.INVALID, 'INVALID_REQUEST', false],
     [NackReason.RATE_LIMITED, 'UNAVAILABLE', true],
   ])('that Aether answers with Nack %i fails with %s', async (nack, code, retryable) => {

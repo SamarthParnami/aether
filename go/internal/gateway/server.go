@@ -934,7 +934,8 @@ func (c *conn) handleCommit(ctx, live context.Context, l *line, who *Principal, 
 
 // handleBroadcast forwards an ephemeral broadcast to the room's owner. Best-effort: there is no ack
 // and no Nack tier, so a transient failure just drops the ephemeral (no disconnect over lossy data).
-// A broadcast to a room the client hasn't joined is a usage error and gets an Error frame. The
+// A broadcast to a room the client hasn't joined gets a Nack, like a commit. Never an Error with the room's id:
+// if the room has just ended and the client is joining again, it would take that for the answer to its Join. The
 // committed Event is fanned to subscribers by the owner; this connection sees it via its own
 // ephemeral relay (set up at Join), like any other subscriber.
 func (c *conn) handleBroadcast(ctx, live context.Context, l *line, who *Principal, b *aetherv1.Broadcast) {
@@ -956,7 +957,7 @@ func (c *conn) handleBroadcast(ctx, live context.Context, l *line, who *Principa
 		return
 	}
 	if c.seatIn(l) == nil {
-		c.tell(live, roomErrorFrame(room, "INVALID", "broadcast to a room the client has not joined"))
+		c.tell(live, nackFrame(room, 0, aetherv1.NackReason_NACK_REASON_NOT_JOINED))
 		return
 	}
 

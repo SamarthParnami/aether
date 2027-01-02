@@ -32,9 +32,13 @@ import (
 // Cost: parts are written outside the transaction at 1 WRU per KB, half the transactional rate, so
 // a 1 MiB snapshot is ≈ 1,030 WRU (≈ $0.00073) plus 4 WRU for META and the manifest. Reading it
 // back is ≈ 260 RRU, strongly consistent.
+//
+// maxPrune: DynamoDB would take 99, but all items of a transaction count towards its 4 MB, the deleted ones at
+// their full size, and a manifest can hold close to 400 KB. There are more than 9 to delete only if the node could
+// not delete for a while.
 const (
 	partWidth = 10_000_000 // parts per write; part keys are wid·partWidth + i, negated
-	maxPrune  = 99         // manifest deletes per TransactWriteItems (100 items, with META)
+	maxPrune  = 9          // manifest deletes per TransactWriteItems, besides META
 )
 
 func partKey(wid, i uint64) types.AttributeValue {
@@ -249,8 +253,8 @@ func (s *Store) manifests(ctx context.Context, roomID string, maxSeq uint64, lim
 }
 
 // errTorn: a manifest's parts are not all there — a prune or an overwrite removed them after the
-// manifest was read. The read starts again from the manifest.
-var errTorn = errors.New("dynamolog: snapshot parts missing")
+// manifest was read. The read starts again from the manifest. If they are still missing then, they are gone.
+var errTorn = fmt.Errorf("dynamolog: %w", logstore.ErrBrokenSnapshot)
 
 // blob returns the manifest's blob, reading its parts in order.
 func (s *Store) blob(ctx context.Context, roomID string, m manifest) ([]byte, error) {
@@ -300,7 +304,7 @@ func (s *Store) blob(ctx context.Context, roomID string, m manifest) ([]byte, er
 	return out, nil
 }
 
-// snapshotAtMost returns the newest snapshot with seq <= maxSeq.
+// snapshotAtMost returns the newest snapshot with seq <= maxSeq. With logstore.ErrBrokenSnapshot it returns its seq.
 func (s *Store) snapshotAtMost(ctx context.Context, roomID string, maxSeq uint64) ([]byte, uint64, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, false, err
@@ -316,7 +320,7 @@ func (s *Store) snapshotAtMost(ctx context.Context, roomID string, maxSeq uint64
 			return data, ms[0].seq, true, nil
 		}
 		if !errors.Is(err, errTorn) || attempt >= s.maxAttempts {
-			return nil, 0, false, fmt.Errorf("dynamolog: read snapshot %q@%d (attempt %d): %w", roomID, ms[0].seq, attempt, err)
+			return nil, ms[0].seq, false, fmt.Errorf("dynamolog: read snapshot %q@%d (attempt %d): %w", roomID, ms[0].seq, attempt, err)
 		}
 	}
 }

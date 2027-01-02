@@ -17,7 +17,7 @@ classifiers = [
 dependencies = [
     "httpx>=0.28,<1",
     "typing-extensions>=4.12; python_version < '3.12'",
-    "websockets>=15", # live rooms
+    "websockets>=15,<18", # live rooms
 ]
 
 [project.urls]

@@ -287,12 +287,14 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 	if m.snapshots != nil {
 		sc := m.snapshots()
 		fmt.Fprintf(&b, "# HELP aether_room_snapshots_total Snapshots of rooms that were due. A failed one is tried again after more events; "+
-			"a withheld one is of a room with something in it that this version does not know.\n"+
+			"a withheld one is of a room with something in it that this version does not know; "+
+			"an untidied one is among the written, but the room's log did not get shorter.\n"+
 			"# TYPE aether_room_snapshots_total counter\n"+
 			"aether_room_snapshots_total{outcome=\"written\"} %d\n"+
 			"aether_room_snapshots_total{outcome=\"failed\"} %d\n"+
-			"aether_room_snapshots_total{outcome=\"withheld\"} %d\n",
-			sc.Written, sc.Failed, sc.Withheld)
+			"aether_room_snapshots_total{outcome=\"withheld\"} %d\n"+
+			"aether_room_snapshots_total{outcome=\"untidied\"} %d\n",
+			sc.Written, sc.Failed, sc.Withheld, sc.Untidied)
 	}
 	counter("aether_lease_release_errors_total", "Lease releases that failed (the lease lapses on its TTL instead).",
 		m.releaseErrors.Load())
