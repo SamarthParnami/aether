@@ -1,0 +1,10 @@
+# guarantee: I2 nothing applied twice: a rebuilt owner restores the dedup high-water from the log
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/roomcore/recovery.go b/go/internal/roomcore/recovery.go
+index 9928067..de0f1b1 100644
+--- a/go/internal/roomcore/recovery.go
++++ b/go/internal/roomcore/recovery.go
+@@ -62,2 +62,3 @@ func RestoreAndReplay(s Snapshot, tail []*aetherv1.Event) *Room {
+ 	}
++	r.dedup = map[string]uint64{} // MUTANT: the rebuilt room has forgotten which commits it has
+ 	return r

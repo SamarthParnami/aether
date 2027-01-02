@@ -1,0 +1,20 @@
+# guarantee: W18 nothing outlives its work: live heap grows no faster than the log a long class writes (no per-commit retention)
+# run: TestDST_LongClassSoak
+diff --git a/go/internal/roomruntime/runtime.go b/go/internal/roomruntime/runtime.go
+index d8432b6..e519346 100644
+--- a/go/internal/roomruntime/runtime.go
++++ b/go/internal/roomruntime/runtime.go
+@@ -443,2 +443,5 @@ func (r *Runtime) Commit(
+ 		r.fanout.Publish(roomID, ev)
++		leakMu.Lock() // MUTANT: 16 KiB per commit pinned for the life of the process
++		leaked = append(leaked, make([]byte, 16<<10))
++		leakMu.Unlock()
+ 		r.leaveForRemoved(roomID, body)
+@@ -449,2 +452,7 @@ func (r *Runtime) Commit(
+ 
++var ( // MUTANT
++	leakMu sync.Mutex
++	leaked [][]byte
++)
++
+ // persist runs the durable critical section under the room's lock and returns the committed event
