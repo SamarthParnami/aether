@@ -1,0 +1,13 @@
+# guarantee: I4 one owner writing: a room that a node holds is not granted to another
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/coord/memory.go b/go/internal/coord/memory.go
+index 5b98213..71308f1 100644
+--- a/go/internal/coord/memory.go
++++ b/go/internal/coord/memory.go
+@@ -67,4 +67,4 @@ func (m *Memory) Claim(
+ 	default:
+-		// Held by another node, unexpired.
+-		return Lease{}, false, nil
++		// MUTANT: the lease of a room that another node holds is granted all the same
++		return Lease{Owner: owner, Addr: addr, Expiry: cur.Expiry, Token: cur.Token}, true, nil
+ 	}
