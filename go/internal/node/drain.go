@@ -66,9 +66,9 @@ type drainPlan struct {
 //     trickle rather than a herd;
 //  7. stop the RPC server, which ends the owner streams other gateways hold to this node;
 //  8. Runtime.Shutdown — release every lease so survivors claim at once instead of after the TTL.
-//     Shutdown stops at ctx by itself, unless the lease store ignores ctx: then it is abandoned at
-//     the deadline, and the drain returns ErrDrainTimeout, rather than hanging past
-//     AETHER_DRAIN_TIMEOUT.
+//     Shutdown stops at ctx by itself and says which rooms it could not release. If the lease store
+//     ignores ctx it does not: then it is abandoned abandonGrace after the deadline, rather than
+//     hanging past AETHER_DRAIN_TIMEOUT. Either way the drain returns ErrDrainTimeout.
 //
 // Steps 1–6 run under a context that ends leaseReserve before ctx does, and step 7 under one that
 // ends half of it before, so a stuck client close, a wedged RPC connection or a slow store can never
@@ -190,12 +190,19 @@ func callBounded(ctx context.Context, d time.Duration, fn func(context.Context) 
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		if d <= 0 {
-			return fmt.Errorf("abandoned at the deadline: %w", ctx.Err())
-		}
+	}
+	if d > 0 {
 		return fmt.Errorf("abandoned after %v: %w", d, ctx.Err())
 	}
+	// A fn that honours its context returns now too, and its error says more than this one.
+	if finished, err := waitFor(done, abandonGrace); finished {
+		return err
+	}
+	return fmt.Errorf("abandoned at the deadline: %w", ctx.Err())
 }
+
+// abandonGrace is how long callBounded gives a call without a cap of its own to answer that ctx has ended.
+const abandonGrace = 250 * time.Millisecond
 
 // stopRPC closes the RPC listener and ends every in-flight RPC, in bounded time.
 //

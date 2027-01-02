@@ -542,8 +542,12 @@ func TestBroadcastNeverPlacesARoom(t *testing.T) {
 	// Polling for the lease instead watched a 300ms window, which a loaded machine can miss.
 	c.commit(ctx, "room-1", 1, "k", "v")
 	for {
-		ev := c.mustRecv(ctx).GetEvent()
-		if ev.GetOriginClientSeq() == 1 && ev.GetOriginClientId() == joined.GetClientId() {
+		m := c.mustRecv(ctx)
+		if m.GetNack().GetReason() == aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
+			c.commit(ctx, "room-1", 1, "k", "v") // the lease ran out under it: send it again, as the SDK does
+			continue
+		}
+		if ev := m.GetEvent(); ev.GetOriginClientSeq() == 1 && ev.GetOriginClientId() == joined.GetClientId() {
 			break
 		}
 	}

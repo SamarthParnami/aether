@@ -149,7 +149,8 @@ release (PR #51). The steps are:
 Steps 1–6 run under a deadline that ends `min(5s, timeout/4)` before the budget, and step 7 under
 one that ends half of that before. A drain that runs out of time therefore still releases its leases.
 The process exits 0 on a clean drain. It exits 1 if any step failed (for example a release error), if
-the drain timed out, or on a second signal.
+the drain timed out, or on a second signal. If it is still there 2 s after `AETHER_DRAIN_TIMEOUT`, it
+exits 1 without waiting for the rest.
 
 ## Chaos build (`-tags chaos`)
 
