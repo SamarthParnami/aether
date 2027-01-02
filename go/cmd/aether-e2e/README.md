@@ -16,6 +16,7 @@ cd go && go run ./cmd/aether-e2e -addr 127.0.0.1:8080 -data ../.dev/e2e
 |---|---|
 | `/v1/ws?access_token=…` | the client WebSocket |
 | `POST /v1/dev/mint` | `{sub, name, role, rooms, ttl_seconds}` → `{token, expires_at}` |
+| `GET /v1/dev/log?room=…` | `{events}`: every event the room was ever given, as Protobuf in base64, also those it has dropped since |
 | `GET /healthz` | 200 once it serves |
 
 One server per data directory: a second one refuses to start. Delete the directory to start over; the

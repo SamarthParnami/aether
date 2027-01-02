@@ -1,5 +1,5 @@
 {
-  "description": "Golden vectors for the classroom events (slide_set, mute_set, hand_raise, admin_override). The Go fold and the TS reducer must both reach `expected` by folding `events` in order on top of `snapshot` (genesis when absent). snapshot and expected are RoomState, events are EventBody, all as protobuf JSON.",
+  "description": "Golden vectors for the classroom events (slide_set, mute_set, hand_raise, admin_override, removal_set). The Go fold and the TS reducer must both reach `expected` by folding `events` in order on top of `snapshot` (genesis when absent). snapshot and expected are RoomState, events are EventBody, all as protobuf JSON.",
   "cases": [
     {
       "name": "no events",
@@ -1286,6 +1286,248 @@
       },
       "events": [],
       "expected": {}
+    },
+    {
+      "name": "removal_set: the removed are kept in the order they went",
+      "events": [
+        {
+          "removalSet": {
+            "participantId": "p2",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p2",
+            "removed": true
+          }
+        }
+      ],
+      "expected": {
+        "removed": ["p2", "p1"]
+      }
+    },
+    {
+      "name": "removal_set: letting somebody back in keeps the others",
+      "events": [
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p2",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p3",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p2",
+            "removed": false
+          }
+        }
+      ],
+      "expected": {
+        "removed": ["p1", "p3"]
+      }
+    },
+    {
+      "name": "removal_set: removed again after being let back in goes to the back",
+      "events": [
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p2",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": false
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": true
+          }
+        }
+      ],
+      "expected": {
+        "removed": ["p2", "p1"]
+      }
+    },
+    {
+      "name": "removal_set: letting in somebody who was not removed changes nothing",
+      "events": [
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p9",
+            "removed": false
+          }
+        }
+      ],
+      "expected": {
+        "removed": ["p1"]
+      }
+    },
+    {
+      "name": "removal_set: nobody named changes nothing",
+      "events": [
+        {
+          "removalSet": {
+            "participantId": "",
+            "removed": true
+          }
+        }
+      ],
+      "expected": {}
+    },
+    {
+      "name": "removal_set: the last one let back in leaves nobody removed",
+      "events": [
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": false
+          }
+        }
+      ],
+      "expected": {}
+    },
+    {
+      "name": "removal_set: a raised hand goes down with its owner, and stays down",
+      "events": [
+        {
+          "handRaise": {
+            "participantId": "p1",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p2",
+            "raised": true
+          }
+        },
+        {
+          "handRaise": {
+            "participantId": "p3",
+            "raised": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p2",
+            "removed": true
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p2",
+            "removed": false
+          }
+        }
+      ],
+      "expected": {
+        "raisedHands": ["p1", "p3"]
+      }
+    },
+    {
+      "name": "removal_set: mutes and pins stay as they are",
+      "events": [
+        {
+          "muteSet": {
+            "participantId": "p1",
+            "muted": true
+          }
+        },
+        {
+          "adminOverride": {
+            "reason": "quiet",
+            "mute": {
+              "participantId": "p1",
+              "muted": true
+            }
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": true
+          }
+        }
+      ],
+      "expected": {
+        "mutes": {
+          "p1": true
+        },
+        "overrides": {
+          "mutes": {
+            "p1": {
+              "muted": true,
+              "reason": "quiet"
+            }
+          }
+        },
+        "removed": ["p1"]
+      }
+    },
+    {
+      "name": "mid-stream snapshot: removals fold on top of it",
+      "snapshot": {
+        "raisedHands": ["p3"],
+        "removed": ["p1", "p2"]
+      },
+      "events": [
+        {
+          "removalSet": {
+            "participantId": "p1",
+            "removed": false
+          }
+        },
+        {
+          "removalSet": {
+            "participantId": "p3",
+            "removed": true
+          }
+        }
+      ],
+      "expected": {
+        "removed": ["p2", "p3"]
+      }
     }
   ]
 }

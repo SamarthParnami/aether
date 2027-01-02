@@ -4,15 +4,16 @@
 # runs, the newest snapshot is the only record of the state below the log floor, so snapshots are
 # protected exactly like the log.
 #
-# log retention (docs/09-cost.md §4 #7): TTL is enabled on the attribute `expires_at`, but it is
-# inert unless the logstore adapter writes that attribute, which it does only when the owner sets
-# AETHER_LOG_RETENTION. That is unset by default, so nothing is ever deleted. Retention is a
-# product decision (audit period, DPDP minimisation for minors). When it is set, the adapter must
-# never stamp the META row (room_seq 0), and must never let an event expire unless a retained
-# snapshot covers it. Cost: keeping everything grows ≈ 51 GB/month at 1,000 classes, ≈ $26/month
-# more each month (storage $0.285 + PITR $0.228 per GB-month, Mumbai); 30-day retention holds it
-# at ≈ $19/month.
-#
+# log retention (D-RET, docs/09-cost.md §4 #7): TTL is enabled on `expires_at` (epoch seconds) on
+# both the log and the snapshots table. The logstore adapter stamps it on every item it writes
+# (each event, the META row, each snapshot) at write time, at the owner's clock + retention:
+# AETHER_LOG_RETENTION, default 360h (15 days); 0 writes no expiry, so nothing is ever deleted.
+# META's expiry only moves forward and outlives the room's other items; while a class is running
+# its events and newest snapshot are re-stamped, so DynamoDB deletes a room only once it has been
+# out of use for the whole retention period. Stamping rides on writes already paid for, and TTL
+# deletes are free. Cost: 15 days holds storage + PITR at ≈ $6/month at 1,000 classes (≈ 25 GB),
+# against ≈ $19 at 30 days and ≈ +$26/month for every month if kept forever.
+
 # leases: never deleted, so no TTL. A lease row's `token` is the room's fencing epoch on the log and
 # must rise forever; reaping the row would reset it to whatever the next claim seeds. Keeping every
 # row costs ~100 B per room ever leased: 10M rooms ≈ 1 GB ≈ $0.25/month of storage. (If coord writes
@@ -27,7 +28,7 @@ locals {
   # pitr: point-in-time recovery · protect: deletion protection · ttl: DynamoDB TTL attribute, or null.
   tables = {
     log       = { hash_key = "room_id", range_key = "room_seq", pitr = true, protect = true, ttl = "expires_at" }
-    snapshots = { hash_key = "room_id", range_key = "snap_seq", pitr = true, protect = true, ttl = null }
+    snapshots = { hash_key = "room_id", range_key = "snap_seq", pitr = true, protect = true, ttl = "expires_at" }
     leases    = { hash_key = "room_id", range_key = null, pitr = false, protect = true, ttl = null }
     members   = { hash_key = "node_id", range_key = null, pitr = false, protect = false, ttl = "ttl" }
   }

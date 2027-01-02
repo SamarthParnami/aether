@@ -25,8 +25,10 @@ import (
 // so a failing seed replays bit-for-bit forever.
 //
 // What this exercises now: ownership failover under churn — a dead owner's lease lapses and a
-// survivor re-homes the room from the log, and a revived owner with stale memory is caught by
-// the conditional-append backstop and rebuilds. It also models the LOST ACK: with some
+// survivor re-homes the room from the log, and a revived owner with stale memory that takes the
+// room again does so under a NEW lease token, so it drops the stale copy, fences the log and
+// rebuilds before serving — it never even reaches the conditional-append backstop (a conflict here
+// would mean a stale copy was used, and fails the sweep). It also models the LOST ACK: with some
 // probability a client never sees its commit fanned back (its owner died right after persisting)
 // and retries the same (client_id, client_seq); dedup must reject the replay so it never lands a
 // second time. Network-level faults on the client↔gateway path (drop / reorder / duplicate,
@@ -41,8 +43,9 @@ import (
 //   - convergence: a fresh node re-homing from the log alone rebuilds head == N.
 //
 // And asserted ONCE across the whole sweep (so the chaos can't silently degrade to a green
-// happy-path run): every failure path — stale-reclaim conflict, survivor takeover, dead-owner
-// backoff, lost-ack dedup — fired at least once.
+// happy-path run): every failure path — stale re-claim, survivor takeover, dead-owner backoff,
+// lost-ack dedup — fired at least once, and no commit ever met a conflict or a fence (both mean a
+// node wrote from a copy or a term it should already have discarded).
 
 const (
 	dstNodes    = 3
@@ -64,8 +67,15 @@ func TestDST_FailoverConvergence(t *testing.T) {
 	// Teeth check: fail if any failure path stopped firing across the sweep. Without this a
 	// routing/timing tweak (or a subtle bug that stops nodes ever conflicting) could quietly
 	// turn this into a green happy-path run that proves nothing.
-	if total.conflict == 0 {
-		t.Error("no stale-reclaim conflicts in the sweep — the conditional-append backstop was never exercised")
+	if total.staleReclaim == 0 {
+		t.Error("no stale re-claims in the sweep — a revived node never took the room back after others wrote")
+	}
+	// With fencing a re-claim is a new term: the stale copy is dropped and rebuilt from the log
+	// after the fence, so the old backstop paths must now be unreachable in this (synchronous)
+	// model. ErrFenced needs a writer stalled ACROSS a takeover — TestDST_FrozenWriterIsFenced.
+	if total.conflict != 0 || total.fenced != 0 {
+		t.Errorf("%d conflicts and %d fenced commits in the sweep — a node wrote from a stale copy or term",
+			total.conflict, total.fenced)
 	}
 	if total.takeover == 0 {
 		t.Error("no survivor takeovers in the sweep — failover was never exercised")
@@ -76,21 +86,25 @@ func TestDST_FailoverConvergence(t *testing.T) {
 	if total.dedup == 0 {
 		t.Error("no lost-ack replays deduplicated in the sweep — exactly-once was never exercised")
 	}
-	t.Logf("teeth over 120 seeds: conflict=%d takeover=%d wait=%d dedup=%d",
-		total.conflict, total.takeover, total.wait, total.dedup)
+	t.Logf("teeth over 120 seeds: staleReclaim=%d takeover=%d wait=%d dedup=%d conflict=%d fenced=%d",
+		total.staleReclaim, total.takeover, total.wait, total.dedup, total.conflict, total.fenced)
 }
 
 // chaosCounts tallies the interesting transitions a scenario actually exercised, so the test
 // can prove the chaos still has teeth instead of trusting it does.
 type chaosCounts struct {
-	conflict int // stale-reclaim hit logstore.ErrConflict and rebuilt
-	takeover int // a survivor claimed a free/lapsed room and re-homed it
-	wait     int // a client backed off because the owner was dead but still leased
-	dedup    int // a lost-ack retry was rejected by dedup (no second log entry)
+	staleReclaim int // a node that wrote earlier committed again after another node had written
+	conflict     int // a commit hit logstore.ErrConflict (must stay 0: see the teeth check)
+	fenced       int // a commit hit logstore.ErrFenced (must stay 0 here: nothing stalls mid-commit)
+	takeover     int // a survivor claimed a free/lapsed room and re-homed it
+	wait         int // a client backed off because the owner was dead but still leased
+	dedup        int // a lost-ack retry was rejected by dedup (no second log entry)
 }
 
 func (c *chaosCounts) add(o chaosCounts) {
+	c.staleReclaim += o.staleReclaim
 	c.conflict += o.conflict
+	c.fenced += o.fenced
 	c.takeover += o.takeover
 	c.wait += o.wait
 	c.dedup += o.dedup
@@ -149,6 +163,8 @@ func runFailoverScenario(t *testing.T, seed int64) chaosCounts {
 	// them (which is room_seq order, since the log is appended strictly increasing).
 	var applied []ack
 	remaining := dstOps
+	wrote := map[string]bool{} // nodes that have committed to the room
+	lastWriter := ""
 
 	// Per-client op plans: client -> bodies, where seq i+1 is bodies[i]. Each client submits its
 	// ops strictly in order, one in flight at a time (advance only after the current op is
@@ -209,9 +225,13 @@ func runFailoverScenario(t *testing.T, seed int64) chaosCounts {
 		ev, ok, err := nodes[target].Commit(ctx, room, op.client, op.seq, op.body)
 		switch {
 		case errors.Is(err, roomruntime.ErrNotOwner), errors.Is(err, logstore.ErrConflict):
-			// Lost ownership or a stale-memory conflict (rebuilt by the runtime) — retry shortly.
+			// Lost ownership, fenced out by a newer owner (also ErrNotOwner), or a stale-memory
+			// conflict (rebuilt by the runtime) — retry shortly.
 			if errors.Is(err, logstore.ErrConflict) {
 				c.conflict++
+			}
+			if errors.Is(err, logstore.ErrFenced) {
+				c.fenced++
 			}
 			s.Schedule(dstTick, func() { attempt(op, isRetry) })
 		case err != nil:
@@ -222,6 +242,10 @@ func runFailoverScenario(t *testing.T, seed int64) chaosCounts {
 				t.Fatalf("seed %d: lost-ack retry of %s/%d landed a second log entry", seed, op.client, op.seq)
 			}
 			applied = append(applied, ack{ev.GetRoomSeq(), ev.GetOriginClientId(), ev.GetOriginClientSeq()})
+			if wrote[target] && lastWriter != target {
+				c.staleReclaim++ // its copy (if kept) predates another node's writes
+			}
+			wrote[target], lastWriter = true, target
 			// Model a lost ack: the owner persisted but the client never saw the fanned-back event
 			// (its owner may have died right after) and retries the SAME seq after a delay that can
 			// straddle a failover, before advancing. dedup must reject it — the retry's dedup is
@@ -274,14 +298,15 @@ func runFailoverScenario(t *testing.T, seed int64) chaosCounts {
 		t.Fatalf("seed %d: %d/%d ops never committed (sim drained early)", seed, remaining, dstOps)
 	}
 
-	assertLogIntegrity(t, seed, log, room, applied)
+	assertLogIntegrity(t, seed, log, co, s.Now(), room, applied)
 	return c
 }
 
 // assertLogIntegrity checks the durable log against the acknowledged commits: exactly-once,
 // no loss, contiguous total order, and that a fresh node re-homes to the same head.
 func assertLogIntegrity(
-	t *testing.T, seed int64, log *logstore.Memory, room string, applied []ack,
+	t *testing.T, seed int64, log *logstore.Memory, co coord.Coordinator, end time.Time,
+	room string, applied []ack,
 ) {
 	t.Helper()
 	ctx := context.Background()
@@ -320,10 +345,15 @@ func assertLogIntegrity(
 		t.Fatalf("seed %d: acks not in room_seq order", seed)
 	}
 
-	// Convergence: a brand-new node, sharing only the durable log, re-homes to the same head.
+	// Convergence: a brand-new node re-homes from the log to the same head. It shares the cluster's
+	// coordinator — a private one would grant it token 1, below the epoch the log has been fenced
+	// at, and the log would rightly refuse it — and its clock is one TTL past the run's end, so
+	// every lease has lapsed and its claim is a genuine takeover with the next token.
 	observer := roomruntime.New(log, fanout.NewMemory(),
 		roomruntime.WithNodeID("observer"),
-		roomruntime.WithCoordinator(coord.NewMemory()), // its own coord ⇒ it can always claim
+		roomruntime.WithCoordinator(co),
+		roomruntime.WithClock(func() time.Time { return end.Add(dstTTL) }),
+		roomruntime.WithLeaseTTL(dstTTL),
 	)
 	joined, err := observer.Join(ctx, room)
 	if err != nil {

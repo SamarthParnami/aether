@@ -11,3 +11,15 @@ gen/
 dist/
 coverage/
 .yarn/
+
+# Written by release-please, on one line
+.release-please-manifest.json
+
+# The sample app's generated parts
+examples/phone/android/
+examples/phone/ios/
+examples/phone/packed/
+examples/phone/results/
+
+# One step of a session per line, as the player writes them
+testdata/sessions/

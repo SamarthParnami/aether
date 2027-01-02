@@ -55,8 +55,9 @@ locals {
     # the room's META row (room_seq 0) plus a Put (the event here, or the snapshot below); Fence is
     # an UpdateItem of META; Head is a GetItem of META; Read/ReadWithEpochs are Queries.
     log = { sid = "AetherLog", actions = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"] }
-    # The Put half of WriteSnapshot; ReadSnapshot is a Query. Add DeleteItem when pruning lands.
-    snapshots = { sid = "AetherSnapshots", actions = ["dynamodb:PutItem", "dynamodb:Query"] }
+    # The Put half of WriteSnapshot, and the refresh pass's Update of the newest one; ReadSnapshot is a Query;
+    # PruneSnapshots deletes the older ones.
+    snapshots = { sid = "AetherSnapshots", actions = ["dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"] }
     # coord/dynamo: Claim, Renew and Release are conditional UpdateItems; Current is a GetItem.
     # No PutItem or DeleteItem: a lease row is never replaced or deleted, because its token is the
     # log's fencing epoch and must rise forever.
