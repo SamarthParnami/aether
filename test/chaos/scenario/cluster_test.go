@@ -16,14 +16,14 @@ import (
 // the truth, not a witness. Each one skips unless the test environment says the node serves the
 // backends it needs (AETHER_STORE=dynamodb, AETHER_REDIS_ADDR — see Needs).
 
-// epochNote logs what the log's epochs show of a takeover. Until the runtime writes the lease
-// token as the fencing epoch (#118) every row has epoch 0, so the checker's epoch-regression and
-// Takeovers cannot see an ownership change: a takeover is proven by the lease token (WaitTakeover)
-// and I4 by the conditional append (no duplicate-seq, no divergent event). Nothing is asserted on
-// the epochs until then.
-func epochNote(t *testing.T, rep check.Report) {
+// tookOver checks the takeover in the log itself: a new owner's first write carries a higher epoch
+// (its lease token, #118) than every row before it. The checker has made sure that no epoch goes back.
+func tookOver(t *testing.T, rep check.Report) {
 	t.Helper()
-	t.Logf("log epochs %d, takeovers %d, writer rows %d (epoch fencing lands with #118)", rep.Stats.Epochs, rep.Stats.Takeovers, rep.Stats.WriterRows)
+	t.Logf("log epochs %d, takeovers %d", rep.Stats.Epochs, rep.Stats.Takeovers)
+	if rep.Stats.Takeovers == 0 {
+		t.Errorf("the room was taken over, but every row in its log has the same epoch")
+	}
 }
 
 // burst has every student commit perStudent and returns once confirmedBefore commits (over the
@@ -65,7 +65,7 @@ func TestW01_OwnerKilledMidWrite(t *testing.T) {
 			c.Restart(owner)
 			c.Converge()
 			rep := c.Verify(check.Options{})
-			epochNote(t, rep)
+			tookOver(t, rep)
 			for _, i := range c.OnSlot(owner) {
 				if c.Students[i].Stats().Reconnects == 0 {
 					t.Errorf("s%d was on the killed gateway and never reconnected", i)
@@ -97,7 +97,7 @@ func TestW02_OwnerKilledAgainDuringRecovery(t *testing.T) {
 			c.Restart(second)
 			c.Converge()
 			rep := c.Verify(check.Options{})
-			epochNote(t, rep)
+			tookOver(t, rep)
 		})
 	}
 }
@@ -121,8 +121,8 @@ func TestW03_GatewayKilledMidWrite(t *testing.T) {
 			c.Restart(gw)
 			c.Converge()
 			rep := c.Verify(check.Options{})
-			// The room must stay with its owner. Before the runtime renews its lease (#101), an idle
-			// lease lapses and the same owner claims it again with a new token: not a move.
+			// The room must stay with its owner. On a slow machine its lease may run out between two
+			// renewals, and the same owner claims it again with a new token: not a move.
 			if now := c.Lease(); now.Owner != l.Owner {
 				t.Errorf("killing a gateway moved the room from %s to %s (token %d → %d)", l.Owner, now.Owner, l.Token, now.Token)
 			} else if now.Token != l.Token {
@@ -160,8 +160,8 @@ func TestW04_GatewayKilledAgain(t *testing.T) {
 			c.Restart(g2)
 			c.Converge()
 			c.Verify(check.Options{})
-			// The room must stay with its owner. Before the runtime renews its lease (#101), an idle
-			// lease lapses and the same owner claims it again with a new token: not a move.
+			// The room must stay with its owner. On a slow machine its lease may run out between two
+			// renewals, and the same owner claims it again with a new token: not a move.
 			if now := c.Lease(); now.Owner != l.Owner {
 				t.Errorf("killing gateways moved the room from %s to %s (token %d → %d)", l.Owner, now.Owner, l.Token, now.Token)
 			} else if now.Token != l.Token {
@@ -318,7 +318,7 @@ func TestW14_TwoOwnersAfterAFreeze(t *testing.T) {
 			}
 			c.Converge()
 			rep := c.Verify(check.Options{})
-			epochNote(t, rep)
+			tookOver(t, rep)
 			t.Logf("old owner: %v append conflicts, %v claims won", c.Metric(owner, "aether_log_append_conflicts_total"), c.Metric(owner, "aether_lease_claims_won_total"))
 		})
 	}
