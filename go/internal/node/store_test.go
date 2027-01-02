@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	coorddynamo "github.com/SamarthParnami/aether/go/internal/coord/dynamo"
 	"github.com/SamarthParnami/aether/go/internal/logstore/dynamolog"
+	"github.com/SamarthParnami/aether/go/internal/membership"
 	membershipdynamo "github.com/SamarthParnami/aether/go/internal/membership/dynamo"
 	"github.com/SamarthParnami/aether/go/internal/testinfra"
 )
@@ -699,6 +701,54 @@ func TestLogRetention(t *testing.T) {
 	}
 }
 
+// TestDeadMemberRowsAreDeleted: a node on DynamoDB deletes the rows of nodes that are long gone, and no others,
+// until its backends are closed.
+func TestDeadMemberRowsAreDeleted(t *testing.T) {
+	s := newDDBStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	b, err := openBackends(ctx, testConfig(t, "sweeper", s.env), 20*time.Millisecond, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	register := func(id string, ago time.Duration) {
+		t.Helper()
+		if _, err := b.Members.Register(ctx, membership.Node{ID: id, Addr: "10.0.0.1:7070"}, time.Now().Add(-ago), 6*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := func() []string {
+		t.Helper()
+		out, err := s.client().Scan(ctx, &dynamodb.ScanInput{TableName: aws.String(s.members), ConsistentRead: aws.Bool(true)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, it := range out.Items {
+			ids = append(ids, it["node_id"].(*types.AttributeValueMemberS).Value)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	register("alive", 0)
+	register("left-just-now", time.Minute)
+	register("long-gone", 2*time.Hour)
+	eventually(t, 10*time.Second, "the row of the node that is long gone to be deleted", func() bool {
+		return !slices.Contains(rows(), "long-gone")
+	})
+	if got := rows(); !slices.Equal(got, []string{"alive", "left-just-now"}) {
+		t.Fatalf("the members table has %v, want the rows that are not past their retention", got)
+	}
+	if err := b.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	register("long-gone", 2*time.Hour)
+	time.Sleep(200 * time.Millisecond) // ten sweeps
+	if !slices.Contains(rows(), "long-gone") {
+		t.Fatal("a row was deleted after the backends were closed")
+	}
+}
+
 // AETHER_LOG_RETENTION reaches the log adapter: an event appended through the node's own backends
 // expires that long after it was written, and 0 writes no expiry at all.
 func TestLogRetentionReachesTheLog(t *testing.T) {
@@ -711,10 +761,11 @@ func TestLogRetentionReachesTheLog(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, err := dynamoBackends(ctx, cfg, slog.New(slog.DiscardHandler))
+			b, err := dynamoBackends(ctx, cfg, 0, slog.New(slog.DiscardHandler))
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer func() { _ = b.Close(ctx) }()
 			room, before := "retention-"+retention.String(), time.Now()
 			if err := b.Log.Append(ctx, room, 1, 1, &aetherv1.Event{RoomSeq: 1}); err != nil {
 				t.Fatal(err)

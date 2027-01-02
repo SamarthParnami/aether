@@ -48,7 +48,7 @@ type options struct {
 	getenv   Getenv
 
 	onDrainClose func(paced bool) // test seam: called as the drain closes each client socket
-	reapEvery    time.Duration    // test seam: the in-memory registry's sweep interval (0 = default)
+	reapEvery    time.Duration    // test seam: how often dead member rows are deleted (0 = the store's default)
 	setDefault   bool             // withProcessLogger: make the node's logger the process default
 	viewBound    time.Duration    // test seam: how long Start waits to see itself (0 = Config.startViewBound)
 	revokeSpread time.Duration    // test seam: over how long a leaked secret's connections close (0 = default)
@@ -141,7 +141,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	var b Backends
 	if o.backends != nil {
 		b = *o.backends
-	} else if b, err = openBackends(ctx, cfg, cmp.Or(o.reapEvery, memoryReapInterval), log); err != nil {
+	} else if b, err = openBackends(ctx, cfg, o.reapEvery, log); err != nil {
 		if errors.Is(err, errNotWired) {
 			err = fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}

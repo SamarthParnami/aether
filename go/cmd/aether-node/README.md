@@ -114,12 +114,11 @@ claims with a higher token. `TestASecondProcessUnderTheSameNameCannotTakeALiveLe
 
 Restarts do not leak state. A lease row is per room, not per node, so it is taken over. A drained or
 lapsed membership row is kept for the registry's retention (1h, `membership.DefaultRetention`) and
-then deleted by the store's sweeper (DynamoDB's TTL deleter for the durable registry). Cost: one
-extra row per start. Every view read scans the rows still waiting for the sweeper, about 150 B
-each, so 25 of them add about 1 read unit per view read. DynamoDB's TTL deleter can lag behind the
-TTL (AWS says "within a few days"), so a fleet of 30 nodes that deploys daily can carry around 60
-stale rows: about +3 read units per view, ≲ $30/month at a 2s view refresh on 30 nodes. If that
-matters, the durable registry can delete a drained row itself; a new start never reuses it.
+then deleted. With `AETHER_STORE=dynamodb` every node does that about once an hour
+(`membership.RunSweeper`), on DynamoDB's clock and with a condition, so that it never deletes a live
+row; DynamoDB's own TTL deleter, which can take days, is the backstop. Cost: one extra row per start,
+which every view read scans for an hour or two, about 150 B each, and well under $0.01 per node-month
+for the sweeps.
 
 ## Drain (SIGTERM / SIGINT)
 
