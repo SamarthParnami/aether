@@ -3,23 +3,20 @@
 // fault-injecting WebSocket proxy. After the faults, the class heals, converges and is judged by
 // the history checker.
 //
-// The checker needs each room's log, the only truth. Where the node keeps it in DynamoDB
-// (AETHER_STORE=dynamodb), the scenario reads it straight from DynamoDB Local; with the in-memory
-// store it falls back to a witness: a client connected to the node directly (no proxy, no faults)
-// that joins before the first commit and records every event. Against a witness, "lost" means no
-// client — not even a faultless one — saw a confirmed commit; the I1/I4 log checks get their full
-// meaning only against DynamoDB. [Class.TruthKind] says which one a run used.
+// The checker needs each room's log, the only truth. A [Cluster] (several nodes on one DynamoDB Local)
+// reads it there. A [Class] (one node with its store in memory) has a witness instead: a client connected
+// to the node directly (no proxy, no faults) that joins before the first commit and records every event.
+// Against a witness, "lost" means no client, not even a faultless one, saw a confirmed commit, and nothing
+// says which owner wrote an event.
 package scenario
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -51,6 +48,13 @@ type Config struct {
 	CommitRetry time.Duration
 	// SlowRead makes the named students slow readers (sleep after every frame).
 	SlowRead map[int]time.Duration
+	// JWT signs every client in with a real HS256 token, verified by the node's production sign-in path,
+	// instead of dev sign-in (?principal=). Each client mints a fresh token for its room on every dial, as
+	// an app refreshes one.
+	JWT bool
+	// TokenTTL is the lifetime of the token student i gets on each dial (default 10 minutes). A
+	// short one expires mid-class: the node closes the connection with 4401 at exp + its leeway.
+	TokenTTL map[int]time.Duration
 }
 
 // Class is one running scenario.
@@ -66,6 +70,8 @@ type Class struct {
 	Proxy    *faultproxy.WSProxy
 	Students []*goclient.Client
 	Witness  *goclient.Client
+	// Auth mints the class's sign-in tokens (nil without Config.JWT).
+	Auth *Issuer
 
 	mu       sync.Mutex
 	commits  map[*goclient.Client][]uint64 // client_seqs each student committed
@@ -91,7 +97,13 @@ func New(t testing.TB, cfg Config) *Class {
 	c := &Class{t: t, cfg: cfg, ctx: ctx, stop: stop, commits: map[*goclient.Client][]uint64{}, nodeLogs: map[string][]byte{}}
 	t.Cleanup(c.close)
 
-	node, err := nodeproc.Start(t, nodeproc.Config{Binary: nodeproc.Binary(t), Name: "n1", Env: cfg.NodeEnv})
+	env := map[string]string{}
+	if cfg.JWT {
+		c.Auth = newIssuer(t)
+		maps.Copy(env, c.Auth.Env(writeSecret(t, 32)))
+	}
+	maps.Copy(env, cfg.NodeEnv)
+	node, err := nodeproc.Start(t, nodeproc.Config{Binary: nodeproc.Binary(t), Name: "n1", Env: env})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +115,11 @@ func New(t testing.TB, cfg Config) *Class {
 	c.Proxy = p
 
 	// The witness joins first, straight to the node, so it sees every event from room_seq 1.
-	c.Witness = c.client("witness", "ws://"+node.HTTP+"/v1/ws", 0)
+	c.Witness = c.client("witness", "ws://"+node.HTTP+"/v1/ws", 0, 0)
 	c.Witness.Start(ctx)
 	c.waitJoined(c.Witness)
 	for i := range cfg.Students {
-		s := c.client(fmt.Sprintf("s%d", i), p.URL()+"/v1/ws", cfg.SlowRead[i]) // the proxy keeps the path
+		s := c.client(fmt.Sprintf("s%d", i), p.URL()+"/v1/ws", cfg.SlowRead[i], cfg.TokenTTL[i]) // the proxy keeps the path
 		c.Students = append(c.Students, s)
 		s.Start(ctx)
 	}
@@ -117,10 +129,10 @@ func New(t testing.TB, cfg Config) *Class {
 	return c
 }
 
-func (c *Class) client(name, url string, slow time.Duration) *goclient.Client {
+func (c *Class) client(name, url string, slow, tokenTTL time.Duration) *goclient.Client {
 	h := http.Header{}
 	h.Set(faultproxy.StreamHeader, name)
-	return goclient.New(goclient.Config{
+	cfg := goclient.Config{
 		URLs:        []string{url + "?principal=" + name},
 		Header:      h,
 		Room:        c.cfg.Room,
@@ -128,7 +140,21 @@ func (c *Class) client(name, url string, slow time.Duration) *goclient.Client {
 		Rand:        rand.New(rand.NewPCG(c.cfg.Seed, hash(name))),
 		CommitRetry: c.cfg.CommitRetry,
 		SlowRead:    slow,
-	})
+	}
+	if c.Auth != nil {
+		if tokenTTL == 0 {
+			tokenTTL = 10 * time.Minute
+		}
+		cfg.URLs = []string{url}
+		cfg.Header = nil
+		cfg.HeaderFunc = func() http.Header { // a fresh token on every dial
+			// The writers commit kv_set, which the classroom policy allows staff only.
+			h := bearer(c.Auth.Tutor(name, tokenTTL, c.cfg.Room))
+			h.Set(faultproxy.StreamHeader, name)
+			return h
+		}
+	}
+	return goclient.New(cfg)
 }
 
 func hash(s string) uint64 {
@@ -142,7 +168,12 @@ func hash(s string) uint64 {
 
 // bound is how long anything that must happen may take on a loaded machine. Reaching it fails
 // the scenario; it is never a sleep.
-const bound = 90 * time.Second
+var bound = func() time.Duration {
+	if os.Getenv("AETHER_CHAOS_NODE_RACE") == "1" {
+		return 4 * time.Minute // everything takes three times as long
+	}
+	return 90 * time.Second
+}()
 
 func (c *Class) waitJoined(cl *goclient.Client) {
 	c.t.Helper()
@@ -282,14 +313,6 @@ func (c *Class) describe() string {
 	return b.String()
 }
 
-// TruthKind is "dynamodb" when the log was read from DynamoDB, "witness" otherwise.
-func (c *Class) TruthKind() string {
-	if c.cfg.NodeEnv["AETHER_STORE"] == "dynamodb" {
-		return "dynamodb"
-	}
-	return "witness"
-}
-
 // Verify stops every driver, reads the truth and runs the checker. Any violation fails the test;
 // the report is returned for the scenario's own "teeth" assertions (that its faults happened).
 func (c *Class) Verify(opts check.Options) check.Report {
@@ -317,20 +340,15 @@ func (c *Class) Verify(opts check.Options) check.Report {
 	// must be one of theirs: a row attributed to nobody is a write from nowhere.
 	opts.StrictAttribution = true
 
-	var truth map[string][]check.LogEntry
-	if c.TruthKind() == "dynamodb" {
-		c.t.Fatal("scenario: a Class is judged by what its witness saw; use NewCluster for the DynamoDB log")
-	} else {
-		var err error
-		if truth, err = witnessLog(c.cfg.Room, witness); err != nil {
-			c.t.Fatal(err)
-		}
-		// Events carry no fencing epoch, so a witness's log has none: I4 (one writing owner) is
-		// judged only against the DynamoDB log.
-		opts.AllowMissingEpoch = true
+	truth, err := witnessLog(c.cfg.Room, witness)
+	if err != nil {
+		c.t.Fatal(err)
 	}
+	// Events carry no fencing epoch, so a witness's log has none: I4 (one writing owner) is judged only
+	// against the DynamoDB log of a Cluster.
+	opts.AllowMissingEpoch = true
 	rep := check.Check(check.Input{Logs: truth, Clients: clients, NodeLogs: logs, Options: opts})
-	c.t.Logf("checker (truth: %s): %d violations; stats %+v", c.TruthKind(), len(rep.Violations), rep.Stats)
+	c.t.Logf("checker (truth: the witness): %d violations; stats %+v", len(rep.Violations), rep.Stats)
 	if err := rep.Err(); err != nil {
 		c.t.Fatalf("seed %d: %v", c.cfg.Seed, err)
 	}
@@ -365,41 +383,23 @@ func witnessLog(room string, w history.Client) (map[string][]check.LogEntry, err
 	return map[string][]check.LogEntry{room: entries}, nil
 }
 
-// dumpArtifacts writes every history (JSONL) and every node's output into
-// $AETHER_CHAOS_ARTIFACTS/<test>/ when the test failed, so a failing seed can be read after the
-// fact (CI uploads the directory).
 func (c *Class) dumpArtifacts() {
-	dir := os.Getenv("AETHER_CHAOS_ARTIFACTS")
-	if dir == "" || !c.t.Failed() {
-		return
-	}
-	dir = filepath.Join(dir, strings.NewReplacer("/", "_", " ", "_").Replace(c.t.Name()))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		c.t.Logf("artifacts: %v", err)
-		return
-	}
+	var clients []history.Client
 	for _, cl := range c.all() {
-		if cl == nil {
-			continue
+		if cl != nil {
+			clients = append(clients, cl.History())
 		}
-		h := cl.History()
-		var b bytes.Buffer
-		_ = history.WriteJSONL(&b, h.Records)
-		_ = os.WriteFile(filepath.Join(dir, h.Name+".jsonl"), b.Bytes(), 0o644)
 	}
 	c.mu.Lock()
-	watched := slices.Clone(c.watched)
+	watched, outputs := slices.Clone(c.watched), maps.Clone(c.nodeLogs)
 	c.mu.Unlock()
-	for _, f := range watched {
-		h := f()
-		var b bytes.Buffer
-		_ = history.WriteJSONL(&b, h.Records)
-		_ = os.WriteFile(filepath.Join(dir, h.Name+".jsonl"), b.Bytes(), 0o644)
+	for _, h := range watched {
+		clients = append(clients, h())
 	}
 	if c.Node != nil {
-		_ = os.WriteFile(filepath.Join(dir, c.Node.Name()+".log"), []byte(c.Node.Output()), 0o644)
+		outputs[c.Node.Name()] = []byte(c.Node.Output())
 	}
-	c.t.Logf("artifacts in %s", dir)
+	writeArtifacts(c.t, clients, outputs, nil)
 }
 
 // Watch adds a driver the class did not start (a TS or old-SDK client) to the failure artifacts.
