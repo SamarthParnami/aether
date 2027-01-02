@@ -56,11 +56,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/phone-setup
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
       - name: Build the app
         working-directory: examples/phone/android
         run: ./gradlew --no-daemon assembleRelease -PreactNativeArchitectures=x86_64
@@ -80,7 +80,7 @@ jobs:
           script: |
             adb install examples/phone/android/app/build/outputs/apk/release/app-release.apk
             yarn phone test android
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !success() }}
         with:
           name: android-results
@@ -94,7 +94,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/phone-setup
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -130,7 +130,7 @@ jobs:
           top -l 2 -n 10 -o cpu -stats command,cpu,mem | tail -11 # the first sample says 0% for all
       - name: Test
         run: yarn phone test ios
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: ${{ !success() }}
         with:
           name: ios-results
