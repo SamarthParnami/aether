@@ -114,9 +114,9 @@ func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 	t.Logf("cluster seed %d, room %s, %d nodes, %d students", cfg.Seed, cfg.Room, cfg.Nodes, cfg.Students)
 	ctx, stop := context.WithCancel(context.Background())
 	c := &Cluster{t: t, cfg: cfg, ctx: ctx, stop: stop, commits: map[*goclient.Client][]uint64{}, nodeLogs: map[string][]byte{}, ids: map[*nodeproc.Node]string{}}
-	t.Cleanup(c.close)
-
 	c.DDB = testenv.DynamoDB(t)
+	t.Cleanup(c.close) // runs before DynamoDB Local stops, and can still read the log
+
 	r, err := check.NewDynamoReader(ctx, c.DDB)
 	if err != nil {
 		t.Fatal(err)
@@ -485,6 +485,22 @@ func (c *Cluster) head(ctx context.Context) uint64 {
 		h = max(h, e.Seq)
 	}
 	return h
+}
+
+// WaitWrittenBy waits until the log has a row of the owner whose token this is. (A commit that is confirmed
+// after a takeover may still be the owner's before.)
+func (c *Cluster) WaitWrittenBy(token uint64) {
+	c.t.Helper()
+	for deadline := time.Now().Add(bound); ; time.Sleep(10 * time.Millisecond) {
+		for _, e := range c.Log(c.ctx) {
+			if e.Epoch == token {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			c.t.Fatalf("the owner with token %d wrote nothing\n%s", token, c.describe())
+		}
+	}
 }
 
 // Log is the room's log as it is in DynamoDB now.

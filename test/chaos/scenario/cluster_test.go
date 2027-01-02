@@ -86,7 +86,7 @@ func TestCluster_W01_OwnerKilledMidWrite(t *testing.T) {
 }
 
 // W02: the owner is killed mid-write, and the node that takes over is killed too, as soon as it has
-// confirmed something: mid-recovery, while students resend to it. The third node takes over from a log
+// written something: mid-recovery, while students resend to it. The third node takes over from a log
 // that two owners have written.
 func TestCluster_W02_OwnerKilledAgainDuringRecovery(t *testing.T) {
 	for _, seed := range clusterSeeds(t) {
@@ -99,7 +99,7 @@ func TestCluster_W02_OwnerKilledAgainDuringRecovery(t *testing.T) {
 			c.KillMidWrite(first)
 			c.CommitAll(2)
 			second, l2 := c.WaitTakeover(l1.Token)
-			c.WaitConfirmedAtLeast(c.confirmed() + 1)
+			c.WaitWrittenBy(l2.Token)
 			c.KillMidWrite(second)
 			c.CommitAll(2)
 			third, l3 := c.WaitTakeover(l2.Token)
