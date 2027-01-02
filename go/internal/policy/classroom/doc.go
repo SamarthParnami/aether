@@ -21,7 +21,7 @@
 //     whole, and every reader that knows member 6 would fold the student's bytes as that event;
 //   - a oneof member that has no rule in this package. TestEveryBodyKindHasAnExplicitDecision fails
 //     when a member is added to events.proto without one;
-//   - a hand, mute, cursor or presence body whose participant_id is empty, and an admin_override
+//   - a hand, mute, removal, cursor or presence body whose participant_id is empty, and an admin_override
 //     that folds to nothing (no action, a nil slide pin, a mute pin or release naming no participant,
 //     a release with no target or slide=false). Each would only spend a log write.
 //
@@ -59,6 +59,10 @@
 //	hand_raise      raise other              deny      deny      allow
 //	hand_raise      lower other              deny      allow     allow
 //	admin_override  pin slide/mute, release  deny      deny      allow
+//	removal_set     remove, or let back in   deny      deny      allow
+//
+// Nobody can remove a backend ("service:…"): it acts in the room without being in it, and could not let
+// itself back in.
 //
 // kv_set carries no participant, so it is not per-participant state and stays staff-only. A student
 // may not even mute themselves: "unmute myself" would undo a tutor's mute. Muting a microphone
@@ -84,6 +88,11 @@
 // an admin too. An admin's presence about someone else may state any role events.proto defines (it
 // describes that person). A Role number events.proto does not define is denied for everyone. The
 // display name is not checked.
+//
+// Presence.interval_seconds (how often the sender beats) is not a policy input either: every row
+// above decides the same whatever it states. Its range is configurable (20–120 s by default) and the
+// gateway refuses a value outside it with Nack INVALID, before this policy runs. A deny here would
+// reach the client as PERMISSION_DENIED, which says "you may not", not "this frame is malformed".
 //
 // # Cost
 //

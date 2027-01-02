@@ -64,7 +64,7 @@ run "least_privilege_per_table" {
         {
           Sid      = "AetherSnapshots"
           Effect   = "Allow"
-          Action   = ["dynamodb:PutItem", "dynamodb:Query"]
+          Action   = ["dynamodb:DeleteItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:UpdateItem"]
           Resource = var.table_arns["snapshots"]
         },
         {

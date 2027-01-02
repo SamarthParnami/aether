@@ -1,6 +1,7 @@
 package roomcore
 
 import (
+	"slices"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -43,7 +44,7 @@ func TestSnapshotRestorePreservesDedup(t *testing.T) {
 // point plus the event tail reproduces the original room's state, seq, AND dedup.
 func TestProp_RestoreAndReplayReconstructsRoom(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
-		clients := []string{"x", "y"}
+		clients := []string{"x", "y", CallPrefix + "1", CallPrefix + "2"}
 		seqs := map[string]uint64{}
 
 		orig := New()
@@ -63,7 +64,7 @@ func TestProp_RestoreAndReplayReconstructsRoom(t *testing.T) {
 		// Build the room up to the split, snapshot it, then restore + replay the tail.
 		partial := New()
 		for _, e := range events[:k] {
-			partial.applyEvent(e)
+			partial.Follow(e)
 		}
 		rebuilt := RestoreAndReplay(partial.Snapshot(), events[k:])
 
@@ -75,6 +76,9 @@ func TestProp_RestoreAndReplayReconstructsRoom(t *testing.T) {
 		}
 		if !equalDedup(orig.dedup, rebuilt.dedup) {
 			t.Fatalf("dedup mismatch: orig=%v rebuilt=%v", orig.dedup, rebuilt.dedup)
+		}
+		if !slices.Equal(orig.calls, rebuilt.calls) {
+			t.Fatalf("calls mismatch: orig=%v rebuilt=%v", orig.calls, rebuilt.calls)
 		}
 	})
 }

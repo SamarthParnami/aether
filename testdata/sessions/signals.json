@@ -1,0 +1,30 @@
+{
+  "why": "Signals, for a room that asked for them.",
+  "do": [
+    {"join":"a","signals":true},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"says":{"ephemeral":{"roomId":"a","originClientId":"c1","body":{"cursor":{"participantId":"sam","x":0.5,"y":0.25,"slideIndex":2}}}}},
+    {"says":{"ephemeral":{"roomId":"a","originClientId":"c1","body":{"presence":{"participantId":"sam","displayName":"Sam","role":"ROLE_STUDENT"}}}}},
+    {"says":{"ephemeral":{"roomId":"a","originClientId":"c2","body":{"presence":{"participantId":"ola","displayName":"Ola","role":"ROLE_TEACHER","leaving":true}}}}},
+    {"says":{"ephemeral":{"roomId":"a","originClientId":"c3","body":{"presence":{"participantId":"x"}}}}},
+    {"says":{"ephemeral":{"roomId":"a","originClientId":"c1","body":{"kvSet":{"key":"k","value":"AQI="}}}}},
+    {"says":{"ephemeral":{"roomId":"a","originClientId":"c1","body":{}}}},
+    {"says":{"ephemeral":{"roomId":"b","originClientId":"c1","body":{"cursor":{"participantId":"sam"}}}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,{"signal":"cursor","clientId":"c1","participantId":"sam","x":0.5,"y":0.25,"slideIndex":2,"hidden":false}],
+      [0,{"signal":"presence","clientId":"c1","participantId":"sam","name":"Sam","role":"student","leaving":false}],
+      [0,{"signal":"presence","clientId":"c2","participantId":"ola","name":"Ola","role":"tutor","leaving":true}],
+      [0,{"signal":"presence","clientId":"c3","participantId":"x","name":"","role":null,"leaving":false}],
+      [0,{"signal":"value","clientId":"c1","key":"k","value":"AQI="}]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

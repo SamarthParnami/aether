@@ -8,6 +8,8 @@
 package roomcore
 
 import (
+	"strings"
+
 	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -18,7 +20,17 @@ type Room struct {
 	state   *aetherv1.RoomState
 	nextSeq uint64            // next room_seq to assign (starts at 1)
 	dedup   map[string]uint64 // client_id -> highest client_seq processed
+	calls   []string          // the client ids of the last MaxCalls one-off calls, oldest first; all in dedup too
+	partial bool              // see Partial
 }
+
+// CallPrefix starts the client id of a one-off call: a client whose only commit has client_seq 1.
+const CallPrefix = "call_"
+
+// MaxCalls is how many one-off calls a room remembers. Each is a client of its own, so without a limit
+// what a room has to remember, and to write with every snapshot, would grow with every call. It counts
+// calls and not time, so that every replay of the log forgets the same ones.
+const MaxCalls = 1000
 
 // New returns an empty room. room_seq numbering starts at 1.
 func New() *Room {
@@ -32,8 +44,19 @@ func New() *Room {
 // State returns the current materialized state. Callers must not mutate it.
 func (r *Room) State() *aetherv1.RoomState { return r.state }
 
+// CopyState returns a copy of the current state that is the caller's own.
+func (r *Room) CopyState() *aetherv1.RoomState { return cloneState(r.state) }
+
+// Mark returns the highest client_seq of that client that the room has (0 if none).
+func (r *Room) Mark(clientID string) uint64 { return r.dedup[clientID] }
+
 // Seq returns the highest room_seq assigned so far (0 if none).
 func (r *Room) Seq() uint64 { return r.nextSeq - 1 }
+
+// Partial reports whether something in the room's log, or in the snapshot it was restored from, has a kind or a
+// field that this version of the code does not know. The state is then as good as this version can make it, but
+// must not become a snapshot: a newer version would restore from it, and never see what it lacks.
+func (r *Room) Partial() bool { return r.partial }
 
 // Apply processes a durable commit.
 //
@@ -42,22 +65,42 @@ func (r *Room) Seq() uint64 { return r.nextSeq - 1 }
 // replayed/duplicate commit (client_seq <= the high-water mark for that client) is
 // ignored: it returns (nil, false) and leaves state and seq untouched. This is what
 // makes durable writes exactly-once across reconnect replays.
+//
+// It is Next and Follow in one, for a caller with no log in between.
 func (r *Room) Apply(clientID string, clientSeq uint64, body *aetherv1.EventBody) (*aetherv1.Event, bool) {
+	ev, ok := r.Next(clientID, clientSeq, body)
+	if ok {
+		r.Follow(ev)
+	}
+	return ev, ok
+}
+
+// Next returns the event that a commit becomes, with the next room_seq, or false for a duplicate. It changes
+// nothing: the room is as its log is, and the event is not in there yet. Once it is, Follow adds it.
+func (r *Room) Next(clientID string, clientSeq uint64, body *aetherv1.EventBody) (*aetherv1.Event, bool) {
 	if clientSeq <= r.dedup[clientID] {
 		return nil, false // duplicate
 	}
-
-	seq := r.nextSeq
-	r.nextSeq++
-	r.dedup[clientID] = clientSeq
-	fold(r.state, body)
-
 	return &aetherv1.Event{
-		RoomSeq:         seq,
+		RoomSeq:         r.nextSeq,
 		OriginClientId:  clientID,
 		OriginClientSeq: clientSeq,
 		Body:            body,
 	}, true
+}
+
+// mark records the highest client_seq of a client, and forgets the oldest call past MaxCalls.
+func (r *Room) mark(clientID string, clientSeq uint64) {
+	_, known := r.dedup[clientID]
+	r.dedup[clientID] = clientSeq
+	if known || !strings.HasPrefix(clientID, CallPrefix) {
+		return
+	}
+	r.calls = append(r.calls, clientID)
+	if len(r.calls) > MaxCalls {
+		delete(r.dedup, r.calls[0])
+		r.calls = r.calls[1:]
+	}
 }
 
 // Replay rebuilds state by folding events in order on top of a snapshot. It is pure:
@@ -92,6 +135,8 @@ func fold(state *aetherv1.RoomState, body *aetherv1.EventBody) {
 		foldHand(state, k.HandRaise)
 	case *aetherv1.EventBody_AdminOverride:
 		foldOverride(state, k.AdminOverride)
+	case *aetherv1.EventBody_RemovalSet:
+		foldRemoval(state, k.RemovalSet)
 	}
 }
 
