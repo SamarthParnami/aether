@@ -48,6 +48,28 @@ updates:
     ignore:
       - dependency-name: '@bufbuild/protobuf' # with its buf.gen.yaml pin, by hand
 
+  - package-ecosystem: npm # the sample app for phones, with a lockfile of its own
+    directory: '/examples/phone'
+    schedule:
+      interval: weekly
+      day: monday
+      time: '03:17'
+      timezone: Etc/UTC
+    open-pull-requests-limit: 2
+    commit-message:
+      prefix: 'chore(deps)'
+    groups:
+      phone:
+        patterns: ['*']
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: '@bufbuild/protobuf' # the same version as the SDK's, by hand
+      # The app is on the lowest React Native that the SDK supports, and these move with it, by hand.
+      - dependency-name: react
+      - dependency-name: react-native
+      - dependency-name: '@react-native/*'
+      - dependency-name: '@react-native-community/*'
+
   - package-ecosystem: terraform # infra/: validate-only, nothing is applied from this repo
     directories: ['/infra/terraform', '/infra/terraform/modules/*']
     schedule:
@@ -63,7 +85,7 @@ updates:
         patterns: ['*']
 
   - package-ecosystem: github-actions
-    directory: '/'
+    directories: ['/', '/.github/actions/*']
     schedule:
       interval: weekly
       day: monday

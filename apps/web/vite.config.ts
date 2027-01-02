@@ -17,9 +17,9 @@ export default defineConfig({
   // Packages resolve to source, so a change in the SDK shows up without a build.
   resolve: {
     alias: {
-      '@aether/protocol': src('protocol'),
-      '@aether/client': src('client'),
-      '@aether/react': src('react'),
+      '@aether-rt/protocol': src('protocol'),
+      '@aether-rt/client': src('client'),
+      '@aether-rt/react': src('react'),
     },
   },
   server: { proxy },

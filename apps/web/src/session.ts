@@ -1,5 +1,5 @@
-import { SignInRefusedError, type Transport, webSocketTransport } from '@aether/client';
-import { Role } from '@aether/protocol';
+import { type Client, createClient } from '@aether-rt/client';
+import { Role } from '@aether-rt/protocol';
 
 export type RoleName = 'student' | 'tutor' | 'admin';
 
@@ -35,27 +35,20 @@ export function saveSession(session: Session | undefined): void {
   else sessionStorage.removeItem(KEY);
 }
 
-interface Token {
-  value: string;
-  reuseUntil: number;
-}
-
 /** Token lifetime asked for, in seconds; `?ttl=` shortens it to show an expiry in mid-class. */
 const ttlSeconds = Number(new URLSearchParams(location.search).get('ttl')) || 3600;
 
 /**
- * A dialer that signs in as `session`. The token is reused across reconnects while it is fresh, and
- * dropped when a dial fails: a browser cannot tell "token refused" from "no network", so the next
- * attempt simply starts with a new one.
+ * A client that signs in as `session`.
  *
  * `/v1/dev/mint` hands a token to anyone who asks. It exists only on a development server; a real
  * app would call its own sign-in here.
  */
-export function createDialer(session: Session): () => Transport {
-  let token: Token | undefined;
-
-  const url = async (): Promise<string> => {
-    if (!token || Date.now() >= token.reuseUntil) {
+export function createSessionClient(session: Session): Client {
+  const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+  return createClient({
+    url: `${scheme}://${location.host}/v1/ws`,
+    getToken: async ({ roomId }) => {
       const res = await fetch('/v1/dev/mint', {
         method: 'POST',
         signal: AbortSignal.timeout(10_000),
@@ -64,29 +57,15 @@ export function createDialer(session: Session): () => Transport {
           sub: session.participantId,
           name: session.displayName,
           role: session.role,
-          rooms: [session.room],
+          rooms: [roomId],
           ttl_seconds: ttlSeconds,
         }),
       });
       // Malformed, signed out, or no longer allowed: asking again cannot help. Anything else may pass.
-      if ([400, 401, 403].includes(res.status)) throw new SignInRefusedError();
+      if ([400, 401, 403].includes(res.status)) return null;
       if (!res.ok) throw new Error(`sign-in failed: ${res.status}`);
-      const { token: value } = (await res.json()) as { token: string };
-      token = { value, reuseUntil: Date.now() + (ttlSeconds * 1000) / 2 };
-    }
-    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    return `${scheme}://${location.host}/v1/ws?access_token=${encodeURIComponent(token.value)}`;
-  };
-
-  return () => {
-    const transport = webSocketTransport(url);
-    return {
-      ...transport,
-      open: (handlers) =>
-        transport.open(handlers).catch((err: unknown) => {
-          token = undefined;
-          throw err;
-        }),
-    };
-  };
+      const { token } = (await res.json()) as { token: string };
+      return { token, expiresInSeconds: ttlSeconds };
+    },
+  });
 }

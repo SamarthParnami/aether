@@ -5,10 +5,28 @@
 // at the consumer's first require(). So load every package BOTH ways, for real, and diff the
 // export surfaces.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
+
+// react-native itself only loads on a phone, so what our package takes from it is made up here.
+const STAND_IN = 'stand-in:react-native';
+const source = "exports.Platform = { OS: 'ios' }; exports.AppState = { currentState: 'active' };";
+registerHooks({
+  resolve: (name, context, next) =>
+    name === 'react-native' ? { url: STAND_IN, shortCircuit: true } : next(name, context),
+  load: (url, context, next) =>
+    url === STAND_IN ? { format: 'commonjs', source, shortCircuit: true } : next(url, context),
+});
 
 const require = createRequire(import.meta.url);
-const PACKAGES = ['@aether/protocol', '@aether/client', '@aether/react', '@aether/media'];
+const PACKAGES = [
+  '@aether-rt/protocol',
+  '@aether-rt/client',
+  '@aether-rt/client/shared',
+  '@aether-rt/react',
+  '@aether-rt/react-native',
+  '@aether-rt/server',
+  '@aether-rt/media',
+];
 
 for (const pkg of PACKAGES) {
   const cjs = require(pkg);
@@ -32,7 +50,7 @@ for (const pkg of PACKAGES) {
     `${pkg}: require() resolved to ${cjsPath}, not dist/cjs`,
   );
   assert.equal(
-    require(`${pkg}/package.json`).type,
+    require(`${pkg.split('/', 2).join('/')}/package.json`).type,
     'module',
     `${pkg}: package should still declare itself ESM-first`,
   );
@@ -43,8 +61,8 @@ for (const pkg of PACKAGES) {
 // The seam has to survive the round trip in CJS too: encode a frame through the required build
 // and decode it back, so a broken protobuf resolution can't pass as "it loaded".
 const { create } = require('@bufbuild/protobuf');
-const { ClientMessageSchema } = require('@aether/protocol');
-const { encodeClientMessage } = require('@aether/client');
+const { ClientMessageSchema } = require('@aether-rt/protocol');
+const { encodeClientMessage } = require('@aether-rt/client');
 
 const frame = encodeClientMessage(
   create(ClientMessageSchema, { body: { case: 'ping', value: { id: 'dual-build' } } }),

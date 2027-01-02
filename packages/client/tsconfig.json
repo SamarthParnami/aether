@@ -1,7 +1,7 @@
 // Typecheck + editor/ESLint project: covers everything under src, tests included, and emits
 // nothing. The shipped output is built by tsconfig.esm.json / tsconfig.cjs.json.
 //
-// `paths` points @aether/protocol at its source so typechecking never depends on a prior build
+// `paths` points @aether-rt/protocol at its source so typechecking never depends on a prior build
 // (CI runs `yarn typecheck` before `yarn build`).
 {
   "extends": "../../tsconfig.base.json",
@@ -10,7 +10,7 @@
     "composite": false,
     "declaration": false,
     "paths": {
-      "@aether/protocol": ["../protocol/src/index.ts"]
+      "@aether-rt/protocol": ["../protocol/src/index.ts"]
     }
   },
   "include": ["src"]

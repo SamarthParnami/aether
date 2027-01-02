@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
@@ -17,16 +18,27 @@ import (
 var errStore = errors.New("coord store unreachable")
 
 // oneNode returns a single-node runtime over a faultable coordinator and a Read-counting log.
-func oneNode(t *testing.T) (*roomruntime.Runtime, *coordtest.Faulty, *countingLog) {
+func oneNode(t *testing.T, opts ...roomruntime.Option) (*roomruntime.Runtime, *coordtest.Faulty, *countingLog) {
 	t.Helper()
 	log := &countingLog{LogStore: logstore.NewMemory()}
 	co := coordtest.New(coord.NewMemory())
-	rt := roomruntime.New(log, fanout.NewMemory(),
+	rt := roomruntime.New(log, fanout.NewMemory(), append([]roomruntime.Option{
 		roomruntime.WithNodeID("A"),
 		roomruntime.WithAddr("a.example:7001"),
 		roomruntime.WithCoordinator(co),
-	)
+	}, opts...)...)
 	return rt, co, log
+}
+
+// oneNodePastHalfLife is oneNode on a virtual clock, with a helper that moves it past half the
+// lease. A request on a held room whose lease has more than TTL/2 left is served without asking the
+// store (TestHotPathsSkipTheStoreWhileTheLeaseIsFresh), so a test of what happens when the store
+// fails has to be past that point for the request to reach the store at all.
+func oneNodePastHalfLife(t *testing.T) (*roomruntime.Runtime, *coordtest.Faulty, *countingLog, func()) {
+	t.Helper()
+	clk := &fakeClock{t: time.Unix(1000, 0)}
+	rt, co, log := oneNode(t, roomruntime.WithClock(clk.now), roomruntime.WithLeaseTTL(testTTL))
+	return rt, co, log, func() { clk.advance(testTTL/2 + time.Second) }
 }
 
 // The distinction this whole change exists to make, on the owner side: a coord that cannot answer
@@ -38,12 +50,13 @@ func oneNode(t *testing.T) (*roomruntime.Runtime, *coordtest.Faulty, *countingLo
 // surface as itself.
 func TestAcquireCoordErrorIsNotErrNotOwner(t *testing.T) {
 	ctx := context.Background()
-	rt, co, _ := oneNode(t)
+	rt, co, _, pastHalfLife := oneNodePastHalfLife(t)
 
 	if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
 		t.Fatalf("warm-up commit: applied=%v err=%v", applied, err)
 	}
 
+	pastHalfLife()
 	co.FailClaim(errStore)
 	_, _, err := rt.Commit(ctx, "room", "x", 2, kvBody("k", "v2"))
 	if err == nil {
@@ -63,13 +76,14 @@ func TestAcquireCoordErrorIsNotErrNotOwner(t *testing.T) {
 // half of a re-home, paid for nothing.
 func TestAcquireCoordErrorKeepsTheRoomMaterialized(t *testing.T) {
 	ctx := context.Background()
-	rt, co, log := oneNode(t)
+	rt, co, log, pastHalfLife := oneNodePastHalfLife(t)
 
 	if _, applied, err := rt.Commit(ctx, "room", "x", 1, kvBody("k", "v")); err != nil || !applied {
 		t.Fatalf("warm-up commit: applied=%v err=%v", applied, err)
 	}
 	afterWarmUp := log.reads.Load()
 
+	pastHalfLife()
 	co.FailClaim(errStore)
 	if _, _, err := rt.Commit(ctx, "room", "x", 2, kvBody("k", "v2")); err == nil {
 		t.Fatal("commit succeeded while coord was unreachable")
@@ -149,13 +163,11 @@ func TestShutdownReportsFailedReleases(t *testing.T) {
 //
 //	ctx, _ := signal.NotifyContext(ctx, syscall.SIGTERM); <-ctx.Done(); rt.Shutdown(ctx)
 //
-// Against coord.Memory this looks perfect — it ignores ctx entirely, so every release "succeeds"
-// and the handover appears instant. Against anything that honours ctx (every durable store) each
-// release fails, the rooms are dropped locally anyway, and every lease strands for a full TTL.
-// That is #49's whole guarantee gone, silently, on every rolling deploy.
-//
-// The test exists because the failure is invisible to the rest of the suite: it takes a coordinator
-// that reads ctx, which is exactly what coordtest.Faulty now provides.
+// Against a coordinator that ignored ctx this would look perfect — every release "succeeds" and the
+// handover appears instant. Against anything that honours ctx (every durable store, and now
+// coord.Memory and coordtest.Faulty too) each release fails and every lease strands for a full TTL.
+// That is #49's whole guarantee gone, silently, on every rolling deploy — so the caller must at
+// least be told.
 func TestShutdownWithACancelledContextStrandsEveryLease(t *testing.T) {
 	rt, _, _ := oneNode(t)
 	rooms := []string{"room-1", "room-2"}

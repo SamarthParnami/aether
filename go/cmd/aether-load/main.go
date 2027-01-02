@@ -18,6 +18,10 @@
 // and it retries UNAVAILABLE and NOT_JOINED. So under overload this tool queues more than real
 // clients would, and its Nack count is what a client would have had to retry. It refuses a
 // non-loopback -url unless -allow-remote is given.
+//
+// With -token-url it loads the token address instead (see tokenLoad):
+//
+//	aether-load -token-url http://127.0.0.1:9092/v1/token -token-secret-file secret.txt -tokens-per-sec 2000
 package main
 
 import (
@@ -85,19 +89,32 @@ func main() {
 	flag.StringVar(&c.LockFile, "lock-file", "", "report in the series whether some process holds a lock on this file (/proc/locks)")
 	flag.StringVar(&c.AuditRPC, "audit-rpc", "", "owner RPC base URL, e.g. http://127.0.0.1:9090: audit every room's log at the end")
 	flag.DurationVar(&c.AuditIdle, "audit-idle", 2*time.Second, "audit: quiet time after the last seen room_seq before a room's log counts as read")
+	var tokens tokenLoad
+	flag.StringVar(&tokens.URL, "token-url", "", "ask this token address for tokens instead, e.g. http://127.0.0.1:9092/v1/token")
+	flag.BoolVar(&tokens.Calls, "calls", false, "write one-off events instead: -token-url is then the node's /v1/service-token, and its secret may ask for an admin")
+	flag.StringVar(&tokens.SecretFile, "token-secret-file", "", "file with a secret that may sign in students for an hour, in any room")
+	flag.StringVar(&tokens.BaselineURL, "baseline-url", "", "ask this address first, at the same rate, to see what the machine itself adds, e.g. the node's /healthz")
+	flag.Float64Var(&tokens.PerSec, "tokens-per-sec", 2000, "tokens to ask for per second")
+	flag.DurationVar(&tokens.MaxP95, "max-token-p95", 10*time.Millisecond, "limit: p95 of a token")
 	allowRemote := flag.Bool("allow-remote", false, "allow a -url or -metrics host that is not loopback")
 	flag.Parse()
-	if c.URL == "" || c.Clients <= 0 || c.Duration <= 0 || (c.SampleEvery > 0) != (c.CSV != "") {
+	tokens.Duration = c.Duration
+	if (c.URL == "") == (tokens.URL == "") || c.Clients <= 0 || c.Duration <= 0 || tokens.PerSec <= 0 || (c.SampleEvery > 0) != (c.CSV != "") {
 		flag.Usage()
 		os.Exit(64)
 	}
-	for _, raw := range []string{c.URL, c.MetricsURL, c.AuditRPC} {
+	for _, raw := range []string{c.URL, c.MetricsURL, c.AuditRPC, tokens.URL, tokens.BaselineURL} {
 		if u, err := url.Parse(raw); raw != "" && !*allowRemote && (err != nil || !isLoopback(u.Hostname())) {
 			fmt.Fprintf(os.Stderr, "aether-load: %q is not a loopback address; pass -allow-remote to load it\n", raw)
 			os.Exit(64)
 		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if tokens.URL != "" {
+		code := tokensMain(ctx, tokens, *jsonOut, os.Stdout)
+		stop()
+		os.Exit(code)
+	}
 	r := run(ctx, c)
 	stop()
 	if *jsonFile != "" {

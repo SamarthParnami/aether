@@ -49,17 +49,18 @@ func decode(t testing.TB, tier Action, b []byte) proto.Message {
 	return m
 }
 
-// TestSmuggledMemberDenied is review finding B1: "own hand" followed by an unknown member 6 used to
-// be allowed as the hand, and logged with member 6 in it. Every row any role may send must be
+// TestSmuggledMemberDenied is review finding B1: "own hand" followed by an unknown member used to
+// be allowed as the hand, and logged with that member in it. Every row any role may send must be
 // denied for every role once an unknown member rides along, at the next free number or far above.
 func TestSmuggledMemberDenied(t *testing.T) {
-	// The exact repro: a student's own raised hand + member 6 = MuteSet{tutor-1, muted}.
-	repro := decode(t, ActionCommit, withUnknownMember(t, handEvent(true)(me), 6))
+	// The repro: a student's own raised hand + the next member to come = MuteSet{tutor-1, muted}.
+	next := maxFieldNumber(bodyDescriptor(ActionCommit)) + 1
+	repro := decode(t, ActionCommit, withUnknownMember(t, handEvent(true)(me), next))
 	if got := repro.(*aetherv1.EventBody).GetHandRaise().GetParticipantId(); got != me {
 		t.Fatalf("repro does not decode as alice's hand: %q", got)
 	}
 	if d := Decide(subject(RoleStudent), room, ActionCommit, repro); d.Allow || d.Reason != reasonUnknownFields {
-		t.Fatalf("student hand + smuggled member 6: %+v, want %q", d, reasonUnknownFields)
+		t.Fatalf("student hand + smuggled member: %+v, want %q", d, reasonUnknownFields)
 	}
 
 	for _, r := range decisionTable {
@@ -169,7 +170,7 @@ func pathName(path []protoreflect.FieldDescriptor) string {
 // get a policy decision (does a rule need to read it? could it carry a target?) before this pin
 // is updated. Members of the two body oneofs are also covered by TestEveryBodyKindHasAnExplicitDecision.
 var pinnedFields = map[protoreflect.FullName]string{
-	"aether.v1.EventBody":       "1 kv_set, 2 slide_set, 3 mute_set, 4 hand_raise, 5 admin_override",
+	"aether.v1.EventBody":       "1 kv_set, 2 slide_set, 3 mute_set, 4 hand_raise, 5 admin_override, 6 removal_set",
 	"aether.v1.EphemeralBody":   "1 kv_set, 2 cursor, 3 presence",
 	"aether.v1.KeyValueSet":     "1 key, 2 value",
 	"aether.v1.SlideSet":        "1 deck_id, 2 slide_index",
@@ -177,6 +178,7 @@ var pinnedFields = map[protoreflect.FullName]string{
 	"aether.v1.HandRaise":       "1 participant_id, 2 raised",
 	"aether.v1.AdminOverride":   "1 reason, 2 slide, 3 mute, 4 release",
 	"aether.v1.OverrideRelease": "1 slide, 2 mute_participant_id",
+	"aether.v1.RemovalSet":      "1 participant_id, 2 removed",
 	"aether.v1.Cursor":          "1 participant_id, 2 x, 3 y, 4 slide_index, 5 hidden",
 	"aether.v1.Presence":        "1 participant_id, 2 display_name, 3 role, 4 leaving, 5 interval_seconds",
 }
