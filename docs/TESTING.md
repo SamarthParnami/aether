@@ -1,9 +1,7 @@
 # Testing
 
 What each test layer proves, how to run it, and where CI runs it. Debugging a failure is covered in
-[DEBUGGING.md](DEBUGGING.md); releases in [RELEASING.md](RELEASING.md).
-
-A layer marked **(#N)** comes with an open PR, and its command works once that PR is merged.
+[DEBUGGING.md](DEBUGGING.md); releases of the SDK in [sdk-release.md](sdk-release.md).
 
 **Rules for every layer**
 - No test is retried. A test that fails once in N runs has a bug, either in the code or in the test.
@@ -14,7 +12,7 @@ A layer marked **(#N)** comes with an open PR, and its command works once that P
 ## Everything at once
 
 ```bash
-task test:all                  # every check CI runs, against real DynamoDB Local + Redis
+task test:all                  # everything but the browser, phone and Python tests, against real DynamoDB Local + Redis
 task test:all -- --quick       # Go + proto + shellcheck only
 task test:all -- --keep-services
 ```
@@ -31,12 +29,16 @@ itself. Logs are in `.dev/test-all/`. On a machine shared with other work, use
 | unit | pure logic, e.g. `roomcore`'s reducer, dedup, cursor | `cd go && go test -race ./...` · `yarn test` | `go`, `ts` (required) |
 | owner DST | the owner, under kills and re-homes, stays exactly-once, no-loss and in total order; **bit-for-bit replayable** | `cd go && go test -race -run TestDST_FailoverConvergence ./internal/roomruntime/` | `go` |
 | gateway DST | the whole client ↔ gateway ↔ owner path under chaos, real goroutines on a `testing/synctest` fake clock | `cd go && go test -race -run 'TestDST_' ./internal/gateway/` | `go` |
-| DST fault matrix (#113, #117) | every worst case (W-rows) × seeds, checked by the I1–I5 oracle | `cd go && go test -race -run TestDST_Matrix ./internal/gateway/` | `go`; nightly at thousands of seeds |
+| DST fault matrix | every worst case (W-rows) × seeds, checked by the I1–I5 oracle | `cd go && go test -race -run TestDST_Matrix ./internal/gateway/` | `go`; nightly-dst at thousands of seeds |
 | integration | the adapters against real DynamoDB Local and Redis | `task services:start`, then `eval "$(scripts/dev-services.sh env)"`, then `cd go && go test -race ./...` | `go` (service containers) |
-| chaos (#93, #96, #124) | real processes, real services and fault proxies (TCP, WebSocket, DynamoDB). A history checker compares every client's history with the room log read from DynamoDB. On main today: the fault proxies and `testenv` only. | `cd test/chaos && go test -race -count=1 ./...` | `chaos-smoke` on PRs; `chaos-nightly` runs it 20 times |
-| soak (#117) | an 8-hour fake-time class: goroutines and heap stay flat | `cd go && AETHER_DST_SOAK_HOURS=8 go test -run 'TestDST_LongClassSoak$' -v ./internal/gateway/` | nightly-dst |
+| chaos | real processes, real services and fault proxies (TCP, WebSocket, DynamoDB). A history checker compares every client's history with the room's log | `cd test/chaos && go test -race -count=1 ./...` | `chaos-smoke` on PRs, in two parts; `chaos-nightly` |
+| rolling update | the repo's own Kubernetes manifests: classes go on through a `rollout restart` and an image change, on a real control plane without containers | [test/k8slocal](../test/k8slocal/README.md) | by hand |
+| SDK in browsers | the SDK and the demo app in Chromium, Firefox and WebKit, and the packed packages in an empty project | `yarn e2e` | `chromium`, `firefox`, `webkit`, `outside` |
+| SDK on phones | the React Native app on an Android emulator and an iOS simulator | see [examples/phone](../examples/phone/README.md) | `phone` |
+| Python package | tests against a real server, on four Python versions | `cd packages/python && uv run pytest` | `python` |
+| soak | an 8-hour fake-time class: goroutines and heap stay flat | `cd go && AETHER_DST_SOAK_HOURS=8 go test -run 'TestDST_LongClassSoak$' -v ./internal/gateway/` | nightly-dst |
 | flaky | tests are stable over many shuffled runs | `scripts/flaky.sh go/internal/gateway 20` | PR: the packages it changes, 20 times; nightly: all packages, 20 times (50 on Saturdays) |
-| mutation (#117) | the tests can fail: each mutant breaks one guarantee and must be caught | `scripts/mutation/run.sh [filter]` | nightly-dst |
+| mutation | the tests can fail: each mutant breaks one guarantee and must be caught | `scripts/mutation/run.sh [filter]` | nightly-dst |
 | security | no reachable Go vulnerability, no high npm advisory, no secret, CodeQL clean | see [SECURITY-CHECKS.md](SECURITY-CHECKS.md) | PRs, main, weekly |
 
 ### Unit and DST
@@ -58,7 +60,7 @@ The two DST families differ in one way that matters when you debug them:
   reproduce a rare interleaving, rerun the seed many times (see DEBUGGING.md).
 
 In the gateway DSTs each seed is its own subtest, named `seed=N`, as in the command above. The fault
-matrix (#113, #117) takes its seed range from the environment:
+matrix takes its seed range from the environment:
 
 ```bash
 AETHER_DST_SEEDS=500 go test -race -run TestDST_Matrix ./internal/gateway/            # seeds 1..500
@@ -89,15 +91,26 @@ consistently.
 
 ### Chaos (test/chaos, its own Go module)
 
-The chaos harness runs real `aether-node` processes (#124) against real DynamoDB Local and Redis,
-through fault proxies that drop, delay, cut and reset traffic. `test/chaos/check` (#93) then judges each run
-against the room log in DynamoDB. Every violation kind has a negative test, because a checker that
-cannot fail proves nothing.
+The chaos harness runs real `aether-node` processes behind fault proxies that drop, delay, cut and
+reset traffic. `test/chaos/check` then judges each run. Every violation kind has a negative test,
+because a checker that cannot fail proves nothing. There are two kinds of scenario
+(`test/chaos/scenario`):
+- **`TestW…`**: one node with its store in memory. The log is what a client without any faults saw.
+- **`TestCluster_W…`**: three nodes on one DynamoDB Local, with JWT sign-in and, where it matters, a
+  Redis of their own. The log is read from DynamoDB, so these also show who wrote it. One seed of all
+  takes about four minutes.
 
 ```bash
-cd test/chaos && go test -race -count=1 ./...                 # as chaos-smoke runs it
-cd test/chaos && go test -race -count=20 -timeout=100m ./...  # as chaos-nightly runs it
+cd test/chaos && go test -race ./...                                          # both kinds, and the harness's own tests
+cd test/chaos && go test -race -run '^TestCluster_W14' -v ./scenario          # one scenario
+AETHER_CHAOS_SEEDS=1-20 go test -race -timeout 60m -run '^TestCluster_W14' ./scenario   # more seeds
+AETHER_CHAOS_ARTIFACTS=/tmp/chaos go test -race ./scenario                    # what a failing run saw goes there
 ```
+
+Under `-short` the cluster scenarios and the drivers that need a built SDK are skipped, and the others
+run one seed: that is what `scripts/flaky.sh` does with this module. W22 and the TypeScript drivers
+need `yarn install --immutable && yarn build` first. `AETHER_CHAOS_NODE_RACE=1` builds the node with
+the race detector; everything then takes about three times as long.
 
 With no `AETHER_TEST_*` set, `test/chaos/testenv` starts its own DynamoDB Local
 (`AETHER_DYNAMODB_LOCAL_DIR`, default `~/sdk/dynamodb-local`) and redis-server on free ports, and
@@ -115,7 +128,7 @@ The report (`.dev/flaky/report.md`) separates tests into FLAKY (passed and faile
 (never passed). For each failure it prints the replay command with the `-shuffle` seed, and it
 lists tests that never finished (timeout or panic).
 
-### Mutation proofs (#117)
+### Mutation proofs
 
 ```bash
 scripts/mutation/run.sh            # every mutant in scripts/mutation/mutants/ must make its tests fail

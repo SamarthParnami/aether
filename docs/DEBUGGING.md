@@ -1,7 +1,6 @@
 # Debugging
 
 How to reproduce and read a failure. The test layers are described in [TESTING.md](TESTING.md).
-An item marked **(#N)** comes with an open PR.
 
 ## Reproduce a CI failure locally
 
@@ -9,12 +8,14 @@ An item marked **(#N)** comes with an open PR.
 2. **Same seed.** Use whichever of these the failure gives you:
    - **A DST seed.** The failing subtest is named `…/seed=N`. Run only that subtest:
      `cd go && go test -race -count=1 -run 'TestDST_ChaosFailoverConvergence/seed=29$' ./internal/gateway/`.
-     The fault matrix (#117) prints a ready-made `replay:` line that you can paste as it is.
+     The fault matrix prints a ready-made `replay:` line that you can paste as it is.
    - **A shuffle seed.** `go test -shuffle=on` prints `-test.shuffle <seed>`. Replay it with
      **the same `-count`**: `go test -race -count=20 -shuffle=<seed> ./internal/…`.
      `scripts/flaky.sh` writes this command into its report, along with a focused `-run`.
-   - **A chaos run (#93, #124).** The history checker (#93) names the scenario, the room and the
-     violation. Rerun that scenario's test in `test/chaos` (the scenarios come with #124).
+   - **A chaos run.** The failing subtest names the scenario and the seed. Rerun it in
+     `test/chaos`: `AETHER_CHAOS_SEEDS=7 go test -race -run '^TestCluster_W14' -v ./scenario`. The
+     seed fixes the faults and the clients' choices, not the timing. What the run saw is in the
+     workflow run's artifacts: every client's history, the nodes' output and the room's log.
 3. **Same services.** CI runs DynamoDB Local 3.3.2 and Redis 7.4.2. `task services:start`
    runs the same images, or the local binaries if there is no docker. Then run
    `eval "$(scripts/dev-services.sh env)"` and set `AETHER_REQUIRE_INTEGRATION=1`, so a missing
@@ -85,14 +86,13 @@ curl -s http://127.0.0.1:9091/metrics | grep aether_
 ```
 
 A steady climb in the goroutine count across reconnects is a leak: a relay, Tail or timer that
-outlived its client. The long-class soak (#117) asserts that the count stays flat. goleak (#117), through
+outlived its client. The long-class soak asserts that the count stays flat. goleak, through
 `leak_main_test.go` in gateway, ownerrpc and roomruntime, fails a package whose tests leave
 goroutines behind.
 
-## Chaos failures (#93, #124)
+## Chaos failures
 
-`test/chaos/check` compares each client's recorded history with the room log read from DynamoDB,
-which is the only truth. Each violation kind maps to an invariant:
+`test/chaos/check` compares each client's recorded history with the room's log. Each violation kind maps to an invariant:
 
 | violation | means |
 |---|---|
@@ -100,7 +100,7 @@ which is the only truth. Each violation kind maps to an invariant:
 | `duplicate-commit`, `unsubmitted-commit` | exactly-once broken: a commit is in the log twice, or a commit is in the log that its client never sent |
 | `lost-confirmed`, `nacked-durable` | ack-after-persist broken: a confirmed commit is missing, or a refused commit is durable |
 | `phantom-event`, `divergent-event`, `re-applied`, `out-of-order`, `not-caught-up`, `state-divergence` | delivery is not in order and gap-free, or clients did not converge |
-| `reload`, `client-id-changed`, `snapshot-mismatch` | recovery broken: a client reloaded or rewound instead of resuming from its cursor |
+| `reload`, `client-id-changed`, `snapshot-mismatch` | recovery broken: a client reloaded, was sent back to a snapshot or rewound instead of resuming from its cursor |
 | `never-joined`, `terminal-error`, `unresolved-commit` | a client the scenario put in a room was never admitted, stopped recovering on an error, or ended with a commit neither confirmed nor refused |
 | `epoch-regression`, `epoch-shared`, `duplicate-seq` | two owners interleaved writes, two writers shared one fencing epoch, or two rows hold one `room_seq` (split brain) |
 | `unauthorized-delivery` | a refused client received room events |
