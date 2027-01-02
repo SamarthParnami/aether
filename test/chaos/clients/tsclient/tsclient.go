@@ -1,5 +1,5 @@
 // Package tsclient runs the TypeScript client driver (test/chaos/clients/ts/driver.mjs) — the REAL
-// @aether/client SDK under Node — as a child process, and turns what it prints into a
+// @aether-rt/client SDK under Node — as a child process, and turns what it prints into a
 // [history.Client] for the checker.
 //
 // The driver prints history records as JSON lines on stdout and takes JSON-line commands on stdin

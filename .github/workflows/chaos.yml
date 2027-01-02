@@ -77,7 +77,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Generate protobuf code
         run: buf generate
-      # The TypeScript driver runs the real @aether/client dist; the old-client driver builds the
+      # The TypeScript driver runs the real @aether-rt/client dist; the old-client driver builds the
       # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
       - uses: actions/setup-node@v4
         with:
@@ -146,7 +146,7 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
       - name: Generate protobuf code
         run: buf generate
-      # The TypeScript driver runs the real @aether/client dist; the old-client driver builds the
+      # The TypeScript driver runs the real @aether-rt/client dist; the old-client driver builds the
       # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
       - uses: actions/setup-node@v4
         with:
