@@ -407,8 +407,9 @@ func TestBroadcastToAnUnownedRoomDoesNotPlace(t *testing.T) {
 			ParticipantId: "u1", IntervalSeconds: 1,
 		}}},
 	}}})
-	for readFrame(ctx, t, ws).GetNack().GetReason() != aetherv1.NackReason_NACK_REASON_INVALID {
-	}
+	readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool {
+		return m.GetNack().GetReason() == aetherv1.NackReason_NACK_REASON_INVALID
+	})
 	if f.co.currentCalls("room") == reads {
 		t.Fatal("the broadcast never resolved the room — the test proves nothing")
 	}
