@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { NackReason } from '@aether/protocol';
+import { defaultPlatform, watchConnectivity } from '@aether-rt/client';
+import { NackReason } from '@aether-rt/protocol';
 import { act, cleanup, fireEvent, render, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -12,7 +13,11 @@ import { toId } from './SignIn.js';
 let server: FakeServer;
 vi.mock(import('./session.js'), async (original) => ({
   ...(await original()),
-  createDialer: () => server.dial,
+  createSessionClient: () => ({
+    platform: defaultPlatform,
+    attach: watchConnectivity,
+    dialer: () => server.dial,
+  }),
 }));
 
 beforeEach(() => {

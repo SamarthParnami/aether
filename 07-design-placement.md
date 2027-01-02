@@ -256,7 +256,7 @@ the moment either candidate claims, both gateways leave the hash branch entirely
 **Layer 2 — hard, the log. This is the layer that must carry the argument.** Suppose the lease is
 briefly wrong and two nodes both believe they own R, both restored to head H. Both accept a commit;
 both call `logstore.Append(ctx, R, H+1, ev)`. The conditional append (`logstore.go:24-26`) admits
-exactly one. The loser gets `ErrConflict`, `commitLocked` does `delete(r.rooms, roomID)`
+exactly one. The loser gets `ErrConflict`, `persist` does `delete(r.rooms, roomID)`
 (`runtime.go:184`) and rebuilds from the log on next access. Zero durable events lost, zero
 duplicated, `room_seq` contiguous. **Correctness rests here — not on the lease, and certainly not on
 the hash.** This is CLAUDE.md invariant 4's two guards, byte-identical after this change: placement
@@ -307,6 +307,24 @@ fan-out handler only signals a coalescing wake (`tail.go:47-53`) while the event
 `r.log.Read` (`tail.go:63`) — and its 3s poll (`runtime.go:41-48`) makes the loser's watchers pick up the
 winner's commits within one tick. *[§5 and §10 ask for the opposite; open question, §11.7.]*
 
+**Qualified for a co-located node.** The first bound assumes the gateway and the claiming runtime
+run on different clocks. On a node that runs both in one process (as `aether-node` does), the
+trigger's clock *is* the deciding clock. A node fast by more than a live lease's remaining time sees
+that lease as expired, sees only its own registration as live (the others expire on its clock), so
+it places every room its clients touch on itself and takes each over. The second bound still holds:
+the deposed owner's next acquire is refused and its next append conflicts, so the room never has
+two owners writing and no committed event is lost. The cost is a needless takeover per room touched.
+**How often:** only when a node's clock is ahead of the owner's by more than the lease's remaining
+time (up to the TTL, 6 s in `aether-node`), so never on NTP-synced nodes (well under 100ms apart). **What it costs
+when it happens:** one in-flight write from the deposed owner can still land until the new owner has fenced
+the log (`ErrFenced` from then on), and the log stays linear (one writer per `room_seq`); the deposed owner's
+renewal pass ends its watchers' streams within a third of the TTL, and they go to the new owner; and rooms pile onto the skewed
+node, so if it then dies they freeze for TTL plus the skew before anyone may take them.
+`TestKnownLimitCoLocatedFastNodeTakesALiveRoom` pins this as a known limit. The fix belongs in
+`coord.Claim`: take a lease over only once it has been expired for longer than the maximum
+inter-node skew, on the claimant's clock. That costs the same margin on every real failover, so it
+is owed to the coord lane as its own decision, not taken here. *[#92 review, S2]*
+
 Observable damage is bounded to: one duplicate rebuild, one bumped token, ≤3s of extra read latency
 for watchers attached to the loser. Failover *timing* assumes TTL ≫ max inter-node skew — 10s against
 NTP-synced nodes at <100ms is two orders of margin.
@@ -314,14 +332,12 @@ NTP-synced nodes at <100ms is two orders of margin.
 **What placement genuinely worsens: exposure, not the hole.** Pre-placement an unowned-looking room
 received no traffic, so nobody was there to race. Post-placement a divergent view actively
 manufactures a second claimant, so takeovers go from rare to routine — and every takeover bumps the
-fencing token (`coord/memory.go:51`). Today that is free: the token is fetched and discarded (see the
-`acquire` doc in `runtime.go`). It stops being free the moment snapshots land. The log store already
-takes the other half: `Append` and `WriteSnapshot` carry an epoch and refuse a write below the
-stored one with `logstore.ErrFenced`, and `Fence` raises it. But `Runtime` still writes at epoch 0,
-so in practice any writer, including a zombie owner, could still write a snapshot. **Hard
-prerequisite: `Runtime` must retain the granted lease per room, `Fence` the log with its token on
-every claim, and pass the token as the epoch on every write, *before* snapshots ship.** Shipping
-placement and unfenced snapshots together is the one combination that breaks invariant 4.
+fencing token (`coord/memory.go:51`). The log store enforces it: `Append` and `WriteSnapshot` carry an
+epoch and refuse a write below the stored one with `logstore.ErrFenced`, and `Fence` raises it.
+`Runtime` keeps the granted lease per room, `Fence`s the log with its token before serving a new
+term, and passes the token as the epoch on every write, so a zombie owner can write neither an
+event nor a snapshot once the new owner has fenced. That was the hard prerequisite for snapshots:
+shipping placement and unfenced snapshots together is the one combination that breaks invariant 4.
 
 ---
 
@@ -330,17 +346,17 @@ placement and unfenced snapshots together is the one combination that breaks inv
 Named plainly, because each one is a real cost of choosing this design.
 
 - **A sick-but-heartbeating node poisons a deterministic 1/N slice of all rooms.** Heartbeat liveness
-  is not serving liveness — a node in a long GC pause, or wedged on the Runtime-wide mutex held across
-  the append (`runtime.go:68-73`), keeps heartbeating while serving nothing. Every gateway hashes the
+  is not serving liveness — a node in a long GC pause, or one whose store calls hang, keeps
+  heartbeating while serving nothing. Every gateway hashes the
   same rooms there, deterministically, forever. The penalty map is per-process, expiring and unshared,
   so each gateway must learn and re-learn independently. The real fix (a node self-deregistering when
   it fails its own readiness check) requires a node to detect its own sickness — the classic hard part.
   The operator escape hatch on EKS is `kubectl delete pod`: a new pod is a new ID, so the ring
   re-ranks. That is an action, not a mechanism.
 - **Rebuild is the dominant recovery cost, and it is serialized.** `ensureRoom` reads the **full** log
-  (`runtime.go:257`, "snapshots are an optimization added later") and it runs **under the Runtime-wide
-  `r.mu`** (taken at `runtime.go:166` and `202-203`). A node absorbing N re-homed rooms replays N full
-  logs behind *one* lock. This is why HRW's even scatter matters more than placement latency does, and
+  ("snapshots are an optimization added later") and it ran **under the Runtime-wide `r.mu`**: a node
+  absorbing N re-homed rooms replayed N full logs behind *one* lock. *[Now each room has its own lock,
+  so the N replays run side by side; each is still a full one.]* This is why HRW's even scatter matters more than placement latency does, and
   it makes snapshots part of this work rather than after it.
 - **HRW balances room COUNT, not load.** A 300-watcher class weighs the same as an idle room, and the
   hot spot is *deterministic* — you cannot restart your way out of it. There is no per-room override
@@ -610,7 +626,7 @@ before the adapter, not after** — see §4.1.
   snapshots land or when token churn shows up in metrics — not before. *[Overtaken by #53, which
   renews on `Tail`'s poll tick. The per-room shape that replaces both is in §11.3.]*
 - **Snapshots are now a placement prerequisite in practice.** Every placement is a full log replay on
-  the Join path, serialized under `r.mu`. This should be treated as part of this work, not after it —
+  the Join path (serialized per room now, no longer across the node). This should be treated as part of this work, not after it —
   and it comes bundled with the `WriteSnapshot` token fence (§4.2).
 - **Room-level authorization + a placement rate limit: shipping gate, unscheduled.** §5 states the
   attack. It needs a `RoomAuthorizer` seam in `handleJoin` before placement, with `AllowAllRooms{}` as
@@ -689,7 +705,7 @@ it, and §3.2 is the one that stands.
 ```text
 1. stop the heartbeat loop            ← new; easy to omit and silently wrong if omitted
 2. Registry.Deregister(nodeID)        ← immediate; does not wait out the registration TTL
-3. wait 2× the view refresh interval  ← gateways converge on the node's absence
+3. wait 4× the view refresh interval  ← gateways converge on the node's absence (gateway.ViewMaxAge, plus one)
 4. Runtime.SetDraining(true)          ← refuse NEW rooms; catches whatever slipped through
 5. release each room                  ← survivors claim at once instead of after a lease TTL
 6. exit
@@ -754,10 +770,12 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
 
 - **P2's coalescing** answers "does *this serve* need a coord write?" `acquire` skips the `Claim`
   while `now` is before `owned[room] − claimSkew`. That caps serve-driven writes at one per room per
-  (TTL − skew), however many Commits, Joins or ticks arrive.
+  (TTL − skew), however many Commits, Joins or ticks arrive. [code: #101 fixes `claimSkew` at TTL/2:
+  a held lease with more than TTL/2 left is served from memory, with no option to tune it.]
 - **The renewal loop** answers "does a room that nobody writes to stay owned?" One loop per runtime,
-  not one per stream, walks the rooms that have a live stream and calls `coord.Renew` on each room
-  whose recorded expiry falls within `claimSkew` of now.
+  not one per stream, walks the rooms that have a live stream and calls `coord.Renew` on each, every
+  TTL/3 (2s at the 6s TTL). *Decided: every pass renews every such room, not only rooms whose expiry
+  is within `claimSkew` of now. The reason is in point 5.* [code: #101]
 
 **How they fit.** [inferred, apart from the tagged items]
 
@@ -801,10 +819,15 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
    released row: the release-undo that #53's "RENEW, never TAKE" guard exists to stop. The renewal
    loop being built already does this: its `renewal.go` skips a room whose record is gone or carries
    a different token (`rec == nil || rec.token != j.token` → `continue`). [code: unmerged]
-5. **The timing constraint.** For a renewal to land before the lease lapses on *any* node's clock,
-   `claimSkew` must exceed the loop period plus the maximum inter-node clock skew plus the coord call
-   bound (§11.4, rule 1). The loop period can be short, because a tick with nothing due makes no coord
-   call. The write rate is set by `claimSkew`, not by the period.
+5. **The timing constraint, and the cadence chosen.** For a renewal to land before the lease lapses
+   on *any* node's clock, it must arrive before expiry minus the maximum inter-node clock skew and
+   the coord call bound (§11.4, rule 1). *Decided: renew every read-held room on every pass, every
+   TTL/3 (2s at 6s).* Renewing only when the expiry is within `claimSkew` works out to every 4s at a
+   6s TTL with a 2s skew, which would save about $115/mo at 1,000 classes (about 3% of 09's
+   recommended total). But it leaves one retry before the lease lapses, where TTL/3 leaves two, so a
+   single throttled or unanswered `Renew` would cost the room a failover. A little more money buys a
+   lot more reliability, so TTL/3. The write rate is then set by the period: one `Renew` per
+   read-held room per TTL/3, $230/mo at 1,000 classes (09 §3.1). [decided; code: #101]
 6. **What it renews.** Rooms with at least one live `Tail` or `TailEphemeral` stream. A room with no
    streams and no serves lapses, as §10 intended, and should then leave `r.rooms` as well (§11.8,
    item 6). `Renew` preserves the token and the addr, so watched rooms keep their token. That answers
@@ -823,6 +846,45 @@ row every gateway also reads to route, each taken under the node-wide mutex. [#5
 9. **Order.** Coalescing is a hard prerequisite for P10 (§9), and the loop must also land before P10,
    because a hot key at about 10 writes/s per class is not something to discover with DynamoDB
    attached. [#53] The two can ship together. The loop is not a numbered item; it travels with P2.
+10. **A slow `Renew` must not leave the node believing past the store.** [code: #101, review B1] A
+    `Renew` asks the store for *its* now+ttl on whichever grant of ours it lands on. One that stalls
+    (the network, an SDK retry) can land after a later request-path `Claim`, or after the lease
+    lapsed and the node re-took it under a new token, and on a store that lets the last write win it
+    moves the stored expiry back below what that `Claim` told the node. The fast path then serves a
+    room another node may already have taken. Two guards, each tested on its own:
+    - **the store**: a `Renew` or re-claim never shortens the stored lease (`coord.go`, requirement 3;
+      #100, both `coord.Memory` and `coord/dynamo`). This is the guard that also covers a write that
+      lands only after the node was told it failed — the node cannot know about it. The renewal DST
+      injects such late writes;
+    - **the node**: every `Renew` that answered, or may have landed, caps the confirmed expiry at the
+      pass's now+ttl, before the token check, so it covers a re-granted record too. It costs at most
+      one extra `Claim` when the cap was not needed. Passes take turns, because the cap is only sound
+      if one pass's answers are applied before the next pass's `Renew`s go out.
+    Tests: `TestALateRenewNeverLeavesTheNodeBelievingPastTheStore`,
+    `TestALostAnswerRenewNeverLeavesTheNodeBelievingPastTheStore` and
+    `TestALateRenewOnARetakenRoomNeverLeavesTheNodeBelievingPastTheStore`, each on `coord.Memory`,
+    `coord/dynamo` (DynamoDB Local) and a last-write-wins store, where only the node's cap is left.
+11. **The clock-skew SLO.** [decided: #101, review S4] Every node's wall clock within **250 ms** of
+    its time source, so any two nodes within **500 ms** of each other. Two bounds set it, both from
+    the 6s TTL renewed every 2s:
+    - *Safety of the soft guard.* A node serves from memory while more than TTL/2 (3s) of its lease
+      is left by its own clock. A node whose clock runs s ahead sees the lease end s early. For
+      s < TTL/2 it can only take the room once the owner is past its halfway mark, so every request
+      the deposed owner makes in that window goes to the store and is refused
+      (`TestClockSkewBelowHalfTheLeaseStillReachesTheStore`). Above TTL/2 the deposed owner can serve
+      from memory, and only the log stops its writes: the room_seq condition, and the epoch fence
+      from #118.
+    - *No spurious failover.* With one missed renewal, the next one lands with TTL/3 (2s) left by the
+      owner's clock, minus the coord call bound (§11.4, rule 1; 1s for `coord/dynamo`). So
+      s + call bound must stay under 2s, or one throttled `Renew` costs a healthy room a failover.
+    500 ms leaves 2× margin under the second bound and 6× under the first. Chrony against the cloud
+    provider's time service (on EC2, Amazon Time Sync) normally holds offsets well under 1 ms, so
+    the SLO costs nothing to meet: no extra service, and the alert rides on node_exporter.
+    **Alert** on `node_timex_offset_seconds` (node_exporter's timex collector; or chrony's reported
+    offset): warn at |offset| > 100 ms for 5 min, page at > 250 ms or at
+    `node_timex_sync_status == 0` for 5 min. A node in breach is drained (its leases released), not
+    left serving. The bounds scale with `AETHER_LEASE_TTL`: safety s < TTL/2, liveness
+    s < TTL/3 − call bound.
 
 ### 11.4 Durable coord adapters: three rules, and the `Shutdown` context trap
 
@@ -831,7 +893,8 @@ these are the behavioural rules every durable adapter must meet on top of them. 
 in `coord.go` says "Two requirements" and then lists three. The list is the one to follow.) How long a
 lease row lives, which is forever, is decided in §11.11.
 
-1. **Bound every call, well under the lease TTL.** `acquire` calls `Claim` first thing inside the
+1. **Bound every call, well under the lease TTL.** *[The lock is per room now, so a slow call stalls its
+   own room and not the node. The rule stands: a brownout slows every room at once.]* `acquire` calls `Claim` first thing inside the
    Runtime-wide mutex, on the Join, Commit, Tail, TailEphemeral and Broadcast paths. A coord brownout
    is slow, node-wide and correlated across every room. An unbounded retry budget inside that lock
    turns it into a full node stall, and a stalled node cannot even answer "frozen". The timeout
@@ -1002,7 +1065,7 @@ Points for whoever decides:
 | 8 | **Duplicates resolve to the lowest `Addr`** | `NewView` [code] | Deterministic but arbitrary; the newest registration is the row actually wanted. | A registration epoch, or id-keyed rows, which §9's schema already is (§11.5). *Proposed: [#71](https://github.com/SamarthParnami/aether/pull/71) (rows keyed by node id, each `Register` a new epoch).* | P10 |
 | 9 | **A renewal failure cannot be observed** | `TODO(observability)` in `tail.go` [#53] | The package has no logger or metrics. A renewal that never succeeds silently returns the node to under-counting. The same holds for `View`'s "no rows" against "all expired". | A counter once observability lands; the renewal loop gives it one home (§11.3). | Nothing |
 | 10 | **`Tail`'s poll cannot be driven by the simulator** | `tail.go` [#53] | `time.NewTicker` ignores `WithClock`, so the renewal tests sleep through real intervals. | Build the seam with the renewal loop, as a channel plus a stop func (§11.6). | The renewal loop; P7 |
-| 11 | **Coord calls run inside the Runtime-wide mutex** | the `Coordinator` doc [code]; `Runtime` | A brownout stalls the whole node, and `pruneOwnedLocked` is O(n) in the same critical section. | Rule 1 (bounded calls) now; the loop's `Renew` outside the lock (§11.3, point 4); per-room locking later. | P10 |
+| 11 | **Coord calls run inside the Runtime-wide mutex** | the `Coordinator` doc [code]; `Runtime` | A brownout stalls the whole node, and `pruneOwnedLocked` is O(n) in the same critical section. | Rule 1 (bounded calls); the loop's `Renew` outside the lock (§11.3, point 4); *done: one lock per room, and no store call under the runtime's mutex.* | P10 |
 | 12 | **The lease numbers differ from 01 §6.4** | `defaultLeaseTTL` [#53] | 3s and 10s against ~2s and ~6s. | Documented at the constant; revisit with P9's configuration. *[#74](https://github.com/SamarthParnami/aether/pull/74) defaults to a 6s TTL, and [#70](https://github.com/SamarthParnami/aether/pull/70) settles on 6s/2s (§11.3, point 2).* | Nothing |
 
 Items 2, 3–4 (one retention decision), 6, 7 and §11.7 are design calls that the review threads handed
@@ -1116,8 +1179,8 @@ As of `main` at `960a28c`. The PR descriptions are in §8's table.
 | P2 | claim coalescing + `WithClaimSkew` | in progress | — | §11.3 |
 | P3 | `go/internal/membership` | **merged** (#50, then the fix #52) | — | §11.5 |
 | P4 | draining + capacity refusal | **merged** (#53, `04be253`) | — | §11.6 |
-| P5 | `OwnerOrPlace` + `WithPlacement` + penalty-on-`Invalidate` | in progress | — | §11.1 |
-| P6 | wire it on | in progress | adjacent fixes: [#79](https://github.com/SamarthParnami/aether/pull/79) (signal `LIVE` only after the owner confirms the subscription), open; [#76](https://github.com/SamarthParnami/aether/pull/76) (bound owner unary calls, so a frozen owner yields Nack `UNAVAILABLE`), merged as `c201ca0` | §11.9 |
+| P5 | `OwnerOrPlace` + `WithPlacement` (the penalty-on-`Invalidate` part moved to P6) | in review | [#92](https://github.com/SamarthParnami/aether/pull/92) | §11.1, §4.2 |
+| P6 | wire it on | in progress | adjacent fixes: [#79](https://github.com/SamarthParnami/aether/pull/79) (signal `LIVE` only after the owner confirms the subscription), merged as `81167ac`; [#76](https://github.com/SamarthParnami/aether/pull/76) (bound owner unary calls, so a frozen owner yields Nack `UNAVAILABLE`), merged as `c201ca0` | §11.9 |
 | P7 | DST faults + teeth | in progress | — | §11.8, item 10 |
 | P8 | de-duplicate the policy | in progress | — | — |
 | P9 | `cmd/aether-node` | in progress | [#74](https://github.com/SamarthParnami/aether/pull/74) (`aether-node` service binary) | §11.2, §11.4 |
@@ -1127,8 +1190,8 @@ Not numbered:
 
 - The per-room renewal loop on `coord.Renew` (§11.3). It travels with P2 and must land before P10.
 - [#61](https://github.com/SamarthParnami/aether/pull/61), epoch fencing on every log write. It designates the lease token as the log's fencing
-  epoch, which is why §11.11 forbids deleting lease rows. Until the runtime is wired to it, the
-  runtime still writes at epoch 0.
+  epoch, which is why §11.11 forbids deleting lease rows. The runtime fences the log with its
+  lease token before it serves a term, and writes at that token.
 
 #53 was stacked on #51 because both rewrite `acquire`, even though §8 gives P4 no dependency. [#53]
 
@@ -1145,8 +1208,8 @@ what was decided; the other tags mean what they mean above.
   attribute. This section does not choose between the two layouts. [decision; the layout note is
   inferred] #62 already does this: `aether-leases` has deletion protection on, no PITR and no TTL,
   and a Terraform test asserts that snapshots and leases never have a TTL. [#62]
-- **Why.** #61 designates the lease token as the log's fencing epoch; the runtime still writes at
-  epoch 0 until it is wired to it. `logstore` refuses a write whose
+- **Why.** #61 designates the lease token as the log's fencing epoch, and the runtime writes at
+  it. `logstore` refuses a write whose
   epoch is below the one it has stored, with `ErrFenced`. The token must therefore rise forever. A
   reaped row restarts it: with §9's `ADD #token :one` a recreated row starts again at 1, every later
   owner's epoch sits below the log's stored epoch, and the room is bricked behind `ErrFenced`.
@@ -1177,6 +1240,16 @@ what was decided; the other tags mean what they mean above.
   backwards is fenced behind `ErrFenced`. The backstop covers only rows that are missing. This is why
   #62 gives `aether-leases` no PITR ("restoring old leases would rewind tokens"). Never deleting and
   never restoring are the guarantee. [#62; the rest is inferred]
+  - Such a room is not lost for good. Each refused term releases its lease, and the next claim takes
+    token+1, so the token climbs one step per refused request until it equals the log's epoch E.
+    `Fence` is idempotent at an equal epoch, so that term serves at E. While it does, it shares E with
+    the last term that fenced the log, and only the `room_seq` condition separates their writes.
+    That older writer stops at its next renewal, which meets the rewound row.
+    `TestATokenRegressionClimbsBackToTheLogsEpoch` pins this.
+    [decision, #118]: accepted. A strict new-term fence would need the log to record which term
+    fenced it, so that an idempotent retry is not mistaken for a second term. That is a change to
+    logstore's contract and to the DynamoDB item. Without that record, every lost `Fence` answer
+    would cost a term (see `coord.go`).
 - **Consequences.** [inferred, apart from the tagged items]
   - Tokens from the DynamoDB adapter start near the first claim's wall-clock milliseconds, not at 1,
     because a first claim and a recreated row look the same to the condition expression. They stay

@@ -82,8 +82,8 @@
 //
 // Requirement 1 on coord.Coordinator: every method runs under one deadline (WithCallTimeout,
 // default 1s) on top of the caller's ctx, covering the SDK's own retries. roomruntime calls Claim
-// inside its node-wide mutex, so an unbounded retry budget there would turn a DynamoDB brownout into
-// a full node stall.
+// under the room's lock, so an unbounded retry budget there would turn a DynamoDB brownout into a
+// stall of every room that needs its lease.
 //
 // # Errors
 //

@@ -41,8 +41,9 @@ const (
 	// MaxTokenLifetimeCap caps JWTConfig.MaxLifetime. A week is already far longer than an access
 	// token should live, and the cap keeps maxLifetime+leeway far from time.Duration overflow.
 	MaxTokenLifetimeCap = 7 * 24 * time.Hour
+	// MaxTokenBytes is the longest token read: a bigger one is abuse, and is refused before any parsing.
+	MaxTokenBytes = 8 << 10
 
-	maxTokenBytes       = 8 << 10 // a compact JWS this big is abuse; checked before any parsing
 	maxSubjectBytes     = 256
 	maxNameBytes        = 256
 	maxRoomIDBytes      = 128
@@ -202,6 +203,9 @@ type JWTConfig struct {
 	// most MaxTokenLifetimeCap), so a token minted with a far-future exp is refused rather than
 	// honoured for years.
 	MaxLifetime time.Duration
+	// CredentialClaim names the claim that becomes Principal.Credential. If it is set, a token without
+	// it is refused. "" (the default) reads no such claim.
+	CredentialClaim string
 	// Now is the verifier's clock. nil → time.Now.
 	Now func() time.Time
 }
@@ -235,11 +239,12 @@ type JWTConfig struct {
 //     Principal.Rooms (empty when absent: no rooms)
 //   - exp + Leeway → Principal.ExpiresAt
 type JWTAuthenticator struct {
-	keys        KeySource
-	leeway      time.Duration
-	maxLifetime time.Duration
-	now         func() time.Time
-	parser      *jwt.Parser
+	keys            KeySource
+	leeway          time.Duration
+	maxLifetime     time.Duration
+	credentialClaim string
+	now             func() time.Time
+	parser          *jwt.Parser
 }
 
 // NewJWTAuthenticator validates cfg and returns the authenticator.
@@ -278,10 +283,11 @@ func NewJWTAuthenticator(cfg JWTConfig) (*JWTAuthenticator, error) {
 		now = time.Now
 	}
 	return &JWTAuthenticator{
-		keys:        cfg.Keys,
-		leeway:      leeway,
-		maxLifetime: maxLifetime,
-		now:         now,
+		keys:            cfg.Keys,
+		leeway:          leeway,
+		maxLifetime:     maxLifetime,
+		credentialClaim: cfg.CredentialClaim,
+		now:             now,
 		parser: jwt.NewParser(
 			jwt.WithValidMethods(algs),
 			jwt.WithIssuer(cfg.Issuer),
@@ -309,8 +315,8 @@ func (a *JWTAuthenticator) Authenticate(ctx context.Context, r *http.Request) (P
 // where the jwt library produced them, its sentinels, e.g. jwt.ErrTokenExpired) and never contain
 // the token.
 func (a *JWTAuthenticator) Verify(ctx context.Context, token string) (Principal, error) {
-	if len(token) > maxTokenBytes {
-		return Principal{}, fmt.Errorf("%w: token exceeds %d bytes", ErrUnauthenticated, maxTokenBytes)
+	if len(token) > MaxTokenBytes {
+		return Principal{}, fmt.Errorf("%w: token exceeds %d bytes", ErrUnauthenticated, MaxTokenBytes)
 	}
 	if err := checkSegments(token); err != nil {
 		return Principal{}, fmt.Errorf("%w: %w: %w", ErrUnauthenticated, jwt.ErrTokenMalformed, err)
@@ -399,7 +405,8 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 	}
 	role, err := ParseRole(roleClaim)
 	if err != nil {
-		return Principal{}, fmt.Errorf("token role %q is not student, tutor or admin", roleClaim)
+		// The claim's value is not echoed: it is the issuer's (or an attacker's) free text.
+		return Principal{}, errors.New("token role is not student, tutor or admin (exact spelling)")
 	}
 
 	name := ""
@@ -437,12 +444,25 @@ func (a *JWTAuthenticator) principal(c jwt.MapClaims) (Principal, error) {
 		}
 	}
 
-	return Principal{ID: sub, Name: name, Role: role, Rooms: rooms, ExpiresAt: exp.Add(a.leeway)}, nil
+	credential := ""
+	if a.credentialClaim != "" {
+		if credential, _ = c[a.credentialClaim].(string); credential == "" {
+			return Principal{}, fmt.Errorf("token %s is missing or not a string", a.credentialClaim)
+		}
+	}
+
+	return Principal{
+		ID: sub, Name: name, Role: role, Rooms: rooms, ExpiresAt: exp.Add(a.leeway), Credential: credential,
+	}, nil
 }
 
 // ValidRoomID reports whether id is shaped like a room id: not empty, not the AllRooms wildcard, at
 // most 128 bytes, valid UTF-8 with no U+FFFD (encoding/json turns invalid UTF-8 into it), and no
-// whitespace or control characters ("Physics 101" is not a room id; "physics-101" is). Room ids
+// whitespace or control characters ("Physics 101" is not a room id; "physics-101" is). Invisible
+// and private characters are refused too: format characters (Unicode Cf: zero-width space and
+// joiners, word joiner, BOM, soft hyphen, the bidi embeddings, overrides and isolates), private-use
+// characters (Co) and noncharacters (U+FDD0–U+FDEF and every U+xxFFFE/U+xxFFFF). They would let
+// two room ids look identical, or reorder the text of a log line that prints one. Room ids
 // become store keys and channel names and are matched byte for byte. A token's rooms claim must
 // follow it (a malformed entry refuses the token: it is an issuer bug), and so should anything that
 // mints a token or picks a room id.
@@ -451,11 +471,24 @@ func ValidRoomID(id string) bool {
 		return false
 	}
 	for _, c := range id {
-		if c == utf8.RuneError || unicode.IsSpace(c) || unicode.IsControl(c) {
+		if unicode.IsSpace(c) || Hidden(c) {
 			return false
 		}
 	}
 	return true
+}
+
+// Hidden reports whether c has no place in an id, because a person would not see it, or would see
+// something else: a control, format, private-use or broken character, or a noncharacter.
+func Hidden(c rune) bool {
+	return c == utf8.RuneError || unicode.IsControl(c) ||
+		unicode.Is(unicode.Cf, c) || unicode.Is(unicode.Co, c) || isNoncharacter(c)
+}
+
+// isNoncharacter reports the 66 Unicode noncharacters: U+FDD0–U+FDEF and the last two code points
+// of every plane.
+func isNoncharacter(c rune) bool {
+	return (c >= 0xFDD0 && c <= 0xFDEF) || c&0xFFFE == 0xFFFE
 }
 
 // sanitizeName drops control characters and invalid UTF-8 from a display name and cuts it to
@@ -627,4 +660,7 @@ func unhex(c byte) byte {
 	}
 }
 
-var _ Authenticator = (*JWTAuthenticator)(nil)
+var (
+	_ Authenticator = (*JWTAuthenticator)(nil)
+	_ TokenVerifier = (*JWTAuthenticator)(nil)
+)

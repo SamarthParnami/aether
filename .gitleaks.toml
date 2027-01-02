@@ -1,0 +1,9 @@
+# Everything that gitleaks looks for by default, and Aether's own secrets (docs/sign-in.md).
+[extend]
+useDefault = true
+
+[[rules]]
+id = "aether-secret"
+description = "An Aether secret: whoever has it can sign users in"
+regex = '''aether_sk_[0-9A-Za-z]{49}'''
+keywords = ["aether_sk_"]
