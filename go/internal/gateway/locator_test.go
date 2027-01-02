@@ -11,7 +11,6 @@ import (
 	"connectrpc.com/connect"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
-	"github.com/SamarthParnami/aether/go/gen/aether/v1/aetherv1connect"
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/gateway"
@@ -39,7 +38,8 @@ func mustClaim(
 // startOwner brings up an owner node — a roomruntime.Runtime serving the RoomService RPC on a real
 // loopback listener — and returns its runtime plus a stop func to kill the node (for failover /
 // relay-death tests). Binding the listener first lets the runtime publish its own addr (WithAddr)
-// into the shared coordinator on claim. The server is also closed on test cleanup.
+// into the shared coordinator on claim. It mounts ownerrpc.NewHandler, as a node does. The server is
+// also closed on test cleanup.
 func startOwner(t *testing.T, co coord.Coordinator, nodeID string) (*roomruntime.Runtime, func()) {
 	return startOwnerWithLog(t, co, logstore.NewMemory(), nodeID)
 }
@@ -63,7 +63,10 @@ func startOwnerWithLog(
 		roomruntime.WithCoordinator(co),
 	)
 	mux := http.NewServeMux()
-	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
+	// The production mount, request limit included, so a gateway test sees the owner a real node
+	// serves (TestFrameOverTheCapClosesOnlyThatClient relies on it: a full client frame must get
+	// past the owner's read limit).
+	mux.Handle(ownerrpc.NewHandler(rt))
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 	stop := func() { _ = srv.Close() }

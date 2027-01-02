@@ -1,0 +1,36 @@
+{
+  "why": "A dial that hangs is given up after 10 s, then 20 s. A join gives up after 30 s.",
+  "do": [
+    {"server":"hangs"},
+    {"join":"a"},
+    {"wait":20000},
+    {"join":"b"},
+    {"wait":9000},
+    {"server":"up"},
+    {"wait":2000},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"wait":1000},
+    {"leave":"b"},
+    {"wait":60000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [10076,"asks for a token"],
+    [10076,{"dials":"t2"}],
+    [30226,"asks for a token"],
+    [30226,{"dials":"t3"}],
+    [30226,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [32000,"hangs up"]
+  ],
+  "rooms": {
+    "a": [
+      [30000,{"not in":"UNAVAILABLE"}]
+    ],
+    "b": [
+      [31000,"in"],
+      [32000,"closed"]
+    ]
+  },
+  "end": {"b":{"status":"closed","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

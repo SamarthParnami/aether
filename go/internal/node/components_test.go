@@ -16,7 +16,6 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/coord/coordtest"
 	"github.com/SamarthParnami/aether/go/internal/membership"
-	"github.com/SamarthParnami/aether/go/internal/roomruntime"
 )
 
 // holdOpen serves a request until its context is cancelled, like a WebSocket connection.
@@ -266,70 +265,6 @@ func TestHeartbeatNeverRegistersAfterStop(t *testing.T) {
 	time.Sleep(150 * time.Millisecond) // the registration has lapsed several times over
 	if v, _ := reg.View(context.Background(), time.Now()); v.Len() != 0 || m.registrations.Load() != 1 {
 		t.Fatalf("after stop: view %d nodes, %d registrations; want 0 and 1", v.Len(), m.registrations.Load())
-	}
-}
-
-// localPlacement places a room only on a DEFINITE "no live lease"; a directory read error freezes
-// (returns the error) and never claims — #51's rule, which keeps a coord brownout from becoming a
-// claim storm.
-func TestLocalPlacementNeverPlacesOnADirectoryError(t *testing.T) {
-	ctx := context.Background()
-	faulty := coordtest.New(coord.NewMemory())
-	claims := 0
-	p := localPlacement{
-		Coordinator: faulty, now: time.Now,
-		claim: func(context.Context, string) error { claims++; return nil },
-	}
-	faulty.FailCurrent(errors.New("throttled"))
-	if _, ok, err := p.Current(ctx, "r", time.Now()); err == nil || ok {
-		t.Fatalf("Current on a failing directory = ok %v err %v, want the error", ok, err)
-	}
-	if claims != 0 {
-		t.Fatal("placed a room on a directory read error")
-	}
-}
-
-func TestLocalPlacementPlacesHereAndYieldsToAnExistingOwner(t *testing.T) {
-	ctx := context.Background()
-	co := coord.NewMemory()
-	claimed := 0
-	p := localPlacement{Coordinator: co, now: time.Now, claim: func(ctx context.Context, room string) error {
-		claimed++
-		// The runtime's acquire, without materializing a room (no log in this test).
-		_, ok, err := co.Claim(ctx, room, "me", "10.0.0.1:9090", time.Now(), time.Minute)
-		if err == nil && !ok {
-			return roomruntime.ErrNotOwner
-		}
-		return err
-	}}
-	l, ok, err := p.Current(ctx, "free", time.Now())
-	if err != nil || !ok || l.Owner != "me" {
-		t.Fatalf("free room: %+v ok=%v err=%v, want placed on this node", l, ok, err)
-	}
-
-	// A room another node already owns is routed to it, not claimed.
-	if _, ok, _ := co.Claim(ctx, "theirs", "them", "10.0.0.2:9090", time.Now(), time.Minute); !ok {
-		t.Fatal("seed claim")
-	}
-	before := claimed
-	l, ok, err = p.Current(ctx, "theirs", time.Now())
-	if err != nil || !ok || l.Owner != "them" || claimed != before {
-		t.Fatalf("owned room: %+v ok=%v err=%v claims=%d, want the existing owner and no claim", l, ok, err, claimed-before)
-	}
-
-	// A claim whose outcome is unknown freezes instead of reporting "unowned".
-	pf := localPlacement{Coordinator: co, now: time.Now, claim: func(context.Context, string) error {
-		return roomruntime.ErrCoordUnavailable
-	}}
-	if _, _, err := pf.Current(ctx, "other", time.Now()); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
-		t.Fatalf("unknown claim outcome: err = %v, want ErrCoordUnavailable", err)
-	}
-	// A refusal (draining, at capacity) is a definite answer: no owner, no error.
-	pr := localPlacement{Coordinator: co, now: time.Now, claim: func(context.Context, string) error {
-		return roomruntime.ErrDraining
-	}}
-	if _, ok, err := pr.Current(ctx, "other", time.Now()); ok || err != nil {
-		t.Fatalf("refused claim: ok=%v err=%v, want no owner and no error", ok, err)
 	}
 }
 

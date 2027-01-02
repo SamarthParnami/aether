@@ -8,7 +8,7 @@ option go_package = "github.com/SamarthParnami/aether/go/gen/aether/v1;aetherv1"
 // outlives a connection: the same person on a new tab, device or session keeps it. It is NOT
 // client_id, which the gateway derives per session and which exists only for commit dedup.
 //
-// The reducers that fold these events (Go roomcore, TypeScript @aether/protocol) do NOT check
+// The reducers that fold these events (Go roomcore, TypeScript @aether-rt/protocol) do NOT check
 // permission. Whatever is in the log is applied. A server must reject an unauthorised commit BEFORE
 // it is appended.
 
@@ -21,6 +21,7 @@ message EventBody {
     MuteSet mute_set = 3;
     HandRaise hand_raise = 4;
     AdminOverride admin_override = 5;
+    RemovalSet removal_set = 6;
   }
 }
 
@@ -58,6 +59,14 @@ message HandRaise {
   bool raised = 2;
 }
 
+// RemovalSet removes one participant from the room, or lets a removed one back in. The room's owner
+// refuses a removed participant from that event on, whatever token they come with, and every gateway
+// closes the connections they have in it. It holds for as long as the room has its log.
+message RemovalSet {
+  string participant_id = 1; // empty = no-op
+  bool removed = 2;
+}
+
 // AdminOverride forces a value on top of the ordinary state, or releases a forced value.
 //
 // It is an overlay: ordinary events keep folding underneath while a value is pinned, so a release
@@ -89,11 +98,25 @@ message Cursor {
 }
 
 // Presence announces that a participant is here, or is leaving.
+//
+// A client repeats its Presence (a "beat") every interval_seconds while it is in the room. The room's
+// owner, and every other client, treats a connection as gone after 3 × interval_seconds + 10 s with
+// no beat (100 s at 30 s, 190 s at 60 s); the owner then broadcasts Presence{participant_id,
+// leaving: true} on its behalf, with that connection's client id as Ephemeral.origin_client_id.
+// Presence is kept per connection (origin_client_id), not per participant: one person in two tabs
+// is two connections, and one tab falling silent does not remove the other.
 message Presence {
   string participant_id = 1;
   string display_name = 2;
   Role role = 3; // for display only; never an authorisation input
   bool leaving = 4;
+  // interval_seconds is how often this sender beats. 0 means not stated: the server's default
+  // (Joined.presence_interval_seconds, 30 s unless configured). A value outside the server's bounds
+  // (20–120 s unless configured; never below 20 s) is refused with Nack{INVALID, client_seq 0,
+  // room_id}; the client then falls back to Joined.presence_interval_seconds and beats again at
+  // once. A leave (leaving: true) is never refused for its interval. The latest beat's value wins.
+  // When Joined.presence_interval_seconds is 0 (an older server), leave this 0: see Joined.
+  uint32 interval_seconds = 5;
 }
 
 // Role is what a participant is in the room.
@@ -113,6 +136,7 @@ message RoomState {
   map<string, bool> mutes = 3; // by participant_id; an unmute is stored as an explicit false
   repeated string raised_hands = 4; // participant_ids, in the order the hands went up
   Overrides overrides = 5; // ABSENT when nothing is pinned, never present-but-empty
+  repeated string removed = 6; // participant_ids that may not be here, in the order they were removed
 }
 
 // Overrides holds the values an admin has pinned.

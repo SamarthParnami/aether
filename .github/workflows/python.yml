@@ -1,0 +1,84 @@
+# The Python package: its own checks, the recorded sessions that the TypeScript package plays too, and the shared
+# sign-in cases, live rooms and the README against the real server.
+name: python
+
+on:
+  pull_request:
+    paths:
+      - 'packages/python/**'
+      - 'testdata/**'
+      - 'proto/**'
+      - 'go/internal/signin/**'
+      - 'go/internal/gateway/**'
+      - 'go/internal/node/**'
+      - '.github/workflows/python.yml'
+  workflow_dispatch:
+  workflow_call: # see release.yml
+    inputs:
+      released:
+        description: Run the tests with this version of the package, from PyPI
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-python-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.12', '3.13', '3.14']
+    defaults:
+      run:
+        working-directory: packages/python
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the server
+        working-directory: .
+        run: |
+          buf generate
+          cd go && go build -o "$RUNNER_TEMP/aether-node" ./cmd/aether-node
+          echo "AETHER_NODE_BIN=$RUNNER_TEMP/aether-node" >> "$GITHUB_ENV"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run mypy
+      - run: uv run pytest
+        if: ${{ !inputs.released }}
+      - name: Run the tests with the released package
+        if: inputs.released
+        env:
+          VERSION: ${{ inputs.released }}
+        run: |
+          # PyPI takes a moment to show a new version to everybody. uv sync has put this checkout here, which
+          # says that it is that version too: so install it again.
+          for _ in $(seq 20); do
+            uv pip install --refresh --reinstall-package aether-rt "aether-rt==$VERSION" && break
+            sleep 10
+          done
+          uv run --no-sync python -c "import aether_rt; assert 'site-packages' in aether_rt.__file__, aether_rt.__file__"
+          uv run --no-sync pytest
+      # As pip would install it, next to nothing of this repo, and with the oldest versions it allows.
+      - name: Build the package and install it in an empty environment
+        run: |
+          uv build --out-dir "$RUNNER_TEMP/dist"
+          cd "$RUNNER_TEMP" && uv venv -q empty
+          uv pip install -q --python empty --resolution lowest-direct dist/*.whl
+          empty/bin/python -W error -c 'import aether_rt; print(sorted(aether_rt.__all__))'

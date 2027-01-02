@@ -1,0 +1,69 @@
+{
+  "why": "Nobody answers the dial. Each comes after a longer pause, and with a new token.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"server":"down"},
+    {"drops":1006},
+    {"wait":20000},
+    {"server":"up"},
+    {"wait":5000},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1"}}},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1"}}},
+    {"drops":1006},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1"}}},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1"}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [76,{"dials":"t1"}],
+    [227,"asks for a token"],
+    [227,{"dials":"t2"}],
+    [528,"asks for a token"],
+    [528,{"dials":"t3"}],
+    [1129,"asks for a token"],
+    [1129,{"dials":"t4"}],
+    [2330,"asks for a token"],
+    [2330,{"dials":"t5"}],
+    [4731,"asks for a token"],
+    [4731,{"dials":"t6"}],
+    [8482,"asks for a token"],
+    [8482,{"dials":"t7"}],
+    [12233,"asks for a token"],
+    [12233,{"dials":"t8"}],
+    [15984,"asks for a token"],
+    [15984,{"dials":"t9"}],
+    [19735,"asks for a token"],
+    [19735,{"dials":"t10"}],
+    [23486,"asks for a token"],
+    [23486,{"dials":"t11"}],
+    [23486,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [23486,{"sends":{"join":{"roomId":"b","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [25076,{"dials":"t11"}],
+    [25076,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [25076,{"sends":{"join":{"roomId":"b","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,"waiting"],
+      [25000,"live"],
+      [25000,"waiting"],
+      [25100,"live"]
+    ],
+    "b": [
+      [0,"in"],
+      [0,"waiting"],
+      [25000,"live"],
+      [25000,"waiting"],
+      [25100,"live"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]},"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

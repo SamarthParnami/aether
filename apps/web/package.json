@@ -10,13 +10,15 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "@aether/client": "workspace:*",
-    "@aether/protocol": "workspace:*",
-    "@aether/react": "workspace:*",
+    "@aether-rt/client": "workspace:*",
+    "@aether-rt/protocol": "workspace:*",
+    "@aether-rt/react": "workspace:*",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
+    "@aether-rt/server": "workspace:*",
+    "@playwright/test": "^1.66.1",
     "@testing-library/dom": "^10.4.2",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.12",

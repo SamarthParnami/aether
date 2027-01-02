@@ -1,5 +1,5 @@
 /**
- * @aether/react — React hooks over the Aether SDK.
+ * @aether-rt/react — React hooks over the Aether SDK.
  *
  * `<RoomProvider>` owns one Room for as long as it is mounted; the hooks read it through
  * `useSyncExternalStore`. The two QoS tiers stay visible: `useRoomState`/`useCommit` are durable
@@ -12,6 +12,7 @@ export * from './cursors.js';
 export * from './ephemeral.js';
 export { type Participant, PresenceProvider, useParticipants } from './presence.js';
 export {
+  AetherProvider,
   type Connection,
   RoomProvider,
   type RoomProviderProps,

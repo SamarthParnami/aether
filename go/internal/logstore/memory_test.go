@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"pgregory.net/rapid"
@@ -74,10 +75,46 @@ func TestSnapshotRoundTrip(t *testing.T) {
 	if _, _, ok, _ := m.ReadSnapshot(ctx, "r"); ok {
 		t.Fatal("expected no snapshot initially")
 	}
-	_ = m.WriteSnapshot(ctx, "r", 7, 0, []byte("blob"))
+	for seq := uint64(1); seq <= 7; seq++ {
+		if err := m.Append(ctx, "r", seq, 0, kvEvent(seq, "k", "v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.WriteSnapshot(ctx, "r", 7, 0, []byte("blob")); err != nil {
+		t.Fatal(err)
+	}
 	data, seq, ok, _ := m.ReadSnapshot(ctx, "r")
 	if !ok || seq != 7 || string(data) != "blob" {
 		t.Fatalf("snapshot = %q/%d/%v", data, seq, ok)
+	}
+}
+
+// Memory frees what compaction drops, at once: the events at or below the floor and the pruned
+// snapshots (Retained is the hook the runtime's "storage stays bounded" tests rely on).
+func TestCompactionFreesMemory(t *testing.T) {
+	ctx := context.Background()
+	m := logstore.NewMemory()
+	for seq := uint64(1); seq <= 10; seq++ {
+		if err := m.Append(ctx, "r", seq, 0, kvEvent(seq, "k", "v")); err != nil {
+			t.Fatal(err)
+		}
+		if seq%3 == 0 {
+			if err := m.WriteSnapshot(ctx, "r", seq, 0, []byte("s")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if ev, sn := m.Retained("r"); ev != 10 || sn != 3 {
+		t.Fatalf("Retained before compaction = %d events, %d snapshots; want 10, 3", ev, sn)
+	}
+	if _, err := m.PruneSnapshots(ctx, "r", 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Compact(ctx, "r", 6, 0); err != nil {
+		t.Fatal(err)
+	}
+	if ev, sn := m.Retained("r"); ev != 4 || sn != 2 {
+		t.Fatalf("Retained after Prune(keep 2) and Compact(6) = %d events, %d snapshots; want 4 (7..10), 2", ev, sn)
 	}
 }
 
@@ -129,5 +166,9 @@ func TestProp_LogPreservesOrderForReplay(t *testing.T) {
 
 // The in-memory store passes the same conformance suite as every durable adapter.
 func TestMemoryConformance(t *testing.T) {
-	logstoretest.Run(t, func(*testing.T) logstore.LogStore { return logstore.NewMemory() })
+	logstoretest.Run(t, func(*testing.T) logstore.LogStore { return logstore.NewMemory() },
+		logstoretest.WithRetention(func(_ *testing.T, clock func() time.Time, retention time.Duration) (logstore.LogStore, logstoretest.Reaper) {
+			m := logstore.NewMemory(logstore.WithRetention(clock, retention))
+			return m, func(_ *testing.T, now time.Time) int { return m.Reap(now) }
+		}, 0)) // Memory refreshes at every owner write and reads its own clock exactly
 }

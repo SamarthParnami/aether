@@ -1,0 +1,46 @@
+{
+  "why": "A Ping for a write goes out while the one for the silence is not answered yet: the time still counts from the first.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"server":"deaf"},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"wait":2000},
+    {"write":"b","event":{"slideSet":{"deckId":"d","slideIndex":2}}},
+    {"wait":20000},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1"}}},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1"}}},
+    {"wait":1000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [2000,{"sends":{"commit":{"roomId":"b","clientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}],
+    [5000,{"sends":{"ping":{"id":"1"}}}],
+    [7000,{"sends":{"ping":{"id":"2"}}}],
+    [15000,"hangs up"],
+    [15076,{"dials":"t1"}],
+    [15076,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [15076,{"sends":{"join":{"roomId":"b","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [22000,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [22000,{"sends":{"commit":{"roomId":"b","clientSeq":"2","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [15000,"waiting"],
+      [22000,"live"]
+    ],
+    "b": [
+      [0,"in"],
+      [15000,"waiting"],
+      [22000,"live"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]},"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}
