@@ -74,3 +74,19 @@ func TestJoinDedupMarkSurvivesRehome(t *testing.T) {
 
 	assertMarks(ctx, t, b, map[string]uint64{"A": 3, "B": 5, "stranger": 0})
 }
+
+// A Join takes as long in a room that had many one-off calls as in any other: each of them is a client of its
+// own, and a Join must not copy them all to look one up.
+func BenchmarkJoinAfterManyCalls(b *testing.B) {
+	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory())
+	for n := range 10_000 {
+		if _, _, err := rt.Commit(b.Context(), "room", "call-"+strconv.Itoa(n), 1, kvBody("k", "v")); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for b.Loop() {
+		if j, err := rt.Join(b.Context(), "room", roomruntime.ForClient("call-7")); err != nil || j.GetLastClientSeq() != 1 {
+			b.Fatal(j, err)
+		}
+	}
+}

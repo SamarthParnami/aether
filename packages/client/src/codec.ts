@@ -10,7 +10,7 @@ import {
   ClientMessageSchema,
   type ServerMessage,
   ServerMessageSchema,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { fromBinary, toBinary } from '@bufbuild/protobuf';
 
 /** Serialize a ClientMessage to a binary frame for the transport. */

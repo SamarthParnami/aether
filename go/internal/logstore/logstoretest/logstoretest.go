@@ -7,6 +7,8 @@
 //     logstore.ErrConflict (matched with errors.Is), and a rejected Append changes nothing. This is
 //     the split-brain guard: of several writers racing for the same room_seq exactly one wins.
 //   - An event whose room_seq is not expectedSeq is logstore.ErrInvalidEvent and writes nothing.
+//   - An event up to logstore.MaxEventBytes is stored; one byte more is logstore.ErrTooLarge, an
+//     ErrInvalidEvent checked before the fence, and writes nothing. A snapshot blob has no cap.
 //   - Read(from) returns exactly the events with room_seq > from, ascending, equal to what was
 //     appended, isolated from later mutation by the caller — across any page boundary a backing
 //     store has (by item count or by bytes).
@@ -17,9 +19,20 @@
 //     logstore.ErrFenced (preferred over ErrConflict), a successful write raises the epoch, a
 //     rejected write changes nothing, and epochs recorded along a log never decrease. In
 //     particular, once a new owner's Fence returns the old owner cannot write even head+1.
+//   - Compaction (compaction.go): snapshots kept one per room_seq and walked newest-first, blobs of
+//     any size never seen torn, PruneSnapshots keeping exactly the newest N, a floor that never
+//     rises above the newest snapshot and turns reads below it into logstore.ErrTooOld or a whole run, a head that
+//     compaction never moves, a room recoverable after any interrupted snapshot → prune → compact,
+//     and the same fencing as Append.
+//   - Retention (retention.go, only for a store registered WithRetention): on a fake clock, a room
+//     an owner keeps writing loses nothing above its floor, its newest snapshot included; an ended
+//     room is gone, with nothing left in the store, a retention after its last write; a reused id
+//     shows nothing of its expired lifetime; a skewed clock shortens no expiry; and a reaper
+//     deleting under a Read never makes it short.
 //   - Rooms are independent, whatever characters their ids contain.
 //   - Every method honours its context: an already-cancelled or expired context returns an error
-//     that wraps the context's error, is never a lost-ownership error, and writes nothing — even
+//     that wraps the context's error, is never a lost-ownership error nor ErrUnavailable (the
+//     caller gave up; the store did not fail), and writes nothing — even
 //     when the write would also have failed (precedence: context, then the event's validity, then
 //     the fence, then the sequence).
 package logstoretest
@@ -31,6 +44,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -55,6 +69,7 @@ type Option func(*config)
 
 type config struct {
 	unknownOutcomes bool
+	retention       *retentionConfig // nil: the store does not expire rooms
 }
 
 // WithUnknownOutcomes relaxes the racing-writers case for a store whose losers may fail with an
@@ -102,11 +117,16 @@ func Run(t *testing.T, newStore Factory, opts ...Option) {
 		{"ConcurrentRoomsDoNotInterfere", plain(testConcurrentRooms)},
 	}
 	cases = append(cases, fencingCases()...)
+	cases = append(cases, sizeCases()...)
+	cases = append(cases, compactionCases()...)
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			c.fn(t, newStore(t), cfg)
 		})
+	}
+	if cfg.retention != nil {
+		runRetention(t, cfg.retention)
 	}
 }
 
@@ -221,18 +241,14 @@ func assertLog(t *testing.T, s logstore.LogStore, room string, want []*aetherv1.
 	}
 }
 
-// assertReadsFrom checks Read(from) for every from in 0..len(want)+1: exactly the events past from.
+// assertReadsFrom checks Read(from) for every from in 0..len(want): exactly the events past from.
 func assertReadsFrom(t *testing.T, s logstore.LogStore, room string, want []*aetherv1.Event) {
 	t.Helper()
 	n := uint64(len(want))
-	for from := uint64(0); from <= n+1; from++ {
+	for from := uint64(0); from <= n; from++ {
 		got := mustRead(t, s, room, from)
-		wantLen := uint64(0)
-		if from < n {
-			wantLen = n - from
-		}
-		if uint64(len(got)) != wantLen {
-			t.Fatalf("Read(%q, %d) = %d events, want %d", room, from, len(got), wantLen)
+		if uint64(len(got)) != n-from {
+			t.Fatalf("Read(%q, %d) = %d events, want %d", room, from, len(got), n-from)
 		}
 		for i, ev := range got {
 			if seq := ev.GetRoomSeq(); seq != from+uint64(i)+1 {
@@ -256,10 +272,8 @@ func testEmptyRoom(t *testing.T, s logstore.LogStore) {
 	if h := mustHead(t, s, "empty"); h != 0 {
 		t.Fatalf("Head of an empty room = %d, want 0", h)
 	}
-	for _, from := range []uint64{0, 1, 100, math.MaxUint64} {
-		if evs := mustRead(t, s, "empty", from); len(evs) != 0 {
-			t.Fatalf("Read(empty, %d) = %d events, want none", from, len(evs))
-		}
+	if evs := mustRead(t, s, "empty", 0); len(evs) != 0 {
+		t.Fatalf("Read(empty, 0) = %d events, want none", len(evs))
 	}
 	data, seq, ok, err := s.ReadSnapshot(ctxT(t), "empty")
 	if err != nil || ok || seq != 0 || data != nil {
@@ -328,12 +342,19 @@ func testReadIsExclusiveAndAscending(t *testing.T, s logstore.LogStore) {
 	assertReadsFrom(t, s, "r", fill(t, s, "r", 6))
 }
 
-// from+1 must not wrap: reading past the largest possible seq is empty, not the whole log.
+// A cursor at the head has nothing after it; one past the head belongs to a log that is gone, and is
+// told so (ErrCursorAhead). from+1 must not wrap either: that would be the whole log.
 func testReadFromMaxSeq(t *testing.T, s logstore.LogStore) {
 	fill(t, s, "r", 3)
-	for _, from := range []uint64{math.MaxUint64, math.MaxUint64 - 1, 1 << 63} {
-		if evs := mustRead(t, s, "r", from); len(evs) != 0 {
-			t.Fatalf("Read(r, %d) = %d events, want none", from, len(evs))
+	if evs := mustRead(t, s, "r", 3); len(evs) != 0 {
+		t.Fatalf("Read(r, 3) at the head = %d events, want none", len(evs))
+	}
+	for _, room := range []string{"r", "never-written"} {
+		for _, from := range []uint64{4, 1 << 63, math.MaxUint64 - 1, math.MaxUint64} {
+			evs, err := s.Read(context.Background(), room, from)
+			if !errors.Is(err, logstore.ErrCursorAhead) || len(evs) != 0 {
+				t.Fatalf("Read(%s, %d) past the head = %d events, %v; want ErrCursorAhead", room, from, len(evs), err)
+			}
 		}
 	}
 }
@@ -466,20 +487,23 @@ func mustSnapshot(t *testing.T, s logstore.LogStore, room string, wantSeq uint64
 	}
 }
 
-// assertSnapshotsLeftLogAlone: a snapshot never moves the log. Callers only snapshot a prefix they
-// hold (seq <= head), but the suite writes snapshots past an empty log on purpose, and Head must
-// still be 0 and Append(1) must still be the next write.
-func assertSnapshotsLeftLogAlone(t *testing.T, s logstore.LogStore, room string) {
+// assertSnapshotsLeftLogAlone: a snapshot never moves the log. After snapshots of a prefix of log
+// (seq <= head; above the head is refused), the log must still be exactly log, and Append of the
+// next seq must still be the next write.
+func assertSnapshotsLeftLogAlone(t *testing.T, s logstore.LogStore, room string, log []*aetherv1.Event) {
 	t.Helper()
-	if h := mustHead(t, s, room); h != 0 {
-		t.Fatalf("Head(%q) = %d after only snapshots, want 0: snapshots must not move the head", room, h)
+	n := uint64(len(log))
+	if h := mustHead(t, s, room); h != n {
+		t.Fatalf("Head(%q) = %d after snapshots of a %d-event log, want %d: snapshots must not move the head", room, h, n, n)
 	}
-	ev := Event(room, 1, "w")
-	mustAppend(t, s, room, 1, ev)
-	assertLog(t, s, room, []*aetherv1.Event{ev})
+	assertLog(t, s, room, log)
+	ev := Event(room, n+1, "w")
+	mustAppend(t, s, room, n+1, ev)
+	assertLog(t, s, room, append(slices.Clone(log), ev))
 }
 
 func testSnapshotRoundTrip(t *testing.T, s logstore.LogStore) {
+	log := fill(t, s, "r", 8)
 	blob := []byte{0, 1, 2, 3, 0xff}
 	mustWriteSnap(t, s, "r", 7, blob)
 	mustSnapshot(t, s, "r", 7, blob)
@@ -487,12 +511,13 @@ func testSnapshotRoundTrip(t *testing.T, s logstore.LogStore) {
 	big := bytes.Repeat([]byte{0xab}, 200<<10) // 200 KiB
 	mustWriteSnap(t, s, "r", 8, big)
 	mustSnapshot(t, s, "r", 8, big)
-	assertSnapshotsLeftLogAlone(t, s, "r")
+	assertSnapshotsLeftLogAlone(t, s, "r", log)
 }
 
 // The snapshot with the highest room_seq wins; a later write at the same room_seq replaces it, and a
 // late-arriving older snapshot never shadows a newer one.
 func testSnapshotHighestSeqWins(t *testing.T, s logstore.LogStore) {
+	log := fill(t, s, "r", 9)
 	for _, w := range []struct {
 		seq  uint64
 		data string
@@ -505,13 +530,14 @@ func testSnapshotHighestSeqWins(t *testing.T, s logstore.LogStore) {
 	// same-seq snapshot is refused; see SnapshotIsFenced).
 	mustWriteSnap(t, s, "r", 9, []byte("nine-again"))
 	mustSnapshot(t, s, "r", 9, []byte("nine-again"))
-	assertSnapshotsLeftLogAlone(t, s, "r")
+	assertSnapshotsLeftLogAlone(t, s, "r", log)
 }
 
 // A snapshot of an empty room state marshals to zero bytes; that is still a snapshot.
 func testSnapshotEmptyBlob(t *testing.T, s logstore.LogStore) {
 	mustWriteSnap(t, s, "r", 0, []byte{})
 	mustSnapshot(t, s, "r", 0, nil)
+	fill(t, s, "nil", 3)
 	mustWriteSnap(t, s, "nil", 3, nil)
 	mustSnapshot(t, s, "nil", 3, nil)
 }
@@ -519,6 +545,7 @@ func testSnapshotEmptyBlob(t *testing.T, s logstore.LogStore) {
 func testSnapshotIsolated(t *testing.T, s logstore.LogStore) {
 	ctx := ctxT(t)
 	blob := []byte("original")
+	fill(t, s, "r", 1)
 	mustWriteSnap(t, s, "r", 1, blob)
 	copy(blob, "MUTATED!")
 	data, _, _, err := s.ReadSnapshot(ctx, "r")
@@ -551,6 +578,9 @@ func checkCtxErr(t *testing.T, err, want error, what string) {
 	}
 	if isLostOwnership(err) {
 		t.Fatalf("%s: a context error must not read as lost ownership: %v", what, err)
+	}
+	if errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("%s: the caller giving up must not read as the store being unavailable: %v", what, err)
 	}
 }
 

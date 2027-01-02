@@ -17,7 +17,7 @@ import (
 //   - nothing allowed carries a field this binary does not know, at any depth (a wire-format oracle,
 //     apart from the protoreflect walk under test);
 //   - a student is allowed only to join, or to send a hand, cursor or presence body about themselves;
-//   - only an admin is allowed an admin_override;
+//   - only an admin is allowed an admin_override or a removal_set;
 //   - own presence announces only ROLE_UNSPECIFIED or the sender's own role, and no presence
 //     announces a Role number events.proto does not define;
 //   - every decision has a reason, and deciding twice gives the same answer.
@@ -99,8 +99,8 @@ func FuzzDecide(f *testing.F) {
 			}
 		}
 		if r != roleAdmin {
-			if eb, ok := body.(*aetherv1.EventBody); ok && eb.GetAdminOverride() != nil {
-				t.Fatalf("%s allowed an admin_override: %+v", role, d)
+			if eb, ok := body.(*aetherv1.EventBody); ok && (eb.GetAdminOverride() != nil || eb.GetRemovalSet() != nil) {
+				t.Fatalf("%s allowed an admin_override or a removal_set: %+v", role, d)
 			}
 		}
 		if r == roleStudent && Action(action) != ActionJoin && aboutWhom(body) != id {

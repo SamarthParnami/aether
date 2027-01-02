@@ -1,0 +1,48 @@
+{
+  "why": "Away for too long, or the room has started over: the state is replaced as a whole, and no events come for it.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"drops":1006},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"3","snapshot":{"roomSeq":"3","state":{"slide":{"deckId":"d","slideIndex":3}}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"4","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}},
+    {"drops":1012},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"400","snapshot":{"roomSeq":"400","state":{"raisedHands":["sam"]}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"401","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":5}}}}},
+    {"drops":1006},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"2","snapshot":{"roomSeq":"2","state":{"slide":{"deckId":"fresh"}}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"3","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [76,{"dials":"t1"}],
+    [76,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [176,{"dials":"t1"}],
+    [176,{"sends":{"join":{"roomId":"a","fromSeq":"4","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [276,{"dials":"t1"}],
+    [276,{"sends":{"join":{"roomId":"a","fromSeq":"401","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,"waiting"],
+      [100,"live"],
+      [100,"reset"],
+      [100,{"slide":{"seq":4,"own":false,"deckId":"d","slideIndex":4}}],
+      [100,"waiting"],
+      [200,"live"],
+      [200,"reset"],
+      [200,{"slide":{"seq":401,"own":false,"deckId":"d","slideIndex":5}}],
+      [200,"waiting"],
+      [300,"live"],
+      [300,"reset"],
+      [300,{"slide":{"seq":3,"own":false,"deckId":"d","slideIndex":1}}]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":1},"muted":[],"raisedHands":[],"removed":[]}}
+}

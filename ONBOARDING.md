@@ -172,7 +172,7 @@ Connect owner RPC (`ownerrpc`); the client-facing gateway through failover (`gat
 deterministic simulator (`sim`) and the owner-layer chaos sweep; and the Go↔TS reducer parity.
 
 **Not built yet:** any runnable binary (`go/cmd/` is empty); the real DynamoDB/Redis adapters; the
-TypeScript client SDK / React hooks / web app; log compaction + deep-resume; the full
+TypeScript client SDK / React hooks / web app; the full
 client↔gateway↔owner chaos harness; and all infra. (Exhaustive list: [REPO-INDEX.md §8](REPO-INDEX.md).)
 
 The plan is three phases — **1: the backbone** (now — plumbing + a chaos suite that deliberately breaks
@@ -181,6 +181,12 @@ features + redundant video (LiveKit/Dyte)**. Reliability is built and proven *fi
 "is it the feature or the foundation?" in production.
 
 ---
+
+## See it work
+
+`yarn demo` starts a small class on a real local server and prints a link per role. Kill the
+server in mid-class and watch every tab catch up. Details:
+[apps/web](apps/web/README.md).
 
 ## Where to go next
 

@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
 
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/logstore/logstoretest"
 )
@@ -93,6 +98,88 @@ func TestFileLogSurvivesRestart(t *testing.T) {
 	appendT(t, l, "r", 4, 7)
 }
 
+// Prunes and compactions are journaled too: after a restart the floor has not fallen and a pruned
+// snapshot has not come back.
+func TestFileLogKeepsCompactionAcrossRestart(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	l := openT(t, dir)
+	for seq := uint64(1); seq <= 4; seq++ {
+		appendT(t, l, "r", seq, 5)
+	}
+	for _, seq := range []uint64{2, 3} {
+		if err := l.WriteSnapshot(ctx, "r", seq, 5, []byte{byte(seq)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if kept, err := l.PruneSnapshots(ctx, "r", 1, 6); err != nil || len(kept) != 1 || kept[0] != 3 {
+		t.Fatalf("PruneSnapshots(keep 1) = %v, %v; want [3]", kept, err)
+	}
+	if err := l.Compact(ctx, "r", 3, 7); err != nil {
+		t.Fatal(err)
+	}
+
+	killT(t, l)
+	l = openT(t, dir)
+	if floor, err := l.Floor(ctx, "r"); floor != 3 || err != nil {
+		t.Errorf("floor after a restart = %d, %v; want 3", floor, err)
+	}
+	if _, err := l.Read(ctx, "r", 2); !errors.Is(err, logstore.ErrTooOld) {
+		t.Errorf("Read below the floor after a restart: %v, want ErrTooOld", err)
+	}
+	if events, err := l.Read(ctx, "r", 3); err != nil || len(events) != 1 || events[0].GetRoomSeq() != 4 {
+		t.Errorf("Read(3) after a restart = %v, %v; want event 4", events, err)
+	}
+	if _, seq, ok, err := l.ReadSnapshotBefore(ctx, "r", 3); ok || err != nil {
+		t.Errorf("pruned snapshot @%d is back after a restart (%v)", seq, err)
+	}
+	if err := l.Compact(ctx, "r", 3, 6); !errors.Is(err, logstore.ErrFenced) {
+		t.Errorf("Compact below the epoch a compaction stored: %v, want ErrFenced", err)
+	}
+}
+
+// The tests hold apps against every event there ever was, so a compaction takes none of them out of the journal.
+func TestTheWholeLogHasWhatTheRoomDropped(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	l := openT(t, dir)
+	whole := func(room string) (seqs []uint64) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		wholeLog(l).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/dev/log?room="+room, nil))
+		var got struct{ Events [][]byte }
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%d %s: %v", w.Code, w.Body, err)
+		}
+		for i, b := range got.Events {
+			e := &aetherv1.Event{}
+			if err := proto.Unmarshal(b, e); err != nil || !proto.Equal(e, logstoretest.Event(room, uint64(i)+1, "w")) { //nolint:gosec // small
+				t.Fatalf("event %d is %v, %v", i+1, e, err)
+			}
+			seqs = append(seqs, e.GetRoomSeq())
+		}
+		return seqs
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		appendT(t, l, "r", seq, 5)
+	}
+	appendT(t, l, "other", 1, 5)
+	if err := errors.Join(l.WriteSnapshot(ctx, "r", 3, 5, []byte("s")), l.Compact(ctx, "r", 3, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Read(ctx, "r", 0); !errors.Is(err, logstore.ErrTooOld) {
+		t.Fatalf("the room still has its whole log: %v", err)
+	}
+	for range 2 {
+		if got := whole("r"); !slices.Equal(got, []uint64{1, 2, 3, 4}) {
+			t.Fatalf("events %v, want all four", got)
+		}
+		if got := whole("nobody"); got != nil {
+			t.Fatalf("a room that is not there has %v", got)
+		}
+		killT(t, l)
+		l = openT(t, dir)
+	}
+}
+
 // What the log refuses must not reach the journal: replaying it would stop the next start.
 func TestFileLogStoresNothingItRefuses(t *testing.T) {
 	ctx, dir := context.Background(), t.TempDir()
@@ -108,13 +195,19 @@ func TestFileLogStoresNothingItRefuses(t *testing.T) {
 	before := size()
 	gone, cancel := context.WithCancel(ctx)
 	cancel()
+	errOf := func(_ []uint64, err error) error { return err }
 	for name, refused := range map[string]error{
-		"an event already there": l.Append(ctx, "r", 1, 5, logstoretest.Event("r", 1, "w")),
-		"an event after a gap":   l.Append(ctx, "r", 3, 5, logstoretest.Event("r", 3, "w")),
-		"an old owner's event":   l.Append(ctx, "r", 2, 4, logstoretest.Event("r", 2, "w")),
-		"an old owner's fence":   l.Fence(ctx, "r", 4),
-		"an old snapshot":        l.WriteSnapshot(ctx, "r", 1, 4, nil),
-		"a caller who has left":  l.Append(gone, "r", 2, 5, logstoretest.Event("r", 2, "w")),
+		"a snapshot above the head":  l.WriteSnapshot(ctx, "r", 2, 5, nil),
+		"a prune keeping none":       errOf(l.PruneSnapshots(ctx, "r", 0, 5)),
+		"an old owner's prune":       errOf(l.PruneSnapshots(ctx, "r", 1, 4)),
+		"a compaction with no cover": l.Compact(ctx, "r", 1, 5),
+		"an old owner's compaction":  l.Compact(ctx, "r", 0, 4),
+		"an event already there":     l.Append(ctx, "r", 1, 5, logstoretest.Event("r", 1, "w")),
+		"an event after a gap":       l.Append(ctx, "r", 3, 5, logstoretest.Event("r", 3, "w")),
+		"an old owner's event":       l.Append(ctx, "r", 2, 4, logstoretest.Event("r", 2, "w")),
+		"an old owner's fence":       l.Fence(ctx, "r", 4),
+		"an old snapshot":            l.WriteSnapshot(ctx, "r", 1, 4, nil),
+		"a caller who has left":      l.Append(gone, "r", 2, 5, logstoretest.Event("r", 2, "w")),
 	} {
 		if refused == nil {
 			t.Errorf("%s was accepted", name)

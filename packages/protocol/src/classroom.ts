@@ -6,6 +6,7 @@ import {
   type HandRaise,
   type MuteSet,
   type OverrideRelease,
+  type RemovalSet,
   type RoomState,
   RoomStateSchema,
   type SlideSet,
@@ -29,6 +30,8 @@ export interface ClassroomState {
   readonly mutes: ReadonlyMap<string, boolean>;
   /** Participants with a hand up, in the order the hands went up. */
   readonly raisedHands: readonly string[];
+  /** Participants who were removed and may not come in, in the order they were removed. */
+  readonly removed: readonly string[];
   /** Values an admin has pinned; undefined when nothing is pinned, never present-but-empty. */
   readonly overrides: ClassroomOverrides | undefined;
 }
@@ -53,9 +56,15 @@ export interface ClassroomOverrides {
   readonly mutes: ReadonlyMap<string, MutePin>;
 }
 
-/** A fresh classroom: no slide, nobody muted, no hands up, nothing pinned. */
+/** A fresh classroom: no slide, nobody muted, no hands up, nobody removed, nothing pinned. */
 export function emptyClassroom(): ClassroomState {
-  return { slide: undefined, mutes: new Map(), raisedHands: [], overrides: undefined };
+  return {
+    slide: undefined,
+    mutes: new Map(),
+    raisedHands: [],
+    removed: [],
+    overrides: undefined,
+  };
 }
 
 /** Fold one event body. Returns `state` itself when the event changes nothing. */
@@ -71,6 +80,8 @@ export function foldClassroom(state: ClassroomState, body: EventBody): Classroom
       return foldHand(state, kind.value);
     case 'adminOverride':
       return foldOverride(state, kind.value);
+    case 'removalSet':
+      return foldRemoval(state, kind.value);
     default:
       return state;
   }
@@ -95,6 +106,7 @@ export function classroomFromRoomState(room: RoomState): ClassroomState {
     slide: room.slide && position(room.slide),
     mutes: new Map(Object.entries(room.mutes)),
     raisedHands: [...room.raisedHands],
+    removed: [...room.removed],
     overrides: canonical({
       slide: pin?.slide && { ...position(pin.slide), reason: pin.reason },
       mutes: new Map(
@@ -115,6 +127,7 @@ export function classroomToRoomState(state: ClassroomState): RoomState {
     ...(state.slide && { slide: position(state.slide) }),
     mutes: Object.fromEntries(state.mutes),
     raisedHands: [...state.raisedHands],
+    removed: [...state.removed],
     ...(overrides && {
       overrides: {
         ...(pin && { slide: { slide: position(pin), reason: pin.reason } }),
@@ -139,13 +152,32 @@ function foldMute(state: ClassroomState, { participantId, muted }: MuteSet): Cla
 }
 
 /** Raising a raised hand keeps its place; lowering keeps the order of the others. */
-function foldHand(state: ClassroomState, { participantId, raised }: HandRaise): ClassroomState {
+function foldHand(
+  state: ClassroomState,
+  { participantId, raised }: Pick<HandRaise, 'participantId' | 'raised'>,
+): ClassroomState {
   if (participantId === '' || state.raisedHands.includes(participantId) === raised) return state;
   return {
     ...state,
     raisedHands: raised
       ? [...state.raisedHands, participantId]
       : state.raisedHands.filter((id) => id !== participantId),
+  };
+}
+
+/** Keeps the removed in the order they were removed. Their hand goes down with them. */
+function foldRemoval(
+  state: ClassroomState,
+  { participantId, removed }: RemovalSet,
+): ClassroomState {
+  if (participantId === '') return state;
+  const now = removed ? foldHand(state, { participantId, raised: false }) : state;
+  if (now.removed.includes(participantId) === removed) return now;
+  return {
+    ...now,
+    removed: removed
+      ? [...now.removed, participantId]
+      : now.removed.filter((id) => id !== participantId),
   };
 }
 

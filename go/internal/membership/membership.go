@@ -354,8 +354,8 @@ func splitmix64(x uint64) uint64 {
 //
 // The timings belong to the caller (the node binary: AETHER_HEARTBEAT_INTERVAL, default 2s;
 // AETHER_MEMBERSHIP_TTL, default 3x that; AETHER_VIEW_REFRESH, default 2s). A dead node stays
-// placeable for up to one TTL, and each placement onto it costs one wasted RPC before the caller
-// moves down the ranking. So a longer TTL is cheaper in writes and slower to forget a corpse. The
+// placeable for up to one TTL, and until the views that have it are read again. A new room that ranks it first
+// cannot be opened meanwhile: the caller does not move down the ranking yet (07-design-placement, P6). So a longer TTL is cheaper in writes and slower to forget a corpse. The
 // heartbeat runs at TTL/3 so that one slow or failed heartbeat does not drop a healthy node.
 //
 // COST, assuming DynamoDB on-demand in us-east-1 at post-November-2024 prices ($0.625 per million
