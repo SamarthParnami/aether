@@ -1,4 +1,4 @@
-// Package oldclient builds the @aether/client SDK as it was at an older git revision, so the chaos
+// Package oldclient builds the client SDK (@aether/client then) as it was at an older git revision, so the chaos
 // harness can run a real old client against a new server ("old client + new server").
 //
 // Build checks the revision out into a temporary git worktree, generates its TypeScript protobuf

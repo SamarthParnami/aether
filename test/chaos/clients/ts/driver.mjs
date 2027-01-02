@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Chaos-harness TypeScript client driver: runs the REAL @aether/client Room against a gateway and
+// Chaos-harness TypeScript client driver: runs the REAL @aether-rt/client Room against a gateway and
 // prints, as JSON lines on stdout, everything it observes — in the history.Record format of
 // test/chaos/history (same field names; []byte fields as base64). The Go harness drives it over
 // stdin with JSON-line commands. Diagnostics go to stderr.
