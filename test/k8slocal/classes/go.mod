@@ -2,7 +2,7 @@
 // #93/#96) and must not pull client-go (../go.mod) or itself into the main module.
 module github.com/SamarthParnami/aether/test/k8slocal/classes
 
-go 1.26
+go 1.26.0
 
 require (
 	github.com/SamarthParnami/aether/go v0.0.0-00010101000000-000000000000
