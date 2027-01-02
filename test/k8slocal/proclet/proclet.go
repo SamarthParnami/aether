@@ -195,8 +195,8 @@ func (p *Proclet) deletePod(ctx context.Context, pod *corev1.Pod) {
 	}
 }
 
-// recordPids rewrites pod-pids (one "pod/container pid" per line) so run.sh down can kill any
-// container process that outlived the proclet.
+// recordPids rewrites pod-pids, one "pod/container pid" per line, for whoever looks into a run. Nothing reads
+// it: the containers' processes die with the proclet.
 func (p *Proclet) recordPids() {
 	p.mu.Lock()
 	var lines []string

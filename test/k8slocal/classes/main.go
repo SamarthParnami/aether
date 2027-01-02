@@ -47,6 +47,7 @@ type commit struct {
 type driver struct {
 	mu      sync.Mutex
 	commits []*commit
+	stopped bool // the run is over: what is not confirmed by now stays so
 	wg      sync.WaitGroup
 	// skipped counts ticks where a client already had maxOutstanding commits unconfirmed: a
 	// student whose app shows "saving…" does not keep typing forever. Without the cap the offered
@@ -212,6 +213,7 @@ func run(url string, rooms, perRoom int, interval time.Duration, ddb, table, out
 		logf("catch-up: %v", catchErr)
 	}
 
+	d.stop() // from here on a commit is unconfirmed for good, whatever closing its client makes of it
 	var hists []history.Client
 	reconnects, dialFailures := 0, 0
 	for _, c := range clients {
@@ -251,6 +253,12 @@ func run(url string, rooms, perRoom int, interval time.Duration, ddb, table, out
 	return 0, nil
 }
 
+func (d *driver) stop() {
+	d.mu.Lock()
+	d.stopped = true
+	d.mu.Unlock()
+}
+
 func (d *driver) commit(ctx context.Context, i int, c *goclient.Client, n int) {
 	name := c.History().Name
 	cm := &commit{client: i, sent: time.Now()}
@@ -265,7 +273,9 @@ func (d *driver) commit(ctx context.Context, i int, c *goclient.Client, n int) {
 		defer d.wg.Done()
 		_, err := c.WaitConfirmed(ctx, cm.seq)
 		d.mu.Lock()
-		cm.confirmed, cm.err = time.Now(), err
+		if !d.stopped {
+			cm.confirmed, cm.err = time.Now(), err
+		}
 		d.mu.Unlock()
 	}()
 }

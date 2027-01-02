@@ -3,7 +3,7 @@
 # kube-controller-manager, kube-scheduler) as unprivileged processes on 127.0.0.1, a process kubelet
 # (proclet) that runs each pod's container as a local aether-node process, and a userspace load
 # balancer in front of the Service's ready endpoints. No containers, no root, no network access
-# beyond downloading the pinned release binaries once. See README.md.
+# beyond downloading the pinned release binaries and the Go modules once. See README.md.
 #
 #   test/k8slocal/run.sh up        # control plane + proclet + LB + infra/k8s (local overlay)
 #   test/k8slocal/run.sh rollout   # classes through the LB, rollout restart + image change, check I1-I5
@@ -42,8 +42,20 @@ free_port() {
   python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'
 }
 
-# start_bg NAME CMD... runs CMD detached, logs to $STATE/logs/NAME.log, records the pid in
-# $STATE/pids (one "name pid" line each). down kills exactly these pids.
+# started_at PID is when the process started, in clock ticks since boot ("" = there is none). With the pid
+# it names one process: a pid alone may belong to somebody else's by the time of a down.
+started_at() { sed -n 's/^.*) //p' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f20; }
+
+# record NAME PID adds a process to $STATE/pids, one "name pid started_at" line each. down stops exactly these.
+record() { echo "$1 $2 $(started_at "$2")" >>"$STATE/pids"; }
+
+# forget NAME drops a process that has ended from the list.
+forget() { sed -i "/^$1 /d" "$STATE/pids"; }
+
+# running PID STARTED_AT: that very process still runs.
+running() { [ -n "$2" ] && [ "$(started_at "$1")" = "$2" ]; }
+
+# start_bg NAME CMD... runs CMD detached, logs to $STATE/logs/NAME.log and records it.
 start_bg() {
   local name=$1
   shift
@@ -51,7 +63,7 @@ start_bg() {
   # 9>&-: the per-state run lock must not be inherited by long-lived servers.
   nohup nice -n 10 "$@" >"$STATE/logs/$name.log" 2>&1 9>&- &
   local pid=$!
-  echo "$name $pid" >>"$STATE/pids"
+  record "$name" "$pid"
   log "started $name pid $pid (log $STATE/logs/$name.log)"
 }
 

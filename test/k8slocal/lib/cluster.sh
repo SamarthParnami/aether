@@ -8,39 +8,37 @@ cmd_status() {
   }
   echo "state: $STATE"
   [ -f "$STATE/ports.env" ] && cat "$STATE/ports.env"
-  local name pid
-  while read -r name pid; do
-    if kill -0 "$pid" 2>/dev/null; then echo "  $name pid $pid running"; else echo "  $name pid $pid gone"; fi
+  local name pid since
+  while read -r name pid since; do
+    if running "$pid" "$since"; then echo "  $name pid $pid running"; else echo "  $name pid $pid gone"; fi
   done <"$STATE/pids"
 }
 
-# cmd_down stops every recorded pid in reverse start order: the proclet first gets SIGTERM, which
-# kills its pods' process groups; then the LB, the services and the control plane. Nothing else.
+# cmd_down stops every recorded process in reverse start order: the proclet first gets SIGTERM, which
+# kills its pods' process groups; then the LB, the services and the control plane. Nothing else. The cluster's
+# own data goes too, so that the next up starts a new one; runs/, results.tsv and the logs stay.
 cmd_down() {
   [ -f "$STATE/pids" ] || {
     log "nothing to stop"
     return 0
   }
-  local lines name pid i
+  local lines name pid since i t
   mapfile -t lines < <(tac "$STATE/pids")
   for i in "${lines[@]}"; do
-    read -r name pid <<<"$i"
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -TERM "$pid" 2>/dev/null || true
-      log "SIGTERM $name pid $pid"
-      local t
-      for ((t = 0; t < 50; t++)); do
-        kill -0 "$pid" 2>/dev/null || break
-        sleep 0.2
-      done
-      if kill -0 "$pid" 2>/dev/null; then
-        kill -KILL "$pid" 2>/dev/null || true
-        log "SIGKILL $name pid $pid"
-      fi
+    read -r name pid since <<<"$i"
+    running "$pid" "$since" || continue
+    kill -TERM "$pid" 2>/dev/null || true
+    log "SIGTERM $name pid $pid"
+    for ((t = 0; t < 50; t++)); do
+      running "$pid" "$since" || break
+      sleep 0.2
+    done
+    if running "$pid" "$since"; then
+      kill -KILL "$pid" 2>/dev/null || true
+      log "SIGKILL $name pid $pid"
     fi
   done
-  mv "$STATE/pids" "$STATE/pids.stopped.$(date +%s)"
-  rm -f "$STATE/ports.env"
+  rm -rf "${STATE:?}/pids" "${STATE:?}/ports.env" "${STATE:?}/etcd" "${STATE:?}/pki" "${STATE:?}/kubeconfig"
 }
 
 # build_tools compiles the proclet and the LB (their own module: client-go never enters go/).
@@ -162,12 +160,16 @@ pods_settled() {
   [ "$(printf '%s\n' "$out" | awk '$2=="1/1" && $3=="Running"' | grep -c .)" = "$want" ]
 }
 
-# timed_rollout WHAT CMD...: runs CMD (a kubectl change), then rollout status, then waits until
-# the old pods are gone. Prints "status_s settled_s".
+pod_names() { k -n "$NS" get pods -l app.kubernetes.io/name=aether-node -o name | sort; }
+
+# timed_rollout CMD...: runs CMD (a kubectl change), then rollout status, then waits until the old pods are
+# gone. Prints "status_s settled_s". It dies if that was no rollout, or the subshell it runs in does: the
+# caller has to look.
 timed_rollout() {
-  local t0 t1 t2
+  local t0 t1 t2 before
+  before=$(pod_names) || die "list the pods"
   t0=$(date +%s.%N)
-  "$@" >/dev/null
+  "$@" >/dev/null || die "$*"
   k -n "$NS" rollout status "deployment/$DEPLOY" --timeout 900s >/dev/null || die "rollout status"
   t1=$(date +%s.%N)
   local i
@@ -175,6 +177,8 @@ timed_rollout() {
     pods_settled "$REPLICAS" && break
     sleep 0.5
   done
+  pods_settled "$REPLICAS" || die "the old pods are still there 150 s after the rollout"
+  [ -z "$(comm -12 <(echo "$before") <(pod_names))" ] || die "not every pod was replaced"
   t2=$(date +%s.%N)
   echo "$(echo "$t1 - $t0" | bc) $(echo "$t2 - $t0" | bc)"
 }
@@ -243,7 +247,7 @@ classes_bin() {
 # cmd_rollout [RUNS]: per run, live classes through the LB (ROOMS x CLIENTS, a commit per client
 # every INTERVAL) while the Deployment goes through `rollout restart` and then an image change
 # (local-a <-> local-b); then the checker. One row per run in $STATE/results.tsv.
-# Heavy: run it under the shared lock, e.g.  flock /tmp/dreambox-heavy.lock test/k8slocal/run.sh rollout 3
+# Heavy: it keeps several cores busy for about three minutes a run.
 cmd_rollout() {
   local runs=${1:-3}
   [ -f "$STATE/ports.env" ] || die "not up (state $STATE)"
@@ -254,7 +258,7 @@ cmd_rollout() {
   bin=$(classes_bin)
   REPLICAS=$(k -n "$NS" get "deployment/$DEPLOY" -o jsonpath='{.spec.replicas}')
   local res=$STATE/results.tsv
-  [ -f "$res" ] || printf 'run\tstarted\tload1\treplicas\trooms\tclients\trestart_status_s\trestart_settled_s\timage\timage_status_s\timage_settled_s\tcommits\treconnects\tdial_failures\twin_p99_ms\twin_max_ms\tall_max_ms\tnacks\tviolations\tunconfirmed\tskipped\tok\tout\n' >"$res"
+  [ -f "$res" ] || printf 'run\tstarted\tload1\treplicas\trooms\tclients\trestart_status_s\trestart_settled_s\timage\timage_status_s\timage_settled_s\tcommits\treconnects\tdial_failures\twin_p99_ms\twin_max_ms\tall_max_ms\tnacks\tviolations\tunconfirmed\tskipped\tdrain_errors\tok\tout\n' >"$res"
   local n
   for ((n = 1; n <= runs; n++)); do
     # DEADLINE (unix seconds): start no run that could not finish by then (RUN_BUDGET s each).
@@ -272,7 +276,7 @@ cmd_rollout() {
       -interval "${INTERVAL:-1s}" -ddb "http://127.0.0.1:$DDB_PORT" -out "$out" -seed "$n" -settle "${SETTLE:-120s}" \
       -max-outstanding "${MAX_OUTSTANDING:-3}" -node-logs "$STATE/pods/*/aether-node.log" >"$out/classes.log" 2>&1 9>&- &
     local cpid=$!
-    echo "classes-$n $cpid" >>"$STATE/pids"
+    record "classes-$n" "$cpid"
     local i
     for ((i = 0; i < 120; i++)); do
       [ -f "$out/ready" ] && break
@@ -281,30 +285,35 @@ cmd_rollout() {
     done
     scrape_metrics "$out" 9>&- &
     local spid=$!
-    echo "metrics-$n $spid" >>"$STATE/pids"
+    record "metrics-$n" "$spid"
     sleep "${WARMUP:-10}"
     date +%s%N >"$out/window-start"
     local restart image cur next
-    restart=$(timed_rollout k -n "$NS" rollout restart "deployment/$DEPLOY")
+    restart=$(timed_rollout k -n "$NS" rollout restart "deployment/$DEPLOY") || die "run $n: rollout restart"
     log "run $n: rollout restart: status/settled ${restart// //}s"
     cur=$(k -n "$NS" get "deployment/$DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
     next=aether-node:local-b
     [ "$cur" = aether-node:local-b ] && next=aether-node:local-a
-    image=$(timed_rollout k -n "$NS" set image "deployment/$DEPLOY" "aether-node=$next")
+    image=$(timed_rollout k -n "$NS" set image "deployment/$DEPLOY" "aether-node=$next") || die "run $n: image change"
     log "run $n: image $cur -> $next: status/settled ${image// //}s"
     date +%s%N >"$out/window-end"
     sleep "${COOLDOWN:-10}"
     kill "$spid" 2>/dev/null || true
     wait "$spid" 2>/dev/null || true
+    forget "metrics-$n"
     metrics_summary "$out" >"$out/metrics-summary.json" 2>&1 || true
     curl -fsS "http://127.0.0.1:$LB_STATS_PORT/stats" >"$out/lb-stats.json" || true
     k -n "$NS" get events --sort-by=.lastTimestamp >"$out/events.txt" 2>&1 || true
     touch "$out/stop"
     local rc=0
     wait "$cpid" || rc=$?
-    python3 -I - "$out/report.json" "$n" "$load" "$REPLICAS" "$restart" "$next" "$image" "$out" "$rc" >>"$res" <<'PY'
+    forget "classes-$n"
+    # Pods whose drain ended with an error, such as a lease that DynamoDB Local was too slow to take back.
+    local drains
+    drains=$({ find "$STATE/pods" -name aether-node.log -newer "$out/ready" -exec grep -l 'drain finished with errors' {} + || true; } | wc -l)
+    python3 -I - "$out/report.json" "$n" "$load" "$REPLICAS" "$restart" "$next" "$image" "$out" "$rc" "$drains" >>"$res" <<'PY'
 import json, sys
-p, n, load, repl, restart, img, image, out, rc = sys.argv[1:]
+p, n, load, repl, restart, img, image, out, rc, drains = sys.argv[1:]
 try:
     r = json.load(open(p))
 except Exception as e:
@@ -315,7 +324,7 @@ w, a = r.get("latency_window", {}), r.get("latency_all", {})
 import time
 row = [n, time.strftime("%H:%M:%S"), load, repl, r.get("rooms"), r.get("clients"), *restart.split(), img, *image.split(),
        r.get("commits_sent"), r.get("reconnects"), r.get("dial_failures"), w.get("p99_ms"), w.get("max_ms"), a.get("max_ms"),
-       nacks, len(r.get("violations") or []), r.get("unconfirmed"), r.get("skipped_backpressure"),
+       nacks, len(r.get("violations") or []), r.get("unconfirmed"), r.get("skipped_backpressure"), drains,
        r.get("ok", False) and rc == "0", out]
 print("\t".join(str(x) for x in row))
 PY

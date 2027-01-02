@@ -6,8 +6,12 @@ Kubernetes control plane, applies `infra/k8s` through a small local overlay, run
 a local `aether-node` process, and drives live classes through a load balancer during the rollout.
 The chaos checker (test/chaos/check) then judges I1–I5 against the DynamoDB log.
 
-It needs no root, no containers and no network namespaces. The only network access is the first
-download of the pinned release binaries, into `~/sdk/k8s/bin`, outside the repo.
+It needs no root, no containers and no network namespaces. It goes to the network the first time only:
+for the pinned release binaries (into `~/sdk/k8s/bin`, outside the repo) and the Go modules.
+
+What has to be there: Linux on amd64, Go, `buf`, `kubectl` (or `~/sdk/bin/kubectl`), `java` with DynamoDB
+Local in `~/sdk/dynamodb-local` (or `DDB_LOCAL_DIR`), `python3`, `openssl`, `curl`, `bc`, `flock`. Everything
+listens on 127.0.0.1 but DynamoDB Local, which takes every interface and cannot be told otherwise.
 
 ```bash
 # once: generate code, so the node and the class driver build
@@ -17,12 +21,12 @@ buf generate
 K8SLOCAL_STATE=/tmp/k8slocal test/k8slocal/run.sh up
 
 # 3 runs: 20 rooms x 5 clients commit every 1 s through the LB while the Deployment does
-# `rollout restart`, then an image change (local-a <-> local-b); then the checker. Heavy: take the lock.
-K8SLOCAL_STATE=/tmp/k8slocal flock /tmp/dreambox-heavy.lock nice -n 10 test/k8slocal/run.sh rollout 3
+# `rollout restart`, then an image change (local-a <-> local-b); then the checker. Heavy.
+K8SLOCAL_STATE=/tmp/k8slocal nice -n 10 test/k8slocal/run.sh rollout 3
 
 K8SLOCAL_STATE=/tmp/k8slocal test/k8slocal/run.sh status        # pids, ports
 K8SLOCAL_STATE=/tmp/k8slocal test/k8slocal/run.sh kubectl -n aether get pods -o wide
-K8SLOCAL_STATE=/tmp/k8slocal test/k8slocal/run.sh down          # stops every pid it started
+K8SLOCAL_STATE=/tmp/k8slocal test/k8slocal/run.sh down          # stops what it started; the next up is a new cluster
 ```
 
 Each rollout run writes `$STATE/runs/<time>-<n>/`: `report.json` (the checker's verdict and stats,
@@ -30,7 +34,14 @@ latency, reconnects, Nacks), `latency.tsv` (worst commit latency per second), `h
 `classes.log`, `lb-stats.json` (each endpoint change with its time), `events.txt`, and
 `metrics/<pod>/<unix>.prom` (each pod's `aether_*` series every `METRICS_EVERY` s, default 5) with
 `metrics-summary.json` (each counter's increase over the run, summed over pods: lease claims won and
-lost, append conflicts and errors, drain closes). Each run is also one row of `$STATE/results.tsv`. Pod logs are in `$STATE/pods/<ns>_<pod>_<uid>/<container>.log`.
+lost, append conflicts and errors, drain closes). Each run is
+also one row of `$STATE/results.tsv`, with the number of pods whose drain ended with an error. Pod logs are
+in `$STATE/pods/<ns>_<pod>_<uid>/<container>.log`.
+
+A run passes only if the checker finds nothing, every commit was confirmed, and both changes replaced every
+pod. One violation may be false in a long run: an owner shortens the log of a room with more than some 300
+events, and a client that is away while 200 go by is then rightly sent to a snapshot, which the checker calls a
+`reload`.
 
 Knobs: `NODE_SRC` (checkout to build the node from), `IMAGES_DIR` (prebuilt `aether-node-a`/`-b`),
 `NODE_STORE` (`dynamodb`, or `memory` with `REPLICAS=1` for a bring-up only: state dies with
