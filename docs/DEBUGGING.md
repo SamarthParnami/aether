@@ -8,7 +8,8 @@ How to reproduce and read a failure. The test layers are described in [TESTING.m
 2. **Same seed.** Use whichever of these the failure gives you:
    - **A DST seed.** The failing subtest is named `…/seed=N`. Run only that subtest:
      `cd go && go test -race -count=1 -run 'TestDST_ChaosFailoverConvergence/seed=29$' ./internal/gateway/`.
-     The fault matrix prints a ready-made `replay:` line that you can paste as it is.
+     The fault matrix prints a ready-made `replay:` line to paste. Read the result of its `seed=N`, not
+     the last line: one seed alone often misses a coverage check (`tooth …`), and that fails the whole.
    - **A shuffle seed.** `go test -shuffle=on` prints `-test.shuffle <seed>`. Replay it with
      **the same `-count`**: `go test -race -count=20 -shuffle=<seed> ./internal/…`.
      `scripts/flaky.sh` writes this command into its report, along with a focused `-run`.
@@ -38,7 +39,7 @@ How to reproduce and read a failure. The test layers are described in [TESTING.m
 
 ## The race detector
 
-Every CI Go test runs with `-race`. A report shows two stacks: the access that raced and the
+CI runs the Go tests with `-race` (the nightly 8-hour soak does not: it measures memory). A report shows two stacks: the access that raced and the
 earlier access. Under each stack is the stack of the goroutine's creator ("Goroutine N created
 at"). Start with the creator stacks: they show which loop or relay owns each goroutine.
 
@@ -57,7 +58,8 @@ GORACE='halt_on_error=1 history_size=7' go test -race -count=50 -run TestX ./int
 
 `panic: test timed out after 10m0s` prints a `running tests:` list (with how long each has run),
 then every goroutine's stack.
-- The test at the top of the list is the one that hung.
+- The list is sorted by name. The test that hung is the one that has run longest among those with no
+  subtest of theirs in the list.
 - In the goroutine dump, look for goroutines that are `[chan receive]` or `[select]` for minutes,
   under `gateway.(*conn).relay`, `gateway.(*conn).ephemeralRelay`, `roomruntime.(*Runtime).Tail`
   or a test helper.
@@ -74,7 +76,7 @@ then every goroutine's stack.
 
 | address | default | serves |
 |---|---|---|
-| `AETHER_ADMIN_ADDR` | `127.0.0.1:6060` (`off` disables) | `/debug/pprof/*`, plus `/chaos/*` in chaos builds only |
+| `AETHER_ADMIN_ADDR` | `127.0.0.1:6060` (`off` disables) | `/debug/pprof/*`, `/metrics` and `/node` too, and `/chaos/*` in chaos builds only |
 | `AETHER_METRICS_ADDR` | `:9091` (`127.0.0.1:9091` with `-dev`) | Prometheus `/metrics` |
 
 ```bash

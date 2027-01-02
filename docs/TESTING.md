@@ -12,10 +12,13 @@ What each test layer proves, how to run it, and where CI runs it. Debugging a fa
 ## Everything at once
 
 ```bash
-task test:all                  # everything but the browser, phone and Python tests, against real DynamoDB Local + Redis
+task test:all                  # proto, Go, TypeScript, chaos, scripts and infra, against real DynamoDB Local + Redis
 task test:all -- --quick       # Go + proto + shellcheck only
 task test:all -- --keep-services
 ```
+
+It leaves out the slow and special layers of the table below: browsers, phones, Python, the long soak, the
+planted faults, the flaky runs, the rolling update and the security checks.
 
 `scripts/test-all.sh` starts the services, runs every step even after a failure, prints a
 PASS/FAIL/SKIP table, and exits non-zero if any step failed. It stops only the services it started
@@ -35,9 +38,9 @@ itself. Logs are in `.dev/test-all/`. On a machine shared with other work, use
 | rolling update | the repo's own Kubernetes manifests: classes go on through a `rollout restart` and an image change, on a real control plane without containers | [test/k8slocal](../test/k8slocal/README.md) | by hand |
 | SDK in browsers | the SDK and the demo app in Chromium, Firefox and WebKit, and the packed packages in an empty project | `yarn e2e` | `chromium`, `firefox`, `webkit`, `outside` |
 | SDK on phones | the React Native app on an Android emulator and an iOS simulator | see [examples/phone](../examples/phone/README.md) | `phone` |
-| Python package | tests against a real server, on four Python versions | `cd packages/python && uv run pytest` | `python` |
+| Python package | tests against a real server, on four Python versions | `task node`, then `cd packages/python && AETHER_NODE_BIN=$PWD/../../bin/aether-node uv run pytest` (without the server, those tests are skipped) | `python` |
 | soak | an 8-hour fake-time class: goroutines and heap stay flat | `cd go && AETHER_DST_SOAK_HOURS=8 go test -run 'TestDST_LongClassSoak$' -v ./internal/gateway/` | nightly-dst |
-| flaky | tests are stable over many shuffled runs | `scripts/flaky.sh go/internal/gateway 20` | PR: the packages it changes, 20 times; nightly: all packages, 20 times (50 on Saturdays) |
+| flaky | tests are stable over many shuffled runs | `scripts/flaky.sh go/internal/gateway 20` | PR: the packages it changes, 20 times; nightly: every package under go/, 20 times (50 on Saturdays) |
 | mutation | the tests can fail: each mutant breaks one guarantee and must be caught | `scripts/mutation/run.sh [filter]` | nightly-dst |
 | security | no reachable Go vulnerability, no high npm advisory, no secret, CodeQL clean | see [SECURITY-CHECKS.md](SECURITY-CHECKS.md) | PRs, main, weekly |
 
@@ -63,11 +66,13 @@ In the gateway DSTs each seed is its own subtest, named `seed=N`, as in the comm
 matrix takes its seed range from the environment:
 
 ```bash
-AETHER_DST_SEEDS=500 go test -race -run TestDST_Matrix ./internal/gateway/            # seeds 1..500
+AETHER_DST_SEEDS=500 go test -race -timeout 2h -run TestDST_Matrix ./internal/gateway/   # seeds 1..500, about 25 min on 8 cores
 AETHER_DST_SEED_BASE=499 AETHER_DST_SEEDS=1 go test -race -run 'TestDST_Matrix/<scenario>/seeds/seed=500$' ./internal/gateway/
 ```
 
-A failing matrix seed prints its exact `replay:` line. Once fixed, add it to the scenario's
+A failing matrix seed prints its exact `replay:` line. Look at the `seed=N` result of the replay: one seed
+alone often misses some of the scenario's coverage checks (`tooth … did not hold over 1 seeds`), which fails
+the whole even when the seed passes. Once fixed, add it to the scenario's
 regression list (`TestDST_MatrixRegressions` replays every seed that ever found a bug).
 
 ### Integration (real services)
@@ -98,7 +103,7 @@ because a checker that cannot fail proves nothing. There are two kinds of scenar
 - **`TestW…`**: one node with its store in memory. The log is what a client without any faults saw.
 - **`TestCluster_W…`**: three nodes on one DynamoDB Local, with JWT sign-in and, where it matters, a
   Redis of their own. The log is read from DynamoDB, so these also show who wrote it. One seed of all
-  takes about four minutes.
+  takes about two minutes.
 
 ```bash
 cd test/chaos && go test -race ./...                                          # both kinds, and the harness's own tests
@@ -110,11 +115,12 @@ AETHER_CHAOS_ARTIFACTS=/tmp/chaos go test -race ./scenario                    # 
 Under `-short` the cluster scenarios and the drivers that need a built SDK are skipped, and the others
 run one seed: that is what `scripts/flaky.sh` does with this module. W22 and the TypeScript drivers
 need `yarn install --immutable && yarn build` first. `AETHER_CHAOS_NODE_RACE=1` builds the node with
-the race detector; everything then takes about three times as long.
+the race detector.
 
 With no `AETHER_TEST_*` set, `test/chaos/testenv` starts its own DynamoDB Local
 (`AETHER_DYNAMODB_LOCAL_DIR`, default `~/sdk/dynamodb-local`) and redis-server on free ports, and
-stops only those.
+stops only those. W10 kills its Redis, so it needs a `redis-server` binary of its own (on `PATH`, or
+`AETHER_TEST_REDIS_SERVER`) even when the services run in docker.
 
 ### Flaky detection
 
