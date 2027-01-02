@@ -1,15 +1,11 @@
 # guarantee: I3 same order for everyone: the relay resumes from its cursor after a failover
 # run: ^TestDST_Matrix$
 diff --git a/go/internal/gateway/server.go b/go/internal/gateway/server.go
-index 527e3bd..6605bfd 100644
+index 86f1d6f..5f8e6b6 100644
 --- a/go/internal/gateway/server.go
 +++ b/go/internal/gateway/server.go
-@@ -360,7 +360,7 @@ func (c *conn) relay(ctx context.Context, roomID string, fromSeq uint64) {
- 		}
- 
- 		var confirmed bool
--		cursor, confirmed = c.streamRoom(ctx, roomID, owner, cursor, &frozen)
-+		cursor, confirmed = c.streamRoom(ctx, roomID, owner, cursor*0, &frozen) // MUTANT: always from 0 (cursor*0 keeps cursor read)
- 		if ctx.Err() != nil {
- 			return // clean shutdown — client left
- 		}
+@@ -602,3 +602,3 @@ func (c *conn) relay(ctx context.Context, roomID string, s *seat, fromSeq uint64
+ 			var why error
+-			cursor, confirmed, why = c.streamRoom(ctx, roomID, s.signals, owner, cursor, mark, &frozen)
++			cursor, confirmed, why = c.streamRoom(ctx, roomID, s.signals, owner, cursor*0, mark, &frozen) // MUTANT: always from 0 (cursor*0 keeps cursor read)
+ 			startedOver, removed = outOfRange(why), isRemoved(why)
