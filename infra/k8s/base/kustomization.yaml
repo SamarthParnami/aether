@@ -1,0 +1,32 @@
+# aether-node: one binary = gateway + room owner (design 05 §2), so one Deployment.
+# Render: kubectl kustomize infra/k8s/overlays/<dev|prod>. Validated offline only; never applied.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: aether
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: aether
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - service-rpc.yaml
+  - pdb.yaml
+  - networkpolicy.yaml
+
+# Non-secret config. The generated name carries a content hash, so a config change rolls the pods.
+configMapGenerator:
+  - name: aether-node-config
+    envs:
+      - node.env
+
+# Placeholder image: the real registry and tag are the release pipeline's (go/cmd/aether-node).
+images:
+  - name: aether-node
+    newName: ghcr.io/example/aether-node
+    newTag: v0.0.0-placeholder
