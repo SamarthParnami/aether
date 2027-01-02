@@ -69,7 +69,8 @@ function emit(rec) {
   const out = { k: rec.k, room: rec.room ?? roomId, at: Number(process.hrtime.bigint() - t0) };
   for (const [key, v] of Object.entries(rec)) {
     if (key === 'k' || key === 'room') continue;
-    if (v === undefined || v === null || v === '' || v === 0 || v === false) continue;
+    if (v === undefined || v === null || v === 0 || v === false) continue;
+    if (v === '' && key !== 'rs') continue; // an empty rs is the state of an empty room, none is "cannot say"
     out[key] = typeof v === 'bigint' ? Number(v) : v;
   }
   process.stdout.write(`${JSON.stringify(out)}\n`);
