@@ -1,0 +1,45 @@
+{
+  "why": "A Join that nobody answers gets twice the time each time. Once the room is in, its next one starts at 10 s again.",
+  "do": [
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"says":{"error":{"roomId":"a","code":"UNAVAILABLE","message":"why","reason":"ERROR_REASON_JOIN_AGAIN"}}},
+    {"wait":10200},
+    {"wait":20400},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"wait":100},
+    {"says":{"error":{"roomId":"a","code":"UNAVAILABLE","message":"why","reason":"ERROR_REASON_JOIN_AGAIN"}}},
+    {"wait":12000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [75,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [10075,{"sends":{"leave":{"roomId":"a"}}}],
+    [10225,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [30225,{"sends":{"leave":{"roomId":"a"}}}],
+    [30525,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [30775,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [40775,{"sends":{"leave":{"roomId":"a"}}}],
+    [40925,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "b": [
+      [0,"in"]
+    ],
+    "a": [
+      [0,"in"],
+      [0,"waiting"],
+      [30600,"live"],
+      [30600,"reset"],
+      [30700,"waiting"]
+    ]
+  },
+  "end": {"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]},"a":{"status":"waiting","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

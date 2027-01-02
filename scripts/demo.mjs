@@ -1,4 +1,5 @@
 // `yarn demo`      the demo classroom: a real server and the web app, until Ctrl-C
+// `yarn e2e [...]` the browser tests; arguments go to Playwright
 //
 // Needs Go, Buf and Node. Everything runs on this machine and stays on loopback.
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const server = `${root}.dev/aether-e2e`;
+const node = `${root}.dev/aether-node`; // the real one, for the sign-in tests
 const generated = `${root}.dev/generated`; // when buf last ran here
 
 function run(cmd, args, options = {}) {
@@ -119,4 +121,19 @@ Open each of these in a tab of its own, and press Join:
 The class is kept in .dev/demo; delete that folder to start over. Ctrl-C stops everything.`);
 }
 
-await demo();
+function e2e(args) {
+  build();
+  run('go', ['build', '-o', node, './cmd/aether-node'], { cwd: `${root}go` });
+  run('yarn', ['workspace', '@aether/web', 'build']);
+  run('yarn', ['workspace', '@aether/web', 'playwright', 'test', ...args], {
+    env: {
+      ...process.env,
+      AETHER_SERVER_BIN: process.env.AETHER_SERVER_BIN ?? server,
+      AETHER_NODE_BIN: process.env.AETHER_NODE_BIN ?? node,
+    },
+  });
+}
+
+const [mode, ...args] = process.argv.slice(2);
+if (mode === 'e2e') e2e(args);
+else await demo();

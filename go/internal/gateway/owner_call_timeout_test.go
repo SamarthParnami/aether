@@ -98,12 +98,11 @@ func serveOwnerHandler(n *dstNet, addr string, h aetherv1connect.RoomServiceHand
 	ln := newMemListener()
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(h))
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	stop := serveMem(ln, mux)
 	n.mu.Lock()
 	n.listeners[addr] = ln
 	n.mu.Unlock()
-	return func() { _ = srv.Close(); _ = ln.Close() }
+	return stop
 }
 
 // serveBlackHole registers addr on the in-mem network as an owner that accepts connections and then
@@ -136,9 +135,10 @@ func ephemeral(key, val string) *aetherv1.EphemeralBody {
 	}
 }
 
-func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string) *roomruntime.Runtime {
-	return roomruntime.New(log, fanout.NewMemory(),
-		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co))
+func newRoutedOwner(co coord.Coordinator, log logstore.LogStore, addr string, opts ...roomruntime.Option) *roomruntime.Runtime {
+	return roomruntime.New(log, fanout.NewMemory(), append([]roomruntime.Option{
+		roomruntime.WithNodeID(addr), roomruntime.WithAddr(addr), roomruntime.WithCoordinator(co),
+	}, opts...)...)
 }
 
 // dialGateway runs a gateway connection for principal over a frame pipe and returns the client end
@@ -211,8 +211,8 @@ func sendCommit(t *testing.T, c *framePipe, room string, clientSeq uint64, val s
 }
 
 // Test 1 (W16). A Commit parked on a frozen owner ends in Nack{UNAVAILABLE} for THAT client_seq at
-// exactly the default owner-call timeout, and the ops worker moves on: the next op on the same
-// connection (a commit to another room, on a healthy owner) is served and acked. Then the owner
+// exactly the default owner-call timeout, and the room's line moves on. A commit to another room on the same
+// connection, on a healthy owner, does not wait for any of that: it is served and acked at once. Then the owner
 // wakes and lands the commit the gateway already Nacked. That is safe: the client's resend is a
 // dedup no-op, the event sits in the log once, and the ack still reaches the client through the
 // relay because the event is in the log after the client's cursor.
@@ -244,7 +244,13 @@ func TestOwnerCallTimeout_FrozenOwnerCommitNacksAndWorkerMovesOn(t *testing.T) {
 		ownerA.freeze()
 		start := time.Now()
 		sendCommit(t, client, "room-a", 1, "late")
-		sendCommit(t, client, "room-b", 1, "next") // queued on the ops worker behind the parked commit
+		sendCommit(t, client, "room-b", 1, "next") // it has a line of its own
+
+		ev := readWithin(t, client, time.Second).GetEvent()
+		// Events carry no room_id on the wire; the body tells the two rooms' commits apart.
+		if kvValue(ev) != "next" || ev.GetOriginClientSeq() != 1 || ev.GetRoomSeq() != 2 || time.Since(start) != 0 {
+			t.Fatalf("first frame = %v after %v, want room-b's commit acked via its relay at once", ev, time.Since(start))
+		}
 
 		// A literal, not DefaultOwnerCallTimeout: compared against the constant, a mutant that sets it
 		// to an hour would still pass.
@@ -252,19 +258,13 @@ func TestOwnerCallTimeout_FrozenOwnerCommitNacksAndWorkerMovesOn(t *testing.T) {
 		nack := readWithin(t, client, 2*wantBound).GetNack()
 		if nack == nil || nack.GetRoomId() != "room-a" || nack.GetClientSeq() != 1 ||
 			nack.GetReason() != aetherv1.NackReason_NACK_REASON_UNAVAILABLE {
-			t.Fatalf("first frame nack = %v, want Nack{room-a, client_seq 1, UNAVAILABLE}", nack)
+			t.Fatalf("next frame nack = %v, want Nack{room-a, client_seq 1, UNAVAILABLE}", nack)
 		}
 		if took := time.Since(start); took != wantBound {
 			t.Fatalf("Nack after %v, want exactly the %v default owner-call timeout", took, wantBound)
 		}
 		if got := ownerA.parked.Load(); got != 1 {
 			t.Fatalf("%d commits reached the frozen owner, want 1 (the Nack must come from the timeout, not a routing miss)", got)
-		}
-
-		ev := readWithin(t, client, time.Minute).GetEvent()
-		// Events carry no room_id on the wire; the body tells the two rooms' commits apart.
-		if kvValue(ev) != "next" || ev.GetOriginClientSeq() != 1 || ev.GetRoomSeq() != 2 {
-			t.Fatalf("next frame = %v, want room-b's commit acked via its relay (worker moved on)", ev)
 		}
 
 		// The owner wakes and finishes the commit the gateway already Nacked.
@@ -386,7 +386,8 @@ func TestOwnerCallTimeout_FrozenBroadcastDoesNotWedgeWorker(t *testing.T) {
 		writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{
 			Broadcast: &aetherv1.Broadcast{RoomId: "room", Body: ephemeral("cursor", "1")},
 		}})
-		sendCommit(t, client, "elsewhere", 1, "v") // queued behind the broadcast
+		sendLeave(t, client, "room") // queued behind the broadcast
+		sendCommit(t, client, "room", 1, "v")
 
 		if nack := readWithin(t, client, 2*bound).GetNack(); nack.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED {
 			t.Fatalf("op after the frozen broadcast = %v, want Nack NOT_JOINED", nack)
@@ -519,12 +520,14 @@ type resolveBlockingDir struct {
 	coord.Coordinator
 	blocked atomic.Bool
 	parked  atomic.Int32
+	ended   atomic.Int32 // parked reads whose ctx has since ended
 }
 
 func (d *resolveBlockingDir) Current(ctx context.Context, roomID string, now time.Time) (coord.Lease, bool, error) {
 	if d.blocked.Load() {
 		d.parked.Add(1)
 		<-ctx.Done()
+		d.ended.Add(1)
 		return coord.Lease{}, false, ctx.Err()
 	}
 	return d.Coordinator.Current(ctx, roomID, now)
@@ -555,7 +558,8 @@ func TestBroadcastBoundCoversTheOwnerResolve(t *testing.T) {
 		writePipe(context.Background(), t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{
 			Broadcast: &aetherv1.Broadcast{RoomId: "room", Body: ephemeral("cursor", "1")},
 		}})
-		sendCommit(t, client, "elsewhere", 1, "v") // queued behind the broadcast; needs no resolve
+		sendLeave(t, client, "room") // queued behind the broadcast; needs no resolve, nor does what follows
+		sendCommit(t, client, "room", 1, "v")
 
 		if nack := readWithin(t, client, time.Minute).GetNack(); nack.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED {
 			t.Fatalf("op after the broadcast = %v, want Nack NOT_JOINED", nack)
@@ -567,5 +571,16 @@ func TestBroadcastBoundCoversTheOwnerResolve(t *testing.T) {
 			t.Fatalf("%d directory reads parked, want the broadcast's resolve to have hung", got)
 		}
 		dir.blocked.Store(false)
+
+		// The resolve is a shared directory read (the locator's per-room singleflight), detached
+		// from the Broadcast that started it: the Broadcast stopped waiting at its own bound above,
+		// and the read itself ends at the locator's read bound, DefaultOwnerCallTimeout with the
+		// owner-call bound off. It must end there, not hang on: wait for it, so nothing outlives the
+		// bubble.
+		time.Sleep(DefaultOwnerCallTimeout - broadcastCallTimeout)
+		synctest.Wait()
+		if parked, ended := dir.parked.Load(), dir.ended.Load(); ended != parked {
+			t.Fatalf("%d of %d parked directory reads ended by the read bound", ended, parked)
+		}
 	})
 }

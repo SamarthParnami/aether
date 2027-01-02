@@ -1,14 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { ClientMessageSchema, type ServerMessage, ServerMessageSchema } from '@aether/protocol';
+import { ClientMessageSchema, type ServerMessage, ServerMessageSchema } from '@aether-rt/protocol';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { describe, expect, it, vi } from 'vitest';
 
 import { Room } from './room.js';
 import { memoryTransportPair, type ServerEnd } from './transport.js';
 
-// The SAME golden fixtures the Go roomcore test and the @aether/protocol reducer test use — resolved
+// The SAME golden fixtures the Go roomcore test and the @aether-rt/protocol reducer test use — resolved
 // relative to THIS file so a package-scoped run still finds them (a silently-skipped parity guard is
 // the worst outcome). Here we drive the vectors END TO END through the SDK: each event arrives as a
 // live durable Event over the wire, and the Room's materialized state must equal the golden expected.

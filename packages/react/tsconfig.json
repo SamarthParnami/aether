@@ -11,8 +11,8 @@
     "composite": false,
     "declaration": false,
     "paths": {
-      "@aether/protocol": ["../protocol/src/index.ts"],
-      "@aether/client": ["../client/src/index.ts"]
+      "@aether-rt/protocol": ["../protocol/src/index.ts"],
+      "@aether-rt/client": ["../client/src/index.ts"]
     }
   },
   "include": ["src"]

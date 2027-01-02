@@ -75,7 +75,7 @@ func TestChaosClockSkewRejectsGarbage(t *testing.T) {
 func TestChaosClockSkewGarbageExitsTwo(t *testing.T) {
 	var out strings.Builder
 	env := testEnv("n", map[string]string{chaosClockSkewEnv: "a while"})
-	if code := Main([]string{"-dev"}, MapEnv(env), &out); code != 2 {
+	if code := Main([]string{"-dev"}, MapEnv(env), io.Discard, &out); code != 2 {
 		t.Fatalf("exit %d, want 2; output:\n%s", code, out.String())
 	}
 }

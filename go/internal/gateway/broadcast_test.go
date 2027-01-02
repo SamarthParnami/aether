@@ -19,9 +19,9 @@ func ephBody(key, val string) *aetherv1.EphemeralBody {
 	}
 }
 
-// A Broadcast to a room the client hasn't joined is a usage error, answered with an Error frame
-// (the ephemeral tier has no Nack), rather than silently forwarded under an unset identity.
-func TestBroadcastNotJoinedErrors(t *testing.T) {
+// A Broadcast to a room the client hasn't joined is answered with a Nack, and not silently forwarded under an
+// unset identity. Not with an Error: a client that is joining would take it for the answer to its Join.
+func TestBroadcastNotJoinedIsRefused(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -37,7 +37,8 @@ func TestBroadcastNotJoinedErrors(t *testing.T) {
 	writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
 		RoomId: "room", Body: ephBody("cursor", "1,1"),
 	}}})
-	if code := readFrame(ctx, t, ws).GetError().GetCode(); code != "INVALID" {
-		t.Fatalf("error code = %q, want INVALID", code)
+	got := readFrame(ctx, t, ws).GetNack()
+	if got.GetRoomId() != "room" || got.GetClientSeq() != 0 || got.GetReason() != aetherv1.NackReason_NACK_REASON_NOT_JOINED {
+		t.Fatalf("answer = %v, want NOT_JOINED for the room, with client_seq 0", got)
 	}
 }
