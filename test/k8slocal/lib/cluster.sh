@@ -244,6 +244,15 @@ classes_bin() {
   echo "$STATE/bin/classes"
 }
 
+# die_in_run MESSAGE ends cmd_rollout, and with it the run's class driver and metrics: left alone, they would
+# be extra load for the next rollout.
+die_in_run() {
+  kill "$cpid" "$spid" 2>/dev/null || true
+  forget "classes-$n"
+  forget "metrics-$n"
+  die "$1"
+}
+
 # cmd_rollout [RUNS]: per run, live classes through the LB (ROOMS x CLIENTS, a commit per client
 # every INTERVAL) while the Deployment goes through `rollout restart` and then an image change
 # (local-a <-> local-b); then the checker. One row per run in $STATE/results.tsv.
@@ -289,12 +298,12 @@ cmd_rollout() {
     sleep "${WARMUP:-10}"
     date +%s%N >"$out/window-start"
     local restart image cur next
-    restart=$(timed_rollout k -n "$NS" rollout restart "deployment/$DEPLOY") || die "run $n: rollout restart"
+    restart=$(timed_rollout k -n "$NS" rollout restart "deployment/$DEPLOY") || die_in_run "run $n: rollout restart"
     log "run $n: rollout restart: status/settled ${restart// //}s"
     cur=$(k -n "$NS" get "deployment/$DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
     next=aether-node:local-b
     [ "$cur" = aether-node:local-b ] && next=aether-node:local-a
-    image=$(timed_rollout k -n "$NS" set image "deployment/$DEPLOY" "aether-node=$next") || die "run $n: image change"
+    image=$(timed_rollout k -n "$NS" set image "deployment/$DEPLOY" "aether-node=$next") || die_in_run "run $n: image change"
     log "run $n: image $cur -> $next: status/settled ${image// //}s"
     date +%s%N >"$out/window-end"
     sleep "${COOLDOWN:-10}"

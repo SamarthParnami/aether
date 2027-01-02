@@ -9,6 +9,9 @@ on:
       - 'test/chaos/clients/goclient/**'
       - 'test/chaos/check/**'
       - 'test/chaos/history/**'
+      - 'test/chaos/reducer/**'
+      - 'test/chaos/go.mod' # the class driver's go.mod has to follow these two
+      - 'go/go.mod'
       - 'proto/**'
       - '.github/workflows/k8slocal.yml'
 
@@ -44,4 +47,4 @@ jobs:
         run: go vet ./...
       - name: The scripts
         working-directory: test/k8slocal
-        run: shellcheck --version && shellcheck -x run.sh
+        run: shellcheck --version && shellcheck -x -a run.sh
