@@ -975,7 +975,11 @@ func (c *Client) onNack(n *aetherv1.Nack) {
 }
 
 func (c *Client) onError(s *session, e *aetherv1.Error) {
-	c.record(history.Record{Kind: history.Error, Code: e.GetCode(), Msg: e.GetMessage()})
+	r := history.Record{Kind: history.Error, Code: e.GetCode(), Msg: e.GetMessage()}
+	if e.GetReason() != aetherv1.ErrorReason_ERROR_REASON_UNSPECIFIED {
+		r.Reason = e.GetReason().String()
+	}
+	c.record(r)
 	if c.joined {
 		return // a reply to a bad frame on a joined connection: nothing to recover
 	}

@@ -159,8 +159,7 @@ func baseline() Input {
 		dial().join(0).joinedSnap("C", 3, 3, st("x", "2", "y", "1")).
 		event(3, false).
 		event(5, false).add(history.Record{Kind: history.Gap, Seq: 5, Head: 4}).drop(). // 4 went missing
-		dial().join(3).joinedSnap("C", 5, 4, st("x", "2", "y", "1", "z", "1")).         // deep resume
-		event(5, true).
+		dial().join(3).joined("C", 5).event(4, true).event(5, true).
 		final(5, st("x", "2", "y", "3", "z", "1"))
 	d := newRec("go-d", "r2", logs).
 		dial().join(0).joinedSnap("D", 0, 0, nil).
@@ -189,8 +188,8 @@ func TestBaselineIsClean(t *testing.T) {
 	s := rep.Stats
 	want := Stats{
 		Rooms: 2, LogEntries: 7, Clients: 5,
-		Applied: 15, Replays: 3, Confirms: 7, Unconfirmed: 0,
-		Resumes: 2, FreshJoins: 6, Snapshots: 7,
+		Applied: 16, Replays: 3, Confirms: 7, Unconfirmed: 0,
+		Resumes: 2, FreshJoins: 6, Snapshots: 6,
 		Dials: 7, Reconnects: 2, Gaps: 1,
 		Nacks:  map[string]int{"NACK_REASON_UNAVAILABLE": 1},
 		Epochs: 3, Takeovers: 1,
@@ -541,8 +540,8 @@ func TestEveryKindMapsToAnInvariant(t *testing.T) {
 	}
 }
 
-// The log store writes the writer's epoch on every row (#61): a row without one is a violation
-// unless the scenario runs a build that predates it.
+// An owner writes its token on every row, and tokens start at 1 (#118): a row without one, or with 0, is a
+// violation unless the scenario runs a build that predates that.
 func TestMissingEpochIsAViolationByDefault(t *testing.T) {
 	e := entry("r", 1, 0, "", 0, kv("k", "1"))
 	e.HasEpoch = false
@@ -554,14 +553,18 @@ func TestMissingEpochIsAViolationByDefault(t *testing.T) {
 	if err := Check(in).Err(); err != nil {
 		t.Fatalf("AllowMissingEpoch: %v", err)
 	}
-	// Epoch 0 is an epoch (what the store writes before ownership wires its token).
-	z := entry("r", 1, 0, "", 0, kv("k", "1"))
-	if err := Check(Input{Logs: single("r", z)}).Err(); err != nil {
-		t.Fatalf("epoch 0: %v", err)
+	in = Input{Logs: single("r", entry("r", 1, 0, "", 0, kv("k", "1")))}
+	if got := Check(in).Kinds(); !slices.Equal(got, []ViolationKind{EpochRegression}) {
+		t.Fatalf("epoch 0: got %v, want [epoch-regression]", got)
+	}
+	in.AllowMissingEpoch = true
+	if err := Check(in).Err(); err != nil {
+		t.Fatalf("epoch 0 with AllowMissingEpoch: %v", err)
 	}
 }
 
-// The Join flavours of reload: resuming below the cursor, and claiming a cursor never reached.
+// The flavours of reload: resuming below the cursor, claiming a cursor never reached, and being sent back to
+// a snapshot, older than the cursor or not.
 func TestReloadVariants(t *testing.T) {
 	logs := single("r", entry("r", 1, 1, "B", 1, kv("k", "1")), entry("r", 2, 1, "B", 2, kv("k", "2")))
 	base := func() *recorder {
@@ -570,6 +573,7 @@ func TestReloadVariants(t *testing.T) {
 	for name, c := range map[string]*recorder{
 		"resume below cursor": base().join(1).joined("A", 2).event(2, false).final(2, st("k", "2")),
 		"cursor ahead":        base().join(5).joined("A", 2).final(2, st("k", "2")),
+		"snapshot, no events": base().join(2).joinedSnap("A", 2, 2, st("k", "2")).final(2, st("k", "2")),
 		"snapshot rewind":     base().join(2).joinedSnap("A", 2, 1, st("k", "1")).event(2, true).final(2, st("k", "2")),
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -709,7 +713,7 @@ func TestMutationsAreCaught(t *testing.T) {
 		{"rewind via snapshot", Reload, func(in *Input) {
 			c := clientNamed(in, "old-c")
 			i := findRec(c, 1, func(r history.Record) bool { return r.Kind == history.Joined })
-			c.Records[i].Seq, c.Records[i].State = 2, st("x", "1", "y", "1")
+			c.Records[i].Snapshot, c.Records[i].Seq, c.Records[i].State = true, 2, st("x", "1", "y", "1")
 		}},
 		{"change client_id on reconnect", ClientIDChanged, func(in *Input) {
 			c := clientNamed(in, "old-c")

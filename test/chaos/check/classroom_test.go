@@ -140,6 +140,16 @@ func TestClassroomMutationsAreCaught(t *testing.T) {
 			wrong.Overrides = nil
 			f.RoomState = encState(wrong)
 		}},
+		{"fold nothing, and say so", StateDivergence, "removed", func(in *Input) {
+			nobody := entry("c1", 9, 1, "T", 9, &aetherv1.EventBody{Kind: &aetherv1.EventBody_RemovalSet{
+				RemovalSet: &aetherv1.RemovalSet{ParticipantId: "s3", Removed: true},
+			}})
+			onlyRemoved := map[string][]LogEntry{"c1": {nobody}}
+			onlyRemoved["c1"][0].Seq, onlyRemoved["c1"][0].Event.RoomSeq = 1, 1
+			c := newRec("ts-empty", "c1", onlyRemoved).dial().join(0).joinedSnap("E", 0, 0, nil).event(1, true).
+				add(history.Record{Kind: history.Final, Seq: 1, RoomState: encState(&aetherv1.RoomState{})})
+			*in = Input{Logs: onlyRemoved, Clients: []history.Client{c.c}}
+		}},
 		{"record undecodable state", StateDivergence, "does not decode", func(in *Input) {
 			lastFinal(clientNamed(in, "ts-teacher")).RoomState = []byte{0xff, 0xff}
 		}},
