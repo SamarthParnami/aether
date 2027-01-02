@@ -278,6 +278,30 @@ func TestWSDropOneDirection(t *testing.T) {
 	}
 }
 
+// DropCuts: a lost frame takes its connection with it, as on a real network. The client reads an
+// abnormal close (not a clean one) and the frame never arrives.
+func TestWSDropCutsEndsTheSession(t *testing.T) {
+	noLeak(t)
+	up := newWSUpstream(t)
+	p := newWSProxy(t, up.url(), 1)
+	p.SetFaults(ServerToClient, FrameFaults{Drop: 1, DropCuts: true})
+	c := wsDial(t, p.URL(), nil)
+	send(t, c, "x")
+	ctx, cancel := context.WithTimeout(context.Background(), soon)
+	defer cancel()
+	_, data, err := c.Read(ctx)
+	if err == nil {
+		t.Fatalf("read %q through a dropping, cutting proxy", data)
+	}
+	if st := websocket.CloseStatus(err); st != -1 {
+		t.Fatalf("client saw close status %d, want an abnormal end (no close frame): %v", st, err)
+	}
+	eventually(t, soon, "the session to end", func() bool { return p.Stats().Live == 0 })
+	if st := p.Stats(); st.Cut != 1 || st.Dir[ServerToClient].Dropped != 1 || st.Dir[ServerToClient].Delivered != 0 {
+		t.Fatalf("stats %+v, want 1 cut, 1 dropped, 0 delivered", st)
+	}
+}
+
 func TestWSDuplicate(t *testing.T) {
 	noLeak(t)
 	up := newWSUpstream(t)
@@ -609,6 +633,8 @@ func TestWSAccountingHoldsWhenTimersFireAsTheSessionEnds(t *testing.T) {
 	for i := range 40 {
 		c := wsDial(t, p.URL(), nil)
 		send(t, c, msgs...)
+		// The client's handshake is over a moment before the proxy has the session: a Cut then would miss it.
+		eventually(t, soon, "the session", func() bool { return p.Stats().Live == 1 })
 		time.Sleep(time.Duration(i%8) * 500 * time.Microsecond) // cut at a spread of moments
 		p.Cut()
 		eventually(t, soon, "the session to end", func() bool { return p.Stats().Live == 0 })
