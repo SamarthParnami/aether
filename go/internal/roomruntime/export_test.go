@@ -52,7 +52,8 @@ func (r *Runtime) FencedEpoch(roomID string) uint64 {
 
 // WithManualRenewal declares that the caller drives RenewOwned itself, on its own schedule, instead
 // of calling Start: a seeded simulator does. It only silences the report of a missing renewal loop
-// (see Start); renewal itself is whatever the caller makes it. Test-only on purpose: a production
+// (see Start); renewal itself is whatever the caller makes it. And it has no request wait for a store that does
+// not answer (patiently): the simulator's clock stands still meanwhile. Test-only on purpose: a production
 // caller that could set it could also silence the one signal that it forgot Start.
 func WithManualRenewal() Option { return func(r *Runtime) { r.manualRenewal = true } }
 

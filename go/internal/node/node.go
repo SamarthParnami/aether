@@ -231,6 +231,7 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	n.rt.Start()
 	n.m.renewal = func() (bool, roomruntime.RenewCounters) { return n.rt.RenewalRunning(), n.rt.RenewCounters() }
 	n.m.snapshots = n.rt.SnapshotCounters
+	n.m.storeUse = n.rt.StoreCounters
 
 	// The gateway. It resolves owners through the lease directory and places a room nobody owns on
 	// the room's rendezvous primary in the live fleet (07-design-placement; gateway.WithPlacement):

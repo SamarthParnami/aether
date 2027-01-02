@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"slices"
 	"sync"
@@ -159,15 +160,16 @@ func TestConcurrentRequestsUnderRandomFaults(t *testing.T) {
 		})
 	}
 	// The runs together must have done what they are for.
-	if did.commits.Load() < 500 || did.ended.Load() == 0 || did.released.Load() == 0 || did.stolen.Load() == 0 {
-		t.Errorf("too tame: %d commits confirmed, %d streams ended, %d rooms released, %d leases taken away",
-			did.commits.Load(), did.ended.Load(), did.released.Load(), did.stolen.Load())
+	if did.commits.Load() < 500 || did.ended.Load() == 0 || did.released.Load() == 0 || did.stolen.Load() == 0 ||
+		did.caughtUp.Load() == 0 || did.compared.Load() == 0 {
+		t.Errorf("too tame")
 	}
-	t.Logf("%d commits confirmed, %d streams ended, %d rooms released, %d leases taken away",
-		did.commits.Load(), did.ended.Load(), did.released.Load(), did.stolen.Load())
+	t.Logf("%d commits confirmed, %d streams ended, %d rooms released, %d leases taken away, "+
+		"%d rooms caught up after a write without an answer, %d joins compared with the log",
+		did.commits.Load(), did.ended.Load(), did.released.Load(), did.stolen.Load(), did.caughtUp.Load(), did.compared.Load())
 }
 
-type faultCounts struct{ commits, ended, released, stolen atomic.Int64 }
+type faultCounts struct{ commits, ended, released, stolen, caughtUp, compared atomic.Int64 }
 
 const (
 	faultNodes, faultRooms, faultClients = 3, 5, 3
@@ -257,13 +259,39 @@ func (f *faultRun) joinStep(room int) func(context.Context, *rand.Rand) {
 	return func(ctx context.Context, r *rand.Rand) {
 		cctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
-		if j, err := f.node(r, room).Join(cctx, faultRoom(room)); err == nil {
+		if j, err := f.node(r, room).Join(cctx, faultRoom(room), roomruntime.ForClient("c0")); err == nil {
 			if head, _ := f.log.Head(bg, faultRoom(room)); j.GetCurrentSeq() > head {
 				f.t.Errorf("a join of %s at %d, past the log's head %d", faultRoom(room), j.GetCurrentSeq(), head)
 			}
+			f.compare(room, j)
 		}
 		time.Sleep(time.Duration(r.IntN(80)) * time.Millisecond)
 	}
+}
+
+// compare checks that what a join was given is the log up to there, whatever became of the writes in between.
+func (f *faultRun) compare(room int, j *aetherv1.Joined) {
+	events, err := f.log.Read(bg, faultRoom(room), 0)
+	if err != nil {
+		return // compacted by now
+	}
+	var mark uint64
+	state := map[string]string{}
+	for _, ev := range events[:min(int(j.GetCurrentSeq()), len(events))] { //nolint:gosec // small
+		if ev.GetOriginClientId() == "c0" {
+			mark = ev.GetOriginClientSeq()
+		}
+		state[ev.GetBody().GetKvSet().GetKey()] = string(ev.GetBody().GetKvSet().GetValue())
+	}
+	got := map[string]string{}
+	for k, v := range j.GetSnapshot().GetState().GetEntries() {
+		got[k] = string(v)
+	}
+	if j.GetLastClientSeq() != mark || !maps.Equal(got, state) {
+		f.t.Errorf("a join of %s at %d has %v and c0's mark %d; the log up to there has %v and %d",
+			faultRoom(room), j.GetCurrentSeq(), got, j.GetLastClientSeq(), state, mark)
+	}
+	f.did.compared.Add(1)
 }
 
 // tailStep follows the room from node to node, resuming from its cursor.
@@ -357,6 +385,7 @@ func (f *faultRun) finish() {
 		}
 	}
 	for _, n := range f.nodes {
+		f.did.caughtUp.Add(int64(n.StoreCounters().CaughtUp)) //nolint:gosec // small
 		ctx, cancel := context.WithTimeout(bg, 5*time.Second)
 		if err := n.Shutdown(ctx); err != nil {
 			f.t.Errorf("Shutdown: %v", err)

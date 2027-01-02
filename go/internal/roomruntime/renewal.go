@@ -352,7 +352,8 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 			r.dropTermLocked(j.roomID)
 		default:
 			stats.Renewed++
-			held := a.lease.Expiry // the caller's own now+ttl (requirement 3 on coord.Coordinator)
+			rec.pauses[claims] = pause{} // the table answers
+			held := a.lease.Expiry       // the caller's own now+ttl (requirement 3 on coord.Coordinator)
 			if !j.limit.IsZero() && j.limit.Before(held) {
 				held = j.limit
 			}
@@ -455,14 +456,16 @@ func (s *streamSet) gave(seq uint64) {
 // with closeStream.
 func (r *Runtime) openStream(ctx context.Context, roomID string) (*streamSet, error) {
 	var set *streamSet
-	err := r.confirm(ctx, roomID, func() {
-		set = r.active[roomID]
-		if set == nil {
-			set = &streamSet{ended: make(chan struct{})}
-			r.active[roomID] = set
-		}
-		set.n++
-		r.reportMissingRenewalLocked(roomID)
+	err := r.patiently(ctx, func() error {
+		return r.confirm(ctx, roomID, func() {
+			set = r.active[roomID]
+			if set == nil {
+				set = &streamSet{ended: make(chan struct{})}
+				r.active[roomID] = set
+			}
+			set.n++
+			r.reportMissingRenewalLocked(roomID)
+		})
 	})
 	return set, err
 }
