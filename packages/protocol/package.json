@@ -1,6 +1,6 @@
 {
   "name": "@aether-rt/protocol",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "The wire format of Aether, and the state of a classroom that both ends compute from it. You rarely need it directly: @aether-rt/client brings it.",
   "license": "MIT",
   "repository": {

@@ -1,6 +1,6 @@
 {
   "name": "@aether-rt/client",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Live rooms that recover by themselves: the Aether client for browsers and Node.",
   "license": "MIT",
   "repository": {
