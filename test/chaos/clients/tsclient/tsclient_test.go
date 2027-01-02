@@ -29,6 +29,9 @@ const room = "room-1"
 // AETHER_REQUIRE_INTEGRATION=1): build it with `yarn install --immutable && yarn build`.
 func sdkRoot(t *testing.T) string {
 	t.Helper()
+	if testing.Short() {
+		t.Skip("needs the built SDK, which the lanes that run -short do not have")
+	}
 	if _, err := exec.LookPath("node"); err != nil {
 		unavailable(t, "node is not on PATH")
 	}
