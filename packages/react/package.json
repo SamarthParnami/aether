@@ -1,7 +1,24 @@
 {
-  "name": "@aether/react",
+  "name": "@aether-rt/react",
   "version": "0.0.0",
-  "private": true,
+  "description": "React hooks for live rooms that recover by themselves.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SamarthParnami/aether.git",
+    "directory": "packages/react"
+  },
+  "homepage": "https://github.com/SamarthParnami/aether/tree/main/packages/react#readme",
+  "bugs": "https://github.com/SamarthParnami/aether/issues",
+  "keywords": [
+    "aether",
+    "react",
+    "hooks",
+    "websocket",
+    "realtime",
+    "collaboration",
+    "classroom"
+  ],
   "type": "module",
   "main": "./dist/cjs/index.js",
   "module": "./dist/esm/index.js",
@@ -20,7 +37,8 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "dist"
+    "dist",
+    "!dist/**/.tsbuildinfo"
   ],
   "sideEffects": false,
   "scripts": {
@@ -29,8 +47,8 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@aether/client": "workspace:*",
-    "@aether/protocol": "workspace:*",
+    "@aether-rt/client": "workspace:*",
+    "@aether-rt/protocol": "workspace:*",
     "@bufbuild/protobuf": "^2.12.1"
   },
   "peerDependencies": {
@@ -41,8 +59,13 @@
     "@testing-library/react": "^16.3.3",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.2.0",
+    "@types/react-test-renderer": "^19.3.1",
     "jsdom": "^31.3.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "react-test-renderer": "^19.3.1"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

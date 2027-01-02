@@ -27,8 +27,8 @@ const (
 
 // AllRooms is the Rooms entry that grants access to every room (an admin's scope). Only an admin
 // token may carry it: JWTAuthenticator refuses it for any other role (ErrWildcardNotAdmin), and the
-// classroom policy denies it to non-admins on its own. Principal.MayAccess honours it for any
-// principal, so in-process and DevAuthenticator principals keep working.
+// classroom policy denies it to non-admins on its own. The gateway's room-scope check honours it
+// for any principal, so in-process and DevAuthenticator principals keep working.
 const AllRooms = "*"
 
 // Principal is the authenticated identity behind a connection. ID is the stable basis from which a
@@ -46,6 +46,16 @@ type Principal struct {
 	// ExpiresAt is when this authentication stops being valid (the token's exp plus the verifier's
 	// clock-skew leeway). Zero means it never expires (DevAuthenticator).
 	ExpiresAt time.Time
+
+	// Credential names what vouched for this principal, such as the id of the secret that its token was
+	// made with (JWTConfig.CredentialClaim). Empty when nothing does. It is not secret.
+	Credential string
+
+	// Revoked is closed when this authentication is taken back before ExpiresAt, such as when the
+	// secret that the token was made with has leaked. The connection is then closed as if the token had
+	// ended, at a random moment within the revoke spread. Nil means that it never is. An Authenticator
+	// must itself refuse a credential that is revoked already: the gateway would still serve it that long.
+	Revoked <-chan struct{}
 }
 
 // ParseRole validates a role claim. An absent role ("") defaults to RoleStudent — the least
@@ -58,7 +68,7 @@ func ParseRole(s string) (string, error) {
 	case RoleStudent, RoleTutor, RoleAdmin:
 		return s, nil
 	default:
-		return "", fmt.Errorf("%w: unknown role %q", ErrUnauthenticated, s)
+		return "", fmt.Errorf("%w: unknown role (want student, tutor or admin, exact spelling)", ErrUnauthenticated)
 	}
 }
 

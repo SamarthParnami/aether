@@ -1,18 +1,24 @@
 import {
   type ClientMessage,
   ClientMessageSchema,
+  ErrorReason,
   type EventBody,
   EventBodySchema,
   NackReason,
   RoomStatus_Status,
   type ServerMessage,
   ServerMessageSchema,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { create, fromBinary, toBinary } from '@bufbuild/protobuf';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { CommitUnconfirmedError, NackError, Room, type RoomOptions } from './room.js';
-import { SignInRefusedError, type Transport, type TransportHandlers } from './transport.js';
+import { CommitUnconfirmedError, NackError, RemovedError, Room, type RoomOptions } from './room.js';
+import {
+  CLOSE_REMOVED,
+  SignInRefusedError,
+  type Transport,
+  type TransportHandlers,
+} from './transport.js';
 
 // The failures that produce NO event: a socket that hangs, goes silent, or settles late. The
 // in-memory pair always behaves, so these run on a transport whose every callback is fired by hand,
@@ -903,6 +909,56 @@ describe('Room under failures that raise no event', () => {
     await connected;
     await vi.advanceTimersByTimeAsync(600_000);
     expect(dials).toHaveLength(1);
+  });
+
+  it('somebody who is removed in mid-class does not come back', async () => {
+    const onStatus = vi.fn();
+    const { room, dials, at } = await live({ onStatus });
+    const statuses: string[] = [];
+    room.subscribeConnection(() => statuses.push(room.status()));
+    const write = expect(room.commit(kvBody('a', '1'))).rejects.toBeInstanceOf(RemovedError);
+    const ping = expect(room.ping('p')).rejects.toBeInstanceOf(RemovedError);
+    at(0).handlers?.onClose(undefined, { code: CLOSE_REMOVED, reason: 'removed from the room' });
+    await write;
+    await ping;
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(dials).toHaveLength(1);
+    expect(room.status()).toBe('closed');
+    expect(room.closeError()).toBeInstanceOf(RemovedError);
+    expect(room.lastClose()?.code).toBe(CLOSE_REMOVED);
+    expect(statuses.at(-1)).toBe('closed');
+    expect(onStatus.mock.calls).toEqual([[true], [false]]);
+    await expect(room.commit(kvBody('a', '2'))).rejects.toThrow();
+  });
+
+  it('somebody who was removed while away hears it on coming back, and stays out', async () => {
+    const { room, dials, at } = await live();
+    at(0).handlers?.onClose(undefined, { code: 1006, reason: '' });
+    await vi.advanceTimersByTimeAsync(100);
+    await at(1).accept();
+    at(1).deliver({
+      case: 'error',
+      value: {
+        code: 'PERMISSION_DENIED',
+        message: 'removed from this room',
+        reason: ErrorReason.REMOVED,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(dials).toHaveLength(2);
+    expect(at(1).closed).toBe(true);
+    expect(room.closeError()).toBeInstanceOf(RemovedError);
+  });
+
+  it('a first connect() of somebody who was removed fails with a RemovedError', async () => {
+    const { room, at } = setup();
+    const connected = expect(room.connect()).rejects.toMatchObject({ name: 'RemovedError' });
+    await at(0).accept();
+    at(0).deliver({
+      case: 'error',
+      value: { code: 'PERMISSION_DENIED', reason: ErrorReason.REMOVED },
+    });
+    await connected;
   });
 
   it('recovers even if every app callback throws, and still reports the errors', async () => {

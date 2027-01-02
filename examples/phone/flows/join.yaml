@@ -1,0 +1,21 @@
+# Every wait in these flows is up to a minute, since a busy machine has stood still for that long, and it ends as
+# soon as it sees what it waits for. Where it matters how long the SDK takes, the test looks at the time itself.
+appId: ${APP_ID}
+---
+# Before the app starts: a flow that fails from here on is not tried again.
+- runScript: { file: tell.js, env: { STEP: begun } }
+# No clearState: the app stores nothing, on iOS it takes minutes, and Android's clean-up after it can kill
+# the app that was just started again.
+- launchApp
+- extendedWaitUntil:
+    visible: Join a class
+    timeout: 60000
+- tapOn:
+    id: link
+- inputText: ${LINK}
+- pressKey: Enter
+# On a busy machine the first token has taken 80 seconds: none of its requests got an answer in time.
+- extendedWaitUntil:
+    visible: 'Status: live'
+    timeout: 180000
+- runScript: { file: tell.js, env: { STEP: joined } }

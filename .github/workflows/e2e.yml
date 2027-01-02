@@ -1,5 +1,5 @@
-# Browser tests: the demo classroom in real browsers against a real server that gets killed, cut off
-# and slowed down. Not a required check. Everything runs inside the runner.
+# The demo classroom in real browsers, and the SDK alone in Node, against a real server that gets
+# killed, cut off and slowed down. Not a required check. Everything runs inside the runner.
 name: e2e
 
 on:
@@ -9,8 +9,12 @@ on:
       - 'packages/client/**'
       - 'packages/protocol/**'
       - 'packages/react/**'
+      - 'packages/react-native/**'
+      - 'packages/server/**'
+      - 'docs/sdk.md'
       - 'proto/**'
       - 'go/**'
+      - 'testdata/signin/**'
       - 'scripts/demo.mjs'
       - 'buf.gen.yaml'
       - 'package.json'
@@ -24,25 +28,34 @@ on:
       repeat:
         description: Times to run each test
         default: '5'
+  workflow_call: # see release.yml
+    inputs:
+      repeat:
+        description: Times to run each test
+        type: string
+      released:
+        description: Only try this version of the packages, from npm
+        type: string
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-e2e-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  browser:
-    name: ${{ matrix.browser }}
+  e2e:
+    name: ${{ matrix.project }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, firefox, webkit]
+        project: ${{ fromJSON(inputs.released && '["outside"]' || '["node", "outside", "chromium", "firefox", "webkit"]') }}
     env:
-      REPEAT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeat || '5' }}
+      REPEAT: ${{ inputs.repeat || (github.event_name == 'pull_request' && '1' || '5') }}
+      AETHER_SDK_VERSION: ${{ inputs.released }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -59,5 +72,6 @@ jobs:
       - name: Generate protobuf code
         run: buf generate
       - run: yarn install --immutable
-      - run: yarn workspace @aether/web playwright install --with-deps ${{ matrix.browser }}
-      - run: yarn e2e --project=${{ matrix.browser }} --repeat-each="$REPEAT"
+      - run: yarn workspace @aether/web playwright install --with-deps ${{ matrix.project == 'outside' && 'chromium' || matrix.project }}
+        if: matrix.project != 'node'
+      - run: yarn e2e --project=${{ matrix.project }} --repeat-each="$REPEAT"

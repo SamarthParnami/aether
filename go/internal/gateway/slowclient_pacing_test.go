@@ -27,7 +27,7 @@ func pacedRoom(t *testing.T, backlog int) (*roomruntime.Runtime, *coord.Memory, 
 	t.Helper()
 	co := coord.NewMemory()
 	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(),
-		roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co))
+		roomruntime.WithNodeID("owner"), roomruntime.WithAddr("owner"), roomruntime.WithCoordinator(co), roomruntime.WithSnapshotEvery(0)) // the whole backlog stays to be resumed from
 	// Run the lease renewal loop, as a production host does, where the runtime has one: #101 adds
 	// Start/Stop and moves renewal out of Tail into that loop. Asserted through an interface so this
 	// compiles before #101 too; there TestLeaseHeldDuringPacedCatchUp fails, as it should. Once #101
