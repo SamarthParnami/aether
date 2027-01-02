@@ -1,0 +1,16 @@
+# guarantee: I5 every client catches up: Tail polls the log when no wake comes (fan-out dropped or wiped)
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/roomruntime/tail.go b/go/internal/roomruntime/tail.go
+index cc82190..1e3ea7a 100644
+--- a/go/internal/roomruntime/tail.go
++++ b/go/internal/roomruntime/tail.go
+@@ -69,3 +69,3 @@ func (r *Runtime) Tail(
+ 	// injectable Ticker (WithTicker), so a test can fire it by hand.
+-	ticker := r.newTicker(r.tailPoll)
++	ticker := r.newTicker(r.tailPoll * 1_000_000) // MUTANT: no poll backstop
+ 	defer ticker.Stop()
+@@ -136,3 +136,3 @@ func (r *Runtime) Tail(
+ 			// (wake-fed) stream does ~zero empty log reads. Only this goroutine touches the ticker.
+-			ticker.Reset(r.tailPoll)
++			ticker.Reset(r.tailPoll * 1_000_000) // MUTANT: a wake must not re-arm the poll either
+ 		case <-ticker.C():
