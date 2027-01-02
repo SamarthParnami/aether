@@ -37,6 +37,9 @@ type client struct {
 	pending map[uint64]*aetherv1.EventBody // committed; own Event not seen yet
 	n       map[string]int                 // counters, summed into Report.Counts
 	lat     map[string][]int64             // latency samples in ns: commit_ack, delivery, join
+	marks   map[string]int                 // len(lat[k]) at the last series row
+
+	ackedSeqs, nackedSeqs []uint64 // client_seqs settled each way, for the log audit
 }
 
 type link struct {
@@ -144,6 +147,7 @@ func (c *client) settle(snap *aetherv1.Snapshot, mark uint64) {
 	for s := range c.pending {
 		if s <= mark {
 			delete(c.pending, s)
+			c.ackedSeqs = append(c.ackedSeqs, s)
 			c.n["acked"]++
 			c.n["acked_by_snapshot"]++
 		}
@@ -222,6 +226,7 @@ func (c *client) handle(m *aetherv1.ServerMessage, now int64, l *link) {
 		switch _, mine := c.pending[ev.GetOriginClientSeq()]; {
 		case ev.GetOriginClientId() == c.id && mine:
 			delete(c.pending, ev.GetOriginClientSeq())
+			c.ackedSeqs = append(c.ackedSeqs, ev.GetOriginClientSeq())
 			c.n["acked"]++
 			if ok {
 				c.lat["commit_ack"] = append(c.lat["commit_ack"], now-sent)
@@ -230,7 +235,10 @@ func (c *client) handle(m *aetherv1.ServerMessage, now int64, l *link) {
 			c.lat["delivery"] = append(c.lat["delivery"], now-sent)
 		}
 	case *aetherv1.ServerMessage_Nack:
-		delete(c.pending, b.Nack.GetClientSeq())
+		if _, ok := c.pending[b.Nack.GetClientSeq()]; ok {
+			delete(c.pending, b.Nack.GetClientSeq())
+			c.nackedSeqs = append(c.nackedSeqs, b.Nack.GetClientSeq())
+		}
 		c.n["nack:"+b.Nack.GetReason().String()]++
 	case *aetherv1.ServerMessage_Error:
 		c.n["error:"+b.Error.GetCode()]++
@@ -246,7 +254,8 @@ func (c *client) handle(m *aetherv1.ServerMessage, now int64, l *link) {
 	}
 }
 
-// drive sends the client's load on a fixed-rate schedule until end: each kind first at a random
+// drive sends the client's load on a fixed-rate schedule until end (commits, cursor ephemerals,
+// presence beats): each kind first at a random
 // phase within one interval, so clients do not send in lockstep, then every interval. A late timer
 // still sends what was due, so the offered load is the schedule's, however slow the machine. Only
 // sends due before end happen: one interval as long as the window is exactly one send. drive keeps
@@ -255,9 +264,9 @@ func (c *client) handle(m *aetherv1.ServerMessage, now int64, l *link) {
 //
 // sent is called once, when the schedule is done.
 func (c *client) drive(ctx context.Context, l *link, start, end time.Time, sent func()) {
-	every := [2]time.Duration{c.cfg.commitEvery, c.cfg.ephEvery} // commits, ephemerals; 0 = off
-	var due [2]time.Time
-	var timers [2]*time.Timer
+	every := [3]time.Duration{c.cfg.commitEvery, c.cfg.ephEvery, c.cfg.PresenceEvery} // 0 = off
+	var due [3]time.Time
+	var timers [3]*time.Timer
 	for i := range every {
 		if every[i] > 0 {
 			due[i] = start.Add(time.Duration(c.rng.Int64N(int64(every[i]))) - every[i])
@@ -267,7 +276,7 @@ func (c *client) drive(ctx context.Context, l *link, start, end time.Time, sent 
 	sent = sync.OnceFunc(sent)
 	defer sent()
 	for {
-		if timers[0] == nil && timers[1] == nil {
+		if timers[0] == nil && timers[1] == nil && timers[2] == nil {
 			sent()
 		}
 		select {
@@ -296,6 +305,15 @@ func (c *client) drive(ctx context.Context, l *link, start, end time.Time, sent 
 				c.count("eph_sent")
 			}
 			timers[1] = advance(&due[1], every[1], end)
+		case <-timerC(timers[2]):
+			p := &aetherv1.Presence{ParticipantId: c.principal, DisplayName: c.principal}
+			if c.send(ctx, l, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
+				RoomId: c.room, Body: &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{Presence: p}},
+			}}}) == nil {
+				c.count("eph_sent")
+				c.count("presence_sent")
+			}
+			timers[2] = advance(&due[2], every[2], end)
 		}
 	}
 }
