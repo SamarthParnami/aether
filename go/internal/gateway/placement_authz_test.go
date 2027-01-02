@@ -46,8 +46,8 @@ func TestDeniedFramesToAnUnownedRoomDoNoPlacement(t *testing.T) {
 		t.Fatalf("denied Broadcast: got %v, want Nack PERMISSION_DENIED", m)
 	}
 
-	// The ops worker serves frames in order, so once this Joined arrives every denied frame above
-	// has been fully handled: the counts below are final, not a race with a late resolve.
+	// Every denied frame above has been answered, and the answer is the last thing that is done with it: the
+	// counts below are final, not a race with a late resolve.
 	writeFrame(ctx, t, ws, joinMsg("class-a", "n"))
 	mustJoined(ctx, t, ws)
 	if got, want := f.owner(t, "class-a"), f.primary(t, "class-a"); got != want {

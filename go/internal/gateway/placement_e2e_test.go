@@ -333,9 +333,13 @@ func TestResumeIntoAnUnownedRoomIsPlacedByTheRelay(t *testing.T) {
 }
 
 // outsiderRoom sets up a room owned by a node OUTSIDE the fleet view, with a client joined to it
-// through gw and its relay provably subscribed (a warm-up event was delivered), then has the outsider
-// drain and release the room. The room is now unowned while the client's relay keeps reading from
-// the outsider (which, draining, never takes it back). Returns the outsider and the client.
+// through gw and its relay provably subscribed (a warm-up event was delivered), then releases the room's
+// lease in the directory. The room is now unowned while the client's relay keeps reading from the outsider.
+// Returns the outsider and the client.
+//
+// The outsider does not hear of it: its own Release would end the relay's streams, and the relay, coming back
+// after a short random wait, would place the room by itself. So the outsider still takes itself for the owner,
+// but nothing here asks it (the directory no longer names it), and no renewal loop runs that would tell it.
 func outsiderRoom(ctx context.Context, t *testing.T, f *fleet, gw *httptest.Server, room string) (*node, *websocket.Conn) {
 	t.Helper()
 	bg := context.Background()
@@ -355,12 +359,11 @@ func outsiderRoom(ctx context.Context, t *testing.T, f *fleet, gw *httptest.Serv
 	}
 	awaitEvent(ctx, t, ws, 2)
 
-	x.rt.SetDraining(true)
-	if err := x.rt.Release(bg, room); err != nil {
+	if err := f.co.Release(bg, room, x.id); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.owner(t, room); got != "" {
-		t.Fatalf("room still owned by %q after the outsider released it", got)
+		t.Fatalf("room still owned by %q after its lease was released", got)
 	}
 	return x, ws
 }
@@ -395,14 +398,18 @@ func TestBroadcastToAnUnownedRoomDoesNotPlace(t *testing.T) {
 	writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
 		RoomId: "room", Body: ephBody("cursor", "1,2"),
 	}}})
-	// Barrier: one ops worker serves a connection's frames in order, so the NOT_JOINED Nack for a
-	// commit sent AFTER the broadcast proves the broadcast handler has finished.
-	sendCommit(ctx, t, ws, "barrier", 1, "x")
-	for {
-		if n := readFrame(ctx, t, ws).GetNack(); n != nil && n.GetRoomId() == "barrier" {
-			break
-		}
-	}
+	// Barrier: a room's line is served in order, so the answer to a later frame of THIS room proves the
+	// broadcast handler has finished. (Another room has another line.) A beat with an interval out of range is
+	// refused by the gateway itself, so the barrier resolves and places nothing either.
+	writeFrame(ctx, t, ws, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Broadcast{Broadcast: &aetherv1.Broadcast{
+		RoomId: "room",
+		Body: &aetherv1.EphemeralBody{Kind: &aetherv1.EphemeralBody_Presence{Presence: &aetherv1.Presence{
+			ParticipantId: "u1", IntervalSeconds: 1,
+		}}},
+	}}})
+	readUntil(ctx, t, ws, func(m *aetherv1.ServerMessage) bool {
+		return m.GetNack().GetReason() == aetherv1.NackReason_NACK_REASON_INVALID
+	})
 	if f.co.currentCalls("room") == reads {
 		t.Fatal("the broadcast never resolved the room — the test proves nothing")
 	}
@@ -414,7 +421,7 @@ func TestBroadcastToAnUnownedRoomDoesNotPlace(t *testing.T) {
 	}
 }
 
-// The relay's re-subscribe places too. The owner dies after handing the room back; with nobody to
+// The relay's re-subscribe places too. The owner dies once its lease is gone; with nobody to
 // claim it the relay used to stay FROZEN forever. Now its re-resolve places the room on the ranked
 // node, whose Subscribe claims it, and the feed comes back LIVE with no client action.
 func TestRelayRePlacesARoomWhoseOwnerDied(t *testing.T) {

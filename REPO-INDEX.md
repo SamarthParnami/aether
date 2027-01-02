@@ -248,9 +248,9 @@ Wires the pure reducer to the log + buses and enforces ownership. **This is the 
 ### `gateway` — the client-facing WS terminator + router
 The first layer that faces the client. Holds **no durable state**.
 - [server.go](go/internal/gateway/server.go): `Server` (auth + locator + cluster HMAC secret) and the
-  per-connection `conn`. A `conn` runs four goroutines — `readLoop` (decode frames, answer `Ping` inline),
-  `opsLoop` (a single worker draining room frames off the read loop so a slow owner RPC can't stall
-  keepalive), `writeLoop` (the sole socket writer), `pingLoop` (WS keepalive). Handlers: `handleJoin`
+  per-connection `conn`. A `conn` runs `readLoop` (decode frames, answer `Ping` inline), `writeLoop` (the sole socket writer),
+  `pingLoop` (WS keepalive), and one `serve` ([lines.go](go/internal/gateway/lines.go)) for each room that has frames
+  waiting, so a slow owner RPC stalls neither keepalive nor another room. Handlers: `handleJoin`
   (fresh → `GetSnapshot`+`Joined`; resume → relay the gap without a snapshot, unless the owner says the
   room started over: then as a fresh join), `handleCommit` (→ owner
   `Commit`; failures → `Nack{UNAVAILABLE}`; enforces `NOT_JOINED`), `handleBroadcast`, `handleLeave`.
