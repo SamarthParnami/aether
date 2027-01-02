@@ -19,7 +19,7 @@ import (
 // The reading is the room's, not the caller's. If the caller gives up, it gets its own error, and the reading goes on,
 // with its place, under the lock that the caller took (roomLock.holds): whoever waits for the lock finds the room
 // loaded, and so does whoever comes back. Otherwise a room that takes longer to read than a gateway waits would be read
-// from the start again and again, and never be there. Shutdown ends it, and rebuildTimeout.
+// from the start again and again, and never be there. Shutdown ends it, and each of its reads has a limit (readLog).
 func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (*roomCopy, error) {
 	r.mu.Lock()
 	room := r.rooms[roomID]
@@ -70,9 +70,9 @@ func (r *Runtime) load(roomID string, token uint64, room *roomCopy) (loaded *roo
 		}
 	}()
 	if room != nil {
-		ok, err := r.catchUp(r.running, roomID, token, room)
+		ok, err := r.catchUp(roomID, token, room)
 		if err != nil {
-			return nil, r.unlessStopped(err)
+			return nil, err
 		}
 		if ok {
 			return room, nil
@@ -85,20 +85,22 @@ func (r *Runtime) load(roomID string, token uint64, room *roomCopy) (loaded *roo
 		return nil, ErrNotOwner // and Shutdown can have the room's lock
 	}
 	r.mu.Lock()
+	if !r.servesLocked(roomID, token) { // lost while it waited, which can be long
+		r.mu.Unlock()
+		return nil, termEnded(roomID)
+	}
 	var given uint64 // how far this node's readers are. Taken before the read: the log only grows.
 	if set := r.active[roomID]; set != nil {
 		given = set.given.Load()
 	}
 	r.mu.Unlock()
-	ctx, cancel := context.WithTimeout(r.running, rebuildTimeout)
-	defer cancel()
-	room, snap, err := r.restore(ctx, roomID)
-	if err != nil && ctx.Err() != nil {
-		err = fmt.Errorf("%w: room %q was not read within %v", logstore.ErrUnavailable, roomID, rebuildTimeout)
-	}
-	r.note(r.running, roomID, logReads, err)
+	var snap snapRecord
+	err = r.readLog(roomID, func(ctx context.Context) (err error) {
+		room, snap, err = r.restore(ctx, roomID)
+		return err
+	})
 	if err != nil {
-		return nil, r.unlessStopped(err)
+		return nil, err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -119,11 +121,22 @@ func (r *Runtime) load(roomID string, token uint64, room *roomCopy) (loaded *roo
 	return room, nil
 }
 
-// unlessStopped is the error of a read that the node made for itself. If that failed because the node is shutting down,
-// it is the room's next owner that has to be asked.
-func (r *Runtime) unlessStopped(err error) error {
-	if err != nil && r.running.Err() != nil {
-		return ErrNotOwner
+// readLog makes a read of the room that no caller's context ends, and notes for the room's pause how it went. It has a
+// limit, because the room's lock is held for it and the lease renewed: without one, nobody could have the room any more,
+// on this node or another. If Shutdown ends it, it is the room's next owner that has to be asked.
+func (r *Runtime) readLog(roomID string, read func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(r.running, rebuildTimeout)
+	defer cancel()
+	err := read(ctx)
+	switch {
+	case err == nil || answered(err):
+	case r.running.Err() != nil:
+		err = ErrNotOwner
+	case ctx.Err() != nil:
+		// By now its callers have left with errors of their own, so this is the only word of it.
+		r.logger.Warn("the room was not read from the log in time", "room", roomID, "limit", rebuildTimeout)
+		err = fmt.Errorf("%w: room %q was not read within %v", logstore.ErrUnavailable, roomID, rebuildTimeout)
 	}
+	r.note(r.running, roomID, logReads, err)
 	return err
 }

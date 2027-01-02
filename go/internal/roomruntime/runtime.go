@@ -144,12 +144,12 @@ const defaultLeaseParallelism = 16
 // big. Nothing bounds the state of a room, though.
 //
 // Here rooms do wait for each other, which pause.go avoids for the calls that need no memory: if reads hang, a healthy
-// room can wait for a place for as long as they do. With 64 rooms hanging for 2 s at a time it waited up to 2 s, with 128
-// up to 5 s. It is not lower because a takeover waits for it too. At 10 ms a room, 32 at once are 3,000 rooms a second.
+// room can wait for a place for as long as they do. With 64 rooms hanging for 2 s at a time it waited 2 s, with 128 rooms
+// 6 s, and with 512 half a minute: a room keeps its place when its callers leave (ensureRoom). It is not lower because a takeover waits for it too. At 10 ms a room, 32 at once are 3,000 rooms a second.
 // On a store that takes 400 ms a call they are 40, and 250 rooms take 6 s.
 const defaultRebuildParallelism = 32
 
-// rebuildTimeout bounds the reading of one room, whoever waits for it. The gateways wait 5 s for an answer and then ask
+// rebuildTimeout bounds a read of one room from the log, whoever waits for it. The gateways wait 5 s for an answer and then ask
 // again, so that cannot be the bound: a room that takes longer would never be loaded. A call that hangs is no reason
 // for a short one, because the store's adapter ends each of them (dynamolog after 2 s). This is for a log of very many
 // pages on a store that is slow.
@@ -723,8 +723,8 @@ func (r *Runtime) SetDraining(draining bool) {
 // is how a rolling deploy quietly turns into a TTL of dead rooms. The node stops serving the room
 // either way, keeps it out of renewal, and a later Shutdown retries the release.
 //
-// It holds the room's lock across the store call, so it waits for the request in flight on the room
-// (ctx bounds the wait) and no request can re-claim the room between our decision and the store's,
+// It holds the room's lock across the store call, so it waits for the request in flight on the room, or for
+// the reading of the room that one has left behind (ctx bounds the wait), and no request can re-claim the room between our decision and the store's,
 // which would leave us believing we own a lease the store has just handed back. Other rooms carry on.
 func (r *Runtime) Release(ctx context.Context, roomID string) error {
 	unlock, err := r.lockRoom(ctx, roomID)

@@ -23,17 +23,25 @@ import (
 
 const gatewayWaits = 5 * time.Second
 
-// slowReads takes a while for each read, and stops when its caller does, as a store's client would.
+// slowReads takes a while for each read, and stops when its caller does, as a store's client would. With loses set, the
+// next append never arrives, and is not answered.
 type slowReads struct {
 	*logstore.Memory
-	takes      time.Duration
-	begun, cut atomic.Int64
-	panics     atomic.Bool
+	takes         atomic.Int64 // a time.Duration
+	begun, cut    atomic.Int64
+	panics, loses atomic.Bool
+}
+
+func (l *slowReads) Append(ctx context.Context, room string, seq, epoch uint64, ev *aetherv1.Event) error {
+	if l.loses.Swap(false) {
+		return errSilent
+	}
+	return l.Memory.Append(ctx, room, seq, epoch, ev)
 }
 
 func (l *slowReads) Read(ctx context.Context, room string, from uint64) ([]*aetherv1.Event, error) {
 	l.begun.Add(1)
-	if err := sleepCtx(ctx, l.takes); err != nil {
+	if err := sleepCtx(ctx, time.Duration(l.takes.Load())); err != nil {
 		l.cut.Add(1)
 		return nil, err
 	}
@@ -46,7 +54,8 @@ func (l *slowReads) Read(ctx context.Context, room string, from uint64) ([]*aeth
 // loadRig is a node A that has just taken over some rooms of three events each, of which a read takes a while.
 func loadRig(t *testing.T, rooms int, takes time.Duration, opts ...roomruntime.Option) (*roomruntime.Runtime, *slowReads, coord.Coordinator) {
 	t.Helper()
-	log := &slowReads{Memory: logstore.NewMemory(), takes: takes}
+	log := &slowReads{Memory: logstore.NewMemory()}
+	log.takes.Store(int64(takes))
 	co := coord.NewMemory()
 	fillRooms(t, log.Memory, co, rooms, 3)
 	rt := roomruntime.New(log, fanout.NewMemory(), append([]roomruntime.Option{
@@ -270,11 +279,15 @@ func TestShutdownAndTheCallerOfALoad(t *testing.T) {
 // answer, which it is, and not as the caller's deadline. The next request reads again.
 func TestALoadThatDoesNotEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rt, log, _ := loadRig(t, 1, time.Hour)
+		var said strings.Builder
+		rt, log, _ := loadRig(t, 1, time.Hour, roomruntime.WithLogger(slog.New(slog.NewTextHandler(&said, nil))))
 		began := time.Now()
 		err := <-joining(bg, rt, 0)
 		if !errors.Is(err, logstore.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 30*time.Second {
 			t.Fatalf("the caller = %v after %v, want ErrUnavailable after 30 s", err, time.Since(began))
+		}
+		if !strings.Contains(said.String(), "not read from the log in time") || !strings.Contains(said.String(), stormRoom(0)) {
+			t.Fatalf("the node's log says %q, want that the room was not read", said.String())
 		}
 		again := joining(bg, rt, 0)
 		parked(t, "the next one", again)
@@ -310,6 +323,131 @@ func TestALoadThatPanics(t *testing.T) {
 		}
 		if n := rt.RoomLocks(); n != 0 {
 			t.Fatalf("%d room locks are left", n)
+		}
+	})
+}
+
+// catchUpRig is loadRig with a room whose copy may lack its last event: an append was not answered. The next request reads
+// what comes after the copy, and that takes as long as takes says.
+func catchUpRig(t *testing.T, takes time.Duration, opts ...roomruntime.Option) (*roomruntime.Runtime, *slowReads, coord.Coordinator) {
+	t.Helper()
+	rt, log, co := loadRig(t, 1, 0, opts...)
+	mustCommit(t, rt, stormRoom(0), "student", 1)
+	log.loses.Store(true)
+	if err := commitErr(bg, rt, stormRoom(0), "student", 2); !errors.Is(err, logstore.ErrUnavailable) {
+		t.Fatalf("the append = %v, want no answer", err)
+	}
+	log.takes.Store(int64(takes))
+	log.begun.Store(0)
+	return rt, log, co
+}
+
+// TestACatchUpGoesOnToo: it is no other than the reading of a whole room.
+func TestACatchUpGoesOnToo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, log, _ := catchUpRig(t, 7*time.Second)
+		ctx, cancel := context.WithTimeout(bg, gatewayWaits)
+		defer cancel()
+		if err := commitErr(ctx, rt, stormRoom(0), "student", 2); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("the caller = %v, want its deadline", err)
+		}
+		time.Sleep(3 * time.Second)
+		if err := commitErr(bg, rt, stormRoom(0), "student", 2); err != nil || log.begun.Load() != 1 {
+			t.Fatalf("the same write again = %v after %d reads, want it through after one", err, log.begun.Load())
+		}
+	})
+}
+
+// TestACatchUpThatDoesNotEnd: it holds the room's lock and its lease, so it has the same limit. After that the room can be
+// had again, here once the store is well, or on another node once the lease has run out.
+func TestACatchUpThatDoesNotEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, log, co := catchUpRig(t, time.Hour, roomruntime.WithLeaseTTL(6*time.Second))
+		rt.Start()
+		defer func() { _ = rt.Shutdown(bg) }()
+		began := time.Now()
+		err := commitErr(bg, rt, stormRoom(0), "student", 2)
+		if !errors.Is(err, logstore.ErrUnavailable) || errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 30*time.Second {
+			t.Fatalf("the caller = %v after %v, want ErrUnavailable after 30 s", err, time.Since(began))
+		}
+		ctx, cancel := context.WithTimeout(bg, gatewayWaits)
+		defer cancel()
+		if err := commitErr(ctx, rt, stormRoom(0), "student", 2); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("the next one = %v, want its deadline", err)
+		}
+		time.Sleep(25*time.Second + 7*time.Second)
+		if l, held, _ := co.Current(bg, stormRoom(0), time.Now()); held {
+			t.Fatalf("%s still has the lease, 7 s after the last read was given up", l.Owner)
+		}
+		log.takes.Store(0)
+		if err := commitErr(bg, rt, stormRoom(0), "student", 2); err != nil {
+			t.Fatalf("once the store is well = %v", err)
+		}
+	})
+}
+
+// TestShutdownDuringACatchUp: its caller is told to ask the next owner, and the lease is handed back.
+func TestShutdownDuringACatchUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, _, co := catchUpRig(t, time.Hour)
+		write := async(func() error { return commitErr(bg, rt, stormRoom(0), "student", 2) })
+		parked(t, "the write", write)
+		if err := rt.Shutdown(bg); err != nil {
+			t.Fatal(err)
+		}
+		if err := settled(t, "the write", write); !errors.Is(err, roomruntime.ErrNotOwner) {
+			t.Fatalf("the write = %v, want ErrNotOwner", err)
+		}
+		if l, held, _ := co.Current(bg, stormRoom(0), time.Now()); held {
+			t.Fatalf("%s still has the lease", l.Owner)
+		}
+	})
+}
+
+// TestARoomThatIsLostBeforeItIsRead: another node has taken it while it waited for a place. It is not read for nothing.
+func TestARoomThatIsLostBeforeItIsRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, log, co := loadRig(t, 2, 10*time.Second, roomruntime.WithRebuildParallelism(1))
+		first := joining(bg, rt, 0)
+		parked(t, "the first room", first)
+		second := joining(bg, rt, 1)
+		parked(t, "the second room", second)
+		if err := co.Release(bg, stormRoom(1), "A"); err != nil { // as if it had run out
+			t.Fatal(err)
+		}
+		if _, ok, err := co.Claim(bg, stormRoom(1), "B", "", time.Now(), time.Hour); !ok || err != nil {
+			t.Fatal(ok, err)
+		}
+		if s := rt.RenewOwned(bg); s.Lost != 1 || s.Renewed != 1 {
+			t.Fatalf("the pass = %+v, want the second room lost and the first renewed", s)
+		}
+		time.Sleep(10 * time.Second)
+		if err := settled(t, "the first room", first); err != nil {
+			t.Fatalf("the first room = %v", err)
+		}
+		if err := settled(t, "the second room", second); !errors.Is(err, roomruntime.ErrNotOwner) || log.begun.Load() != 1 {
+			t.Fatalf("the second room = %v after %d reads, want ErrNotOwner and only the first one read", err, log.begun.Load())
+		}
+	})
+}
+
+// TestARoomWithAStreamThatIsBeingRead: a pass renews it once.
+func TestARoomWithAStreamThatIsBeingRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt, _, _ := loadRig(t, 1, 7*time.Second)
+		_, closeStream, err := rt.OpenStream(bg, stormRoom(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeStream()
+		reading := joining(bg, rt, 0)
+		parked(t, "the caller", reading)
+		if s := rt.RenewOwned(bg); s.Renewed != 1 {
+			t.Fatalf("the pass = %+v, want one lease renewed", s)
+		}
+		time.Sleep(7 * time.Second)
+		if err := settled(t, "the caller", reading); err != nil {
+			t.Fatal(err)
 		}
 	})
 }
