@@ -2,14 +2,19 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
 
+	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
 	"github.com/SamarthParnami/aether/go/internal/logstore/logstoretest"
 )
@@ -129,6 +134,49 @@ func TestFileLogKeepsCompactionAcrossRestart(t *testing.T) {
 	}
 	if err := l.Compact(ctx, "r", 3, 6); !errors.Is(err, logstore.ErrFenced) {
 		t.Errorf("Compact below the epoch a compaction stored: %v, want ErrFenced", err)
+	}
+}
+
+// The tests hold apps against every event there ever was, so a compaction takes none of them out of the journal.
+func TestTheWholeLogHasWhatTheRoomDropped(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	l := openT(t, dir)
+	whole := func(room string) (seqs []uint64) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		wholeLog(l).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/v1/dev/log?room="+room, nil))
+		var got struct{ Events [][]byte }
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+			t.Fatalf("%d %s: %v", w.Code, w.Body, err)
+		}
+		for i, b := range got.Events {
+			e := &aetherv1.Event{}
+			if err := proto.Unmarshal(b, e); err != nil || !proto.Equal(e, logstoretest.Event(room, uint64(i)+1, "w")) { //nolint:gosec // small
+				t.Fatalf("event %d is %v, %v", i+1, e, err)
+			}
+			seqs = append(seqs, e.GetRoomSeq())
+		}
+		return seqs
+	}
+	for seq := uint64(1); seq <= 4; seq++ {
+		appendT(t, l, "r", seq, 5)
+	}
+	appendT(t, l, "other", 1, 5)
+	if err := errors.Join(l.WriteSnapshot(ctx, "r", 3, 5, []byte("s")), l.Compact(ctx, "r", 3, 5)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Read(ctx, "r", 0); !errors.Is(err, logstore.ErrTooOld) {
+		t.Fatalf("the room still has its whole log: %v", err)
+	}
+	for range 2 {
+		if got := whole("r"); !slices.Equal(got, []uint64{1, 2, 3, 4}) {
+			t.Fatalf("events %v, want all four", got)
+		}
+		if got := whole("nobody"); got != nil {
+			t.Fatalf("a room that is not there has %v", got)
+		}
+		killT(t, l)
+		l = openT(t, dir)
 	}
 }
 
