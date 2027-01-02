@@ -7,8 +7,8 @@
 //
 // For a long run (a soak), -sample-every and -csv write one row per interval: the node's RSS, Go
 // heap and CPU, the load average, counters, and that interval's latency percentiles; the report
-// then fits memory growth after -warmup. -audit-rpc reads every room's log from the owner at the
-// end and checks it against what the clients saw (see Audit); a failed audit exits 1 too.
+// then fits memory growth after -warmup. -audit-rpc reads every room's log from the owner along
+// with the run and checks it against what the clients saw (see Audit); a failed audit exits 1 too.
 //
 // A burst is a short window at one commit per window: -commits-per-min 60 -duration 1s makes every
 // client commit exactly once within the same second.
@@ -87,7 +87,7 @@ func main() {
 	flag.StringVar(&c.CSV, "csv", "", "series CSV path")
 	flag.DurationVar(&c.Warmup, "warmup", 10*time.Minute, "memory growth fit ignores samples before this")
 	flag.StringVar(&c.LockFile, "lock-file", "", "report in the series whether some process holds a lock on this file (/proc/locks)")
-	flag.StringVar(&c.AuditRPC, "audit-rpc", "", "owner RPC base URL, e.g. http://127.0.0.1:9090: audit every room's log at the end")
+	flag.StringVar(&c.AuditRPC, "audit-rpc", "", "owner RPC base URL, e.g. http://127.0.0.1:9090: read every room's log along with the run, and check it at the end")
 	flag.DurationVar(&c.AuditIdle, "audit-idle", 2*time.Second, "audit: quiet time after the last seen room_seq before a room's log counts as read")
 	var tokens tokenLoad
 	flag.StringVar(&tokens.URL, "token-url", "", "ask this token address for tokens instead, e.g. http://127.0.0.1:9092/v1/token")
@@ -101,6 +101,10 @@ func main() {
 	tokens.Duration = c.Duration
 	if (c.URL == "") == (tokens.URL == "") || c.Clients <= 0 || c.Duration <= 0 || tokens.PerSec <= 0 || (c.SampleEvery > 0) != (c.CSV != "") {
 		flag.Usage()
+		os.Exit(64)
+	}
+	if tokens.URL != "" && (c.CSV != "" || c.AuditRPC != "" || *jsonFile != "") {
+		fmt.Fprintln(os.Stderr, "aether-load: -csv, -audit-rpc and -json-out are for a run with -url")
 		os.Exit(64)
 	}
 	for _, raw := range []string{c.URL, c.MetricsURL, c.AuditRPC, tokens.URL, tokens.BaselineURL} {
@@ -177,6 +181,15 @@ func run(ctx context.Context, cfg Config) *Report {
 			smp.sample(ctx)
 		}
 	}()
+
+	var aud *auditor
+	if cfg.AuditRPC != "" {
+		rooms := make([]string, min(cfg.Rooms, cfg.Clients)) // the others stay empty
+		for i := range rooms {
+			rooms[i] = fmt.Sprintf("%s-%d", cfg.RoomPrefix, i)
+		}
+		aud = startAudit(ctx, cfg.AuditRPC, rooms)
+	}
 
 	// Connect everyone first, so the load window measures steady state rather than the join storm.
 	clients, links := make([]*client, cfg.Clients), make([]*link, cfg.Clients)
@@ -264,10 +277,10 @@ drain:
 	if ser != nil {
 		r.Growth = growth(ser.mem, cfg.Warmup)
 	}
-	if cfg.AuditRPC != "" {
-		// The run's context is done by now; the audit gets its own, bounded by a minute per room.
-		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(len(ledgers))*time.Minute)
-		r.Audit = audit(actx, cfg.AuditRPC, cfg.AuditIdle, clients, ledgers)
+	if aud != nil {
+		// The run's context is done by now; the audit gets its own.
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+		r.Audit = aud.finish(actx, cfg.AuditIdle, clients, ledgers)
 		cancel()
 	}
 	if cfg.PID > 0 || cfg.MetricsURL != "" {
@@ -409,7 +422,9 @@ func (r *Report) String() string {
 			n["cpu_cores"], n["cores_per_1k_commits_per_s"], n["cpu_ms_per_message"], n["go_goroutines"], n["process_open_fds"], n["aether_ws_connections"])
 		fmt.Fprintf(w, "            %.3f ms CPU per commit (all traffic included); load tool %.2f cores\n", n["cpu_ms_per_commit"], n["tool_cpu_cores"])
 	}
-	if g := r.Growth; g != nil {
+	if g := r.Growth; g != nil && g["growth_hours"] == 0 {
+		fmt.Fprintf(w, "growth      %.0f samples after warm-up: too short for a slope\n", g["growth_samples"])
+	} else if g != nil {
 		fmt.Fprintf(w, "growth      %.0f samples over %.2f h after warm-up: RSS+swap %.1f -> %.1f MiB, %.2f MiB/h (halves %.2f, %.2f); heap %.2f MiB/h (halves %.2f, %.2f)\n",
 			g["growth_samples"], g["growth_hours"], g["rss_mib_after_warmup"], g["rss_mib_at_end"], g["rss_mib_per_h"],
 			g["rss_mib_per_h_first_half"], g["rss_mib_per_h_second_half"], g["heap_mib_per_h"], g["heap_mib_per_h_first_half"], g["heap_mib_per_h_second_half"])

@@ -137,7 +137,8 @@ func growth(mem []memPoint, warmup time.Duration) map[string]float64 {
 		}
 	}
 	out := map[string]float64{"growth_samples": float64(len(pts))}
-	if len(pts) < 4 {
+	// Over less than ten minutes the slope per hour is mostly the garbage collector's.
+	if len(pts) < 4 || pts[len(pts)-1].hours-pts[0].hours < 1.0/6 {
 		return out
 	}
 	half := len(pts) / 2

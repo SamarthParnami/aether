@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Long-class soak: one fresh dev aether-node (memory store unless NODE_ENV says otherwise, dev auth,
 # loopback, random ports) driven by aether-load for DURATION, with a CSV row every SAMPLE_EVERY
-# (node RSS, Go heap, CPU, load average, whether the heavy lock is held, latency per interval), a
+# (node RSS, Go heap, CPU, load average, latency per interval, and with LOCK_FILE whether some process
+# holds a lock on that file: other heavy work on a shared machine), a
 # memory growth fit after WARMUP, and a log audit over the owner RPC at the end.
 #
 #   scripts/soak.sh                                   # 1 room x 30 clients for 2 h at class rates
@@ -54,7 +55,7 @@ nice -n "${NICE:-10}" "$out/bin/aether-load" -url "ws://$http/v1/ws" -pid "$pid"
 	-audit-rpc "http://$rpc" -clients "$clients" -rooms "$rooms" -duration "${DURATION:-2h}" -drain "${DRAIN:-60s}" \
 	-commits-per-min "${COMMITS_PER_MIN:-4}" -eph-per-sec "${EPH_PER_SEC:-0.333}" -presence-every "${PRESENCE_EVERY:-30s}" \
 	-sample-every "${SAMPLE_EVERY:-10s}" -csv "$out/series.csv" -warmup "${WARMUP:-10m}" \
-	-lock-file "${LOCK_FILE:-/tmp/dreambox-heavy.lock}" -max-p99 "${MAX_P99:-1s}" -json-out "$out/report.json" \
+	${LOCK_FILE:+-lock-file "$LOCK_FILE"} -max-p99 "${MAX_P99:-1s}" -json-out "$out/report.json" \
 	${EXTRA_ARGS:-} >"$out/summary.txt" 2>"$out/load.stderr" || rc=$?
 cat "$out/summary.txt"
 cleanup

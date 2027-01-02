@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 
@@ -32,7 +33,7 @@ import (
 // startStack runs a gateway and an owner in-process, wired the way the gateway tests wire them
 // (an owner RPC server on a loopback listener, a gateway over the shared coordinator). It returns
 // the gateway's WebSocket URL and the owner's RPC base URL.
-func startStack(t *testing.T, rooms ...string) (wsURL, rpcURL string) {
+func startStack(t *testing.T, snapshotEvery uint64, rooms ...string) (wsURL, rpcURL string) {
 	t.Helper()
 	co := coord.NewMemory()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -42,7 +43,8 @@ func startStack(t *testing.T, rooms ...string) (wsURL, rpcURL string) {
 	// The bare gateway has no placement, so a lapsed lease would leave a room ownerless: claim each
 	// room once with a lease that outlives the test, even on a slow -race run.
 	rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithNodeID("owner"),
-		roomruntime.WithAddr(ln.Addr().String()), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(time.Hour))
+		roomruntime.WithAddr(ln.Addr().String()), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(time.Hour),
+		roomruntime.WithSnapshotEvery(snapshotEvery))
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(ownerrpc.NewServer(rt)))
 	rpc := &http.Server{Handler: mux, ReadHeaderTimeout: time.Minute} // generous: a -race run on a loaded box stalls for seconds
@@ -183,12 +185,18 @@ const (
 // runVia runs the tool through a fault proxy in front of a fresh in-process stack.
 func runVia(t *testing.T, mode string, at uint64, cfg Config) *Report {
 	t.Helper()
+	return runOn(t, 100, mode, at, cfg)
+}
+
+// runOn is runVia with a node that makes a snapshot of a room every snapshotEvery events.
+func runOn(t *testing.T, snapshotEvery uint64, mode string, at uint64, cfg Config) *Report {
+	t.Helper()
 	cfg.RoomPrefix = "t"
 	rooms := make([]string, max(cfg.Rooms, 1))
 	for i := range rooms {
 		rooms[i] = fmt.Sprintf("t-%d", i)
 	}
-	ws, rpc := startStack(t, rooms...)
+	ws, rpc := startStack(t, snapshotEvery, rooms...)
 	proxy := httptest.NewServer(&faultProxy{upstream: ws, mode: mode, at: at})
 	t.Cleanup(proxy.Close)
 	cfg.URL = "ws" + strings.TrimPrefix(proxy.URL, "http")
@@ -202,6 +210,26 @@ func runVia(t *testing.T, mode string, at uint64, cfg Config) *Report {
 	r := run(ctx, cfg)
 	t.Logf("run took %v\n%s", time.Since(t0), r)
 	return r
+}
+
+// An owner shortens a room's log once it has a few snapshots, so at the end of a run the first events are
+// gone. The audit has read them by then.
+func TestAuditOfAShortenedLog(t *testing.T) {
+	r := runOn(t, 5, "", 0, Config{Clients: 6, Rooms: 1, Duration: 2 * time.Second, Drain: settleDrain, CommitsPerMin: 600, BodySize: 64})
+	c := r.Counts
+	if a := r.Audit; c["commits"] < 60 || a == nil || !a.OK || a.LogEvents != c["commits"] || a.Acked != c["commits"] {
+		t.Fatalf("log audit %+v, want OK over all %d commits (60 or more)", a, c["commits"])
+	}
+	stream, err := aetherv1connect.NewRoomServiceClient(http.DefaultClient, r.Config.AuditRPC).Subscribe(t.Context(),
+		connect.NewRequest(&aetherv1.SubscribeRequest{RoomId: "t-0", FromSeq: 0}))
+	if err == nil {
+		defer func() { _ = stream.Close() }()
+		stream.Receive()
+		err = stream.Err()
+	}
+	if connect.CodeOf(err) != connect.CodeOutOfRange {
+		t.Fatalf("reading the log from its start: %v, want OUT_OF_RANGE: it was not shortened, and this proves nothing", err)
+	}
 }
 
 // A clean run over several rooms with ephemerals: every commit is acked, every other member of

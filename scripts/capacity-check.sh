@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One-node capacity check. Each step starts a FRESH dev aether-node (memory
 # store, dev auth, loopback, random ports), drives it with aether-load, samples it, and stops it.
-# A steady series stops at its first step that breaks a limit; a failed gap check stops everything.
+# A steady series stops at its first step that breaks a limit; a failed gap check or log audit stops everything.
 #
 #   scripts/capacity-check.sh                               # every step in the doc
 #   STEPS='steady-100 burst-100' scripts/capacity-check.sh  # some of them
