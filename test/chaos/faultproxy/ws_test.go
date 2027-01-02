@@ -633,6 +633,8 @@ func TestWSAccountingHoldsWhenTimersFireAsTheSessionEnds(t *testing.T) {
 	for i := range 40 {
 		c := wsDial(t, p.URL(), nil)
 		send(t, c, msgs...)
+		// The client's handshake is over a moment before the proxy has the session: a Cut then would miss it.
+		eventually(t, soon, "the session", func() bool { return p.Stats().Live == 1 })
 		time.Sleep(time.Duration(i%8) * 500 * time.Microsecond) // cut at a spread of moments
 		p.Cut()
 		eventually(t, soon, "the session to end", func() bool { return p.Stats().Live == 0 })
