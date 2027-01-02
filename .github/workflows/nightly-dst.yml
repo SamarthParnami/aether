@@ -244,7 +244,7 @@ jobs:
     runs-on: ubuntu-latest
     # run.sh runs each distinct test command unmutated first, then every mutant, all under -race; a
     # matrix mutant is a whole -race matrix run (about 2 min on an idle 8-core machine), so 16
-    # mutants and 4 baselines outgrow the 90 minutes this job had without -race.
+    # mutants and 5 baselines outgrow the 90 minutes this job had without -race.
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4

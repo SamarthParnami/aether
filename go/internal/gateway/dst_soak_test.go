@@ -114,7 +114,9 @@ func TestDST_LongClassSoak(t *testing.T) {
 //	2 h, -race:  goroutines 61–62;              heap 3.1 → 5.8 MiB over 557 appends (5.0 KiB each)
 //	8 h, plain:  goroutines 61 in every sample; heap 3.1 → 16.6 MiB over 3021 appends (4.6 KiB each)
 //
-// soakHeapPerAppend is about twice that slope. soakHeapSlack covers one step of map or slice
+// On Jan 2, with snapshots: 2 h, -race, 2.7 → 4.3 MiB (3.0 KiB each).
+//
+// soakHeapPerAppend is about twice the first slope and three times the last. soakHeapSlack covers one step of map or slice
 // doubling at the last sample (steps of 1.0–1.4 MiB show up in the 8 h trace). soakGoroutineSlack
 // covers a gateway's clients being away in its restart gap or mid-reconnect at a sampling instant
 // (a conn, its reader, writer and relays, an owner-side Tail: a few each), even if that skews the
