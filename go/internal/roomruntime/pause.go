@@ -145,7 +145,7 @@ func (r *Runtime) patiently(ctx context.Context, request func() error) error {
 		over := time.NewTimer(met.left)
 		select {
 		case <-over.C:
-		case <-r.stopping:
+		case <-r.running.Done():
 			over.Stop()
 			return ErrNotOwner
 		case <-ctx.Done():

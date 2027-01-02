@@ -149,6 +149,12 @@ const defaultLeaseParallelism = 16
 // On a store that takes 400 ms a call they are 40, and 250 rooms take 6 s.
 const defaultRebuildParallelism = 32
 
+// rebuildTimeout bounds the reading of one room, whoever waits for it. The gateways wait 5 s for an answer and then ask
+// again, so that cannot be the bound: a room that takes longer would never be loaded. A call that hangs is no reason
+// for a short one, because the store's adapter ends each of them (dynamolog after 2 s). This is for a log of very many
+// pages on a store that is slow.
+const rebuildTimeout = 30 * time.Second
+
 // leaseRecord is what this node knows about its lease on one room. Two instants rather than one,
 // because an unanswered coord call leaves the truth between them:
 //
@@ -176,6 +182,9 @@ type leaseRecord struct {
 	// record stays put until it answers: it is what counts the claim against WithMaxRooms and what
 	// makes Shutdown wait for it, so a lease it may be about to win is never stranded.
 	claiming bool
+	// loading: the room is being read from the log (ensureRoom), whether or not anybody waits for it. Renewal passes
+	// keep the lease meanwhile.
+	loading bool
 	// The next three are about that Claim only; admit sets them afresh for each one.
 	//
 	// The Claim and a pass's Renews race at the store, and where the last write wins either may be the
@@ -281,8 +290,10 @@ type Runtime struct {
 	snaps snapshotter
 	// rebuilds has one place for each room that is being read from the log (ensureRoom).
 	rebuilds chan struct{}
-	// stopping is closed when closed is set, for those who wait for something else than a lock.
-	stopping    chan struct{}
+	// running ends when closed is set (stop). It is for those who wait for something else than a lock, and for the reads
+	// that no caller's context ends (ensureRoom).
+	running     context.Context
+	stop        context.CancelFunc
 	storeTotals StoreCounters // guarded by mu
 }
 
@@ -386,9 +397,9 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
 		rebuilds:         make(chan struct{}, defaultRebuildParallelism),
-		stopping:         make(chan struct{}),
 		logger:           slog.Default(),
 	}
+	r.running, r.stop = context.WithCancel(context.Background())
 	r.initSnapshots()
 	for _, opt := range opts {
 		opt(r)
@@ -793,10 +804,8 @@ func (r *Runtime) stopServingLocked(roomID string) {
 // with. Use context.WithTimeout(context.Background(), …) sized under the lease TTL instead.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
-	if !r.closed {
-		close(r.stopping)
-	}
 	r.closed = true
+	r.stop()
 	for _, roomID := range sortedKeys(r.active) {
 		r.endStreamsLocked(roomID)
 	}
@@ -1243,69 +1252,4 @@ func (l *leaseRecord) extendMaybe(t time.Time) {
 	if t.After(l.maybe) {
 		l.maybe = t
 	}
-}
-
-// ensureRoom returns the in-memory room, rebuilding it from the durable log (restore) on first access. The
-// copy is kept only for the term it was read in: if the term ended while the log was being read,
-// the answer is ErrNotOwner, so rooms never holds a room owned does not. Caller must hold the room's
-// lock, and not r.mu, with token from acquire.
-//
-// A copy that may lack its last event (roomCopy.unsure) first catches up. Of the rooms that have no copy, no more
-// than WithRebuildParallelism are read at once; the others wait, as long as their callers do.
-func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (*roomCopy, error) {
-	r.mu.Lock()
-	room := r.rooms[roomID]
-	unsure := room != nil && room.unsure
-	r.mu.Unlock()
-	if room != nil && !unsure {
-		return room, nil
-	}
-	if err := r.paused(roomID, logReads); err != nil {
-		return nil, err
-	}
-	if room != nil {
-		ok, err := r.catchUp(ctx, roomID, token, room)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return room, nil
-		}
-	}
-	select {
-	case r.rebuilds <- struct{}{}:
-		defer func() { <-r.rebuilds }()
-	case <-r.stopping:
-		return nil, ErrNotOwner // and Shutdown can have the room's lock
-	case <-ctx.Done():
-		return nil, fmt.Errorf("waiting to read room %q from the log: %w", roomID, ctx.Err())
-	}
-	r.mu.Lock()
-	var given uint64 // how far this node's readers are. Taken before the read: the log only grows.
-	if set := r.active[roomID]; set != nil {
-		given = set.given.Load()
-	}
-	r.mu.Unlock()
-	room, snap, err := r.restore(ctx, roomID)
-	r.note(ctx, roomID, logReads, err)
-	if err != nil {
-		return nil, err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.servesLocked(roomID, token) {
-		return nil, termEnded(roomID)
-	}
-	rec := r.owned[roomID]
-	if had := max(given, rec.was); room.Seq() < had {
-		// The log is shorter than what this node has had from it, in its last copy or for its readers:
-		// the room expired while it was open, and starts over.
-		r.noteStartedOverLocked(roomID, had, room.Seq())
-	}
-	rec.was = 0
-	snap.writing = rec.snap.writing
-	rec.snap = snap
-	r.rooms[roomID] = room
-	r.storeTotals.Rebuilds++
-	return room, nil
 }

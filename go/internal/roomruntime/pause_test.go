@@ -1021,15 +1021,15 @@ func TestShutdownDoesNotWaitForThoseWhoWait(t *testing.T) {
 	})
 }
 
-// TestWaitingToReadARoom: the node is reading as many logs as it may. The next room waits, for as long as its
-// caller does, and takes the first place that is free, also one that a failure has freed.
+// TestWaitingToReadARoom: the node is reading as many logs as it may. The next rooms wait for a place, and take the
+// first one that is free, also one that a failure has freed. A room keeps its turn if its caller gives up.
 func TestWaitingToReadARoom(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		log := &scriptLog{Memory: logstore.NewMemory()}
 		fillRooms(t, log.Memory, coord.NewMemory(), 3, 2)
 		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithManualRenewal(), roomruntime.WithRebuildParallelism(1))
-		free := make(chan struct{})
-		log.onRead = func() error { <-free; return errSilent }
+		letFirst, letSecond := make(chan struct{}), make(chan struct{})
+		log.onRead = func() error { <-letFirst; return errSilent }
 		join := func(ctx context.Context, i int) <-chan error {
 			return async(func() error { _, err := rt.Join(ctx, stormRoom(i)); return err })
 		}
@@ -1037,8 +1037,10 @@ func TestWaitingToReadARoom(t *testing.T) {
 		parked(t, "the first room", first)
 		ctx, cancel := context.WithTimeout(bg, time.Second)
 		defer cancel()
-		second, third := join(ctx, 1), join(bg, 2)
+		second := join(ctx, 1)
 		parked(t, "the second room", second)
+		third := join(bg, 2)
+		parked(t, "the third room", third)
 		if len(log.reads) != 1 {
 			t.Fatalf("%d logs are being read, want 1", len(log.reads))
 		}
@@ -1047,13 +1049,22 @@ func TestWaitingToReadARoom(t *testing.T) {
 			t.Fatalf("the second room = %v, want its caller's deadline", err)
 		}
 		parked(t, "the third room", third)
-		log.onRead = nil
-		close(free)
+		log.onRead = func() error { <-letSecond; return nil }
+		close(letFirst)
 		if err := settled(t, "the first room", first); !errors.Is(err, logstore.ErrUnavailable) {
 			t.Fatalf("the first room = %v", err)
 		}
+		parked(t, "the third room", third)
+		if len(log.reads) != 2 {
+			t.Fatalf("%d logs were read, want the first and the second", len(log.reads))
+		}
+		log.onRead = nil
+		close(letSecond)
 		if err := settled(t, "the third room", third); err != nil {
 			t.Fatalf("the third room = %v", err)
+		}
+		if got := rt.MaterializedRooms(); len(got) != 2 || got[0] != stormRoom(1) {
+			t.Fatalf("the node has the rooms %v, want the second and the third", got)
 		}
 	})
 }
