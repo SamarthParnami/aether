@@ -66,6 +66,9 @@ type drainPlan struct {
 //     trickle rather than a herd;
 //  7. stop the RPC server, which ends the owner streams other gateways hold to this node;
 //  8. Runtime.Shutdown — release every lease so survivors claim at once instead of after the TTL.
+//     Shutdown stops at ctx by itself and says which rooms it could not release. If the lease store
+//     ignores ctx it does not: then it is abandoned abandonGrace after the deadline, rather than
+//     hanging past AETHER_DRAIN_TIMEOUT. Either way the drain returns ErrDrainTimeout.
 //
 // Steps 1–6 run under a context that ends leaseReserve before ctx does, and step 7 under one that
 // ends half of it before, so a stuck client close, a wedged RPC connection or a slow store can never
@@ -106,7 +109,7 @@ func runDrain(ctx context.Context, p drainPlan, log *slog.Logger) error {
 	step(stepSetDraining, nil)
 	step(stepCloseClients, p.closeClients(early, p.spread))
 	step(stepStopRPC, p.stopRPC(rpc))
-	step(stepReleaseLeases, p.releaseLeases(ctx))
+	step(stepReleaseLeases, callBounded(ctx, 0, p.releaseLeases))
 
 	err := errors.Join(errs...)
 	if ctx.Err() != nil {
@@ -187,9 +190,19 @@ func callBounded(ctx context.Context, d time.Duration, fn func(context.Context) 
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+	}
+	if d > 0 {
 		return fmt.Errorf("abandoned after %v: %w", d, ctx.Err())
 	}
+	// A fn that honours its context returns now too, and its error says more than this one.
+	if finished, err := waitFor(done, abandonGrace); finished {
+		return err
+	}
+	return fmt.Errorf("abandoned at the deadline: %w", ctx.Err())
 }
+
+// abandonGrace is how long callBounded gives a call without a cap of its own to answer that ctx has ended.
+const abandonGrace = 250 * time.Millisecond
 
 // stopRPC closes the RPC listener and ends every in-flight RPC, in bounded time.
 //
@@ -271,18 +284,16 @@ func (n *Node) finish() {
 
 // Run serves until the first SIGTERM/SIGINT on sigs, then drains with a fresh context bounded by
 // AETHER_DRAIN_TIMEOUT. It returns the process exit code: 0 for a clean drain; 1 for a drain error
-// or timeout, a second signal (the operator insisting), a listener failure, or another process
-// found serving under this node id.
+// or timeout, a second signal (the operator insisting), a listener failure, another process found
+// serving under this node id, or a drain still running drainHardSlack past its budget.
 func Run(n *Node, sigs <-chan os.Signal) int {
+	code, insist := 0, sigs
 	select {
 	case sig := <-sigs:
 		n.log.Info("signal received; draining", "signal", sig.String())
 	case err := <-n.Failed():
 		n.log.Error("node failed; draining", "err", err)
-		ctx, cancel := context.WithTimeout(context.Background(), n.cfg.DrainTimeout)
-		defer cancel()
-		_ = n.Drain(ctx)
-		return 1
+		code, insist = 1, nil // a signal does not cut short a drain the node started itself
 	}
 
 	// FRESH context: nothing derived from the signal. See Drain.
@@ -290,18 +301,32 @@ func Run(n *Node, sigs <-chan os.Signal) int {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- n.Drain(ctx) }()
+	hard := time.NewTimer(n.cfg.DrainTimeout + drainHardSlack)
+	defer hard.Stop()
 
 	select {
 	case err := <-done:
 		if err != nil {
 			return 1
 		}
-		return 0
-	case sig := <-sigs:
+		return code
+	case sig := <-insist:
 		n.log.Error("second signal during drain; exiting now", "signal", sig.String())
+		return 1
+	case <-hard.C:
+		n.log.Error("drain still running past its budget; exiting with it unfinished",
+			"budget", n.cfg.DrainTimeout, "slack", drainHardSlack)
 		return 1
 	}
 }
+
+// drainHardSlack is how long past AETHER_DRAIN_TIMEOUT Run waits for Drain before it exits 1
+// anyway. Every drain step is bounded by the drain's context, but only as far as the code under it
+// honours a context: finish() closes the backends after the steps, and a client Close that ignores
+// its context would otherwise keep the process up until the kubelet's SIGKILL. The slack covers
+// finish()'s own 1s after a drain that used its whole budget. Exiting with work unfinished costs
+// what a crash costs: rooms whose leases were not released wait one lease TTL.
+const drainHardSlack = 2 * time.Second
 
 // ShutdownSignals are the signals that start a drain.
 var ShutdownSignals = []os.Signal{syscall.SIGTERM, os.Interrupt}
