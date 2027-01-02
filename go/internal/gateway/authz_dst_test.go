@@ -3,12 +3,14 @@ package gateway
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/coder/websocket"
 	"google.golang.org/protobuf/proto"
 
 	aetherv1 "github.com/SamarthParnami/aether/go/gen/aether/v1"
@@ -136,11 +138,11 @@ func (c *stalledClock) Now() time.Time                       { return *c.now.Loa
 func (c *stalledClock) After(time.Duration) <-chan time.Time { return make(chan time.Time) }
 func (c *stalledClock) set(t time.Time)                      { c.now.Store(&t) }
 
-// holdRoom allows everything, but holds the Join to room "slow" until release is closed.
-type holdRoom struct{ entered, release chan struct{} }
+// holdBroadcast allows everything, but holds the one Broadcast until release is closed.
+type holdBroadcast struct{ entered, release chan struct{} }
 
-func (h *holdRoom) Authorize(_ context.Context, _ Principal, room string, a Action, _ proto.Message) error {
-	if a == ActionJoin && room == "slow" {
+func (h *holdBroadcast) Authorize(_ context.Context, _ Principal, _ string, a Action, _ proto.Message) error {
+	if a == ActionBroadcast {
 		close(h.entered)
 		<-h.release
 	}
@@ -165,7 +167,7 @@ func TestAuthzDrainAfterHangUpServesNothingPastGrace(t *testing.T) {
 		t0 := time.Now()
 		clk := &stalledClock{}
 		clk.set(t0)
-		hold := &holdRoom{entered: make(chan struct{}), release: make(chan struct{})}
+		hold := &holdBroadcast{entered: make(chan struct{}), release: make(chan struct{})}
 		srv := NewServer(DevAuthenticator{Header: "X"}, NewOwnerLocator(co, WithLocatorHTTPClient(n.httpClient())),
 			WithAuthorizer(hold), WithExpiryClock(clk))
 		client, server := newFramePipe()
@@ -176,10 +178,10 @@ func TestAuthzDrainAfterHangUpServesNothingPastGrace(t *testing.T) {
 		}()
 
 		joinFresh(t, client, "room-a")
-		writePipe(bg, t, client, &aetherv1.ClientMessage{Body: &aetherv1.ClientMessage_Join{Join: &aetherv1.Join{RoomId: "slow", SessionNonce: "n"}}})
-		<-hold.entered // the ops worker is held
+		drainSendBroadcast(t, client, "room-a", "1")
+		<-hold.entered // the room's line is held
 		sendCommit(t, client, "room-a", 1, "queued")
-		synctest.Wait() // read at t0 (valid) and queued behind the held Join
+		synctest.Wait() // read at t0 (valid) and queued behind the held Broadcast
 		commitsBefore := own.commits.Load()
 
 		clk.set(t0.Add(time.Minute + expiryGrace)) // past the grace; no timer has fired
@@ -240,4 +242,55 @@ func (hangingCommits) Authorize(ctx context.Context, _ Principal, _ string, a Ac
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+// orderPipe records whether the connection's read context was already cancelled when the 4401
+// status close began. coder/websocket tears the socket down as soon as a Read's context is
+// cancelled, so a cancel before the close loses the 4401 (racily, so only an ordering check
+// catches it deterministically).
+type orderPipe struct {
+	*framePipe
+	mu             sync.Mutex
+	readCtx        context.Context
+	cancelledFirst atomic.Bool
+	closed         chan struct{}
+}
+
+func (p *orderPipe) ReadFrame(ctx context.Context) ([]byte, error) {
+	p.mu.Lock()
+	p.readCtx = ctx
+	p.mu.Unlock()
+	return p.framePipe.ReadFrame(ctx)
+}
+
+func (p *orderPipe) closeWithStatus(websocket.StatusCode, string) error {
+	p.mu.Lock()
+	rc := p.readCtx
+	p.mu.Unlock()
+	if rc != nil && rc.Err() != nil {
+		p.cancelledFirst.Store(true)
+	}
+	close(p.closed)
+	return p.Close()
+}
+
+// expire sends the 4401 close BEFORE it cancels the connection's context.
+func TestAuthzExpiryClosesBeforeCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewServer(DevAuthenticator{Header: "X"}, NewOwnerLocator(coord.NewMemory()))
+		_, server := newFramePipe()
+		p := &orderPipe{framePipe: server, closed: make(chan struct{})}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			newConn(srv, Principal{ID: "u", Rooms: []string{AllRooms}, ExpiresAt: time.Now().Add(time.Minute)}, p).run(context.Background())
+		}()
+		synctest.Wait() // the read loop is blocked in ReadFrame
+		time.Sleep(time.Minute)
+		<-p.closed
+		<-done
+		if p.cancelledFirst.Load() {
+			t.Fatal("expire cancelled the connection before sending the 4401 close")
+		}
+	})
 }

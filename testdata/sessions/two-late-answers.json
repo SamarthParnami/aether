@@ -1,0 +1,65 @@
+{
+  "why": "Somebody leaves and joins twice before the first answer comes: only the third answer counts. But answers that were to come on a connection that is gone do not come on the next.",
+  "do": [
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"says":{"error":{"roomId":"a","code":"UNAVAILABLE","message":"why","reason":"ERROR_REASON_JOIN_AGAIN"}}},
+    {"wait":100},
+    {"leave":"a"},
+    {"join":"a"},
+    {"wait":10100},
+    {"wait":200},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"2","snapshot":{"roomSeq":"2","state":{}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"3","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"4","snapshot":{"roomSeq":"4","state":{}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"5","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"6","snapshot":{"roomSeq":"6","state":{}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"7","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":7}}}}},
+    {"says":{"error":{"roomId":"a","code":"UNAVAILABLE","message":"why","reason":"ERROR_REASON_JOIN_AGAIN"}}},
+    {"wait":100},
+    {"leave":"a"},
+    {"drops":1006},
+    {"wait":1000},
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1"}}},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"8","snapshot":{"roomSeq":"8","state":{}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"9","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":9}}}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [75,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [100,{"sends":{"leave":{"roomId":"a"}}}],
+    [100,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [10100,{"sends":{"leave":{"roomId":"a"}}}],
+    [10175,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [10475,{"sends":{"join":{"roomId":"a","fromSeq":"7","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [10500,{"sends":{"leave":{"roomId":"a"}}}],
+    [10576,{"dials":"t1"}],
+    [10576,{"sends":{"join":{"roomId":"b","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [11500,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "b": [
+      [0,"in"],
+      [10500,"waiting"],
+      [11500,"live"]
+    ],
+    "a": [
+      [0,"in"],
+      [0,"waiting"],
+      [100,"closed"],
+      [10400,"in"],
+      [10400,{"slide":{"seq":7,"own":false,"deckId":"d","slideIndex":7}}],
+      [10400,"waiting"],
+      [10500,"closed"],
+      [11500,"in"],
+      [11500,{"slide":{"seq":9,"own":false,"deckId":"d","slideIndex":9}}]
+    ]
+  },
+  "end": {"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]},"a":{"status":"live","slide":{"deckId":"d","slideIndex":9},"muted":[],"raisedHands":[],"removed":[]}}
+}

@@ -71,6 +71,9 @@ jobs:
       #                    GHSA-85c8-ppgw-ccpr), reachable only through options vitest itself
       #                    passes; fixed in tinypool >= 2.1.2, i.e. vitest 4. Drop with that bump.
       - run: yarn npm audit --all --recursive --severity high --exclude tar --ignore 1241260 --ignore 1241261
+      # The sample app is no workspace: it has a lockfile of its own.
+      - run: npm audit --package-lock-only --audit-level=high
+        working-directory: examples/phone
 
   dependency-review:
     name: dependency-review

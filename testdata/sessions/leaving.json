@@ -1,0 +1,46 @@
+{
+  "why": "Who has left gets nothing any more, and writes nothing.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"0","snapshot":{"roomSeq":"0","state":{}}}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":1}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":2}}},
+    {"leave":"a"},
+    {"says":{"event":{"roomId":"a","roomSeq":"1","originClientId":"me","originClientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}},
+    {"write":"a","event":{"slideSet":{"deckId":"d","slideIndex":3}}},
+    {"leave":"b"},
+    {"wait":40000},
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"2","snapshot":{"roomSeq":"2","state":{"slide":{"deckId":"d","slideIndex":1}}},"lastClientSeq":"1"}}},
+    {"write":"a","event":{"handRaise":{"participantId":"sam","raised":true}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"commit":{"roomId":"a","clientSeq":"1","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}}],
+    [0,{"sends":{"leave":{"roomId":"a"}}}],
+    [0,"hangs up"],
+    [40000,{"dials":"t1"}],
+    [40000,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [40000,{"sends":{"commit":{"roomId":"a","clientSeq":"3","body":{"handRaise":{"participantId":"sam","raised":true}}}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,"closed"],
+      [0,{"w1 is not in":"INVALID_REQUEST"}],
+      [0,{"w2 is not in":"INVALID_REQUEST"}],
+      [0,{"w3 is not in":"INVALID_REQUEST"}],
+      [40000,"in"]
+    ],
+    "b": [
+      [0,"in"],
+      [0,"closed"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":{"deckId":"d","slideIndex":1},"muted":[],"raisedHands":[],"removed":[]},"b":{"status":"closed","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

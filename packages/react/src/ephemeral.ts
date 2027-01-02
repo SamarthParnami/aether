@@ -1,7 +1,7 @@
 'use client';
 
-import type { EphemeralListener, Room } from '@aether/client';
-import { EphemeralBodySchema } from '@aether/protocol';
+import type { EphemeralListener, Room } from '@aether-rt/client';
+import { EphemeralBodySchema } from '@aether-rt/protocol';
 import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { useEffect, useMemo, useRef } from 'react';
 

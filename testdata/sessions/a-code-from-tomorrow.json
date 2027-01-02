@@ -1,0 +1,24 @@
+{
+  "why": "A Join is refused with a code that this version does not know: it may work the next time.",
+  "do": [
+    {"join":"a"},
+    {"says":{"error":{"roomId":"a","code":"NO_IDEA","message":"why"}}},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"wait":100}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,"hangs up"],
+    [76,{"dials":"t1"}],
+    [76,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [100,"in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

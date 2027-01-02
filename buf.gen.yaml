@@ -14,7 +14,7 @@ plugins:
   - remote: buf.build/connectrpc/go:v1.20.0 # = connectrpc.com/connect in go/go.mod
     out: go/gen
     opt: paths=source_relative
-  # TypeScript types → imported by @aether/protocol (gitignored, built in CI + `task proto:gen`)
+  # TypeScript types → imported by @aether-rt/protocol (gitignored, built in CI + `task proto:gen`)
   - remote: buf.build/bufbuild/es:v2.12.1 # = @bufbuild/protobuf in packages/*/package.json
     out: packages/protocol/src/gen
     opt:
