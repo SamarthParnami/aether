@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -26,7 +27,7 @@ func TestMain(m *testing.M) {
 func seeds(t *testing.T, pinned ...uint64) []uint64 {
 	v := os.Getenv("AETHER_CHAOS_SEEDS")
 	if v == "" {
-		all := append(pinned, 1, 2)
+		all := slices.Concat(pinned, []uint64{1, 2})
 		if testing.Short() {
 			return all[:1]
 		}
