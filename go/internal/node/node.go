@@ -49,9 +49,16 @@ type options struct {
 
 	onDrainClose func(paced bool) // test seam: called as the drain closes each client socket
 	reapEvery    time.Duration    // test seam: how often dead member rows are deleted (0 = the store's default)
+	setDefault   bool             // withProcessLogger: make the node's logger the process default
 	viewBound    time.Duration    // test seam: how long Start waits to see itself (0 = Config.startViewBound)
 	revokeSpread time.Duration    // test seam: over how long a leaked secret's connections close (0 = default)
 }
+
+// withProcessLogger makes Start install the node's logger, node_id attached, as the process-wide
+// default (slog.SetDefault), so lines from code that logs through slog.Default or the std log
+// package (the gateway's warnings) carry node_id too. Main uses it; tests do not, because the
+// default is global and would outlive the test that set it.
+func withProcessLogger() Option { return func(o *options) { o.setDefault = true } }
 
 // WithBackends injects the store and buses instead of opening the configured ones. Several nodes
 // given the same Backends form an in-process cluster.
@@ -116,6 +123,9 @@ func Start(ctx context.Context, cfg Config, opts ...Option) (*Node, error) {
 	configuredID := cfg.NodeID
 	cfg.NodeID = processNodeID(configuredID)
 	log := o.log.With("node_id", cfg.NodeID)
+	if o.setDefault {
+		slog.SetDefault(log) // before anything below logs (the gateway warns from NewServer)
+	}
 
 	now, err := chaosClock(o.clock, o.getenv, log)
 	if err != nil {
@@ -428,7 +438,7 @@ func (n *Node) serve(name string, srv *http.Server, ln net.Listener) {
 	}()
 }
 
-// HTTPAddr is the bound client listener (WebSocket, health, metrics).
+// HTTPAddr is the bound client listener (WebSocket and health; /metrics has its own listener).
 func (n *Node) HTTPAddr() net.Addr { return n.httpAddr }
 
 // RPCAddr is the bound owner RPC listener.
