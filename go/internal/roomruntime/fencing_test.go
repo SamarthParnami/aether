@@ -155,7 +155,8 @@ func TestNothingIsServedUntilTheTermsFenceLands(t *testing.T) {
 	ctx := context.Background()
 	log := &flakyFenceLog{LogStore: logstore.NewMemory()}
 	clk := &fakeClock{t: time.Unix(1000, 0)}
-	a := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithClock(clk.now), roomruntime.WithLeaseTTL(testTTL))
+	a := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithClock(clk.now), roomruntime.WithLeaseTTL(testTTL),
+		roomruntime.WithManualRenewal())
 
 	log.failing.Store(true)
 	for i := range 3 { // the claim lands; the lease is fresh; still nothing is served
@@ -173,6 +174,7 @@ func TestNothingIsServedUntilTheTermsFenceLands(t *testing.T) {
 	}
 
 	log.failing.Store(false)
+	clk.advance(testTTL / 6) // the longest the room waits before it asks the log again (pause.go)
 	mustCommit(t, a, "room", "x", 1)
 	before := log.fences.Load()
 	for i := range 5 {

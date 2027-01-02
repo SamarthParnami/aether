@@ -32,6 +32,11 @@ func ForParticipant(participantID string) JoinOption {
 // Admits returns ErrRemoved if the participant was removed from the room, or why it cannot say. It takes
 // the ownership like Join does.
 func (r *Runtime) Admits(ctx context.Context, roomID, participantID string) error {
+	return r.patiently(ctx, func() error { return r.admits(ctx, roomID, participantID) })
+}
+
+// admits is Admits for a caller that does not wait for a store in trouble.
+func (r *Runtime) admits(ctx context.Context, roomID, participantID string) error {
 	unlock, err := r.lockRequest(ctx, roomID)
 	if err != nil {
 		return err
@@ -54,38 +59,43 @@ func (r *Runtime) Admits(ctx context.Context, roomID, participantID string) erro
 type roomCopy struct {
 	*roomcore.Room
 	removed map[string]bool
+	// unsure: an Append after the copy's last event was not answered, and the event may be in the log. The room is not
+	// served from the copy before catchUp has looked. removalUnsure: that event removes somebody or lets them back in, so
+	// removed may be wrong too; if it does not, cursors go on by it. Both guarded by r.mu.
+	unsure, removalUnsure bool
+	// last is the last event that was added, or nil if the copy is as its snapshot was.
+	last *aetherv1.Event
 }
 
-func copyOf(room *roomcore.Room) *roomCopy {
-	c := &roomCopy{Room: room, removed: map[string]bool{}}
+// copyOf returns the copy for a room that was restored, with the last of the events after its snapshot.
+func copyOf(room *roomcore.Room, last *aetherv1.Event) *roomCopy {
+	c := &roomCopy{Room: room, removed: map[string]bool{}, last: last}
 	for _, who := range room.AllRemoved() {
 		c.removed[who] = true
 	}
 	return c
 }
 
-// noteRemoval brings roomCopy.removed up to date with an event that is in the log. Caller must hold the room's
-// lock, and not r.mu.
-func (r *Runtime) noteRemoval(roomID string, body *aetherv1.EventBody) {
-	rm := body.GetRemovalSet()
-	if rm == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if c := r.rooms[roomID]; c != nil {
+// follow adds an event that is in the log. Caller must hold the room's lock and r.mu.
+func (c *roomCopy) follow(ev *aetherv1.Event) {
+	c.Follow(ev)
+	c.last = ev
+	if rm := ev.GetBody().GetRemovalSet(); rm != nil {
 		c.removed[rm.GetParticipantId()] = rm.GetRemoved()
 	}
 }
 
 // removedLocked reports whether the participant was removed from the room, and whether this node can say so:
-// it cannot without a copy of the room. Caller must hold r.mu.
+// it cannot without a copy of the room, nor while a removal may or may not be in the log. Caller must hold r.mu.
 func (r *Runtime) removedLocked(roomID, participantID string) (removed, known bool) {
 	if participantID == "" {
 		return false, true // an older gateway
 	}
 	c := r.rooms[roomID]
-	return c != nil && c.removed[participantID], c != nil
+	if c == nil || c.removalUnsure {
+		return false, false
+	}
+	return c.removed[participantID], true
 }
 
 // admitted does not put the participant into the error: errors reach logs.

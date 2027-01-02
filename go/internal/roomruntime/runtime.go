@@ -41,7 +41,6 @@ import (
 	"github.com/SamarthParnami/aether/go/internal/coord"
 	"github.com/SamarthParnami/aether/go/internal/fanout"
 	"github.com/SamarthParnami/aether/go/internal/logstore"
-	"github.com/SamarthParnami/aether/go/internal/roomcore"
 )
 
 // defaultLeaseTTL is the lease lifetime used when WithLeaseTTL is not supplied: 6s, renewed every
@@ -138,6 +137,18 @@ var (
 // be the thing struggling.
 const defaultLeaseParallelism = 16
 
+// defaultRebuildParallelism bounds how many rooms a node reads from the log at once (ensureRoom). A node that is
+// handed the rooms of one that died gets them all within seconds, and without a bound holds all their logs in
+// memory at the same time, on top of its own rooms, until it dies too and hands on both. A rebuild reads the newest
+// snapshot and the events after it, about 100 or 1 MiB of them: mostly some 100 KB, and a few MB where the events are
+// big. Nothing bounds the state of a room, though.
+//
+// Here rooms do wait for each other, which pause.go avoids for the calls that need no memory: if reads hang, a healthy
+// room can wait for a place for as long as they do. With 64 rooms hanging for 2 s at a time it waited up to 2 s, with 128
+// up to 5 s. It is not lower because a takeover waits for it too. At 10 ms a room, 32 at once are 3,000 rooms a second.
+// On a store that takes 400 ms a call they are 40, and 250 rooms take 6 s.
+const defaultRebuildParallelism = 32
+
 // leaseRecord is what this node knows about its lease on one room. Two instants rather than one,
 // because an unanswered coord call leaves the truth between them:
 //
@@ -178,6 +189,8 @@ type leaseRecord struct {
 	lost uint64
 	// snap is what is known of the room's snapshots (snapshot.go). Set with each copy of the room.
 	snap snapRecord
+	// pauses: the room's requests do not ask a store again for a moment when it does not answer (pause.go).
+	pauses [storeCalls]pause
 }
 
 // Runtime owns a set of rooms on this node. Ownership is enforced per room via the coord
@@ -234,7 +247,8 @@ type Runtime struct {
 	logger           *slog.Logger
 
 	// loopRunning mirrors "the renewal loop is started" for readers that hold mu but not loopMu.
-	// manualRenewal says the caller drives RenewOwned itself (the test-only WithManualRenewal), and
+	// manualRenewal says the caller drives RenewOwned itself (the test-only WithManualRenewal), on a clock that
+	// stands still while a request runs, so that none may wait for it (patiently); and
 	// renewalReported that the missing loop has been reported (see reportMissingRenewalLocked).
 	loopRunning     atomic.Bool
 	manualRenewal   bool
@@ -265,6 +279,11 @@ type Runtime struct {
 	presence presenceState
 	// snaps writes the rooms' snapshots (snapshot.go).
 	snaps snapshotter
+	// rebuilds has one place for each room that is being read from the log (ensureRoom).
+	rebuilds chan struct{}
+	// stopping is closed when closed is set, for those who wait for something else than a lock.
+	stopping    chan struct{}
+	storeTotals StoreCounters // guarded by mu
 }
 
 // Option configures a Runtime. Unset options fall back to single-node defaults: a private
@@ -336,6 +355,16 @@ func WithTailPollInterval(d time.Duration) Option {
 	}
 }
 
+// WithRebuildParallelism bounds how many rooms the node reads from the log at once. Less than 1 is ignored.
+// Defaults to defaultRebuildParallelism.
+func WithRebuildParallelism(n int) Option {
+	return func(r *Runtime) {
+		if n >= 1 {
+			r.rebuilds = make(chan struct{}, n)
+		}
+	}
+}
+
 // New returns a Runtime backed by the given log and fan-out bus. Without options it is a
 // self-contained single-node owner (private coordinator) — every room it touches is its own.
 func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
@@ -356,6 +385,8 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 		startedOver:      map[string]time.Time{},
 		newTicker:        newRealTicker,
 		leaseParallelism: defaultLeaseParallelism,
+		rebuilds:         make(chan struct{}, defaultRebuildParallelism),
+		stopping:         make(chan struct{}),
 		logger:           slog.Default(),
 	}
 	r.initSnapshots()
@@ -375,8 +406,10 @@ func New(log logstore.LogStore, fo fanout.Fanout, opts ...Option) *Runtime {
 //   - !applied: a duplicate (replayed) commit — ignored, exactly-once (event == nil, err == nil).
 //   - err:      ErrNotOwner if this node does not hold the room lease, or if the log has fenced it
 //     out (a newer owner took over; the error then also matches logstore.ErrFenced and nothing
-//     was written). Otherwise persistence failed: on a sequence conflict or an unknown outcome
-//     the in-memory room is dropped so it rebuilds from the log.
+//     was written). Otherwise persistence failed: on a sequence conflict the in-memory room is
+//     dropped so it rebuilds from the log, and on an unknown outcome the next request looks there
+//     whether the event landed. While a store does not answer, a request may get the error of an
+//     earlier one, or wait a moment before it makes its call (pause.go).
 //   - ErrEventBodyTooLarge: the body is over protocol.MaxEventBodyBytes. Definite, and refused
 //     before anything is touched, the room's lock included (see limits.go).
 //
@@ -396,7 +429,12 @@ func (r *Runtime) Commit(
 	for _, opt := range opts {
 		opt(&co)
 	}
-	ev, snap, err := r.persist(ctx, roomID, clientID, clientSeq, body, co)
+	var ev *aetherv1.Event
+	var snap *snapshot
+	err := r.patiently(ctx, func() (err error) {
+		ev, snap, err = r.persist(ctx, roomID, clientID, clientSeq, body, co)
+		return err
+	})
 	applied := ev != nil
 	if applied {
 		// Fan-out is the ack — published OUTSIDE the room's lock on purpose. Subscriber handlers run
@@ -433,7 +471,7 @@ func (r *Runtime) persist(
 	if err := admitted(room, roomID, co.participantID); err != nil {
 		return nil, nil, err
 	}
-	ev, ok := room.Apply(clientID, clientSeq, body)
+	ev, ok := room.Next(clientID, clientSeq, body)
 	if !ok {
 		return nil, nil, nil // duplicate — already applied
 	}
@@ -447,22 +485,17 @@ func (r *Runtime) persist(
 	// written at this term's token, so a successor that has fenced the log refuses it. That is the
 	// token acquire returned, not whatever the record says now: a renewal pass may have learned
 	// meanwhile that the term is over, and the log is what decides whether this write still counts.
-	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), token, ev); err != nil {
-		if errors.Is(err, logstore.ErrFenced) {
-			return nil, nil, r.deposed(ctx, roomID, err)
-		}
-		// A conflict, or an unknown outcome (the write may have landed): the log is the answer, so
-		// discard the copy and let the next access rebuild from it.
-		r.mu.Lock()
-		delete(r.rooms, roomID)
-		if rec := r.owned[roomID]; rec != nil {
-			rec.was = ev.GetRoomSeq() - 1 // Apply has counted this event already
-		}
-		r.mu.Unlock()
+	if err := r.paused(roomID, logWrites); err != nil {
 		return nil, nil, err
 	}
-	r.noteRemoval(roomID, body)
-	return ev, r.snapshotIfDue(roomID, token, room, ev), nil
+	if err := r.log.Append(ctx, roomID, ev.GetRoomSeq(), token, ev); err != nil {
+		return nil, nil, r.appendFailed(ctx, roomID, ev, err)
+	}
+	r.mu.Lock()
+	r.noteLocked(ctx, roomID, logWrites, nil)
+	room.follow(ev)
+	r.mu.Unlock()
+	return ev, r.snapshotIfDue(roomID, token, room.Room, ev), nil
 }
 
 // Join returns the room's current materialized state for catch-up: the latest room_seq and a
@@ -478,7 +511,15 @@ func (r *Runtime) persist(
 // non-issue in practice.
 //
 // With ForClient, the result also carries that client's dedup mark (Joined.LastClientSeq).
-func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (*aetherv1.Joined, error) {
+func (r *Runtime) Join(ctx context.Context, roomID string, opts ...JoinOption) (joined *aetherv1.Joined, err error) {
+	err = r.patiently(ctx, func() (err error) {
+		joined, err = r.join(ctx, roomID, opts...)
+		return err
+	})
+	return joined, err
+}
+
+func (r *Runtime) join(ctx context.Context, roomID string, opts ...JoinOption) (*aetherv1.Joined, error) {
 	unlock, err := r.lockRequest(ctx, roomID)
 	if err != nil {
 		return nil, err
@@ -752,6 +793,9 @@ func (r *Runtime) stopServingLocked(roomID string) {
 // with. Use context.WithTimeout(context.Background(), …) sized under the lease TTL instead.
 func (r *Runtime) Shutdown(ctx context.Context) error {
 	r.mu.Lock()
+	if !r.closed {
+		close(r.stopping)
+	}
 	r.closed = true
 	for _, roomID := range sortedKeys(r.active) {
 		r.endStreamsLocked(roomID)
@@ -944,6 +988,9 @@ func (r *Runtime) admit(roomID string) (token uint64, now time.Time, claim bool,
 			}
 		}
 	}
+	if err := r.pausedLocked(roomID, claims, now); err != nil {
+		return 0, now, false, err
+	}
 	rec := r.recordLocked(roomID)
 	rec.claiming, rec.asked, rec.ceil, rec.lost = true, now.Add(r.ttl), time.Time{}, 0
 	rec.extendMaybe(rec.asked)
@@ -991,8 +1038,11 @@ func (r *Runtime) claimed(
 		// We do not know we WON it either — the write may have landed and only the answer been
 		// lost. So the room stays recorded as possibly ours until now+ttl (not held: nothing is
 		// served on it), which is what makes Shutdown release it rather than strand it for a full TTL.
-		return 0, coordErr(ctx, "claim", roomID, err)
+		err = coordErr(ctx, "claim", roomID, err)
+		r.noteLocked(ctx, roomID, claims, err)
+		return 0, err
 	}
+	r.noteLocked(ctx, roomID, claims, nil)
 	if !ok {
 		delete(r.rooms, roomID) // we no longer own it; don't serve from a stale copy
 		delete(r.owned, roomID)
@@ -1010,10 +1060,7 @@ func (r *Runtime) claimed(
 		// owners in between wrote, so it is dropped and rebuilt from the log after the fence. The
 		// presence table goes with it, as in admit: this node may have believed it held the room all
 		// along (a slow clock) and still have missed the beats sent to the owner in between.
-		if room := r.rooms[roomID]; room != nil {
-			rec.was = room.Seq()
-		}
-		delete(r.rooms, roomID)
+		r.dropCopyLocked(roomID)
 		r.dropPresenceLocked(roomID)
 		// A snapshot of the old term may still be on its way. It is none of this one's (writeSnapshot).
 		rec.snap = snapRecord{}
@@ -1070,9 +1117,9 @@ func (r *Runtime) confirm(ctx context.Context, roomID string, then func()) error
 // fence makes sure the log has been fenced at this term's token before anything is served under it.
 // From the moment the fence lands every older term's write is refused, so the Read that rebuilds the
 // room (ensureRoom, after this) sees everything a predecessor will ever write. Once per term — one
-// store write per takeover, not per request. While the log does not answer, every request on the room
-// tries again, a cursor included, one after the other under the room's lock; other rooms do not
-// notice. Caller must hold the room's lock, and not r.mu.
+// store write per takeover, not per request. While the log does not answer, the room's requests try
+// again, a cursor included, one after the other under the room's lock and with pauses that grow
+// (pause.go); other rooms do not notice. Caller must hold the room's lock, and not r.mu.
 func (r *Runtime) fence(ctx context.Context, roomID string, token uint64) error {
 	if token == 0 {
 		// 0 is the log's epoch before any fence, and "never fenced" here: a term at token 0 would
@@ -1088,6 +1135,9 @@ func (r *Runtime) fence(ctx context.Context, roomID string, token uint64) error 
 	if done {
 		return nil
 	}
+	if err := r.paused(roomID, logWrites); err != nil {
+		return err
+	}
 	if err := r.log.Fence(ctx, roomID, token); err != nil {
 		if errors.Is(err, logstore.ErrFenced) {
 			// The log already carries a higher epoch than the lease we hold. Either a successor
@@ -1097,10 +1147,13 @@ func (r *Runtime) fence(ctx context.Context, roomID string, token uint64) error 
 		}
 		// Unknown outcome. The lease is ours, but nothing is served until a fence lands; the next
 		// request retries it (Fence is idempotent at an equal epoch).
-		return fenceErr(ctx, roomID, token, err)
+		err = fenceErr(ctx, roomID, token, err)
+		r.note(ctx, roomID, logWrites, err)
+		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.noteLocked(ctx, roomID, logWrites, nil)
 	if rec := r.owned[roomID]; rec != nil && rec.token == token {
 		rec.fenced = token
 	}
@@ -1190,22 +1243,48 @@ func (l *leaseRecord) extendMaybe(t time.Time) {
 // copy is kept only for the term it was read in: if the term ended while the log was being read,
 // the answer is ErrNotOwner, so rooms never holds a room owned does not. Caller must hold the room's
 // lock, and not r.mu, with token from acquire.
-func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (*roomcore.Room, error) {
+//
+// A copy that may lack its last event (roomCopy.unsure) first catches up. Of the rooms that have no copy, no more
+// than WithRebuildParallelism are read at once; the others wait, as long as their callers do.
+func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (*roomCopy, error) {
 	r.mu.Lock()
 	room := r.rooms[roomID]
+	unsure := room != nil && room.unsure
+	r.mu.Unlock()
+	if room != nil && !unsure {
+		return room, nil
+	}
+	if err := r.paused(roomID, logReads); err != nil {
+		return nil, err
+	}
+	if room != nil {
+		ok, err := r.catchUp(ctx, roomID, token, room)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return room, nil
+		}
+	}
+	select {
+	case r.rebuilds <- struct{}{}:
+		defer func() { <-r.rebuilds }()
+	case <-r.stopping:
+		return nil, ErrNotOwner // and Shutdown can have the room's lock
+	case <-ctx.Done():
+		return nil, fmt.Errorf("waiting to read room %q from the log: %w", roomID, ctx.Err())
+	}
+	r.mu.Lock()
 	var given uint64 // how far this node's readers are. Taken before the read: the log only grows.
 	if set := r.active[roomID]; set != nil {
 		given = set.given.Load()
 	}
 	r.mu.Unlock()
-	if room != nil {
-		return room.Room, nil
-	}
-	restored, snap, err := r.restore(ctx, roomID)
+	room, snap, err := r.restore(ctx, roomID)
+	r.note(ctx, roomID, logReads, err)
 	if err != nil {
 		return nil, err
 	}
-	room = copyOf(restored)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.servesLocked(roomID, token) {
@@ -1221,5 +1300,6 @@ func (r *Runtime) ensureRoom(ctx context.Context, roomID string, token uint64) (
 	snap.writing = rec.snap.writing
 	rec.snap = snap
 	r.rooms[roomID] = room
-	return room.Room, nil
+	r.storeTotals.Rebuilds++
+	return room, nil
 }
