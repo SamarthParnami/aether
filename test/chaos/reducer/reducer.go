@@ -1,6 +1,6 @@
 // Package reducer is the chaos harness's own copy of the room reducer: it folds durable event
 // bodies into an aether.v1.RoomState exactly as go/internal/roomcore does (generic key/value plus
-// the classroom fields: slide, mutes, raised hands, admin overrides).
+// the classroom fields: slide, mutes, raised hands, admin overrides, removals).
 //
 // The harness is black-box and may not import go/internal, so the checker (fold of the durable
 // log) and the Go client driver (its materialized state) use this copy. It is kept in step with
@@ -74,6 +74,8 @@ func Fold(state *aetherv1.RoomState, body *aetherv1.EventBody) error {
 		foldHand(state, k.HandRaise)
 	case *aetherv1.EventBody_AdminOverride:
 		return foldOverride(state, k.AdminOverride)
+	case *aetherv1.EventBody_RemovalSet:
+		foldRemoval(state, k.RemovalSet)
 	default:
 		return fmt.Errorf("reducer: event body kind %T is not handled by the harness reducer", k)
 	}
@@ -114,6 +116,22 @@ func foldHand(state *aetherv1.RoomState, h *aetherv1.HandRaise) {
 	} else if !slices.Contains(state.RaisedHands, id) {
 		state.RaisedHands = append(state.RaisedHands, id)
 	}
+}
+
+// foldRemoval keeps the removed in the order they went. Their hand goes down with them.
+func foldRemoval(state *aetherv1.RoomState, rm *aetherv1.RemovalSet) {
+	id := rm.GetParticipantId()
+	if id == "" {
+		return
+	}
+	if !rm.GetRemoved() {
+		state.Removed = slices.DeleteFunc(state.Removed, func(out string) bool { return out == id })
+		return
+	}
+	if !slices.Contains(state.Removed, id) {
+		state.Removed = append(state.Removed, id)
+	}
+	foldHand(state, &aetherv1.HandRaise{ParticipantId: id})
 }
 
 func foldOverride(state *aetherv1.RoomState, o *aetherv1.AdminOverride) error {

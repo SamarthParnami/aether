@@ -1,4 +1,9 @@
-import { SignInRefusedError, type Transport, type TransportHandlers } from '@aether/client';
+import {
+  type CloseInfo,
+  SignInRefusedError,
+  type Transport,
+  type TransportHandlers,
+} from '@aether-rt/client';
 import {
   type ClassroomState,
   classroomToRoomState,
@@ -11,7 +16,7 @@ import {
   NackReason,
   type ServerMessage,
   ServerMessageSchema,
-} from '@aether/protocol';
+} from '@aether-rt/protocol';
 import { create, fromBinary, type MessageInitShape, toBinary } from '@bufbuild/protobuf';
 
 type Reply = MessageInitShape<typeof ServerMessageSchema>['body'];
@@ -38,6 +43,9 @@ export class FakeServer {
   commits = true;
   /** While false, dials fail. */
   up = true;
+  /** Named in `Joined`. 0 is an older server: it refuses a presence message that carries one. */
+  presenceIntervalSeconds = 30;
+  longestPresenceInterval = 120;
   /** While true, every sign-in is refused for good. */
   refuseSignIn = false;
 
@@ -52,8 +60,8 @@ export class FakeServer {
     return this.sockets.filter((s) => s.isOpen);
   }
   /** Drop every connection; the log survives. */
-  dropAll(): void {
-    for (const s of this.open()) s.drop();
+  dropAll(close?: CloseInfo): void {
+    for (const s of this.open()) s.drop(close);
   }
   log(roomId: string): LogEntry[] {
     let log = this.rooms.get(roomId);
@@ -92,9 +100,9 @@ export class FakeSocket implements Transport {
   close(): void {
     this.isOpen = false;
   }
-  drop(): void {
+  drop(close?: CloseInfo): void {
     this.isOpen = false;
-    this.handlers?.onClose();
+    this.handlers?.onClose(undefined, close);
   }
   send(data: Uint8Array): void {
     if (!this.isOpen) return;
@@ -137,7 +145,8 @@ export class FakeSocket implements Transport {
         this.roomId = roomId;
         this.clientId = `c-${sessionNonce}`;
         const currentSeq = BigInt(log.length);
-        const base = { roomId, clientId: this.clientId, currentSeq };
+        const { presenceIntervalSeconds } = this.server;
+        const base = { roomId, clientId: this.clientId, currentSeq, presenceIntervalSeconds };
         if (fromSeq > 0n) {
           this.push({ case: 'joined', value: base });
           for (let seq = Number(fromSeq) + 1; seq <= log.length; seq++) this.sendEvent(seq);
@@ -172,10 +181,17 @@ export class FakeSocket implements Transport {
         if (!seen) this.server.append(roomId, event, this.clientId, clientSeq);
         break;
       }
-      case 'broadcast':
-        if (body.value.body)
-          this.server.ephemeral(body.value.roomId, this.clientId, body.value.body);
+      case 'broadcast': {
+        const { roomId, body: signal } = body.value;
+        if (!signal) break;
+        const seconds = signal.kind.case === 'presence' ? signal.kind.value.intervalSeconds : 0;
+        const { presenceIntervalSeconds: usual, longestPresenceInterval: longest } = this.server;
+        if (seconds > (usual && longest)) {
+          const reason = usual ? NackReason.INVALID : NackReason.PERMISSION_DENIED;
+          this.push({ case: 'nack', value: { roomId, clientSeq: 0n, reason } });
+        } else this.server.ephemeral(roomId, this.clientId, signal);
         break;
+      }
       default:
         break;
     }

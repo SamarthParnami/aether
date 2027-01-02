@@ -8,7 +8,7 @@
  *
  * ```ts
  * import { useMemo, useSyncExternalStore } from 'react';
- * import { createRoomStore, type Room } from '@aether/client';
+ * import { createRoomStore, type Room } from '@aether-rt/client';
  *
  * export function useAetherState(room: Room): ReadonlyMap<string, Uint8Array> {
  *   const store = useMemo(() => createRoomStore(room), [room]);

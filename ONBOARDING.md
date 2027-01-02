@@ -172,7 +172,7 @@ Connect owner RPC (`ownerrpc`); the client-facing gateway through failover (`gat
 deterministic simulator (`sim`) and the owner-layer chaos sweep; and the Go↔TS reducer parity.
 
 **Not built yet:** any runnable binary (`go/cmd/` is empty); the real DynamoDB/Redis adapters; the
-TypeScript client SDK / React hooks / web app; log compaction + deep-resume; the full
+TypeScript client SDK / React hooks / web app; the full
 client↔gateway↔owner chaos harness; and all infra. (Exhaustive list: [REPO-INDEX.md §8](REPO-INDEX.md).)
 
 The plan is three phases — **1: the backbone** (now — plumbing + a chaos suite that deliberately breaks

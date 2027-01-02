@@ -5,7 +5,9 @@
 // The guarantees it asserts are the backbone's load-bearing invariants, phrased as observations:
 //
 //   - the log is room_seq 1..N with no gaps, every seq written once and every row decodes
-//     (log-gap, duplicate-seq, log-corrupt);
+//     (log-gap, duplicate-seq, log-corrupt). So it has to be whole: an owner shortens the log of a room
+//     once it has three snapshots, which is after some 300 events, and a longer scenario than that is
+//     reported as a log-gap;
 //   - each (client_id, client_seq) is in a room's log at most once (duplicate-commit), and a client
 //     never finds in the log a commit attributed to it that it did not submit (unsubmitted-commit);
 //   - every commit a client saw confirmed is in the log (lost-confirmed), and none it saw refused

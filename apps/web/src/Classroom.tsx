@@ -1,5 +1,5 @@
-import { NackError, SignInRefusedError } from '@aether/client';
-import { NackReason, Role } from '@aether/protocol';
+import { NackError, SignInRefusedError } from '@aether-rt/client';
+import { NackReason, Role } from '@aether-rt/protocol';
 import {
   type Participant,
   useAdminOverride,
@@ -14,7 +14,7 @@ import {
   useRoom,
   useRoomSelector,
   useSlide,
-} from '@aether/react';
+} from '@aether-rt/react';
 import { type ComponentProps, type PointerEvent, type ReactNode, useEffect, useState } from 'react';
 
 import { DECK_ID, SLIDES } from './deck.js';

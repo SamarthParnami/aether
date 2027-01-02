@@ -27,10 +27,35 @@ export default tseslint.config(
     },
   },
 
+  // The SDK also runs where there is no page. What it needs of one goes through platform.ts.
+  {
+    files: [
+      'packages/client/src/**/*.ts',
+      'packages/react/src/**/*.{ts,tsx}',
+      'packages/react-native/src/**/*.ts',
+    ],
+    ignores: ['packages/client/src/platform.ts', '**/*.test.{ts,tsx}'],
+    rules: {
+      'no-restricted-globals': [
+        'error',
+        ...['window', 'document', 'navigator', 'crypto', 'performance'].map((name) => ({
+          name,
+          message: 'Not on every platform: go through platform.ts.',
+        })),
+      ],
+    },
+  },
+
   // The React rules, for the code that uses React.
   {
     files: ['packages/react/**/*.{ts,tsx}', 'apps/**/*.{ts,tsx}'],
     ...reactHooks.configs.flat.recommended,
+  },
+
+  // Playwright fixtures: `use` is not a hook, and an empty pattern is how a fixture says "no deps".
+  {
+    files: ['apps/*/e2e/**/*.ts'],
+    rules: { 'react-hooks/rules-of-hooks': 'off', 'no-empty-pattern': 'off' },
   },
 
   // Root config files (eslint.config.js, vitest.config.ts, …): no type info needed.

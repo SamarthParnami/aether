@@ -1,0 +1,69 @@
+[project]
+name = "aether-rt"
+version = "0.0.0" # release-please sets it, with the other packages' (docs/sdk-release.md)
+description = "Aether for your backend: sign your users in to live rooms, and act in them."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Samarth Parnami" }]
+requires-python = ">=3.11"
+keywords = ["aether", "realtime", "classroom", "authentication"]
+classifiers = [
+    "Framework :: AsyncIO",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Typing :: Typed",
+]
+dependencies = [
+    "httpx>=0.28,<1",
+    "typing-extensions>=4.12; python_version < '3.12'",
+    "websockets>=15,<18", # live rooms
+]
+
+[project.urls]
+Homepage = "https://github.com/SamarthParnami/aether/tree/main/packages/python#readme"
+Repository = "https://github.com/SamarthParnami/aether"
+Issues = "https://github.com/SamarthParnami/aether/issues"
+Changelog = "https://github.com/SamarthParnami/aether/blob/main/packages/CHANGELOG.md"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aether_rt"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "README.md", "LICENSE"]
+
+[dependency-groups]
+dev = [
+    "fastapi>=0.120", # the README's example
+    "mypy>=1.18",
+    "pytest>=8.4",
+    "pytest-asyncio>=1.2",
+    "ruff>=0.14",
+    "types-protobuf>=6",
+    "protobuf>=6", # to hold our own reader and writer against
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["error"]
+
+[tool.mypy]
+strict = true
+files = ["src", "tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["ASYNC", "B", "D1", "E", "F", "I", "N", "PT", "RUF", "SIM", "UP", "W"]
+ignore = ["D105", "D107"] # what a class and its dunders do is said at the class
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D1"]
+"src/aether_rt/_wire.py" = ["RUF009"] # each of them returns a field()
