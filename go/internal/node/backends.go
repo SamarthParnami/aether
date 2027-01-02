@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -61,8 +62,8 @@ func MemoryBackends() Backends {
 // rows past the registry's retention (an hour by default), so a minute is plenty.
 const memoryReapInterval = time.Minute
 
-// openBackends builds the configured store and delivery buses. reapEvery is the in-memory
-// registry's sweep interval (memoryReapInterval outside tests).
+// openBackends builds the configured store and delivery buses. reapEvery is how often this node deletes
+// dead member rows; 0 is the default of the store (memoryReapInterval, membership.DefaultSweepInterval).
 func openBackends(ctx context.Context, cfg Config, reapEvery time.Duration, log *slog.Logger) (Backends, error) {
 	var b Backends
 	switch cfg.Store {
@@ -74,7 +75,7 @@ func openBackends(ctx context.Context, cfg Config, reapEvery time.Duration, log 
 		// more than the retention deletes live rows (membership.Memory.Reap). Injected Backends
 		// (WithBackends) are swept by whoever made them.
 		if mem, ok := b.Members.(*membership.Memory); ok {
-			stop := startReaper(mem, reapEvery)
+			stop := startReaper(mem, cmp.Or(reapEvery, memoryReapInterval))
 			b.Close = func(context.Context) error { stop(); return nil }
 		}
 	case StoreDynamoDB:
@@ -82,7 +83,7 @@ func openBackends(ctx context.Context, cfg Config, reapEvery time.Duration, log 
 		// would let two nodes own one room, and one with leases in DynamoDB but its log in memory
 		// would lose every event on restart.
 		var err error
-		if b, err = dynamoBackends(ctx, cfg, log); err != nil {
+		if b, err = dynamoBackends(ctx, cfg, reapEvery, log); err != nil {
 			return Backends{}, err
 		}
 	default:
