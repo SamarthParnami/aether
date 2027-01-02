@@ -987,10 +987,9 @@ func (r *Runtime) admit(roomID string) (token uint64, now time.Time, claim bool,
 				return 0, now, false, ErrAtCapacity
 			}
 		}
-		// Not while the lease runs, to keep it from running out (pause.go).
-		if err := r.pausedLocked(roomID, claims, now); err != nil {
-			return 0, now, false, err
-		}
+	}
+	if err := r.pausedLocked(roomID, claims, now); err != nil {
+		return 0, now, false, err
 	}
 	rec := r.recordLocked(roomID)
 	rec.claiming, rec.asked, rec.ceil, rec.lost = true, now.Add(r.ttl), time.Time{}, 0
@@ -1040,8 +1039,10 @@ func (r *Runtime) claimed(
 		// lost. So the room stays recorded as possibly ours until now+ttl (not held: nothing is
 		// served on it), which is what makes Shutdown release it rather than strand it for a full TTL.
 		err = coordErr(ctx, "claim", roomID, err)
-		if ctx.Err() == nil && r.holdsLocked(roomID, r.now()) {
-			return 0, r.askAgain(err) // the room is ours for a while yet: no pause
+		if r.holdsLocked(roomID, r.now()) {
+			// The lease still runs. This does not count towards a pause, so that the room can go on asking and the
+			// lease does not run out (pause.go).
+			return 0, r.askAgain(err)
 		}
 		r.noteLocked(ctx, roomID, claims, err)
 		return 0, err

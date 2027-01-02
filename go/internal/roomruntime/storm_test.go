@@ -217,7 +217,8 @@ func TestAStormOfCursorsOnTheLeaseTable(t *testing.T) {
 // all not lose its lease for it: on real nodes everybody has to come back then.
 func TestALeaseTableThatRefusesMostCalls(t *testing.T) {
 	t.Run("four in five", func(t *testing.T) { refusesMostCalls(t, 0.8, 0.04, 2000) })
-	t.Run("19 in 20", func(t *testing.T) { refusesMostCalls(t, 0.95, 0.15, 6000) })
+	// Mostly some 2 s, but a class whose lease does run out may be unlucky. With pauses while it runs: 35% lost at the least.
+	t.Run("19 in 20", func(t *testing.T) { refusesMostCalls(t, 0.95, 0.15, 20000) })
 }
 
 func refusesMostCalls(t *testing.T, refused, mostLost float64, longestStill int64) {

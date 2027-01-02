@@ -123,9 +123,9 @@ func (e *pausedError) Unwrap() error { return e.err }
 func (r *Runtime) askAgain(err error) error { return &pausedError{left: max(r.ttl/96, 1), err: err} }
 
 // patiently runs a request, and while that meets a pause, waits until it is over and runs it again, for TTL/6 in all.
-// A request that met one, or askAgain, has made no write yet, so none is made twice. Those that waited come all at once, one after the
-// other under the room's lock: if the first gets through, so do the others, and if not, they meet the next pause. It does
-// not wait if the caller will be gone by then, nor in a simulation (manualRenewal).
+// A request that met one has made no write yet, so none is made twice, and nor has one that got askAgain. Those that
+// waited come all at once, one after the other under the room's lock: if the first gets through, so do the others, and if
+// not, they meet the next pause. It does not wait if the caller will be gone by then, nor in a simulation (manualRenewal).
 func (r *Runtime) patiently(ctx context.Context, request func() error) error {
 	patience := longestPause(r.ttl)
 	for {
