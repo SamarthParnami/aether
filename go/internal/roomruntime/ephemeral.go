@@ -71,7 +71,7 @@ func (r *Runtime) Broadcast(
 			return errRemovedFrom(roomID)
 		}
 		if !known {
-			if err := r.Admits(ctx, roomID, from.participantID); err != nil { // it leaves a copy behind
+			if err := r.admits(ctx, roomID, from.participantID); err != nil { // it leaves a copy behind
 				return err
 			}
 		}

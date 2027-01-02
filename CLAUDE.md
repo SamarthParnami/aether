@@ -195,6 +195,10 @@ Two wire protocols, kept distinct: the **client↔gateway WS envelope**
   maps and is NEVER held across a store call.** Order: room lock, then `r.mu`. State read under `r.mu`
   may be stale once a store call has answered; check again (`servesLocked`). Fan-out happens *outside*
   both on purpose (a slow subscriber must not stall commits or deadlock a re-entrant call).
+- **A node's copy of a room holds only what is in the log.** An event is added after its Append has succeeded
+  (`roomcore.Next`, then `Follow`), never before. After an Append that was not answered the copy is kept as
+  `unsure`, and the room is not served from it until `catchUp` has read what came after it. What a room asks of a
+  store that does not answer is in `roomruntime/pause.go`; keep new store calls on the request path inside it.
 - **The status in `01-design-backbone.md` header ("pre-build") is stale** — Phase 1 is well underway.
   Trust the code and [REPO-INDEX.md](REPO-INDEX.md) for current state.
 

@@ -65,19 +65,24 @@ func (r *Room) Partial() bool { return r.partial }
 // replayed/duplicate commit (client_seq <= the high-water mark for that client) is
 // ignored: it returns (nil, false) and leaves state and seq untouched. This is what
 // makes durable writes exactly-once across reconnect replays.
+//
+// It is Next and Follow in one, for a caller with no log in between.
 func (r *Room) Apply(clientID string, clientSeq uint64, body *aetherv1.EventBody) (*aetherv1.Event, bool) {
+	ev, ok := r.Next(clientID, clientSeq, body)
+	if ok {
+		r.Follow(ev)
+	}
+	return ev, ok
+}
+
+// Next returns the event that a commit becomes, with the next room_seq, or false for a duplicate. It changes
+// nothing: the room is as its log is, and the event is not in there yet. Once it is, Follow adds it.
+func (r *Room) Next(clientID string, clientSeq uint64, body *aetherv1.EventBody) (*aetherv1.Event, bool) {
 	if clientSeq <= r.dedup[clientID] {
 		return nil, false // duplicate
 	}
-
-	seq := r.nextSeq
-	r.nextSeq++
-	r.mark(clientID, clientSeq)
-	fold(r.state, body)
-	r.partial = r.partial || HasUnknown(body.ProtoReflect())
-
 	return &aetherv1.Event{
-		RoomSeq:         seq,
+		RoomSeq:         r.nextSeq,
 		OriginClientId:  clientID,
 		OriginClientSeq: clientSeq,
 		Body:            body,

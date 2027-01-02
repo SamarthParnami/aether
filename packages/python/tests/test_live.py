@@ -295,6 +295,8 @@ async def test_a_network_that_keeps_failing_loses_and_doubles_nothing(
         *(outside(i, n) for i in ids for n in range(writes)),
     )
     cutting.cancel()
+    if net.deaf:
+        net.cut()  # TCP never goes on after it has lost something
     net.deaf = False
     await until(lambda: all(len(its) >= 2 * writes for its in heard))
     for its in heard:

@@ -58,15 +58,14 @@ func Restore(s Snapshot) *Room {
 func RestoreAndReplay(s Snapshot, tail []*aetherv1.Event) *Room {
 	r := Restore(s)
 	for _, e := range tail {
-		r.applyEvent(e)
+		r.Follow(e)
 	}
 	return r
 }
 
-// applyEvent re-applies an already-committed event during reconstruction: fold it,
-// advance the seq counter, and restore the originating client's dedup mark. (Apply is
-// for fresh commits; this is for replaying the durable log.)
-func (r *Room) applyEvent(e *aetherv1.Event) {
+// Follow adds an event that is in the log: it folds it, advances the seq counter, and notes the originating
+// client's dedup mark. The events have to come in the order of the log, each once.
+func (r *Room) Follow(e *aetherv1.Event) {
 	fold(r.state, e.GetBody())
 	r.partial = r.partial || HasUnknown(e.ProtoReflect())
 	if next := e.GetRoomSeq() + 1; next > r.nextSeq {

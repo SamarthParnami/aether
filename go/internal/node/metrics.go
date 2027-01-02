@@ -78,6 +78,7 @@ type metrics struct {
 	// tests that build metrics without a runtime.
 	renewal   func() (running bool, c roomruntime.RenewCounters)
 	snapshots func() roomruntime.SnapshotCounters // as well
+	storeUse  func() roomruntime.StoreCounters    // as well
 
 	rpcActiveStreams atomic.Int64
 
@@ -295,6 +296,21 @@ func (m *metrics) writeTo(out io.Writer) (int64, error) {
 			"aether_room_snapshots_total{outcome=\"withheld\"} %d\n"+
 			"aether_room_snapshots_total{outcome=\"untidied\"} %d\n",
 			sc.Written, sc.Failed, sc.Withheld, sc.Untidied)
+	}
+	if m.storeUse != nil {
+		sc := m.storeUse()
+		fmt.Fprintf(&b, "# HELP aether_room_store_pauses_total Times a room waited before it asked a store again that had not answered it "+
+			"three times in a row; one a second or more for each room that waits for the store.\n"+
+			"# TYPE aether_room_store_pauses_total counter\n"+
+			"aether_room_store_pauses_total{call=\"lease_claim\"} %d\n"+
+			"aether_room_store_pauses_total{call=\"log_read\"} %d\n"+
+			"aether_room_store_pauses_total{call=\"log_write\"} %d\n",
+			sc.ClaimPauses, sc.LogReadPauses, sc.LogWritePauses)
+		counter("aether_room_requests_spared_total",
+			"Calls to a store that were not made because of such a pause.", sc.Spared)
+		counter("aether_room_rebuilds_total", "Rooms read from the log, from the newest snapshot on.", sc.Rebuilds)
+		counter("aether_room_catch_ups_total",
+			"Rooms that kept their state after a write that was not answered, and read only what came after it.", sc.CaughtUp)
 	}
 	counter("aether_lease_release_errors_total", "Lease releases that failed (the lease lapses on its TTL instead).",
 		m.releaseErrors.Load())
