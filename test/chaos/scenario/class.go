@@ -319,7 +319,7 @@ func (c *Class) Verify(opts check.Options) check.Report {
 
 	var truth map[string][]check.LogEntry
 	if c.TruthKind() == "dynamodb" {
-		c.t.Fatal("scenario: the DynamoDB truth reader is wired once aether-node serves AETHER_STORE=dynamodb")
+		c.t.Fatal("scenario: a Class is judged by what its witness saw; use NewCluster for the DynamoDB log")
 	} else {
 		var err error
 		if truth, err = witnessLog(c.cfg.Room, witness); err != nil {

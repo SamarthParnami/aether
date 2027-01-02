@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -400,7 +401,11 @@ func build() {
 		return
 	}
 	out := filepath.Join(dir, "aether-node-chaos")
-	cmd := exec.Command("go", "build", "-tags", "chaos", "-o", out, "./cmd/aether-node")
+	args := []string{"build", "-tags", "chaos", "-o", out, "./cmd/aether-node"}
+	if os.Getenv("AETHER_CHAOS_NODE_RACE") == "1" { // the checker finds a report in the node's output
+		args = slices.Insert(args, 1, "-race")
+	}
+	cmd := exec.Command("go", args...)
 	cmd.Dir = src
 	if b, err := cmd.CombinedOutput(); err != nil {
 		buildErr = fmt.Errorf("go build -tags chaos ./cmd/aether-node: %w\n%s", err, b)

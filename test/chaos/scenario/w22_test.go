@@ -23,6 +23,9 @@ import (
 // old SDK has never heard of. Everyone — the old SDK included — must end at the head with the same
 // entries, nothing lost or doubled, no reload.
 func TestW22_OldClientWithNewServer(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds an old SDK, and needs today's built")
+	}
 	cur, ok := tsclient.RepoSDKRoot()
 	if !ok {
 		if testenv.Required() {
