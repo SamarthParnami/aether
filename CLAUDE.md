@@ -1,7 +1,9 @@
 # CLAUDE.md
 
 Guidance for Claude Code (and humans) working in this repo. For a first-timer walkthrough see
-[ONBOARDING.md](ONBOARDING.md); for the full code map see [REPO-INDEX.md](REPO-INDEX.md).
+[ONBOARDING.md](ONBOARDING.md); for the full code map see [REPO-INDEX.md](REPO-INDEX.md). How to
+run each test layer and debug a failure: [docs/TESTING.md](docs/TESTING.md),
+[docs/DEBUGGING.md](docs/DEBUGGING.md).
 
 ## What this is
 
