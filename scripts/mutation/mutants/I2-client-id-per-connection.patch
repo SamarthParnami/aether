@@ -1,0 +1,15 @@
+# guarantee: I2 nothing applied twice: client_id stays the same across reconnects
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/gateway/lines.go b/go/internal/gateway/lines.go
+index eeeaac2..94ed673 100644
+--- a/go/internal/gateway/lines.go
++++ b/go/internal/gateway/lines.go
+@@ -4,2 +4,3 @@ import (
+ 	"context"
++	"fmt"
+ 	"time"
+@@ -188,3 +189,3 @@ func (c *conn) admit(ctx context.Context, l *line, who *Principal, join *aetherv
+ 		}
+-		clientID := deriveClientID(c.srv.secret, who.ID, join.GetSessionNonce())
++		clientID := deriveClientID(c.srv.secret, who.ID, join.GetSessionNonce()+fmt.Sprintf("%p", c)) // MUTANT: a new id per connection
+ 		if code, why, again := c.noteJoin(l, who, clientID); !again {

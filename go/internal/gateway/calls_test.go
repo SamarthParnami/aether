@@ -420,7 +420,6 @@ func TestACallIsFinishedAfterItsCallerHasGone(t *testing.T) {
 	if got := slides(t, log.LogStore, "room"); len(got) != 1 || got[0] != 3 {
 		t.Errorf("the room has the slides %v, want 3", got)
 	}
-	go func() { <-log.came }()
 	wantRepeated(t, setSlide(t, srv, "lessons", "room", "k", 3))
 	if n := log.whole.Load(); n != 1 {
 		t.Errorf("the room was read as a whole %d times, want once, by the Join", n)

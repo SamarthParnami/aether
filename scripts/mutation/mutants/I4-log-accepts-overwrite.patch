@@ -1,0 +1,18 @@
+# guarantee: I4 one owner writing: the log append is conditional (no overwrite, no gap)
+# run: ^Test(MemoryConformance|AppendConditionalRejectsGapAndDuplicate)$
+# pkgs: ./internal/logstore/
+diff --git a/go/internal/logstore/memory.go b/go/internal/logstore/memory.go
+index 4757d99..8fbb594 100644
+--- a/go/internal/logstore/memory.go
++++ b/go/internal/logstore/memory.go
+@@ -185,5 +185,9 @@ func (m *Memory) Append(ctx context.Context, roomID string, expectedSeq, epoch u
+ 	}
+-	if expectedSeq != r.head()+1 {
++	if expectedSeq <= r.base {
+ 		return ErrConflict
+ 	}
++	if expectedSeq <= r.head() { // MUTANT: overwrite instead of conflicting
++		r.events[expectedSeq-r.base-1].EpochEvent = EpochEvent{Epoch: epoch, Event: proto.Clone(event).(*aetherv1.Event)}
++		return nil
++	}
+ 	r.events = append(r.events, memEvent{

@@ -40,6 +40,7 @@ func dial(ctx context.Context, t *testing.T, srv *httptest.Server, principal str
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = ws.CloseNow() }) // a test that is done leaves no connection for the gateway to serve
 	return ws
 }
 

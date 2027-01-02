@@ -1,0 +1,11 @@
+# guarantee: I2 nothing applied twice: the (client_id, client_seq) dedup high-water
+# run: ^TestDST_Matrix$
+diff --git a/go/internal/roomcore/roomcore.go b/go/internal/roomcore/roomcore.go
+index ae94723..83d381f 100644
+--- a/go/internal/roomcore/roomcore.go
++++ b/go/internal/roomcore/roomcore.go
+@@ -80,3 +80,3 @@ func (r *Room) Apply(clientID string, clientSeq uint64, body *aetherv1.EventBody
+ func (r *Room) Next(clientID string, clientSeq uint64, body *aetherv1.EventBody) (*aetherv1.Event, bool) {
+-	if clientSeq <= r.dedup[clientID] {
++	if clientSeq < r.dedup[clientID] { // MUTANT: an exact resend of the last commit is applied again
+ 		return nil, false // duplicate
