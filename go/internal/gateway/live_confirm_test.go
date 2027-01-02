@@ -87,11 +87,10 @@ func serveHandler(h aetherv1connect.RoomServiceHandler) (*http.Client, func()) {
 	ln := newMemListener()
 	mux := http.NewServeMux()
 	mux.Handle(aetherv1connect.NewRoomServiceHandler(h))
-	srv := &http.Server{Handler: mux}
-	go func() { _ = srv.Serve(ln) }()
+	stop := serveMem(ln, mux)
 	return &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return ln.dial(ctx) },
-	}}, func() { _ = srv.Close(); _ = ln.Close() }
+	}}, stop
 }
 
 // wire records, in order, what a client receives after its Joined: "FROZEN", "LIVE", "ev N".

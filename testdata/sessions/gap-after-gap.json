@@ -1,0 +1,64 @@
+{
+  "why": "A room that had gaps, and went on well after them, is not slower when there is one again.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"3","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":3}}}}},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"3"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"3","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":3}}}}},
+    {"wait":200},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"3"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"2","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"3","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":3}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"5","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":5}}}}},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"5"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"4","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"5","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":5}}}}},
+    {"wait":300},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"6"}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"4","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":4}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"5","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":5}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"6","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":6}}}}},
+    {"says":{"event":{"roomId":"a","roomSeq":"8","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":8}}}}},
+    {"wait":1000}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"leave":{"roomId":"a"}}}],
+    [75,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [100,{"sends":{"leave":{"roomId":"a"}}}],
+    [250,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [300,{"sends":{"leave":{"roomId":"a"}}}],
+    [600,{"sends":{"join":{"roomId":"a","fromSeq":"3","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [700,{"sends":{"leave":{"roomId":"a"}}}],
+    [850,{"sends":{"join":{"roomId":"a","fromSeq":"6","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [0,"waiting"],
+      [100,"live"],
+      [100,"waiting"],
+      [300,"live"],
+      [300,{"slide":{"seq":2,"own":false,"deckId":"d","slideIndex":2}}],
+      [300,{"slide":{"seq":3,"own":false,"deckId":"d","slideIndex":3}}],
+      [300,"waiting"],
+      [700,"live"],
+      [700,{"slide":{"seq":4,"own":false,"deckId":"d","slideIndex":4}}],
+      [700,{"slide":{"seq":5,"own":false,"deckId":"d","slideIndex":5}}],
+      [700,{"slide":{"seq":6,"own":false,"deckId":"d","slideIndex":6}}],
+      [700,"waiting"]
+    ],
+    "b": [
+      [0,"in"]
+    ]
+  },
+  "end": {"a":{"status":"waiting","slide":{"deckId":"d","slideIndex":6},"muted":[],"raisedHands":[],"removed":[]},"b":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}

@@ -30,7 +30,7 @@ func (c wedgedReleaseCoord) Release(context.Context, string, string) error {
 }
 
 // wedgedAppendLog is a log whose Append, once armed, ignores its context until unwedged. The
-// runtime holds its lock across Append, so Runtime.Shutdown (the drain's lease release) waits too.
+// runtime holds the room's lock across Append, so the release of that room's lease waits for it.
 type wedgedAppendLog struct {
 	logstore.LogStore
 	wedge <-chan struct{}
@@ -110,8 +110,8 @@ func TestRunIsBoundedByAWedgedLeaseRelease(t *testing.T) {
 	}
 }
 
-// A log Append that ignores its context while the runtime holds its lock: Shutdown waits on that
-// lock, the drain abandons it at the deadline, and Run exits 1.
+// A log Append that ignores its context while the runtime holds the room's lock: the room's lease is
+// not released before the deadline, and Run exits 1.
 func TestRunIsBoundedByAWedgedAppend(t *testing.T) {
 	ch, unwedge := wedge()
 	t.Cleanup(unwedge)
@@ -121,7 +121,7 @@ func TestRunIsBoundedByAWedgedAppend(t *testing.T) {
 	code := runAfterSIGTERM(t, b, unwedge, func(ctx context.Context, c *wsClient) {
 		armed.Store(true)
 		c.commit(ctx, "room-1", 1, "k", "v")
-		// The commit reaches Append (and wedges there, holding the runtime lock) well within this.
+		// The commit reaches Append (and wedges there, holding the room's lock) well within this.
 		time.Sleep(300 * time.Millisecond)
 	})
 	if code != 1 {

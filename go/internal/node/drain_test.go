@@ -5,7 +5,6 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -171,10 +170,9 @@ func drainWithin(ctx context.Context, p drainPlan, log *slog.Logger, d time.Dura
 	}
 }
 
-// A lease release that never returns — a lease store that ignores its context, or Runtime.Shutdown
-// waiting on the runtime lock behind a wedged log Append — is abandoned at the drain's deadline:
-// the drain returns ErrDrainTimeout with the release reported, instead of hanging past
-// AETHER_DRAIN_TIMEOUT. In a synctest bubble, so the budget is not wall-clock (see
+// A lease release that never returns, because the lease store ignores its context, is abandoned at
+// the drain's deadline: the drain returns ErrDrainTimeout with the release reported, instead of
+// hanging past AETHER_DRAIN_TIMEOUT. In a synctest bubble, so the budget is not wall-clock (see
 // TestDrainReservesBudgetForLeaseRelease): the wedged release is durably blocked, and the bubble's
 // clock jumps to each deadline.
 func TestDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
@@ -210,41 +208,6 @@ func testDrainAbandonsAWedgedLeaseRelease(t *testing.T) {
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	if !slices.Equal(rec.calls, drainOrder) {
-		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
-	}
-}
-
-// SetDraining waits on the runtime lock, which a log Append that ignores its context holds: the
-// drain abandons it at the early deadline and still runs every later step, instead of hanging
-// past AETHER_DRAIN_TIMEOUT. In a synctest bubble, like TestDrainAbandonsAWedgedLeaseRelease.
-func TestDrainAbandonsAWedgedSetDraining(t *testing.T) {
-	synctest.Test(t, testDrainAbandonsAWedgedSetDraining)
-}
-
-func testDrainAbandonsAWedgedSetDraining(t *testing.T) {
-	rec, plan := newRecordingPlan()
-	wedged := make(chan struct{})
-	defer close(wedged)
-	plan.setDraining = func() { rec.record(stepSetDraining); <-wedged }
-	// As in the real plan, the tail of the budget is kept for stop-rpc and the release, so the
-	// wedge costs the early steps only: the release still runs, with a live context.
-	plan.leaseReserve = time.Second
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	ok, err := drainWithin(ctx, plan, testLogger(t), 5*time.Second)
-	if !ok {
-		t.Fatal("drain still running 5s after its 2s budget, behind a wedged SetDraining")
-	}
-	if err == nil || !strings.Contains(err.Error(), stepSetDraining) || errors.Is(err, ErrDrainTimeout) {
-		t.Fatalf("err = %v, want the abandoned set-draining reported, and no drain timeout", err)
-	}
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	if !rec.ctxOK[stepReleaseLeases] {
-		t.Fatal("release-leases ran with a dead context: the wedge ate the lease reserve")
-	}
 	if !slices.Equal(rec.calls, drainOrder) {
 		t.Fatalf("drain order:\n got %v\nwant %v", rec.calls, drainOrder)
 	}

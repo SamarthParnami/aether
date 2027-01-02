@@ -477,7 +477,12 @@ func TestRefusedWritesWriteNothing(t *testing.T) {
 		flt       *synthetic
 		transient bool // a server error clears with time (ErrUnavailable); a bad request does not
 	}{
-		{internalError, true}, {unavailable, true}, {accessDenied, false}, {cancelled("ValidationError", "None"), false},
+		{internalError, true},
+		{unavailable, true},
+		{accessDenied, false},
+		{cancelled("ValidationError", "None"), false},
+		// META failed validation: nothing is known about the head, whatever the event item says.
+		{cancelled("ValidationError", "ConditionalCheckFailed"), false},
 	} {
 		flt := tc.flt
 		check := wantNotUnavailable
@@ -683,7 +688,7 @@ func TestDefaultPagingCrossesTheOneMBPage(t *testing.T) {
 // ---- Defence in depth and request audit ----------------------------------------------------
 
 // If an event item exists past META's head (an out-of-band write), Append refuses rather than
-// overwriting it.
+// overwriting it, and a Read that goes by META does not return it: it is not part of the log.
 func TestEventItemPastHeadIsNotOverwritten(t *testing.T) {
 	t.Parallel()
 	rig := newFaultRig(t, nil, dynamolog.WithCallTimeout(suiteTimeout))
@@ -713,6 +718,10 @@ func TestEventItemPastHeadIsNotOverwritten(t *testing.T) {
 	if b := out.Item["ev"].(*types.AttributeValueMemberB).Value; string(b) != "out-of-band" {
 		t.Fatalf("the existing item was overwritten: %q", b)
 	}
+	got, err := rig.store.Read(ctx, "r", 0)
+	if err != nil || len(got) != 1 || got[0].GetRoomSeq() != 1 {
+		t.Fatalf("Read(r, 0) = %d events, %v; want event 1 only (head 1)", len(got), err)
+	}
 }
 
 // A corrupt event item is an error, never silently skipped (skipping would be a lost event).
@@ -731,8 +740,14 @@ func TestCorruptItemIsAnError(t *testing.T) {
 		room := "corrupt-" + strings.ReplaceAll(name, " ", "-")
 		item["room_id"] = &types.AttributeValueMemberS{Value: room}
 		item["room_seq"] = &types.AttributeValueMemberN{Value: "1"}
-		if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: item}); err != nil {
-			t.Fatal(err)
+		meta := map[string]types.AttributeValue{ // head 1: the corrupt item is part of the log
+			"room_id": item["room_id"], "room_seq": &types.AttributeValueMemberN{Value: "0"},
+			"head": &types.AttributeValueMemberN{Value: "1"}, "epoch": &types.AttributeValueMemberN{Value: "0"},
+		}
+		for _, it := range []map[string]types.AttributeValue{meta, item} {
+			if _, err := rig.raw.PutItem(ctx, &dynamodb.PutItemInput{TableName: &rig.tables.Log, Item: it}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		_, err := rig.store.Read(ctx, room, 0)
 		wantNotUnavailable(t, err, name+": Read")
@@ -790,6 +805,26 @@ func TestReadsAreStronglyConsistent(t *testing.T) {
 	if _, _, _, err := rig.store.ReadSnapshot(ctx, "r"); err != nil {
 		t.Fatal(err)
 	}
+	// The compaction paths: a snapshot in parts (META checked before the parts), its parts read
+	// back, a walk to an older one, a prune with its sweep, the floor, and a Read past it.
+	if err := rig.store.WriteSnapshot(ctx, "r", 4, 0, bytes.Repeat([]byte{1}, logstore.MaxEventBytes+1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := rig.store.ReadSnapshotBefore(ctx, "r", 5); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.PruneSnapshots(ctx, "r", 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := rig.store.Compact(ctx, "r", 5, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.Floor(ctx, "r"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rig.store.Read(ctx, "r", 5); err != nil {
+		t.Fatal(err)
+	}
 	reads := 0
 	for _, op := range []string{"Query", "GetItem"} {
 		for _, body := range rig.fh.recorded(op) {
@@ -803,7 +838,7 @@ func TestReadsAreStronglyConsistent(t *testing.T) {
 			reads++
 		}
 	}
-	if reads < 5 {
+	if reads < 10 {
 		t.Fatalf("audited only %d reads", reads)
 	}
 	// And every transaction carries an idempotency token, so the SDK's resends are safe.

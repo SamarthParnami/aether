@@ -8,13 +8,51 @@
  * fast. A Transport is single-use (like a WebSocket, it can't reopen); reconnection creates a fresh
  * one via a {@link Dialer}, mirroring the gateway relay re-dialing its owner.
  */
+import { defaultPlatform, newSocket, type Platform, type SocketHeaders } from './platform.js';
+
+/** How the other side, or the network, ended a WebSocket. */
+export interface CloseInfo {
+  /**
+   * The WebSocket close code: {@link CLOSE_TOKEN_ENDED} or {@link CLOSE_REMOVED} from Aether, 1006
+   * when the connection was lost without a goodbye. Treat one you do not know like 1006.
+   */
+  code: number;
+  /** For logs only; may be empty. */
+  reason: string;
+}
+
+/** From the server: the token's time is up. The next dial needs a new one. */
+export const CLOSE_TOKEN_ENDED = 4401;
+
+/** From the server: somebody removed this person from the room. They may not come back. */
+export const CLOSE_REMOVED = 4403;
 
 /** Callbacks the SDK registers when it opens a transport. */
 export interface TransportHandlers {
   /** A binary frame arrived from the peer. */
   onMessage(data: Uint8Array): void;
-  /** The connection dropped (peer close, network error, or transport failure). Fires at most once. */
-  onClose(reason?: Error): void;
+  /**
+   * The connection dropped (peer close, network error, or transport failure). Fires at most once.
+   * `close` is what the WebSocket said about it, if there was one.
+   */
+  onClose(reason?: Error, close?: CloseInfo): void;
+  /**
+   * How the Room's platform opens a WebSocket, for a transport that needs one. If you wrap a
+   * transport, pass these handlers on as they are, or spread them: without this it uses the default.
+   */
+  openSocket?: Platform['openSocket'];
+  /** Whether that can send headers. */
+  sendsHeaders?: Platform['sendsHeaders'];
+}
+
+/** Where an open connection gets its next token from, so that it can go on when the one it has ends. */
+export interface TokenSource {
+  /** How long ago the token that was offered last was asked for, in ms. */
+  age(): number;
+  /** A new token. Rejects like a dial: with a {@link SignInRefusedError} if there will be none. */
+  next(): Promise<string>;
+  /** The server did not take the last one: do not offer it again. */
+  refused(): void;
 }
 
 /** A single-use duplex byte-frame channel to the gateway. */
@@ -25,6 +63,8 @@ export interface Transport {
   send(data: Uint8Array): void;
   /** Close locally. Idempotent; does NOT fire the local `onClose` (the SDK initiated it). */
   close(): void;
+  /** Without it, the connection ends with its token (4401), and the Room dials again. */
+  tokens?: TokenSource | undefined;
 }
 
 /**
@@ -44,20 +84,35 @@ export class SignInRefusedError extends Error {
 export const isSignInRefused = (err: unknown): err is SignInRefusedError =>
   err instanceof Error && err.name === 'SignInRefusedError';
 
-/** Mints a fresh Transport per (re)connect attempt — the SDK never reuses a closed one. */
-export type Dialer = () => Transport;
+/** What a {@link Dialer} may want to know about the connection it replaces. */
+export interface DialContext {
+  /** The same as {@link Room.lastClose}. */
+  lastClose: CloseInfo | undefined;
+}
+
+/**
+ * Mints a fresh Transport per (re)connect attempt — the SDK never reuses a closed one. The Room always
+ * passes the context. One that caches a token drops it when `lastClose` is {@link CLOSE_TOKEN_ENDED}.
+ */
+export type Dialer = (context?: DialContext) => Transport;
 
 // ===== Production transport: browser / Node-22 global WebSocket =====
 
 export interface WebSocketTransportOptions {
-  /** Override the WebSocket constructor (defaults to `globalThis.WebSocket`) — for injection/tests. */
+  /** Override the WebSocket constructor (defaults to the platform's) — for injection/tests. */
   WebSocketCtor?: typeof WebSocket;
+  /**
+   * Request headers, for a token that should not be in the URL. Like `url`, a function is called on
+   * every dial. Node and React Native send them; in a browser, which cannot, every dial fails.
+   */
+  headers?: SocketHeaders | (() => SocketHeaders | Promise<SocketHeaders>);
 }
 
 /**
- * A {@link Transport} over a real WebSocket. Uses the global `WebSocket` (browsers and Node ≥22),
- * with `binaryType='arraybuffer'` so frames arrive as bytes. Non-binary frames are dropped (the SDK
- * envelope is binary-only, matching the gateway's `errNonBinaryFrame` handling).
+ * A {@link Transport} over a real WebSocket: the global one (browsers, Node ≥22 and React Native),
+ * unless the Room's {@link Platform} opens sockets another way. With `binaryType='arraybuffer'`
+ * frames arrive as bytes. Non-binary frames are dropped (the SDK envelope is binary-only, matching
+ * the gateway's `errNonBinaryFrame` handling).
  *
  * A single connect attempt yields exactly ONE outcome: `open()` resolves on `onopen`, or rejects on a
  * pre-open `error`/`close` — never both, and a pre-open failure does NOT also fire `onClose` (which is
@@ -81,31 +136,38 @@ export function webSocketTransport(
   url: string | (() => string | Promise<string>),
   opts: WebSocketTransportOptions = {},
 ): Transport {
-  const Ctor = opts.WebSocketCtor ?? globalThis.WebSocket;
   let ws: WebSocket | undefined;
   let opened = false;
   let closed = false;
   let closedByUs = false;
   let opening = false;
 
-  const dial = (target: string, h: TransportHandlers): Promise<void> =>
+  const dial = (target: string, h: TransportHandlers, headers?: SocketHeaders): Promise<void> =>
     new Promise<void>((resolve, reject) => {
-      const sock = new Ctor(target);
+      const sock = opts.WebSocketCtor
+        ? newSocket(opts.WebSocketCtor, target, headers)
+        : (h.openSocket ?? defaultPlatform.openSocket)(target, headers);
       sock.binaryType = 'arraybuffer';
       ws = sock;
       sock.onopen = () => {
+        // React Native on Android ignores a close() before this, and would keep the connection.
+        if (closedByUs) {
+          sock.close();
+          return reject(new Error('transport: closed before open'));
+        }
         opened = true;
         resolve();
       };
       sock.onmessage = (ev: MessageEvent) => {
         if (ev.data instanceof ArrayBuffer) h.onMessage(new Uint8Array(ev.data));
       };
-      sock.onclose = () => {
+      sock.onclose = (ev?: Partial<CloseEvent>) => {
         closed = true;
         // Before open → settle open() as a failure, even if it was our own close() that got here
         // first; after a live connection → a drop, reported only when we did not initiate it.
         if (!opened) reject(new Error('websocket closed before open'));
-        else if (!closedByUs) h.onClose();
+        else if (!closedByUs)
+          h.onClose(undefined, ev?.code ? { code: ev.code, reason: ev.reason ?? '' } : undefined);
       };
       // Pre-open error rejects open() once; post-open, onclose is the drop path (this reject is a no-op).
       sock.onerror = () => {
@@ -120,10 +182,12 @@ export function webSocketTransport(
       if (closed) throw new Error('transport: closed before open');
       if (opening) throw new Error('transport: already opened');
       opening = true;
-      if (typeof url === 'string') return dial(url, h);
-      const target = await url();
-      if (closed) throw new Error('transport: closed before open'); // closed while fetching the url
-      return dial(target, h);
+      if (typeof url === 'string' && typeof opts.headers !== 'function')
+        return dial(url, h, opts.headers);
+      const target = typeof url === 'string' ? url : await url();
+      const headers = typeof opts.headers === 'function' ? await opts.headers() : opts.headers;
+      if (closed) throw new Error('transport: closed before open'); // closed while fetching those
+      return dial(target, h, headers);
     },
     send: (data) => {
       if (closed || !ws) throw new Error('transport: send before open or after close');
@@ -153,8 +217,8 @@ export interface ServerEnd {
   recv(opts?: { signal?: AbortSignal }): Promise<Uint8Array | null>;
   /** Push a frame to the client (delivered on a later microtask, like a real network turn). */
   send(data: Uint8Array): void;
-  /** Drop the connection; the client's `onClose` fires with `reason`. Idempotent. */
-  close(reason?: Error): void;
+  /** Drop the connection; the client's `onClose` fires with these. Idempotent. */
+  close(reason?: Error, close?: CloseInfo): void;
 }
 
 /**
@@ -213,14 +277,14 @@ export function memoryTransportPair(): { transport: Transport; server: ServerEnd
   let handlers: TransportHandlers | undefined;
   let closed = false;
 
-  const closeBoth = (reason: Error | undefined, notifyClient: boolean) => {
+  const closeBoth = (reason: Error | undefined, notifyClient: boolean, close?: CloseInfo) => {
     if (closed) return;
     closed = true;
     clientToServer.close();
     // Defer onClose onto a microtask so any server→client frames sent just before close() (also
     // queued on microtasks) are delivered FIRST — a real socket flushes buffered frames before the
     // close event, and `server.send(frame); server.close()` must not silently lose `frame`.
-    if (notifyClient) queueMicrotask(() => handlers?.onClose(reason));
+    if (notifyClient) queueMicrotask(() => handlers?.onClose(reason, close));
   };
 
   const transport: Transport = {
@@ -243,7 +307,7 @@ export function memoryTransportPair(): { transport: Transport; server: ServerEnd
       if (closed) return;
       queueMicrotask(() => handlers?.onMessage(data));
     },
-    close: (reason) => closeBoth(reason ?? new Error('server closed'), true),
+    close: (reason, close) => closeBoth(reason ?? new Error('server closed'), true, close),
   };
 
   return { transport, server };

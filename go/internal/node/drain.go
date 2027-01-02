@@ -56,21 +56,19 @@ type drainPlan struct {
 //     new rooms. If that epoch was superseded by this node's own late Register, drain the epoch the
 //     refusal names; never Register (see deregisterOwn). Steps 2 and 3 are each capped at storeBound and abandoned rather than waited out,
 //     so a wedged registry costs at most that, never the view wait or the close spread;
-//  4. wait 2× the view refresh — every gateway's view has caught up, so nothing places rooms here.
-//     TODO(#92): with membership placement a gateway may route on a view up to viewStaleRefreshes
-//     (3) refreshes old, so this wait must be at least 3 × AETHER_VIEW_REFRESH + the view read's
-//     timeout (#92 review S5);
+//  4. wait out every gateway's fleet view (Config.viewWait: gateway.ViewMaxAge plus one refresh,
+//     4 × AETHER_VIEW_REFRESH) — a gateway places on its last good view for up to ViewMaxAge after
+//     reading it, so only then has none of them a view that still ranks this node;
 //  5. SetDraining — a new room that still reaches this node is refused (ErrDraining, which the
 //     owner RPC maps to RESOURCE_EXHAUSTED) and is not placed here; rooms already owned keep being
-//     served. What the gateway does with the refusal is the gateway's business (#92). It takes the
-//     runtime lock, so it is bounded too (by the early deadline): a wedged Append holds that lock;
+//     served. What the gateway does with the refusal is the gateway's business (#92);
 //  6. refuse new WebSockets and close the existing ones gradually, so clients resume elsewhere as a
 //     trickle rather than a herd;
 //  7. stop the RPC server, which ends the owner streams other gateways hold to this node;
 //  8. Runtime.Shutdown — release every lease so survivors claim at once instead of after the TTL.
-//     Bounded by ctx like the store calls above: a lease store that ignores ctx, or a log Append
-//     wedged while it holds the runtime lock (Shutdown takes it), is abandoned at the deadline and
-//     the drain returns ErrDrainTimeout, rather than hanging past AETHER_DRAIN_TIMEOUT.
+//     Shutdown stops at ctx by itself, unless the lease store ignores ctx: then it is abandoned at
+//     the deadline, and the drain returns ErrDrainTimeout, rather than hanging past
+//     AETHER_DRAIN_TIMEOUT.
 //
 // Steps 1–6 run under a context that ends leaseReserve before ctx does, and step 7 under one that
 // ends half of it before, so a stuck client close, a wedged RPC connection or a slow store can never
@@ -107,9 +105,8 @@ func runDrain(ctx context.Context, p drainPlan, log *slog.Logger) error {
 	step(stepStopHeartbeat, callBounded(early, p.storeBound, p.stopHeartbeat))
 	step(stepDeregister, callBounded(early, p.storeBound, p.deregister))
 	step(stepViewWait, p.sleep(early, p.viewWait))
-	// SetDraining takes the runtime lock, which a log Append that ignores ctx holds: bounded like a
-	// store call, so a wedged Append costs the steps before stop-rpc their slice of the budget only.
-	step(stepSetDraining, callBounded(early, 0, func(context.Context) error { p.setDraining(); return nil }))
+	p.setDraining()
+	step(stepSetDraining, nil)
 	step(stepCloseClients, p.closeClients(early, p.spread))
 	step(stepStopRPC, p.stopRPC(rpc))
 	step(stepReleaseLeases, callBounded(ctx, 0, p.releaseLeases))
@@ -152,7 +149,7 @@ func (n *Node) plan() drainPlan {
 		},
 		deregister:    func(ctx context.Context) error { return n.deregister(ctx, epoch.Load()) },
 		storeBound:    drainStoreBound,
-		viewWait:      2 * n.cfg.ViewRefresh,
+		viewWait:      n.cfg.viewWait(),
 		setDraining:   func() { n.rt.SetDraining(true) },
 		closeClients:  n.ws.drain,
 		spread:        n.cfg.DrainCloseSpread,
@@ -256,11 +253,14 @@ func (n *Node) refuseWhileStopping(next http.Handler) http.Handler {
 }
 
 // finish closes what the drain leaves running: the client HTTP listener (health and metrics stay
-// up through the drain so probes and scrapes see it happen), the admin listener and the backends.
+// up through the drain so probes and scrapes see it happen), the admin listener and the backends. The
+// token address stays up as long: a token is good on every node.
 func (n *Node) finish() {
+	n.stopPlacement() // the gateway has no client left to place a room for
+	n.stopWatching()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	for _, srv := range []*http.Server{n.httpSrv, n.metrics, n.admin} {
+	for _, srv := range []*http.Server{n.httpSrv, n.metrics, n.tokens, n.admin} {
 		if srv == nil {
 			continue
 		}
