@@ -1,6 +1,6 @@
 {
   "name": "@aether-rt/server",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Aether for your backend: sign your users in to live rooms, and act in them.",
   "license": "MIT",
   "repository": {

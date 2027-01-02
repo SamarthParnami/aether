@@ -1,6 +1,6 @@
 [project]
 name = "aether-rt"
-version = "0.0.0" # release-please sets it, with the other packages' (docs/sdk-release.md)
+version = "0.1.0" # release-please sets it, with the other packages' (docs/sdk-release.md)
 description = "Aether for your backend: sign your users in to live rooms, and act in them."
 readme = "README.md"
 license = "MIT"

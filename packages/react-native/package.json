@@ -1,6 +1,6 @@
 {
   "name": "@aether-rt/react-native",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Live rooms that recover by themselves, for React Native: the hooks, and a client that knows about the background.",
   "license": "MIT",
   "repository": {
