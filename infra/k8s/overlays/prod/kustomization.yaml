@@ -1,0 +1,33 @@
+# prod: HPA-managed replica count, prod-sized pods on Graviton, a TLS NLB for the WebSocket, and
+# load-balancer pod readiness gates so a rollout never outruns the load balancer.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - hpa.yaml
+  - service-public.yaml
+
+patches:
+  - path: deployment-patch.yaml
+  - path: namespace-patch.yaml
+  # The HPA owns the replica count; a fixed spec.replicas would reset it on every apply.
+  - target:
+      kind: Deployment
+      name: aether-node
+    patch: |-
+      - op: remove
+        path: /spec/replicas
+  # Graviton (docs/09-cost.md §4 #10: c7g is 45% cheaper than c7i). Appended to the base's
+  # no-Spot term, so both hold. The image must be published for linux/arm64.
+  - target:
+      kind: Deployment
+      name: aether-node
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution/nodeSelectorTerms/0/matchExpressions/-
+        value:
+          key: kubernetes.io/arch
+          operator: In
+          values:
+            - arm64
