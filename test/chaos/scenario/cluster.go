@@ -6,7 +6,6 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -39,8 +38,11 @@ type ClusterConfig struct {
 	// Students is how many client drivers join. Student i dials node i%Nodes first and every
 	// other node after a drop. Default 6.
 	Students int
-	// Needs adds Redis and JWT to the DynamoDB store every cluster needs.
-	Needs Needs
+	// Redis adds a redis-server of the scenario's own, which every node fans out through.
+	Redis bool
+	// OwnDynamo gives each node a fault proxy of its own in front of DynamoDB (Cluster.SlotDynamo), to
+	// hold what one of them has on its way.
+	OwnDynamo bool
 	// NodeEnv is added to every node's environment (after the cluster's own).
 	NodeEnv map[string]string
 	// SlotEnv is added to one node slot's environment (a skewed clock on one node).
@@ -64,15 +66,17 @@ type Cluster struct {
 	// through faults); Dynamo is the fault proxy every node reaches it through.
 	DDB    string
 	Dynamo *faultproxy.DynamoProxy
-	db     *dynamodb.Client
-	tables tables
+	// SlotDynamo are the nodes' own proxies, each in front of Dynamo (nil without OwnDynamo).
+	SlotDynamo []*faultproxy.DynamoProxy
+	db         *dynamodb.Client
+	tables     tables
 
 	// Redis is the private redis-server and RedisProxy the TCP proxy every node reaches it
-	// through (nil unless Needs.Redis).
-	Redis      *redisServer
+	// through (nil without ClusterConfig.Redis).
+	Redis      *testenv.RedisServer
 	RedisProxy *faultproxy.TCPProxy
 
-	// Auth mints sign-in tokens (nil unless Needs.JWT: dev sign-in by ?principal=).
+	// Auth mints the sign-in tokens, which the nodes check as they do in production.
 	Auth *Issuer
 
 	baseEnv map[string]string
@@ -92,11 +96,9 @@ type Cluster struct {
 // NewCluster starts the services, the nodes and a class around them, every student joined.
 func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 	t.Helper()
-	cfg.Needs.Dynamo = true // a shared store is what makes it a cluster
-	if os.Getenv(envJWTSecret) != "" {
-		cfg.Needs.JWT = true // a JWT key in the environment: sign in as production does
+	if testing.Short() {
+		t.Skip("several nodes on DynamoDB Local; skipped under -short")
 	}
-	require(t, cfg.Needs)
 	if cfg.Room == "" {
 		cfg.Room = fmt.Sprintf("class-%d", cfg.Seed)
 	}
@@ -109,7 +111,7 @@ func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 	if cfg.CommitRetry == 0 {
 		cfg.CommitRetry = 300 * time.Millisecond
 	}
-	t.Logf("cluster seed %d, room %s, %d nodes, %d students, needs %s", cfg.Seed, cfg.Room, cfg.Nodes, cfg.Students, cfg.Needs)
+	t.Logf("cluster seed %d, room %s, %d nodes, %d students", cfg.Seed, cfg.Room, cfg.Nodes, cfg.Students)
 	ctx, stop := context.WithCancel(context.Background())
 	c := &Cluster{t: t, cfg: cfg, ctx: ctx, stop: stop, commits: map[*goclient.Client][]uint64{}, nodeLogs: map[string][]byte{}, ids: map[*nodeproc.Node]string{}}
 	t.Cleanup(c.close)
@@ -147,19 +149,26 @@ func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 	idSecret := writeSecret(t, 32)
 	c.baseEnv["AETHER_CLIENT_ID_SECRET_FILE"] = idSecret
 
-	if cfg.Needs.Redis {
-		c.Redis = startRedis(t)
+	if cfg.Redis {
+		c.Redis = testenv.OwnRedis(t)
 		if c.RedisProxy, err = faultproxy.NewTCP("redis", "127.0.0.1:0", c.Redis.Addr(), faultproxy.NewRand(cfg.Seed)); err != nil {
 			t.Fatal(err)
 		}
 		c.baseEnv["AETHER_REDIS_ADDR"] = c.RedisProxy.Addr()
 	}
-	if cfg.Needs.JWT {
-		c.Auth = newIssuer(t)
-		maps.Copy(c.baseEnv, c.Auth.Env(idSecret))
-	}
+	c.Auth = newIssuer(t)
+	maps.Copy(c.baseEnv, c.Auth.Env(idSecret))
 	maps.Copy(c.baseEnv, cfg.NodeEnv)
 
+	if cfg.OwnDynamo {
+		for slot := range cfg.Nodes {
+			p, err := faultproxy.NewDynamo(fmt.Sprintf("ddb%d", slot), "127.0.0.1:0", c.Dynamo.URL(), faultproxy.NewRand(cfg.Seed))
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.SlotDynamo = append(c.SlotDynamo, p)
+		}
+	}
 	c.Nodes = make([]*nodeproc.Node, cfg.Nodes)
 	c.Proxies = make([]*faultproxy.WSProxy, cfg.Nodes)
 	for slot := range cfg.Nodes {
@@ -184,6 +193,9 @@ func NewCluster(t testing.TB, cfg ClusterConfig) *Cluster {
 func (c *Cluster) startNode(slot int) *nodeproc.Node {
 	c.t.Helper()
 	env := maps.Clone(c.baseEnv)
+	if c.SlotDynamo != nil {
+		env["AETHER_DYNAMODB_ENDPOINT"] = c.SlotDynamo[slot].URL()
+	}
 	maps.Copy(env, c.cfg.SlotEnv[slot])
 	var n *nodeproc.Node
 	var err error
@@ -228,20 +240,12 @@ func (c *Cluster) student(name string, slot int) *goclient.Client {
 		Rand:        rand.New(rand.NewPCG(c.cfg.Seed, hash(name))),
 		CommitRetry: c.cfg.CommitRetry,
 	}
-	stream := http.Header{faultproxy.StreamHeader: {name}}
-	if c.Auth != nil {
-		cfg.HeaderFunc = func() http.Header { // a fresh token on every dial, as an app refreshes it
-			// Every writer commits kv_set, which the classroom policy allows staff only: sign in as
-			// a tutor. (W24/W25 test student sign-in itself.)
-			h := bearer(c.Auth.Tutor(name, 10*time.Minute, c.cfg.Room))
-			h.Set(faultproxy.StreamHeader, name)
-			return h
-		}
-	} else {
-		for i := range cfg.URLs {
-			cfg.URLs[i] += "?principal=" + name
-		}
-		cfg.Header = stream
+	cfg.HeaderFunc = func() http.Header { // a fresh token on every dial, as an app refreshes it
+		// Every writer commits kv_set, which the classroom policy allows staff only: sign in as
+		// a tutor. (W24/W25 test student sign-in itself.)
+		h := bearer(c.Auth.Tutor(name, 10*time.Minute, c.cfg.Room))
+		h.Set(faultproxy.StreamHeader, name)
+		return h
 	}
 	return goclient.New(cfg)
 }
@@ -330,6 +334,15 @@ func (c *Cluster) slotOf(owner string) int {
 		}
 	}
 	return -1
+}
+
+// KillMidWrite is Kill, and checks that the class had commits on their way.
+func (c *Cluster) KillMidWrite(slot int) {
+	c.t.Helper()
+	if c.Outstanding() == 0 {
+		c.t.Errorf("nothing was on its way when slot %d was killed", slot)
+	}
+	c.Kill(slot)
 }
 
 // Kill SIGKILLs slot's process (a crash: no drain, no lease release, connections reset) and makes
@@ -452,7 +465,9 @@ func (c *Cluster) Settle() {
 func (c *Cluster) Converge() {
 	c.t.Helper()
 	c.Dynamo.Clear()
-	c.Dynamo.Heal()
+	for _, p := range c.SlotDynamo {
+		p.Clear()
+	}
 	if c.RedisProxy != nil {
 		c.RedisProxy.Clear()
 	}
@@ -465,15 +480,21 @@ func (c *Cluster) Converge() {
 // head is the room's last room_seq in DynamoDB.
 func (c *Cluster) head(ctx context.Context) uint64 {
 	c.t.Helper()
+	var h uint64
+	for _, e := range c.Log(ctx) {
+		h = max(h, e.Seq)
+	}
+	return h
+}
+
+// Log is the room's log as it is in DynamoDB now.
+func (c *Cluster) Log(ctx context.Context) []check.LogEntry {
+	c.t.Helper()
 	logs, err := dynamoTruth(ctx, c.DDB, c.tables.Log)
 	if err != nil {
 		c.t.Fatalf("read the log: %v", err)
 	}
-	var h uint64
-	for _, e := range logs[c.cfg.Room] {
-		h = max(h, e.Seq)
-	}
-	return h
+	return logs[c.cfg.Room]
 }
 
 // Verify stops every driver, reads the room's log from DynamoDB and runs the checker with every
@@ -544,7 +565,35 @@ func (c *Cluster) describe() string {
 	return b.String()
 }
 
+func (c *Cluster) dumpArtifacts() {
+	if !c.t.Failed() {
+		return
+	}
+	clients := make([]history.Client, 0, len(c.Students))
+	for _, s := range c.Students {
+		clients = append(clients, s.History())
+	}
+	c.mu.Lock()
+	outputs := maps.Clone(c.nodeLogs)
+	for _, n := range c.Nodes {
+		if n != nil {
+			outputs[fmt.Sprintf("%s@%d", n.Name(), n.Pid())] = []byte(n.Output())
+		}
+	}
+	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var log any
+	if logs, err := dynamoTruth(ctx, c.DDB, c.tables.Log); err == nil {
+		log = logs
+	} else {
+		log = err.Error()
+	}
+	writeArtifacts(c.t, clients, outputs, log)
+}
+
 func (c *Cluster) close() {
+	c.dumpArtifacts()
 	for _, s := range c.Students {
 		s.Close()
 	}
@@ -552,6 +601,9 @@ func (c *Cluster) close() {
 		if p != nil {
 			_ = p.Close()
 		}
+	}
+	for _, p := range c.SlotDynamo {
+		_ = p.Close()
 	}
 	if c.Dynamo != nil {
 		_ = c.Dynamo.Close()

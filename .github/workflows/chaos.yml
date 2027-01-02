@@ -1,7 +1,7 @@
 name: chaos
 
-# The real-services chaos harness (test/chaos): fault proxies, history checker, client drivers and,
-# once the aether-node binary lands, the scenario suite. Not a required check: `chaos-smoke` runs
+# The real-services chaos harness (test/chaos): fault proxies, history checker, client drivers and the
+# scenarios, which run real aether-node processes. Not a required check: `chaos-smoke` runs
 # on PRs that touch the backbone, `chaos-nightly` runs the wider sweep on a schedule. Both build
 # the TypeScript SDK first: the TS and old-revision client drivers run real SDK builds.
 on:
@@ -32,10 +32,17 @@ permissions:
 
 jobs:
   chaos-smoke:
-    name: chaos-smoke
+    name: chaos-smoke (${{ matrix.part }})
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Several nodes on one DynamoDB Local take minutes a seed, so they have a runner of their own.
+        include:
+          - { part: one node, tests: "-skip '^TestCluster_' ./..." }
+          - { part: cluster, tests: "-run '^TestCluster_' ./scenario" }
     # Real services. The harness finds them through AETHER_TEST_*; AETHER_REQUIRE_INTEGRATION
     # turns "service missing" into a failure, so a broken container can't make this green.
     # This DynamoDB Local container runs the image's own command, so without -sharedDb and without
@@ -98,17 +105,23 @@ jobs:
           done
           echo "DynamoDB Local did not come up" >&2
           exit 1
+      - name: Copy redis-server out of the Redis service image
+        # As in ci.yml: a scenario that wipes and kills Redis needs one of its own.
+        run: |
+          docker cp "${{ job.services.redis.id }}:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+          echo "AETHER_TEST_REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
       - name: Build + vet
         working-directory: test/chaos
         run: go build ./... && go vet ./...
       - name: Test (race)
         working-directory: test/chaos
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout=25m ${{ matrix.tests }}
       - name: Upload the failing scenarios' histories
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: chaos-smoke-artifacts
+          name: chaos-smoke-artifacts-${{ strategy.job-index }}
           path: chaos-artifacts/
           if-no-files-found: ignore
           retention-days: 14
@@ -119,10 +132,18 @@ jobs:
           golangci-lint run
 
   chaos-nightly:
-    name: chaos-nightly
+    name: chaos-nightly (${{ matrix.part }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Flaky = bug: repeat every test so an intermittent failure shows up here, not on a PR.
+          - { part: one node x20, tests: "-count=20 -skip '^TestCluster_' ./..." }
+          # Every real-process scenario, with more seeds, and the race detector in the node too.
+          - { part: seeds, tests: "-count=1 -run '^Test(Cluster_)?W' ./scenario", seeds: "1-5", node_race: "1" }
     services:
       dynamodb:
         image: amazon/dynamodb-local:3.3.2 # the version ci.yml pins
@@ -178,15 +199,23 @@ jobs:
           done
           echo "DynamoDB Local did not come up" >&2
           exit 1
-      # Flaky = bug: repeat every test so an intermittent failure shows up here, not on a PR.
-      - name: Test (race, repeated)
+      - name: Copy redis-server out of the Redis service image
+        # As in ci.yml: a scenario that wipes and kills Redis needs one of its own.
+        run: |
+          docker cp "${{ job.services.redis.id }}:/usr/local/bin/redis-server" "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+          echo "AETHER_TEST_REDIS_SERVER=$RUNNER_TEMP/redis-server" >> "$GITHUB_ENV"
+      - name: Test (race)
         working-directory: test/chaos
-        run: go test -race -count=20 -timeout=100m ./...
+        env:
+          AETHER_CHAOS_SEEDS: ${{ matrix.seeds }}
+          AETHER_CHAOS_NODE_RACE: ${{ matrix.node_race }}
+        run: go test -race -timeout=100m ${{ matrix.tests }}
       - name: Upload the failing scenarios' histories
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: chaos-nightly-artifacts
+          name: chaos-nightly-artifacts-${{ strategy.job-index }}
           path: chaos-artifacts/
           if-no-files-found: ignore
           retention-days: 14

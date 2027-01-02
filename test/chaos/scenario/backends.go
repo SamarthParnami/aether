@@ -9,16 +9,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -27,66 +23,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/SamarthParnami/aether/test/chaos/check"
-	"github.com/SamarthParnami/aether/test/chaos/testenv"
 )
-
-// Needs are the real services a scenario needs the node to serve. Each is switched on from the
-// test environment with the variable the node itself is configured by, so a run states plainly
-// what it asks of the binary under test:
-//
-//	AETHER_STORE=dynamodb               the node keeps its log, leases and membership in DynamoDB
-//	                                    (DynamoDB Local: AETHER_TEST_DYNAMODB_ENDPOINT, or one the
-//	                                    harness starts, telemetry off)
-//	AETHER_REDIS_ADDR=<anything>        the node fans out through Redis; the scenario starts, wipes
-//	                                    and kills its own redis-server (the value is not used: a
-//	                                    shared server must not be FLUSHALLed or killed)
-//	AETHER_JWT_HS256_SECRET_FILE=<path> the node verifies JWT sign-ins with this HS256 secret; the
-//	                                    scenario mints every token with it
-//
-// Unset, the scenario is skipped: the binary under test does not serve that backend yet. Set, it
-// must run: a node that refuses the configuration, a missing service (under
-// AETHER_REQUIRE_INTEGRATION=1) or a violation fails it. A scenario never skips to get green.
-type Needs struct {
-	Dynamo, Redis, JWT bool
-}
-
-const (
-	envStore     = "AETHER_STORE"
-	envRedisAddr = "AETHER_REDIS_ADDR"
-	envJWTSecret = "AETHER_JWT_HS256_SECRET_FILE"
-)
-
-func (n Needs) String() string {
-	var s []string
-	if n.Dynamo {
-		s = append(s, envStore+"=dynamodb")
-	}
-	if n.Redis {
-		s = append(s, envRedisAddr)
-	}
-	if n.JWT {
-		s = append(s, envJWTSecret)
-	}
-	return strings.Join(s, " + ")
-}
-
-// require skips t unless the test environment switches on every backend in n.
-func require(t testing.TB, n Needs) {
-	t.Helper()
-	var missing []string
-	if n.Dynamo && os.Getenv(envStore) != "dynamodb" {
-		missing = append(missing, envStore+"=dynamodb")
-	}
-	if n.Redis && os.Getenv(envRedisAddr) == "" {
-		missing = append(missing, envRedisAddr)
-	}
-	if n.JWT && os.Getenv(envJWTSecret) == "" {
-		missing = append(missing, envJWTSecret)
-	}
-	if len(missing) > 0 {
-		t.Skipf("needs a node that serves %s; set %s to run it (see Needs)", n, strings.Join(missing, ", "))
-	}
-}
 
 // ===== DynamoDB =====
 
@@ -213,111 +150,10 @@ func dynamoTruth(ctx context.Context, endpoint, table string) (map[string][]chec
 	return r.All(ctx)
 }
 
-// ===== Redis =====
-
-// redisServer is a private redis-server the scenario may wipe and kill: persistence off, so a
-// restart comes back empty, as a replaced cache node does.
-type redisServer struct {
-	tb   testing.TB
-	bin  string
-	dir  string
-	port int
-	cmd  *exec.Cmd
-	done chan struct{}
-}
-
-func startRedis(tb testing.TB) *redisServer {
-	tb.Helper()
-	bin, err := exec.LookPath("redis-server")
-	if err != nil {
-		if testenv.Required() {
-			tb.Fatalf("scenario: redis-server is not on PATH: %v", err)
-		}
-		tb.Skipf("scenario: redis-server is not on PATH: %v", err)
-	}
-	r := &redisServer{tb: tb, bin: bin, dir: tb.TempDir(), port: testenv.FreePort(tb)}
-	tb.Cleanup(r.Kill)
-	if err := r.start(); err != nil {
-		tb.Fatal(err)
-	}
-	return r
-}
-
-// Addr is where the server listens.
-func (r *redisServer) Addr() string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(r.port)) }
-
-func (r *redisServer) start() error {
-	cmd := exec.Command(r.bin, "--port", strconv.Itoa(r.port), "--bind", "127.0.0.1",
-		"--save", "", "--appendonly", "no", "--protected-mode", "no")
-	cmd.Dir = r.dir
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("scenario: start redis-server: %w", err)
-	}
-	r.cmd, r.done = cmd, make(chan struct{})
-	go func() { _ = cmd.Wait(); close(r.done) }()
-	deadline := time.Now().Add(bound)
-	for {
-		if err := r.do("PING"); err == nil {
-			return nil
-		}
-		select {
-		case <-r.done:
-			return errors.New("scenario: redis-server exited at start")
-		default:
-		}
-		if time.Now().After(deadline) {
-			return errors.New("scenario: redis-server did not answer PING")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-}
-
-// Kill SIGKILLs the server (idempotent).
-func (r *redisServer) Kill() {
-	if r.cmd == nil {
-		return
-	}
-	_ = r.cmd.Process.Signal(syscall.SIGKILL)
-	<-r.done
-	r.cmd = nil
-}
-
-// Restart starts a fresh, empty server on the same port.
-func (r *redisServer) Restart() error {
-	r.Kill()
-	return r.start()
-}
-
-// FlushAll wipes every key and (by design of pub/sub) every subscription survives: what FLUSHALL
-// on a shared cache does to Aether.
-func (r *redisServer) FlushAll() error { return r.do("FLUSHALL") }
-
-// do sends one inline command and expects a +OK/+PONG reply.
-func (r *redisServer) do(cmd string) error {
-	c, err := net.DialTimeout("tcp", r.Addr(), 2*time.Second)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.Write([]byte(cmd + "\r\n")); err != nil {
-		return err
-	}
-	buf := make([]byte, 64)
-	n, err := c.Read(buf)
-	if err != nil {
-		return err
-	}
-	if n == 0 || buf[0] != '+' {
-		return fmt.Errorf("scenario: redis %s: %q", cmd, bytes.TrimSpace(buf[:n]))
-	}
-	return nil
-}
-
 // ===== JWT =====
 
 // Issuer mints the HS256 sign-in tokens the node verifies (gateway/jwt.go's claims: iss, aud, sub,
-// role, rooms, iat, exp), from the secret in AETHER_JWT_HS256_SECRET_FILE.
+// role, rooms, iat, exp), with a secret of its own.
 type Issuer struct {
 	secret   []byte
 	file     string
@@ -329,20 +165,14 @@ const (
 	jwtAudience = "aether"
 )
 
-// newIssuer reads the secret the way the node does (the file's text, trailing newline trimmed).
 func newIssuer(tb testing.TB) *Issuer {
 	tb.Helper()
-	path := os.Getenv(envJWTSecret)
-	b, err := os.ReadFile(path) //nolint:gosec // the path is the test's own configuration
+	path := writeSecret(tb, 32)
+	b, err := os.ReadFile(path)
 	if err != nil {
-		tb.Fatalf("scenario: %s=%s: %v", envJWTSecret, path, err)
+		tb.Fatal(err)
 	}
-	b = bytes.TrimRight(b, "\r\n")
-	if len(b) < 32 {
-		tb.Fatalf("scenario: %s holds %d bytes; the node needs at least 32", envJWTSecret, len(b))
-	}
-	abs, _ := filepath.Abs(path)
-	return &Issuer{secret: b, file: abs, Iss: jwtIssuer, Aud: jwtAudience}
+	return &Issuer{secret: bytes.TrimRight(b, "\n"), file: path, Iss: jwtIssuer, Aud: jwtAudience} // as the node reads it
 }
 
 // Env is the node configuration that verifies this issuer's tokens.
@@ -428,12 +258,12 @@ func (j *Issuer) unsignedToken(c Claims) string {
 // bearer is the handshake header carrying tok.
 func bearer(tok string) http.Header { return http.Header{"Authorization": {"Bearer " + tok}} }
 
-// writeSecret writes n random bytes as hex text to a file under dir (a client_id HMAC key).
+// writeSecret writes n random bytes as hex text to a file of its own.
 func writeSecret(tb testing.TB, n int) string {
 	tb.Helper()
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
-	p := filepath.Join(tb.TempDir(), "client-id-secret")
+	p := filepath.Join(tb.TempDir(), "secret")
 	if err := os.WriteFile(p, []byte(hex.EncodeToString(b)+"\n"), 0o600); err != nil {
 		tb.Fatal(err)
 	}
