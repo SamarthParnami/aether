@@ -190,8 +190,8 @@ func (r *Runtime) Stop() {
 }
 
 // RenewOwned runs one renewal pass, synchronously: it extends, via coord.Renew, the lease of every
-// room this node holds that has a live stream on it, and drops every record no lease of ours can
-// still be behind. The background loop calls it every TTL/3; a single-threaded simulator calls it
+// room this node holds that has a live stream on it or is being read from the log, and drops every
+// record no lease of ours can still be behind. The background loop calls it every TTL/3; a single-threaded simulator calls it
 // directly on its own clock, which is why it is exported.
 //
 // Renew rather than Claim, because Renew CANNOT TAKE a room: it extends a lease this node holds and
@@ -225,7 +225,7 @@ func (r *Runtime) Stop() {
 // one's land after it and move the store back, and the later pass's answer, applied last, then
 // raise the belief past what the store holds.
 //
-// A room with no stream is not renewed: it stays owned for the rest of the lease its last request
+// A room with no stream is not renewed once it is loaded: it stays owned for the rest of the lease its last request
 // claimed, then lapses. That is deliberate — the class is over — and it is what bounds owned (and
 // with it the materialized rooms) on a long-lived node.
 //
@@ -267,7 +267,7 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 	}
 	var jobs []job
 	var checks []check
-	for _, roomID := range sortedKeys(r.active) {
+	for _, roomID := range r.inUseLocked() {
 		if r.holdsLocked(roomID, now) {
 			rec := r.owned[roomID]
 			j := job{roomID: roomID, token: rec.token}
@@ -275,8 +275,8 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 				j.limit = rec.asked
 			}
 			jobs = append(jobs, j)
-		} else {
-			checks = append(checks, check{roomID, r.active[roomID]})
+		} else if set := r.active[roomID]; set != nil {
+			checks = append(checks, check{roomID, set})
 		}
 	}
 	r.mu.Unlock()
@@ -371,6 +371,20 @@ func (r *Runtime) renewOwned(ctx context.Context, checkFor time.Duration) RenewS
 	defer r.mu.Unlock()
 	r.renewTotals.add(stats)
 	return stats
+}
+
+// inUseLocked is the rooms a renewal pass is for, sorted: those with a live stream, and those that are being read from
+// the log. A read that takes longer than the lease would otherwise end with a term that is over, and be for nothing.
+// Caller must hold r.mu.
+func (r *Runtime) inUseLocked() []string {
+	rooms := sortedKeys(r.active)
+	for roomID, rec := range r.owned {
+		if rec.loading && r.active[roomID] == nil {
+			rooms = append(rooms, roomID)
+		}
+	}
+	slices.Sort(rooms)
+	return rooms
 }
 
 // check is a room this node streams but no longer holds, and the streams the question is about.

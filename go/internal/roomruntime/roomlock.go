@@ -3,6 +3,7 @@ package roomruntime
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 )
 
 // roomLock serializes the durable work on ONE room: ownership (Claim, Fence, Release), the rebuild
@@ -20,6 +21,9 @@ import (
 type roomLock struct {
 	slot chan struct{} // capacity 1: whoever put the value in holds the lock; waiters are served in order
 	refs int           // the holder plus everyone waiting; guarded by r.mu
+	// holds is who works under the lock: the request that took it, and the reading of the room that it may have
+	// started (ensureRoom), which goes on without it. The last one to finish gives the lock back.
+	holds atomic.Int32
 }
 
 // lockRoom takes the room's lock, waiting until ctx is done at most. On success the caller must call
@@ -42,7 +46,8 @@ func (r *Runtime) lockRoom(ctx context.Context, roomID string) (unlock func(), e
 
 	select {
 	case l.slot <- struct{}{}:
-		return func() { <-l.slot; r.unrefLock(roomID, l) }, nil
+		l.holds.Store(1)
+		return func() { r.letGo(roomID, l) }, nil
 	case <-ctx.Done():
 		r.unrefLock(roomID, l)
 		return nil, fmt.Errorf("waiting for room %q, which is busy: %w", roomID, ctx.Err())
@@ -58,8 +63,17 @@ func (r *Runtime) tryLockRoom(roomID string) (unlock func(), ok bool) {
 	}
 	l := &roomLock{slot: make(chan struct{}, 1), refs: 1}
 	l.slot <- struct{}{}
+	l.holds.Store(1)
 	r.locks[roomID] = l
-	return func() { <-l.slot; r.unrefLock(roomID, l) }, true
+	return func() { r.letGo(roomID, l) }, true
+}
+
+// letGo ends one hold on the room's lock, and frees it with the last one.
+func (r *Runtime) letGo(roomID string, l *roomLock) {
+	if l.holds.Add(-1) == 0 {
+		<-l.slot
+		r.unrefLock(roomID, l)
+	}
 }
 
 // lockRequest is lockRoom for a request that wants the room served. A node that has shut down refuses

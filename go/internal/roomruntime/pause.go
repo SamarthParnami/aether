@@ -145,7 +145,7 @@ func (r *Runtime) patiently(ctx context.Context, request func() error) error {
 		over := time.NewTimer(met.left)
 		select {
 		case <-over.C:
-		case <-r.stopping:
+		case <-r.running.Done():
 			over.Stop()
 			return ErrNotOwner
 		case <-ctx.Done():
@@ -291,7 +291,7 @@ func (r *Runtime) dropCopyLocked(roomID string) {
 // An Append can land after this has looked. The next one then finds its place taken, and the copy is dropped.
 //
 // Caller must hold the room's lock, and not r.mu, with token from acquire.
-func (r *Runtime) catchUp(ctx context.Context, roomID string, token uint64, c *roomCopy) (ok bool, err error) {
+func (r *Runtime) catchUp(roomID string, token uint64, c *roomCopy) (ok bool, err error) {
 	from := c.Seq()
 	if from > 0 {
 		if c.last == nil {
@@ -304,8 +304,11 @@ func (r *Runtime) catchUp(ctx context.Context, roomID string, token uint64, c *r
 		}
 		from--
 	}
-	events, err := r.log.Read(ctx, roomID, from)
-	r.note(ctx, roomID, logReads, err)
+	var events []*aetherv1.Event
+	err = r.readLog(roomID, func(ctx context.Context) (err error) {
+		events, err = r.log.Read(ctx, roomID, from)
+		return err
+	})
 	gone := errors.Is(err, logstore.ErrCursorAhead) || errors.Is(err, logstore.ErrTooOld)
 	if err != nil && !gone {
 		return false, err
