@@ -230,8 +230,22 @@ func (n *Node) Wait(within time.Duration) (int, error) {
 }
 
 // Freeze stops the process (SIGSTOP): it keeps its sockets and leases but does nothing — the GC
-// pause, VM migration or swap storm a node never notices itself.
-func (n *Node) Freeze() error { return n.cmd.Process.Signal(syscall.SIGSTOP) }
+// pause, VM migration or swap storm a node never notices itself. It returns once the process stands still:
+// the kernel stops the threads one by one, a moment after the signal, and until then they go on answering.
+func (n *Node) Freeze() error {
+	if err := n.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(100 * time.Microsecond) {
+		still, err := standsStill(n.Pid())
+		if still || err != nil {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("nodeproc: %s still runs 10 s after SIGSTOP", n.Name())
+		}
+	}
+}
 
 // Thaw resumes a frozen process (SIGCONT). It wakes up believing no time has passed.
 func (n *Node) Thaw() error { return n.cmd.Process.Signal(syscall.SIGCONT) }

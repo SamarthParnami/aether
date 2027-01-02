@@ -79,16 +79,18 @@ func TestNodeTermDrainsAndExitsZero(t *testing.T) {
 
 func TestNodeFreezeSilencesItUntilThaw(t *testing.T) {
 	n := start(t, nil)
-	if err := n.Freeze(); err != nil {
-		t.Fatal(err)
-	}
-	c := &http.Client{Timeout: time.Second}
-	if resp, err := c.Get("http://" + n.HTTP + "/readyz"); err == nil {
-		_ = resp.Body.Close()
-		t.Fatal("a frozen node answered /readyz")
-	}
-	if err := n.Thaw(); err != nil {
-		t.Fatal(err)
+	c := &http.Client{Timeout: 50 * time.Millisecond}
+	for range 50 {
+		if err := n.Freeze(); err != nil {
+			t.Fatal(err)
+		}
+		if resp, err := c.Get("http://" + n.HTTP + "/readyz"); err == nil {
+			_ = resp.Body.Close()
+			t.Fatal("a frozen node answered /readyz")
+		}
+		if err := n.Thaw(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	deadline := time.Now().Add(soon)
 	for !n.Ready() {
