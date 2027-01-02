@@ -15,7 +15,6 @@ configMapGenerator:
     literals:
       - AETHER_LOG_LEVEL=debug
       - AETHER_JWT_ISSUER=https://auth.dev.example.com/
-      - AETHER_JWT_JWKS_URL=https://auth.dev.example.com/.well-known/jwks.json
 
 patches:
   - target:

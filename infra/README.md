@@ -223,7 +223,7 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
   (`eks.amazonaws.com/capacityType`). NotIn also matches nodes without the label. On-demand costs
   ≈ $42/mo more at 1,000 classes and saves a reclaim-driven owner failover at peak.
 - **Graviton in prod** (`kubernetes.io/arch In [arm64]`, §4 #10: c7g is 45% cheaper than c7i).
-  The image must be published for `linux/arm64` (see Contract gaps).
+  The image must be published for `linux/arm64` (see "Redis and the image").
 - **Sizes in Mi/Gi only**, whole numbers; memory request = limit; no CPU limit (CFS throttling
   would stall the drain and the heartbeats); `GOMEMLIMIT` ≈ 90% of the limit.
 - **Env per NODE-CONTRACT** from a generated ConfigMap (`base/node.env`; a change rolls the pods),
@@ -243,7 +243,7 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
   rooms until it releases their leases. Gateways dial the pod IP from the lease, not the Service.
 - **NetworkPolicy:** the WebSocket port from anywhere (the NLB), the RPC port only from aether-node
   pods, the metrics port (9091, `AETHER_METRICS_ADDR`) only from the `monitoring` namespace.
-  Egress stays open (DynamoDB, the JWKS endpoint, DNS, peer RPC, the cache). **The cluster must
+  Egress stays open (DynamoDB, DNS, peer RPC, the cache). **The cluster must
   enforce NetworkPolicy** — the VPC CNI with `enableNetworkPolicy=true`, or Calico/Cilium. The
   owner RPC on 9090 is unauthenticated h2c, and this policy is its only guard; on a CNI that does
   not enforce it, any pod in the cluster can call `Commit` on any room.
@@ -301,9 +301,9 @@ One Deployment, because one binary is both gateway and room owner (design 05 §2
 - **NAT: one gateway per AZ** (≈ $137/mo flat with the EIPs and image pulls, docs/09-cost.md
   §3.4). The single-NAT alternative saves ≈ $89/mo, but when the NAT's AZ fails the other two AZs
   lose egress too: Karpenter cannot pull images for the new nodes that re-homed rooms need,
-  exactly during an AZ loss, and JWKS refreshes fail. On a VPC shared with other workloads the
+  exactly during an AZ loss. On a VPC shared with other workloads the
   three NATs usually already exist ($0 incremental). With the DynamoDB gateway endpoint, NAT
-  carries image pulls, the JWKS fetch and credential refresh (STS or EKS Auth) — no DynamoDB
+  carries image pulls and credential refresh (STS or EKS Auth) — no DynamoDB
   traffic.
 - **The DynamoDB gateway endpoint** on the private route tables (Terraform, above).
 - Optional, not done: an S3 gateway endpoint (also free) takes ECR image-layer pulls off NAT.
@@ -426,7 +426,7 @@ CI runs the same script in the `infra` job (informational, not a required check)
 Not done here, each owned elsewhere or waiting on a decision:
 
 1. **Multi-arch image** (release / binary lane): prod runs on Graviton, so the image must be
-   published for `linux/arm64` (and `linux/amd64` for x86 dev clusters). See the contract gaps
+   published for `linux/arm64` (and `linux/amd64` for x86 dev clusters). See "Redis and the image"
    below.
 2. **`AETHER_ZONE`**: `""` until the cluster enables KEP-4742 (`PodTopologyLabelsAdmission`), then
    the existing downward-API env carries the AZ with no change here. Before that, the binary can
@@ -469,15 +469,17 @@ None of this has been done; each step needs the owner's AWS access.
    (see `examples/`) from a secret store; publish an arm64 image and set its tag in
    `base/kustomization.yaml`.
 
-### Contract gaps to close in the binary
+### Redis and the image
 
-ElastiCache here requires TLS and, on the node shape, AUTH, but the runtime contract has only
-`AETHER_REDIS_ADDR`. The redisfanout client already has `NewURL("rediss://…")`; the binary needs
-a way to build that URL without putting the token in an env var. The names below are **proposed**
-(not in #74): `AETHER_REDIS_TLS=true` and `AETHER_REDIS_PASSWORD_FILE=<file synced from the
-Secrets Manager secret>`; `policy_check.py` already knows them and requires both whenever
-`AETHER_REDIS_ADDR` is set. Until the binary has them, run with `AETHER_REDIS_ADDR` empty (direct
-push + log poll), which the contract already supports and the cost model recommends.
+`aether-node` serves everything these manifests set: JWT sign-in, the DynamoDB store and Redis with
+TLS and AUTH. To switch the fan-out cache on, set `AETHER_REDIS_ADDR` to the Terraform `redis_addr`
+output, `AETHER_REDIS_TLS=true` and `AETHER_REDIS_PASSWORD_FILE` to a file synced from the Secrets
+Manager secret; `policy_check.py` requires the last two with the first. Until then it stays empty:
+direct push and the log poll, which the cost model recommends at launch.
+
+The prod overlay runs on Graviton, so the release must publish a `linux/arm64` (ideally multi-arch)
+image. The Dockerfile (`go/cmd/aether-node`) cross-compiles for both, and CI builds both without
+pushing them.
 
 #74's binary does not serve this deployment yet: it parses and validates, then refuses with
 `errNotWired` ("not available in this build yet"), `AETHER_AUTH_MODE=jwt`, `AETHER_STORE=dynamodb`

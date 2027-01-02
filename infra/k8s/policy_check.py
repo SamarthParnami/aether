@@ -33,9 +33,9 @@ KNOWN_ENV = {
     "AETHER_LEASE_TTL", "AETHER_DRAIN_TIMEOUT", "AETHER_HEARTBEAT_INTERVAL", "AETHER_MEMBERSHIP_TTL",
     "AETHER_VIEW_REFRESH", "AETHER_DRAIN_CLOSE_SPREAD", "AETHER_RPC_TIMEOUT", "AETHER_MAX_ROOMS",
     "AETHER_RPC_MAX_STREAMS", "AETHER_LOG_LEVEL", "AETHER_LOG_FORMAT", "AETHER_LOG_RETENTION",
-    "AETHER_METRICS_ADDR",
-    # Proposed for the Redis TLS/AUTH contract gap (infra/README.md); not in #74 yet.
-    "AETHER_REDIS_TLS", "AETHER_REDIS_PASSWORD_FILE",
+    "AETHER_METRICS_ADDR", "AETHER_REDIS_TLS", "AETHER_REDIS_PASSWORD_FILE", "AETHER_ALLOWED_ORIGINS",
+    "AETHER_PRESENCE_INTERVAL", "AETHER_PRESENCE_INTERVAL_MIN", "AETHER_PRESENCE_INTERVAL_MAX",
+    "AETHER_SECRETS_FILE", "AETHER_SIGNING_KEYS_FILE", "AETHER_SIGN_IN_REFRESH", "AETHER_TOKEN_ADDR",
     "POD_NAME", "POD_IP", "GOMEMLIMIT",
 }
 METRICS_PORT = 9091
@@ -331,9 +331,8 @@ class Checker:
         admin = config.get("AETHER_ADMIN_ADDR", "")
         if admin and not re.match(r"^(127\.0\.0\.1|localhost|\[::1\]):[0-9]+$", admin):
             self.fail("env", f"AETHER_ADMIN_ADDR must bind loopback only, got {admin!r}")
-        jwks = config.get("AETHER_JWT_JWKS_URL", "")
-        if jwks and (not jwks.startswith("https://") or "@" in jwks.split("/", 3)[2]):
-            self.fail("auth", "AETHER_JWT_JWKS_URL must be https:// with no credentials in it")
+        if config.get("AETHER_JWT_JWKS_URL"):
+            self.fail("auth", "aether-node does not fetch a JWKS yet and refuses to start: use AETHER_JWT_PUBLIC_KEY_FILE")
         if config.get("AETHER_REDIS_ADDR") and (config.get("AETHER_REDIS_TLS") != "true" or not config.get("AETHER_REDIS_PASSWORD_FILE")):
             self.fail("env", "AETHER_REDIS_ADDR needs AETHER_REDIS_TLS=true and AETHER_REDIS_PASSWORD_FILE (the cache requires TLS + AUTH)")
         if config.get("AETHER_METRICS_ADDR") != f":{METRICS_PORT}":

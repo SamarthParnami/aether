@@ -98,7 +98,8 @@ MORE_MUTATIONS = [
     ("netpol", "port range", lambda d: find(d, "NetworkPolicy")["spec"]["ingress"].append(
         {"ports": [{"port": 9000, "endPort": 9100, "protocol": "TCP"}]})),
     ("env", "admin port on every interface", lambda d: config(d).update(AETHER_ADMIN_ADDR=":6060")),
-    ("auth", "credentials in the JWKS URL", lambda d: config(d).update(AETHER_JWT_JWKS_URL="https://u:p@auth.example.com/jwks")),
+    ("auth", "a key source that the binary does not serve", lambda d: (config(d).pop("AETHER_JWT_PUBLIC_KEY_FILE"),
+        config(d).update(AETHER_JWT_JWKS_URL="https://auth.example.com/jwks"))),
     ("env", "lease TTL too short to renew", lambda d: config(d).update(AETHER_LEASE_TTL="1s")),
     ("env", "plain Redis without TLS/AUTH", lambda d: config(d).update(AETHER_REDIS_ADDR="redis.example.internal:6379")),
     ("env", "zone hard-coded", lambda d: env_entry(d, "AETHER_ZONE").update(value="ap-south-1a") or env_entry(d, "AETHER_ZONE").pop("valueFrom")),
