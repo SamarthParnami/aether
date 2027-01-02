@@ -6,7 +6,7 @@
 // received (and whether it applied it), every commit it submitted and saw confirmed, and its final
 // materialized state once the scenario is quiet. Drivers in any language emit the same records as
 // JSON lines (one [Record] per line), so the Go driver, the TypeScript driver over the real
-// @aether/client, and an old-revision client are all checked by the same code.
+// @aether-rt/client, and an old-revision client are all checked by the same code.
 //
 // Bodies travel as protobuf-encoded aether.v1.EventBody bytes (base64 in JSON). The checker compares
 // them by decoding and proto.Equal, never byte-for-byte, so Go and TypeScript serializers may
