@@ -105,19 +105,12 @@ start_services() {
   fi
 }
 
-# render stages #104's infra/k8s (from this checkout when present, else from K8S_BASE_REF) next to
-# a copy of the overlay, so the overlay's ../../../infra/k8s/base resolves and nothing is written
+# render stages this checkout's infra/k8s next to a copy of the overlay, so the overlay's ../../../infra/k8s/base resolves and nothing is written
 # into the repo, then writes the per-run local.env.
 render() {
   local r=$STATE/render
   rm -rf "$r" && mkdir -p "$r/test/k8slocal"
-  if [ -d "$REPO/infra/k8s/base" ]; then
-    cp -r "$REPO/infra" "$r/infra"
-    echo "K8S_BASE=$REPO/infra/k8s" >>"$STATE/ports.env"
-  else
-    git -C "$REPO" archive "$K8S_BASE_REF" infra/k8s | tar -x -C "$r" || die "no infra/k8s in $K8S_BASE_REF"
-    echo "K8S_BASE=$K8S_BASE_REF@$(git -C "$REPO" rev-parse --short "$K8S_BASE_REF")" >>"$STATE/ports.env"
-  fi
+  mkdir "$r/infra" && cp -r "$REPO/infra/k8s" "$r/infra/k8s"
   cp -r "$HERE/overlay" "$r/test/k8slocal/overlay"
   {
     echo "AETHER_STORE=$NODE_STORE"
@@ -127,7 +120,7 @@ render() {
     echo "AETHER_ALLOW_DEV_AUTH=1"
     echo "AETHER_JWT_ISSUER="
     echo "AETHER_JWT_AUDIENCE="
-    echo "AETHER_JWT_JWKS_URL="
+    echo "AETHER_JWT_PUBLIC_KEY_FILE="
   } >"$r/test/k8slocal/overlay/local.env"
   "$KUBECTL" kustomize "$r/test/k8slocal/overlay" >"$STATE/manifests.yaml" || die "kustomize"
 }
@@ -188,8 +181,7 @@ timed_rollout() {
 
 # scrape_metrics OUT: every METRICS_EVERY s, each pod's aether_* series from its metrics port
 # (9091 on the pod IP) into OUT/metrics/<pod>/<unix>.prom. Takeovers (lease claims won/lost) and
-# DynamoDB trouble (append conflicts/errors, heartbeat errors) come from these: the log rows carry
-# epoch 0 until fencing epochs land, so the checker cannot count takeovers itself.
+# DynamoDB trouble (append conflicts/errors, heartbeat errors) come from these.
 scrape_metrics() {
   local dir=$1/metrics ts pod ip
   while :; do
@@ -243,9 +235,8 @@ classes_bin() {
     echo "$CLASSES_BIN"
     return
   fi
-  # Needs test/chaos with the Go client and checker (#93, #96).
   (cd "$HERE/classes" && GOWORK=off GOTOOLCHAIN=local nice -n 10 go build -o "$STATE/bin/classes" .) >&2 ||
-    die "build classes (needs test/chaos/clients/goclient from #96; or set CLASSES_BIN)"
+    die "build classes"
   echo "$STATE/bin/classes"
 }
 

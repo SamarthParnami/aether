@@ -1,7 +1,7 @@
 // Command classes runs live classes through a load balancer while something disruptive happens
 // (a rolling update), then checks the result against the durable log with the chaos checker.
 //
-// Each of -rooms rooms gets -clients Go chaos clients (#96, test/chaos/clients/goclient) that
+// Each of -rooms rooms gets -clients Go chaos clients (test/chaos/clients/goclient) that
 // commit a key/value set every -interval, reconnect and resume on any drop. When $out/stop appears
 // (or on SIGTERM) they stop committing; the driver waits until every commit is confirmed and every
 // client sits at its room's head, reads the log from DynamoDB Local and runs check.Check (I1-I5:

@@ -1,4 +1,4 @@
-# Local overlay for test/k8slocal: #104's base (infra/k8s/base) run by the local control plane and
+# Local overlay for test/k8slocal: infra/k8s/base run by the local control plane and
 # the process kubelet. It swaps only what must differ on one machine; everything else (strategy,
 # probes, grace, spread, PDB, Pod Security label) is the base as written.
 #

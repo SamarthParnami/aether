@@ -2,9 +2,9 @@
 
 The question this answers: **does a `kubectl rollout restart` (or an image change) of the repo's own
 Deployment lose, duplicate or reorder anything for classes that are running?** It runs the real
-Kubernetes control plane, applies `infra/k8s` (#104) through a small local overlay, runs every pod as
+Kubernetes control plane, applies `infra/k8s` through a small local overlay, runs every pod as
 a local `aether-node` process, and drives live classes through a load balancer during the rollout.
-The chaos checker (#93) then judges I1–I5 against the DynamoDB log.
+The chaos checker (test/chaos/check) then judges I1–I5 against the DynamoDB log.
 
 It needs no root, no containers and no network namespaces. The only network access is the first
 download of the pinned release binaries, into `~/sdk/k8s/bin`, outside the repo.
@@ -30,9 +30,7 @@ latency, reconnects, Nacks), `latency.tsv` (worst commit latency per second), `h
 `classes.log`, `lb-stats.json` (each endpoint change with its time), `events.txt`, and
 `metrics/<pod>/<unix>.prom` (each pod's `aether_*` series every `METRICS_EVERY` s, default 5) with
 `metrics-summary.json` (each counter's increase over the run, summed over pods: lease claims won and
-lost, append conflicts and errors, drain closes). The log rows carry epoch 0 until fencing epochs
-land, so the checker cannot count takeovers itself; the lease counters can. Each run is
-also one row of `$STATE/results.tsv`. Pod logs are in `$STATE/pods/<ns>_<pod>_<uid>/<container>.log`.
+lost, append conflicts and errors, drain closes). Each run is also one row of `$STATE/results.tsv`. Pod logs are in `$STATE/pods/<ns>_<pod>_<uid>/<container>.log`.
 
 Knobs: `NODE_SRC` (checkout to build the node from), `IMAGES_DIR` (prebuilt `aether-node-a`/`-b`),
 `NODE_STORE` (`dynamodb`, or `memory` with `REPLICAS=1` for a bring-up only: state dies with
@@ -40,8 +38,7 @@ each pod), `REPLICAS`, `REDIS=1` (local redis-server, `AETHER_REDIS_ADDR`), `ROO
 `INTERVAL`, `MAX_OUTSTANDING` (a client skips its tick while this many of its commits are
 unconfirmed, default 3; 0 = no cap), `SETTLE` (how long the driver waits for the last
 confirmations), `WARMUP`, `COOLDOWN`, `DEADLINE`/`RUN_BUDGET` (start no run that would end after
-the unix time `DEADLINE`), `CLASSES_BIN`, `TOOLS_DIR` (prebuilt `proclet`/`k8slb`), `K8S_BASE_REF` (where `infra/k8s` comes from while
-#104 is unmerged; default `origin/chore/infra-k8s`).
+the unix time `DEADLINE`), `CLASSES_BIN`, `TOOLS_DIR` (prebuilt `proclet`/`k8slb`).
 
 ## Pieces
 
@@ -50,8 +47,8 @@ the unix time `DEADLINE`), `CLASSES_BIN`, `TOOLS_DIR` (prebuilt `proclet`/`k8slb
 | control plane | etcd v3.7.5, kube-apiserver / kube-controller-manager (`--controllers=*`) / kube-scheduler v1.38.0, release binaries with checked sha256, on 127.0.0.1, random ports. A throwaway openssl CA; one admin client cert (`system:masters`) is used by every component (no Node authorizer). |
 | [`proclet/`](proclet) | a process kubelet. It registers the Nodes (zone labels, capacity, Ready, Lease heartbeat) and runs every container of the pods bound to them as a local process (image → binary map). It resolves env (`value` with `$(VAR)`, `configMapKeyRef`, `secretKeyRef`, `fieldRef`, `resourceFieldRef`, `envFrom`), materializes secret/configMap/emptyDir volumes, and runs the startup/readiness/liveness probes (`httpGet`, `tcpSocket`). It restarts per `restartPolicy` with the kubelet's back-off and writes pod status (phase, conditions, `podIP`, `containerStatuses`). Graceful deletion is preStop, then SIGTERM to the process group, the grace period, SIGKILL, and a delete with grace 0. |
 | [`cmd/k8slb`](cmd/k8slb) | a userspace TCP load balancer, the stand-in for kube-proxy / the NLB. It watches the Service's EndpointSlices and sends each new connection to a **ready** endpoint, round robin. It never cuts an established connection; the node's own drain closes those, as in production. |
-| [`overlay/`](overlay) | the local kustomize overlay over #104's base, which it does not change. |
-| [`classes/`](classes) | the class driver: #96's Go chaos clients plus #93's checker (its own module). |
+| [`overlay/`](overlay) | the local kustomize overlay over `infra/k8s/base`, which it does not change. |
+| [`classes/`](classes) | the class driver: the Go chaos clients and the checker of `test/chaos` (its own module). |
 
 ### Choices forced by the machine
 
@@ -76,7 +73,7 @@ the unix time `DEADLINE`), `CLASSES_BIN`, `TOOLS_DIR` (prebuilt `proclet`/`k8slb
 
 ## Which manifest features are effective here
 
-| feature (#104 base) | locally | why |
+| feature (of `infra/k8s/base`) | locally | why |
 |---|---|---|
 | RollingUpdate maxSurge 1 / maxUnavailable 0, minReadySeconds 20, progressDeadlineSeconds | **yes** | the real Deployment controller. minReadySeconds counts from the Ready condition's lastTransitionTime that the proclet writes. |
 | terminationGracePeriodSeconds 40 | **yes** | the proclet sends SIGTERM, then SIGKILL at the deadline |

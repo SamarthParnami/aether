@@ -5,7 +5,7 @@
 # balancer in front of the Service's ready endpoints. No containers, no root, no network access
 # beyond downloading the pinned release binaries once. See README.md.
 #
-#   test/k8slocal/run.sh up        # control plane + proclet + LB + #104's manifests (local overlay)
+#   test/k8slocal/run.sh up        # control plane + proclet + LB + infra/k8s (local overlay)
 #   test/k8slocal/run.sh rollout   # classes through the LB, rollout restart + image change, check I1-I5
 #   test/k8slocal/run.sh status    # what runs, pids, ports
 #   test/k8slocal/run.sh kubectl … # kubectl against the local cluster
@@ -18,7 +18,6 @@
 #   NODE_STORE       memory | dynamodb (default dynamodb; memory only makes sense with REPLICAS=1)
 #   REPLICAS         default 3
 #   REDIS            1 = start a local redis-server and set AETHER_REDIS_ADDR (default 0)
-#   K8S_BASE_REF     git ref holding infra/k8s when this checkout has none (default origin/chore/infra-k8s)
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -30,7 +29,6 @@ NODE_SRC=${NODE_SRC:-$REPO}
 NODE_STORE=${NODE_STORE:-dynamodb}
 REPLICAS=${REPLICAS:-3}
 REDIS=${REDIS:-0}
-K8S_BASE_REF=${K8S_BASE_REF:-origin/chore/infra-k8s}
 NS=aether
 DEPLOY=aether-node
 
