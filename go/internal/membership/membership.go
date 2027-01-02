@@ -337,11 +337,13 @@ func splitmix64(x uint64) uint64 {
 // Deregister drains by EPOCH, not by time, so a drainer whose clock lags still drains
 // immediately; its now only sets when the drained row's retention starts.
 //
-// # Reaping belongs to a sweeper on one trusted clock, never to a call
+// # Reaping belongs to a sweeper on a real clock, never to a call
 //
 // Lapsed and drained rows are kept for a retention (DefaultRetention) and then deleted by a
-// sweeper with its own clock: DynamoDB's TTL deleter, on AWS time, for the durable registry;
-// Memory.Reap for the in-memory one. No Registry method ever deletes a row. Every method takes the
+// sweeper on a real clock: for the durable registry, dynamo's Sweep, which every node runs about
+// hourly with RunSweeper and which judges expiry on DynamoDB's clock (never later than the
+// response's Date header, so one node with a fast clock cannot sweep the fleet), with DynamoDB's
+// TTL deleter (on AWS time, days late) as the backstop; Memory.Reap for the in-memory one. No Registry method ever deletes a row. Every method takes the
 // caller's now, and a caller's clock can be wrong by hours — a View that reaped against a reader
 // running two hours ahead would delete every live row in the fleet, and every honest node's next
 // heartbeat would then be refused: one skewed reader would become a fleet-wide outage. So a row
@@ -437,6 +439,9 @@ type SupersededError struct {
 }
 
 func (e *SupersededError) Error() string {
+	if e == nil {
+		return "membership: superseded (no registration recorded)"
+	}
 	return fmt.Sprintf("membership: node %q epoch %d is superseded by epoch %d at %q", e.NodeID, e.Epoch,
 		e.Current.Epoch, e.Current.Node.Addr)
 }
@@ -450,7 +455,22 @@ func (e *SupersededError) Is(target error) bool {
 // the registration that superseded it is drained, has lapsed by now (the caller's clock), or is
 // published at addr — the caller's own Register, landed after the call had given up. Otherwise
 // another process is serving under the id, and the caller must not Register or Deregister it.
+// A nil *SupersededError carries no registration, and MayReclaim answers false.
+//
+// It ASSUMES an Addr is an IP:port that only one live process can hold, so "published at addr"
+// can only mean the caller itself. A live registration at any other addr under the caller's id
+// therefore means two processes were given one node id, a misconfiguration: log and alert, then
+// exit, never fight over the row.
+//
+// The lapse test is on the caller's clock. A caller whose clock leads the holder's by more than
+// the holder's remaining TTL (as little as about 4s at the binary's defaults: a 6s TTL renewed
+// every 2s) sees a live
+// holder as lapsed and may reclaim the id once. That converges: the holder's next heartbeat is
+// superseded, it sees a live registration at an addr not its own, and it exits.
 func (e *SupersededError) MayReclaim(addr string, now time.Time) bool {
+	if e == nil {
+		return false
+	}
 	c := e.Current
 	return c.Drained || !now.Before(c.Expiry) || c.Node.Addr == addr
 }
