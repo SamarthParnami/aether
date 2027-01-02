@@ -20,8 +20,11 @@ func dieWithParent(cmd *exec.Cmd) {
 // standsStill reports whether every thread of process pid is stopped.
 func standsStill(pid int) (bool, error) {
 	stats, err := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", pid))
-	if err != nil || len(stats) == 0 {
-		return false, fmt.Errorf("nodeproc: no threads of process %d in /proc (%v)", pid, err)
+	if err != nil {
+		return false, err
+	}
+	if len(stats) == 0 {
+		return false, fmt.Errorf("nodeproc: no threads of process %d in /proc", pid)
 	}
 	for _, stat := range stats {
 		b, err := os.ReadFile(stat)
