@@ -73,26 +73,47 @@ func newDynamoDB(ctx context.Context, cfg Config, log *slog.Logger) (*dynamodb.C
 // node-month. This wiring adds the startup probe — 4 reads (≈ 4 RRU, $0.0000006) per process
 // start, nothing at fleet scale — and shares one HTTP pool among the three adapters instead of
 // opening three (fewer TLS handshakes to the DynamoDB endpoint, no cost difference).
-func dynamoBackends(ctx context.Context, cfg Config, log *slog.Logger) (Backends, error) {
+func dynamoBackends(ctx context.Context, cfg Config, sweepEvery time.Duration, log *slog.Logger) (Backends, error) {
 	db, err := newDynamoDB(ctx, cfg, log)
 	if err != nil {
 		return Backends{}, err
 	}
+	members := membershipdynamo.New(db, cfg.DynamoDB.MembershipTable)
 	b := Backends{
 		Log: dynamolog.New(db, dynamolog.Tables{Log: cfg.DynamoDB.LogTable, Snapshots: cfg.DynamoDB.SnapshotTable},
 			dynamolog.WithRetention(cfg.LogRetention)),
 		Coord:     coorddynamo.New(db, cfg.DynamoDB.LeaseTable),
-		Members:   membershipdynamo.New(db, cfg.DynamoDB.MembershipTable),
+		Members:   members,
 		Fanout:    fanout.NewMemory(),
 		Ephemeral: fanout.NewMemoryEphemeral(),
 	}
-	// TODO(#136): once membership.RunSweeper lands, delete dead member rows hourly instead of
-	// waiting days for DynamoDB TTL, stopped by b.Close:
-	//   go membership.RunSweeper(ctx, membership.DefaultSweepInterval, reg.Sweep, report)
 	if err := probeStore(ctx, b, cfg); err != nil {
 		return Backends{}, err
 	}
+	stop := startSweeper(members.Sweep, sweepEvery, log)
+	b.Close = func(context.Context) error { stop(); return nil }
 	return b, nil
+}
+
+// startSweeper deletes dead member rows every so often (membership.RunSweeper; 0 is its default, about
+// hourly) until the returned stop is called (idempotent), which also ends a sweep that is under way.
+// A sweep that fails costs nothing but time: the next one, another node's or DynamoDB's TTL gets the rows.
+func startSweeper(sweep membership.SweepFunc, every time.Duration, log *slog.Logger) (stop func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		membership.RunSweeper(ctx, every, sweep, func(deleted int, err error) {
+			switch {
+			case ctx.Err() != nil: // stopped
+			case err != nil:
+				log.Warn("dead membership rows were not all deleted", "deleted", deleted, "err", err)
+			case deleted > 0:
+				log.Info("deleted dead membership rows", "deleted", deleted)
+			}
+		})
+	}()
+	return func() { cancel(); <-done }
 }
 
 // probeRoom is the room the startup probe reads. It holds spaces, which gateway.ValidRoomID refuses,

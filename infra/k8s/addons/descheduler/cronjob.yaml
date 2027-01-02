@@ -1,0 +1,59 @@
+# Every 2 minutes, one short-lived pod (upstream kubernetes/cronjob/cronjob.yaml, release-1.37).
+# Cost: 100m / 128Mi for a few seconds per run ≈ $0.1/mo — effectively free. Gain: after a
+# zone-blind scale-down or rollout, an AZ that fell to 0 or to skew ≥ 2 is re-filled within ~2.5
+# minutes, instead of staying uneven (and, at 0, out of the NLB's DNS) until the next rollout.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: descheduler
+  namespace: kube-system
+spec:
+  schedule: "*/2 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 110
+      template:
+        spec:
+          priorityClassName: system-cluster-critical
+          serviceAccountName: descheduler
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: descheduler
+              image: registry.k8s.io/descheduler/descheduler:v0.37.0
+              command:
+                - /bin/descheduler
+              args:
+                - --policy-config-file
+                - /policy-dir/policy.yaml
+                - --v
+                - "3"
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  memory: 128Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                privileged: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              volumeMounts:
+                - name: policy
+                  mountPath: /policy-dir
+                  readOnly: true
+          volumes:
+            - name: policy
+              configMap:
+                name: descheduler-policy
