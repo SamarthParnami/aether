@@ -60,9 +60,9 @@ func TestRelayRecoversAfterFailover(t *testing.T) {
 
 	// Failover: A hands off and dies; B takes over with a post-failover commit (same shared log).
 	//
-	// Drain before releasing, as preStop does. (Not load-bearing for the handoff any more: Tail's
-	// poll renews only a lease this node still holds, so A's still-running relay Tail cannot re-take
-	// the room Release just handed back — see TestTailTickDoesNotRetakeAReleasedRoom.)
+	// Drain before releasing, as preStop does. (Not load-bearing for the handoff any more: Release ends
+	// the relay's Tail on A, and a Tail's poll renews only a lease this node still holds — see
+	// TestTailTickDoesNotRetakeAReleasedRoom.)
 	a.SetDraining(true)
 	if err := a.Release(bg, "room"); err != nil {
 		t.Fatalf("A Release: %v", err)

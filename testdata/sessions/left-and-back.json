@@ -1,0 +1,51 @@
+{
+  "why": "Somebody leaves a room before the join is answered, and joins again: the first answer is not for them.",
+  "do": [
+    {"join":"a"},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"2","snapshot":{"roomSeq":"2","state":{}}}}},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"2","snapshot":{"roomSeq":"2","state":{}}}}},
+    {"says":{"error":{"code":"UNAVAILABLE","message":"why","roomId":"b","reason":"ERROR_REASON_JOIN_AGAIN"}}},
+    {"wait":100},
+    {"leave":"b"},
+    {"join":"b"},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"3","snapshot":{"roomSeq":"3","state":{}}}}},
+    {"says":{"event":{"roomId":"b","roomSeq":"4","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":1}}}}},
+    {"says":{"joined":{"roomId":"b","clientId":"me","currentSeq":"9","snapshot":{"roomSeq":"9","state":{}}}}},
+    {"says":{"event":{"roomId":"b","roomSeq":"10","originClientId":"ola","body":{"slideSet":{"deckId":"d","slideIndex":2}}}}},
+    {"leave":"b"},
+    {"leave":"a"},
+    {"join":"a"},
+    {"wait":100},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"2","snapshot":{"roomSeq":"2","state":{}}}}}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [0,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [75,{"sends":{"join":{"roomId":"b","fromSeq":"2","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [100,{"sends":{"leave":{"roomId":"b"}}}],
+    [100,{"sends":{"join":{"roomId":"b","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [100,{"sends":{"leave":{"roomId":"b"}}}],
+    [100,"hangs up"],
+    [100,{"dials":"t1"}],
+    [100,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [100,"closed"],
+      [200,"in"]
+    ],
+    "b": [
+      [0,"in"],
+      [0,"waiting"],
+      [100,"closed"],
+      [100,"in"],
+      [100,{"slide":{"seq":10,"own":false,"deckId":"d","slideIndex":2}}],
+      [100,"closed"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]},"b":{"status":"closed","slide":{"deckId":"d","slideIndex":2},"muted":[],"raisedHands":[],"removed":[]}}
+}

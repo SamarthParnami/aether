@@ -1,0 +1,58 @@
+{
+  "name": "@aether-rt/server",
+  "version": "0.0.0",
+  "description": "Aether for your backend: sign your users in to live rooms, and act in them.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SamarthParnami/aether.git",
+    "directory": "packages/server"
+  },
+  "homepage": "https://github.com/SamarthParnami/aether/tree/main/packages/server#readme",
+  "bugs": "https://github.com/SamarthParnami/aether/issues",
+  "keywords": [
+    "aether",
+    "server",
+    "realtime",
+    "classroom",
+    "authentication"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "!dist/**/.tsbuildinfo"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -b tsconfig.esm.json tsconfig.cjs.json && node ../../scripts/write-dist-type-markers.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@aether-rt/client": "workspace:*",
+    "@aether-rt/protocol": "workspace:*",
+    "@bufbuild/protobuf": "^2.12.1"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

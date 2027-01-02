@@ -1,0 +1,63 @@
+{
+  "why": "A new token is slow to come. By the time it does, the connection is another one, and has its own.",
+  "do": [
+    {"join":"a"},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}},"tokenExpiresInSeconds":300}}},
+    {"tokens":"later"},
+    {"wait":232500},
+    {"drops":4401},
+    {"wait":100},
+    {"tokens":300},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","tokenExpiresInSeconds":300}}},
+    {"tokens":"later"},
+    {"wait":232500},
+    {"drops":1006},
+    {"wait":100},
+    {"tokens":"SECRET_REFUSED"},
+    {"tokens":300},
+    {"wait":1000},
+    {"join":"a"},
+    {"tokens":"later"},
+    {"drops":1006},
+    {"wait":12000},
+    {"tokens":300},
+    {"says":{"joined":{"roomId":"a","clientId":"me","currentSeq":"1","snapshot":{"roomSeq":"1","state":{}}}}},
+    {"wait":100}
+  ],
+  "wire": [
+    [0,"asks for a token"],
+    [0,{"dials":"t1"}],
+    [0,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [60000,{"sends":{"ping":{"id":"1"}}}],
+    [120000,{"sends":{"ping":{"id":"2"}}}],
+    [180000,{"sends":{"ping":{"id":"3"}}}],
+    [232500,"asks for a token"],
+    [232576,"asks for a token"],
+    [232600,{"dials":"t3"}],
+    [232600,{"sends":{"join":{"roomId":"a","fromSeq":"1","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [292600,{"sends":{"ping":{"id":"4"}}}],
+    [352600,{"sends":{"ping":{"id":"5"}}}],
+    [412600,{"sends":{"ping":{"id":"6"}}}],
+    [465094,"asks for a token"],
+    [465176,"asks for a token"],
+    [466200,"asks for a token"],
+    [466200,{"dials":"t4"}],
+    [466200,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [466350,{"dials":"t4"}],
+    [466350,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}],
+    [476350,"hangs up"],
+    [476501,{"dials":"t4"}],
+    [476501,{"sends":{"join":{"roomId":"a","sessionNonce":"nonce","shared":true,"withoutSignals":true}}}]
+  ],
+  "rooms": {
+    "a": [
+      [0,"in"],
+      [232500,"waiting"],
+      [232600,"live"],
+      [465100,"waiting"],
+      [465200,{"closed":"SECRET_REFUSED"}],
+      [478200,"in"]
+    ]
+  },
+  "end": {"a":{"status":"live","slide":null,"muted":[],"raisedHands":[],"removed":[]}}
+}
