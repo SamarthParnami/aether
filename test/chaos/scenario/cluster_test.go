@@ -211,7 +211,9 @@ func TestW10_RedisWipedAndKilled(t *testing.T) {
 func TestW11_DynamoDBSlow(t *testing.T) {
 	for _, seed := range seeds(t) {
 		t.Run(fmt.Sprint("seed=", seed), func(t *testing.T) {
-			c := NewCluster(t, ClusterConfig{Seed: seed})
+			// As often as the SDK re-sends. The other scenarios' 300 ms is less than one round trip here: the
+			// class would mostly wait for its own copies.
+			c := NewCluster(t, ClusterConfig{Seed: seed, CommitRetry: 2 * time.Second})
 			c.CommitAll(1)
 			c.Settle()
 			_, l := c.Owner()
