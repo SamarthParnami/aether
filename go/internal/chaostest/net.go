@@ -405,6 +405,9 @@ func (e *Endpoint) Do(req *http.Request) (*http.Response, error) {
 		if e.rng.Chance(f.CutStream) {
 			if c, ok := resp.Body.(*netBody); ok {
 				c.call.setTimer(time.AfterFunc(e.rng.Dur(f.StreamLife), func() {
+					if n.prof.Net().CutStream == 0 {
+						return // healed meanwhile: a cut that was planned before must not come after
+					}
 					n.count(func(s *NetStats) { s.StreamsCut++ })
 					c.call.reset()
 				}))
