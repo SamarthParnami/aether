@@ -719,6 +719,10 @@ func (c *Config) drainFloor() time.Duration { return c.viewWait() + c.DrainClose
 // reduced to it, and an https URL is refused rather than silently downgraded: the locator speaks
 // plaintext h2c only, and an operator who asked for TLS should learn that at startup.
 func normalizeAdvertise(raw string) (string, error) {
+	if i := strings.LastIndexByte(raw, '@'); i >= 0 {
+		// Before anything else looks at it, because their errors quote it: this one goes to the log.
+		return "", fmt.Errorf("%q: must be scheme://host:port with no credentials", "…"+raw[i:])
+	}
 	hostport := raw
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
@@ -728,7 +732,7 @@ func normalizeAdvertise(raw string) (string, error) {
 		if u.Scheme != "http" {
 			return "", fmt.Errorf("%q: only http:// is supported (owner RPC is plaintext h2c)", raw)
 		}
-		if u.Path != "" && u.Path != "/" || u.RawQuery != "" || u.User != nil {
+		if u.Path != "" && u.Path != "/" || u.RawQuery != "" {
 			return "", fmt.Errorf("%q: must be scheme://host:port with no path, query or credentials", raw)
 		}
 		hostport = u.Host

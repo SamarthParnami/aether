@@ -162,11 +162,26 @@ func Redis(tb testing.TB) string {
 	}
 	work := tb.TempDir()
 	return startOnFreePort(tb, "redis-server", redisServes, func(port int) *exec.Cmd {
-		cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1",
-			"--save", "", "--appendonly", "no", "--protected-mode", "no")
-		cmd.Dir = work
-		return cmd
+		return redisCommand(bin, work, port)
 	})
+}
+
+func redisCommand(bin, dir string, port int) *exec.Cmd {
+	cmd := exec.Command(bin, "--port", strconv.Itoa(port), "--bind", "127.0.0.1",
+		"--save", "", "--appendonly", "no", "--protected-mode", "no")
+	cmd.Dir = dir
+	return cmd
+}
+
+// reap waits for a started process. Its channel has the result once and is then closed, so that any number of
+// receivers learn of the exit.
+func reap(cmd *exec.Cmd) chan error {
+	exited := make(chan error, 1)
+	go func() {
+		exited <- cmd.Wait()
+		close(exited)
+	}()
+	return exited
 }
 
 // FreePort returns a TCP port that was free a moment ago on 127.0.0.1. Another process can still
@@ -199,8 +214,7 @@ func startOnFreePort(tb testing.TB, name string, serves func(addr string) error,
 		if err := cmd.Start(); err != nil {
 			unavailable(tb, fmt.Sprintf("start %s: %v", name, err))
 		}
-		exited := make(chan error, 1)
-		go func() { exited <- cmd.Wait() }()
+		exited := reap(cmd)
 		stop := func() {
 			_ = cmd.Process.Kill()
 			<-exited
@@ -311,23 +325,25 @@ func dynamoServes(addr string) error {
 	return nil
 }
 
-// redisServes sends PING to the redis at addr and requires +PONG.
-func redisServes(addr string) error {
+func redisServes(addr string) error { return redisDo(addr, "PING", "+PONG") }
+
+// redisDo sends one inline command to the redis at addr and requires the reply want.
+func redisDo(addr, cmd, want string) error {
 	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = c.Close() }()
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
-	if _, err := c.Write([]byte("PING\r\n")); err != nil {
+	if _, err := c.Write([]byte(cmd + "\r\n")); err != nil {
 		return err
 	}
 	line, err := bufio.NewReader(c).ReadString('\n')
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(line) != "+PONG" {
-		return fmt.Errorf("PING answered %q", strings.TrimSpace(line))
+	if strings.TrimSpace(line) != want {
+		return fmt.Errorf("%s answered %q", cmd, strings.TrimSpace(line))
 	}
 	return nil
 }

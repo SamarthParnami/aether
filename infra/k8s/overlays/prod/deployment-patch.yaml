@@ -1,0 +1,28 @@
+# Cost: one pod per node. Karpenter treats the preferred hostname anti-affinity as required when it
+# provisions, so each pod gets its own node: a c7g.large (2 vCPU / 4 GiB, Mumbai $0.0491/h ≈ $36/mo)
+# for a 1 vCPU / 2Gi pod, ≈ $36/pod-month, not the $18 of a vCPU-share. Gain: a node's death costs
+# one owner, not three (1/6 of the rooms at the floor instead of 1/2). Packing three pods per
+# c7g.xlarge ($18/pod) would save ≈ $107/mo at the floor of 6; it needs the anti-affinity and the
+# hostname spread dropped, and it triples a node failure's blast radius, so it is not taken.
+# There is no CPU limit, so a pod can use its node's spare vCPU; sizing the request to the node
+# (≈ 1.5 vCPU) waits for the capacity test (docs/09-cost.md §1 assumes 8,000 connections per
+# c7g.xlarge at ≤ 60% CPU; replace with a measured number). infra/README.md, follow-ups.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aether-node
+spec:
+  template:
+    spec:
+      containers:
+        - name: aether-node
+          env:
+            # ~90% of the memory limit: the Go GC works harder before the kernel OOM-kills.
+            - name: GOMEMLIMIT
+              value: 1840MiB
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 2Gi
