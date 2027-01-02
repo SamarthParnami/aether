@@ -72,10 +72,10 @@ jobs:
       # step after the tests uploads them, so a failed seed can be read without re-running it.
       AETHER_CHAOS_ARTIFACTS: ${{ github.workspace }}/chaos-artifacts
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the old-SDK client builds a pinned older revision from git history
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go/go.mod
           cache-dependency-path: |
@@ -89,7 +89,7 @@ jobs:
         run: buf generate
       # The TypeScript driver runs the real @aether-rt/client dist; the old-client driver builds the
       # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
       - run: corepack enable
@@ -119,7 +119,7 @@ jobs:
         run: go test -race -count=1 -timeout=25m ${{ matrix.tests }}
       - name: Upload the failing scenarios' histories
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: chaos-smoke-artifacts-${{ strategy.job-index }}
           path: chaos-artifacts/
@@ -166,10 +166,10 @@ jobs:
       # step after the tests uploads them, so a failed seed can be read without re-running it.
       AETHER_CHAOS_ARTIFACTS: ${{ github.workspace }}/chaos-artifacts
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # the old-SDK client builds a pinned older revision from git history
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go/go.mod
           cache-dependency-path: |
@@ -183,7 +183,7 @@ jobs:
         run: buf generate
       # The TypeScript driver runs the real @aether-rt/client dist; the old-client driver builds the
       # SDK at a pinned older revision with the same toolchain (needs full history: fetch-depth 0).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
       - run: corepack enable
@@ -213,7 +213,7 @@ jobs:
         run: go test -race -timeout=100m ${{ matrix.tests }}
       - name: Upload the failing scenarios' histories
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: chaos-nightly-artifacts-${{ strategy.job-index }}
           path: chaos-artifacts/
