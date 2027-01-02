@@ -209,7 +209,9 @@ async def test_calls_that_wait_for_a_token_together_fail_together(
     monkeypatch.setattr("aether_rt._client.TRY", 0.3)
     fake.never_answers()
     room = enter(fake.url, secret)("maths-7b")
-    errors = await asyncio.gather(*(failure(room.set_slide(**SLIDE)) for _ in range(12)))
+    # Not more: each call into Aether needs a thread, and a small machine has no more than five at
+    # once.
+    errors = await asyncio.gather(*(failure(room.set_slide(**SLIDE)) for _ in range(4)))
     assert {(err.code, err.retryable) for err in errors} == {("UNAVAILABLE", True)}
     assert sent(fake) == [TOKEN_PATH] * 2  # one try and a second one, for all of them
     await failure(room.set_slide(**SLIDE))
