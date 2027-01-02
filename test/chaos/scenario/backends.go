@@ -170,25 +170,25 @@ func (tb tables) create(ctx context.Context, db *dynamodb.Client) error {
 	return nil
 }
 
-// lease is one room's row in the lease table (NODE-CONTRACT: owner, addr, expiry_ms, token).
-type lease struct {
+// RoomLease is one room's row in the lease table (NODE-CONTRACT: owner, addr, expiry_ms, token).
+type RoomLease struct {
 	Owner    string
 	Addr     string
 	ExpiryMs int64
 	Token    uint64
 }
 
-// readLease reads the room's lease row straight from DynamoDB (zero lease: no row yet).
-func readLease(ctx context.Context, db *dynamodb.Client, table, room string) (lease, error) {
+// readLease reads the room's lease row straight from DynamoDB (the zero RoomLease: no row yet).
+func readLease(ctx context.Context, db *dynamodb.Client, table, room string) (RoomLease, error) {
 	out, err := db.GetItem(ctx, &dynamodb.GetItemInput{
 		TableName:      aws.String(table),
 		Key:            map[string]types.AttributeValue{"room_id": &types.AttributeValueMemberS{Value: room}},
 		ConsistentRead: aws.Bool(true),
 	})
 	if err != nil || out.Item == nil {
-		return lease{}, err
+		return RoomLease{}, err
 	}
-	var l lease
+	var l RoomLease
 	if v, ok := out.Item["owner"].(*types.AttributeValueMemberS); ok {
 		l.Owner = v.Value
 	}

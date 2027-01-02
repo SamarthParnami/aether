@@ -265,7 +265,7 @@ func (c *Cluster) Node(slot int) *nodeproc.Node {
 }
 
 // Lease reads the room's lease row (owner node id, fencing token) from DynamoDB itself.
-func (c *Cluster) Lease() lease {
+func (c *Cluster) Lease() RoomLease {
 	c.t.Helper()
 	ctx, cancel := context.WithTimeout(c.ctx, 10*time.Second)
 	defer cancel()
@@ -278,7 +278,7 @@ func (c *Cluster) Lease() lease {
 
 // Owner returns the slot whose current process holds the room's lease and the lease, waiting
 // until some live node holds it.
-func (c *Cluster) Owner() (int, lease) {
+func (c *Cluster) Owner() (int, RoomLease) {
 	c.t.Helper()
 	deadline := time.Now().Add(bound)
 	for {
@@ -295,7 +295,7 @@ func (c *Cluster) Owner() (int, lease) {
 
 // WaitTakeover waits until a node other than the holder of token holds the lease with a higher
 // token, and returns its slot and lease.
-func (c *Cluster) WaitTakeover(token uint64) (int, lease) {
+func (c *Cluster) WaitTakeover(token uint64) (int, RoomLease) {
 	c.t.Helper()
 	deadline := time.Now().Add(bound)
 	for {
@@ -664,7 +664,10 @@ func (c *Cluster) warmDynamo(ctx context.Context) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("dynamodb local still slow after %s (last round %s: %v)", bound, took, err)
+			if err == nil {
+				return fmt.Errorf("dynamodb local still slow after %s (last round %s)", bound, took)
+			}
+			return fmt.Errorf("dynamodb local still failing after %s (last round %s): %w", bound, took, err)
 		}
 	}
 }

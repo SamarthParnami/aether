@@ -149,7 +149,7 @@ func TestW25_WrongClassSignInIsDenied(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
 	defer cancel()
-	ws, resp, err := websocket.Dial(ctx, c.Proxy.URL()+"/v1/ws", &websocket.DialOptions{HTTPHeader: bearer(tok)})
+	ws, resp, err := websocket.Dial(ctx, c.Proxy.URL()+"/v1/ws", &websocket.DialOptions{HTTPHeader: bearer(tok)}) //nolint:bodyclose // the library closes it
 	if err != nil {
 		t.Fatalf("a genuine token for another class must sign in (the room check comes at join): %v (%v)", err, statusOf(resp))
 	}
@@ -228,7 +228,7 @@ func handshake(ctx context.Context, url string, h http.Header) (int, error) {
 		h = http.Header{}
 	}
 	h.Set(faultproxy.StreamHeader, "intruder")
-	ws, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: h})
+	ws, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: h}) //nolint:bodyclose // the library closes it
 	if err == nil {
 		_ = ws.CloseNow()
 		return http.StatusSwitchingProtocols, nil
