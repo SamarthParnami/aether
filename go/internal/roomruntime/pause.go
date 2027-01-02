@@ -26,10 +26,15 @@ import (
 //     gets through, in a fraction of a second. One that refuses everything is asked some 13 times a second and room at
 //     first, and about once a second after half a minute, however many people are in the room. Rooms that began to fail
 //     together spread out.
+//   - No pause of the Claims while the room's lease still runs. If it runs out, the room moves to another node or has
+//     to be fenced again, and everybody's stream ends: that costs the class a good deal more than the pause spares the
+//     table. A request needs a Claim only once the lease has TTL/2 or less left, so that is how long a class may ask at
+//     its own pace, which is some 200 times a second if it is refused in 5 ms.
 //   - What a request does in a pause. A write, a join or a new stream waits for the end of it, and of the next, for TTL/6
 //     in all, if its caller has the time (patiently). To send it away at once would cost it more: its client comes back
 //     after 2 s. On the connection of whoever writes, their cursors for that room wait behind it. Any other cursor is
-//     refused at once with the store's last error. Later it is worth nothing.
+//     refused at once with the store's last error. Later it is worth nothing. While the lease runs, it is the same
+//     after each Claim that was not answered, with TTL/96 to wait (askAgain).
 //   - A room keeps its copy when an Append goes unanswered (persist). It used to drop it and read the whole log
 //     again at the next write, from the very table that had just refused one. Now it reads what comes after
 //     the copy, which is that event or nothing (catchUp).
@@ -100,18 +105,25 @@ func (p *pause) running(now time.Time, ttl time.Duration) error {
 // pausedError is what a request gets in a pause. It is the store's last error, and reads as that on the wire.
 type pausedError struct {
 	left  time.Duration // of the pause
-	fails int
+	fails int           // 0 if it is no pause (askAgain)
 	err   error
 }
 
 func (e *pausedError) Error() string {
+	if e.fails == 0 {
+		return e.err.Error()
+	}
 	return fmt.Sprintf("not asked again yet, after %d failures: %v", e.fails, e.err)
 }
 
 func (e *pausedError) Unwrap() error { return e.err }
 
+// askAgain is what a request gets whose Claim was not answered while the room's lease still runs. Nobody else is held
+// up; the request itself asks again in a moment if it is one that waits (patiently).
+func (r *Runtime) askAgain(err error) error { return &pausedError{left: max(r.ttl/96, 1), err: err} }
+
 // patiently runs a request, and while that meets a pause, waits until it is over and runs it again, for TTL/6 in all.
-// A request that met one has made no write yet, so none is made twice. Those that waited come all at once, one after the
+// A request that met one, or askAgain, has made no write yet, so none is made twice. Those that waited come all at once, one after the
 // other under the room's lock: if the first gets through, so do the others, and if not, they meet the next pause. It does
 // not wait if the caller will be gone by then, nor in a simulation (manualRenewal).
 func (r *Runtime) patiently(ctx context.Context, request func() error) error {
