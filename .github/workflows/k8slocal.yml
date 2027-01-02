@@ -43,4 +43,5 @@ jobs:
         working-directory: test/k8slocal/classes
         run: go vet ./...
       - name: The scripts
-        run: shellcheck --version && shellcheck -x test/k8slocal/run.sh
+        working-directory: test/k8slocal
+        run: shellcheck --version && shellcheck -x run.sh
