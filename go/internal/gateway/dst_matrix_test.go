@@ -237,6 +237,8 @@ func (cl *mxCluster) setLink(f mxLinkFaults) { cl.mu.Lock(); cl.linkF = f; cl.mu
 
 // ---- owners ---------------------------------------------------------------------------------------
 
+// startOwner brings an owner (back) up. It comes back under the same node id, while aether-node takes a new one
+// at every start: a restart within the lease keeps the token here. What the dead one had is cut off.
 func (cl *mxCluster) startOwner(o *mxOwner) {
 	o.node = fmt.Sprintf("owner-%d", o.slot)
 	if o.version > 0 {
@@ -286,7 +288,7 @@ func (cl *mxCluster) killOwnerLocked(o *mxOwner, why string) {
 // killOwner kills o from a fault (a loop, a timer, or an armed kill firing inside the runtime) and
 // restarts it after restartAfter. An armed kill can fire just after the heal (it was taken from
 // the arm a moment before the heal disarmed it); the heal promised every node back, so such a late
-// kill restarts the node at once. It never blocks: an armed kill runs under the runtime's mutex.
+// kill restarts the node at once. It never blocks: an armed kill runs under the room's lock.
 func (cl *mxCluster) killOwner(o *mxOwner, restartAfter time.Duration) {
 	cl.mu.Lock()
 	late := !cl.chaosOn.Load()
