@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -21,11 +22,15 @@ func TestMain(m *testing.M) {
 
 // seeds is the seed list a scenario runs. AETHER_CHAOS_SEEDS selects it: "7" (that seed), "7,19"
 // (a list) or "1-200" (a range, the sweep). Unset, a scenario runs its pinned seeds (every seed
-// that ever failed it, kept for good) plus seeds 1 and 2.
+// that ever failed it, kept for good) plus seeds 1 and 2; under -short only the first of them.
 func seeds(t *testing.T, pinned ...uint64) []uint64 {
 	v := os.Getenv("AETHER_CHAOS_SEEDS")
 	if v == "" {
-		return append(pinned, 1, 2)
+		all := append(pinned, 1, 2)
+		if testing.Short() {
+			return all[:1]
+		}
+		return all
 	}
 	var out []uint64
 	for _, f := range strings.Split(v, ",") {
@@ -185,11 +190,19 @@ func TestW26_BrokenMessagesFromOneStudent(t *testing.T) {
 			if rep.Stats.Confirms != 3*5 {
 				t.Errorf("confirms = %d, want %d", rep.Stats.Confirms, 3*5)
 			}
+			for i, other := range c.Students[1:] {
+				if st := other.Stats(); st.Reconnects != 0 {
+					t.Errorf("student %d noticed: %+v", i+1, st)
+				}
+			}
+			if rep.Stats.Gaps != 0 {
+				t.Errorf("%d gaps, want none", rep.Stats.Gaps)
+			}
 		})
 	}
 }
 
-// W27: an oversized message (2 MiB, over the gateway's 1 MiB frame limit). The gateway must refuse
+// W27: an oversized message (2 MiB, over the gateway's frame limit). The gateway must refuse
 // it — close the sender's connection — without taking the node down; the sender resumes and
 // nothing it sent before or after is lost.
 func TestW27_OversizedMessage(t *testing.T) {
@@ -225,17 +238,28 @@ func TestW19W20_SlowClientInABusyRoom(t *testing.T) {
 	for _, seed := range seeds(t) {
 		t.Run(fmt.Sprint("seed=", seed), func(t *testing.T) {
 			const students = 16
-			c := New(t, Config{Seed: seed, Students: students, SlowRead: map[int]time.Duration{0: 5 * time.Millisecond}})
+			c := New(t, Config{Seed: seed, Students: students, SlowRead: map[int]time.Duration{0: 25 * time.Millisecond}})
 			c.WarmUp()
 			for range 5 {
 				for i := 1; i < students; i++ {
 					c.Commit(i, 5)
 				}
 			}
+			const all = students + 5*5*(students-1)
+			ctx, cancel := context.WithTimeout(context.Background(), bound)
+			defer cancel()
+			for i := 1; i < students; i++ {
+				if err := c.Students[i].WaitCursor(ctx, all); err != nil {
+					t.Fatalf("student %d: %v", i, err)
+				}
+			}
+			if slow := c.Students[0].Cursor(); slow >= all {
+				t.Errorf("the slow student is at %d of %d when the others are done: it was not slow", slow, all)
+			}
 			c.Converge()
 			rep := c.Verify(check.Options{})
-			if want := students + 5*5*(students-1); rep.Stats.Confirms != want {
-				t.Errorf("confirms = %d, want %d", rep.Stats.Confirms, want)
+			if rep.Stats.Confirms != all {
+				t.Errorf("confirms = %d, want %d", rep.Stats.Confirms, all)
 			}
 			if m, err := c.Node.Metrics(); err == nil {
 				t.Logf("node: slow disconnects %v, goroutines %v, open fds %v",

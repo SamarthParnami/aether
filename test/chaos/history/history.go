@@ -130,9 +130,10 @@ type Record struct {
 	Snapshot  bool              `json:"snap,omitempty"`
 	State     map[string][]byte `json:"state,omitempty"`
 	// RoomState is the protobuf-encoded aether.v1.RoomState of the driver's full materialized state
-	// (entries plus the classroom fields), on Final and snapshot Joined records. Absent when the
-	// driver cannot produce it (e.g. an SDK that predates the classroom reducer).
-	RoomState []byte `json:"rs,omitempty"`
+	// (entries plus the classroom fields), on Final and snapshot Joined records. Nil when the
+	// driver cannot produce it (e.g. an SDK that predates the classroom reducer); the state of an
+	// empty room is zero bytes long, and not nil.
+	RoomState []byte `json:"rs,omitzero"`
 	Live      bool   `json:"live,omitempty"`
 	Reason    string `json:"reason,omitempty"`
 	Code      string `json:"code,omitempty"`

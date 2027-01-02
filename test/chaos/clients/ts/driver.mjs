@@ -119,15 +119,16 @@ function dial() {
       pendingSocketCtx = ctx;
       try {
         await inner.open({
+          ...h,
           onMessage: (data) => deliver(data, h.onMessage),
-          onClose: (reason) => {
+          onClose: (reason, close) => {
             emit({
               k: 'drop',
               code: ctx.closeCode ? String(ctx.closeCode) : '',
               msg: ctx.closeReason,
               note: reason?.message ?? 'closed',
             });
-            h.onClose(reason);
+            h.onClose(reason, close);
           },
         });
       } catch (err) {
