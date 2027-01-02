@@ -1,16 +1,21 @@
 """``aether.room(…)``: act in a room without joining it. Each call is one request."""
 
 import asyncio
-import base64
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from threading import Lock
 from time import monotonic
 from typing import Any, Protocol
+from weakref import WeakValueDictionary
 
+from . import _writes
 from ._errors import AetherError
+from ._live import Joining, LiveRoom
 from ._secret import Token
+from ._session import NewToken
 from ._tokens import service_token
+from ._wire import EventBody
+from ._writes import invalid
 
 # A new token is fetched this long before the old one ends, in seconds, while there is time to go on
 # with the old one if that fails. With less left than LEAST it could end on the way.
@@ -19,14 +24,10 @@ LEAST = 5.0
 # With asyncio, hundreds of calls can start at the same moment, as in muting a whole school. More at
 # once do not get done sooner: httpx needs its time for each, and they would only run out of theirs.
 # So this many go out, and the rest wait for their turn: up to TURN seconds, because nothing waits
-# for ever.
-AT_ONCE = 20
+# for ever. A room that does not answer must not hold up the others, so most of it goes by room.
+AT_ONCE_IN_A_ROOM = 20
+AT_ONCE = 50
 TURN = 10.0
-# What an event may have, in bytes. Aether hangs up on a request that is far bigger, and that would
-# look as if it were down.
-MAX_VALUE = 64 * 1024
-
-Event = dict[str, object]
 
 
 class Post(Protocol):
@@ -52,6 +53,7 @@ class _OwnToken:
         self._token: Token | None = None
         self._ends = 0.0
         self._ahead = 0.0
+        self.lasts = 0.0
         self._failed: tuple[float, AetherError] | None = None
 
     def failed(self, err: AetherError) -> None:
@@ -77,8 +79,10 @@ class _OwnToken:
 
     def take(self, answer: dict[str, Any], asked: float) -> Token:
         token, lasts = service_token(answer)
+        self._failed = None
         # Its time runs from before the answer, never from after it.
         self._token, self._ends, self._ahead = token, asked + lasts, min(AHEAD, lasts / 5)
+        self.lasts = float(lasts)
         return token
 
     def refused(self, token: Token) -> None:
@@ -103,7 +107,7 @@ class Calls:
         self._own = _OwnToken()
         self._asking = Lock()
 
-    def commit(self, room_id: str, event: Event, key: str | None) -> None:
+    def commit(self, room_id: str, event: EventBody, key: str | None) -> None:
         call = _call(room_id, event, key)
         for last in (False, True):
             token = self._token()
@@ -147,12 +151,20 @@ class AsyncCalls:
         self._own = _OwnToken()
         self._asking = asyncio.Lock()
         self._turns = asyncio.Semaphore(AT_ONCE)
+        self._turns_in: WeakValueDictionary[str, asyncio.Semaphore] = WeakValueDictionary()
 
-    async def commit(self, room_id: str, event: Event, key: str | None) -> None:
+    async def commit(self, room_id: str, event: EventBody, key: str | None) -> None:
         call, began = _call(room_id, event, key), monotonic()
+        # It goes once nobody in the room has a call under way, and for that it has to be kept here.
+        in_room = self._turns_in.setdefault(room_id, asyncio.Semaphore(AT_ONCE_IN_A_ROOM))
         try:
             async with asyncio.timeout(TURN):
-                await self._turns.acquire()
+                await in_room.acquire()
+                try:
+                    await self._turns.acquire()
+                except BaseException:
+                    in_room.release()
+                    raise
         except TimeoutError:
             message = f"waited {TURN:.0f} seconds behind other calls that Aether did not answer"
             raise AetherError("UNAVAILABLE", message, retryable=True) from None
@@ -160,6 +172,14 @@ class AsyncCalls:
             await self._commit(call, began)
         finally:
             self._turns.release()
+            in_room.release()
+
+    async def new_token(self) -> NewToken:
+        """Get a new token, whatever the old one is still good for."""
+        async with self._asking:
+            asked = monotonic()
+            token = self._own.take(await self._post(_SERVICE_TOKEN, {}), asked)
+            return NewToken(token, self._own.lasts)
 
     async def _commit(self, call: dict[str, object], began: float) -> None:
         for last in (False, True):
@@ -192,10 +212,14 @@ class AsyncCalls:
                 raise
 
 
-def _call(room_id: str, event: Event, key: str | None) -> dict[str, object]:
+def _call(room_id: str, event: EventBody, key: str | None) -> dict[str, object]:
     if key is not None and (not isinstance(key, str) or not key):
-        raise _invalid("idempotency_key must be a text, or left out")
-    return {"roomId": room_id, "event": event, "idempotencyKey": key or str(uuid.uuid4())}
+        raise invalid("idempotency_key must be a text, or left out")
+    return {
+        "roomId": room_id,
+        "event": _writes.as_json(event),
+        "idempotencyKey": key or str(uuid.uuid4()),
+    }
 
 
 def _written(answer: dict[str, Any]) -> None:
@@ -230,7 +254,7 @@ class Room:
     tries again counts once in any case.
     """
 
-    def __init__(self, room_id: str, commit: Callable[[str, Event, str | None], None]) -> None:
+    def __init__(self, room_id: str, commit: Callable[[str, EventBody, str | None], None]) -> None:
         self._room_id = room_id
         self._commit = commit
 
@@ -238,19 +262,19 @@ class Room:
         self, *, deck_id: str, slide_index: int, idempotency_key: str | None = None
     ) -> None:
         """Turn the room to a slide. ``slide_index`` counts from 0."""
-        self._commit(self._room_id, _slide(deck_id, slide_index), idempotency_key)
+        self._commit(self._room_id, _writes.slide(deck_id, slide_index), idempotency_key)
 
     def set_muted(
         self, participant_id: str, muted: bool, *, idempotency_key: str | None = None
     ) -> None:
         """Mute somebody, or let them speak again."""
-        self._commit(self._room_id, _muted(participant_id, muted), idempotency_key)
+        self._commit(self._room_id, _writes.muted(participant_id, muted), idempotency_key)
 
     def set_hand(
         self, participant_id: str, raised: bool, *, idempotency_key: str | None = None
     ) -> None:
         """Raise somebody's hand, or lower it."""
-        self._commit(self._room_id, _hand(participant_id, raised), idempotency_key)
+        self._commit(self._room_id, _writes.hand(participant_id, raised), idempotency_key)
 
     def remove_participant(
         self, participant_id: str, *, idempotency_key: str | None = None
@@ -261,19 +285,19 @@ class Room:
         have. Their app gets a ``RemovedError``. Stop making tokens for them as well, or they can
         still enter other rooms.
         """
-        self._commit(self._room_id, _removal(participant_id, True), idempotency_key)
+        self._commit(self._room_id, _writes.removal(participant_id, removed=True), idempotency_key)
 
     def readmit_participant(
         self, participant_id: str, *, idempotency_key: str | None = None
     ) -> None:
         """Let somebody back in who was removed. Their app has to open the room again."""
-        self._commit(self._room_id, _removal(participant_id, False), idempotency_key)
+        self._commit(self._room_id, _writes.removal(participant_id, removed=False), idempotency_key)
 
     def set_value(
         self, key: str, value: str | bytes, *, idempotency_key: str | None = None
     ) -> None:
         """Set a value of your own, which all in the room can read. A text is stored as UTF-8."""
-        self._commit(self._room_id, _value(key, value), idempotency_key)
+        self._commit(self._room_id, _writes.value(key, value), idempotency_key)
 
 
 class AsyncRoom:
@@ -284,95 +308,67 @@ class AsyncRoom:
     """
 
     def __init__(
-        self, room_id: str, commit: Callable[[str, Event, str | None], Awaitable[None]]
+        self,
+        room_id: str,
+        commit: Callable[[str, EventBody, str | None], Awaitable[None]],
+        join: Callable[[str, bool], Coroutine[Any, Any, LiveRoom]],
     ) -> None:
         self._room_id = room_id
         self._commit = commit
+        self._join = join
+
+    def join(self, *, signals: bool = False) -> Joining:
+        """Go into the room and stay there, to know what happens in it.
+
+        >>> async with aether.room("maths-7b").join() as live:
+        ...     async for event in live.events():
+        ...         print(event)
+
+        Or ``live = await aether.room("maths-7b").join()``, and ``await live.leave()`` in the end.
+        All rooms that one client joins share one connection, up to 1,000 of them. It tries for half
+        a minute.
+
+        :param signals: True if you also want to know where people point, and who is there. That is
+            most of what happens in a room, by far, so leave it out if you have no use for it.
+        """
+        return Joining(lambda: self._join(self._room_id, signals))
 
     async def set_slide(
         self, *, deck_id: str, slide_index: int, idempotency_key: str | None = None
     ) -> None:
         """Turn the room to a slide. ``slide_index`` counts from 0."""
-        await self._commit(self._room_id, _slide(deck_id, slide_index), idempotency_key)
+        await self._commit(self._room_id, _writes.slide(deck_id, slide_index), idempotency_key)
 
     async def set_muted(
         self, participant_id: str, muted: bool, *, idempotency_key: str | None = None
     ) -> None:
         """Mute somebody, or let them speak again."""
-        await self._commit(self._room_id, _muted(participant_id, muted), idempotency_key)
+        await self._commit(self._room_id, _writes.muted(participant_id, muted), idempotency_key)
 
     async def set_hand(
         self, participant_id: str, raised: bool, *, idempotency_key: str | None = None
     ) -> None:
         """Raise somebody's hand, or lower it."""
-        await self._commit(self._room_id, _hand(participant_id, raised), idempotency_key)
+        await self._commit(self._room_id, _writes.hand(participant_id, raised), idempotency_key)
 
     async def remove_participant(
         self, participant_id: str, *, idempotency_key: str | None = None
     ) -> None:
         """Take somebody out of the room. See :meth:`Room.remove_participant`."""
-        await self._commit(self._room_id, _removal(participant_id, True), idempotency_key)
+        await self._commit(
+            self._room_id, _writes.removal(participant_id, removed=True), idempotency_key
+        )
 
     async def readmit_participant(
         self, participant_id: str, *, idempotency_key: str | None = None
     ) -> None:
         """Let somebody back in who was removed. Their app has to open the room again."""
-        await self._commit(self._room_id, _removal(participant_id, False), idempotency_key)
+        await self._commit(
+            self._room_id, _writes.removal(participant_id, removed=False), idempotency_key
+        )
 
     async def set_value(
         self, key: str, value: str | bytes, *, idempotency_key: str | None = None
     ) -> None:
         """Set a value of your own, which all in the room can read. A text is stored as UTF-8."""
-        await self._commit(self._room_id, _value(key, value), idempotency_key)
-
-
-# Aether takes a field that is not there for its zero value: the wrong slide, and no error. So what
-# goes in is looked at here.
-
-
-def _slide(deck_id: str, slide_index: int) -> Event:
-    if not isinstance(deck_id, str):
-        raise _invalid("deck_id must be a text")
-    if type(slide_index) is not int or not 0 <= slide_index < 2**32:
-        raise _invalid("slide_index must be a whole number from 0 up")
-    return {"slideSet": {"deckId": deck_id, "slideIndex": slide_index}}
-
-
-def _muted(participant_id: str, muted: bool) -> Event:
-    return {"muteSet": {"participantId": _person(participant_id), "muted": _flag(muted)}}
-
-
-def _hand(participant_id: str, raised: bool) -> Event:
-    return {"handRaise": {"participantId": _person(participant_id), "raised": _flag(raised)}}
-
-
-def _removal(participant_id: str, removed: bool) -> Event:
-    return {"removalSet": {"participantId": _person(participant_id), "removed": removed}}
-
-
-def _value(key: str, value: str | bytes) -> Event:
-    if not isinstance(key, str) or not key:
-        raise _invalid("key must be a text")
-    try:
-        data = value.encode() if isinstance(value, str) else memoryview(value).tobytes()
-    except (TypeError, UnicodeEncodeError):
-        raise _invalid("value must be a text or bytes") from None
-    if len(data) > MAX_VALUE:
-        raise _invalid(f"value has {len(data)} bytes, and {MAX_VALUE} is the limit")
-    return {"kvSet": {"key": key, "value": base64.b64encode(data).decode()}}
-
-
-def _person(participant_id: str) -> str:
-    if not isinstance(participant_id, str) or not participant_id:
-        raise _invalid("participant_id is missing")
-    return participant_id
-
-
-def _flag(value: bool) -> bool:
-    if not isinstance(value, bool):
-        raise _invalid("it takes True or False")
-    return value
-
-
-def _invalid(message: str) -> AetherError:
-    return AetherError("INVALID_REQUEST", message)
+        await self._commit(self._room_id, _writes.value(key, value), idempotency_key)

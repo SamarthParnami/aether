@@ -6,7 +6,7 @@ import contextlib
 import json
 import time
 import traceback
-from threading import Lock
+from threading import Event, Lock
 from typing import Any
 
 import pytest
@@ -31,6 +31,14 @@ def sent(fake: FakeAether) -> list[str]:
         (call.authorization or "")[-4:] if call.path == COMMIT_PATH else call.path
         for call in fake.calls
     ]
+
+
+def says(handler: Any, answer: dict[str, object]) -> None:
+    data = json.dumps(answer).encode()
+    handler.send_response(200)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.end_headers()
+    handler.wfile.write(data)
 
 
 async def failure(call: Any) -> AetherError:
@@ -182,6 +190,19 @@ def test_a_late_refusal_of_the_old_token_leaves_the_new_one_alone() -> None:
     assert token.fresh() is None
 
 
+async def test_live_rooms_get_a_new_token_each_time_and_the_calls_use_it_too(
+    fake: FakeAether, secret: str
+) -> None:
+    fake.by_path = {TOKEN_PATH: own(1), COMMIT_PATH: WRITTEN}
+    async with AsyncAether(fake.url, secret=secret) as aether:
+        await aether.room("maths-7b").set_slide(**SLIDE)
+        fake.by_path[TOKEN_PATH] = own(2, lasts=200)
+        token, lasts = await aether._rooms.new_token()
+        assert (token.reveal(), lasts) == (own(2)["token"], 200)
+        await aether.room("maths-7b").set_slide(**SLIDE)
+    assert sent(fake) == [TOKEN_PATH, "sig1", TOKEN_PATH, "sig2"]
+
+
 async def test_calls_that_wait_for_a_token_together_fail_together(
     fake: FakeAether, enter: Enter, secret: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -211,11 +232,7 @@ async def test_sends_hundreds_of_calls_a_few_at_a_time(
         time.sleep(0.02)
         with lock:
             at_once -= 1
-        data = json.dumps(own(1) | WRITTEN).encode()
-        handler.send_response(200)
-        handler.send_header("Content-Length", str(len(data)))
-        handler.end_headers()
-        handler.wfile.write(data)
+        says(handler, own(1) | WRITTEN)
 
     fake.answers.append(answer)
     async with AsyncAether(fake.url, secret=secret) as aether:
@@ -223,6 +240,32 @@ async def test_sends_hundreds_of_calls_a_few_at_a_time(
         await asyncio.gather(*(room.set_muted(f"user-{n}", True) for n in range(60)))
     assert len(fake.calls) == 61
     assert 1 < most <= 5
+
+
+async def test_a_room_that_does_not_answer_holds_up_no_other(
+    fake: FakeAether, secret: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_rooms, "AT_ONCE_IN_A_ROOM", 2)
+    stuck = Event()
+
+    def answer(handler: Any) -> None:
+        if handler.call.body.get("roomId") == "stuck":
+            stuck.wait(10)
+        says(handler, own(1) | WRITTEN)
+
+    fake.answers.append(answer)
+    async with AsyncAether(fake.url, secret=secret) as aether:
+        calls = [
+            asyncio.create_task(aether.room("stuck").set_muted(f"user-{n}", True))
+            for n in range(60)
+        ]
+        await asyncio.sleep(0.1)
+        async with asyncio.timeout(1):
+            await aether.room("maths-7b").set_slide(**SLIDE)
+        assert len(fake.calls) == 1 + 2 + 1
+        stuck.set()
+        await asyncio.gather(*calls)
+        assert len(aether._rooms._turns_in) == 0  # nothing is kept for a room
 
 
 async def test_a_call_does_not_wait_for_ever_for_its_turn(

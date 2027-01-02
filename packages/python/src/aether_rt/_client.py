@@ -7,16 +7,20 @@ from collections.abc import Callable, Mapping
 from queue import Empty, SimpleQueue
 from threading import Thread
 from types import TracebackType
-from typing import Self
+from typing import TYPE_CHECKING, Self
 from urllib.parse import urlsplit
 
 import httpx
 
 from ._errors import AetherError
 from ._http import TRY, Answer, _Calls, async_http, http
+from ._live import LiveRoom, LiveRooms, join
 from ._rooms import AsyncCalls, AsyncRoom, Calls, Room
 from ._secret import Secret, Token
 from ._tokens import AsyncTokens, Tokens
+
+if TYPE_CHECKING:
+    from ._socket import Asyncio
 
 
 class AsyncAether(_Calls):
@@ -41,15 +45,27 @@ class AsyncAether(_Calls):
         self._http = async_http()
         self.tokens = AsyncTokens(self._post)
         self._rooms = AsyncCalls(self._post)
+        self._live: tuple[LiveRooms, Asyncio] | None = None  # once somebody joins
+        self._closed = False
 
     def room(self, room_id: str) -> AsyncRoom:
-        """Return a room to act in without joining it. This asks nobody yet.
+        """Return a room to act in, without joining it or after you ``join()``.
 
-        Your secret must allow the role ``admin``.
+        This asks nobody yet. Your secret must allow the role ``admin``.
 
         >>> await aether.room("maths-7b").set_slide(deck_id="algebra-1", slide_index=0)
         """
-        return AsyncRoom(room_id, self._rooms.commit)
+        return AsyncRoom(room_id, self._rooms.commit, self._join)
+
+    async def _join(self, room_id: str, signals: bool) -> LiveRoom:
+        if self._closed:
+            raise RuntimeError("the client has been closed")
+        if not self._live:
+            from ._socket import Asyncio  # with the WebSocket library, which not everybody needs
+
+            world = Asyncio(f"ws{self._url.removeprefix('http')}/v1/ws", self._rooms.new_token)
+            self._live = LiveRooms(world), world
+        return await join(self._live[0], room_id, signals=signals)
 
     async def _post(
         self, path: str, body: Mapping[str, object], token: Token | None = None, /
@@ -78,7 +94,12 @@ class AsyncAether(_Calls):
         raise failed  # out here, so that it does not lead to what httpx raised
 
     async def aclose(self) -> None:
-        """Close its connections."""
+        """Leave all rooms, and close its connections."""
+        self._closed = True
+        if self._live:
+            rooms, world = self._live
+            rooms.leave_all()
+            await world.finished()
         await self._http.aclose()
 
     async def __aenter__(self) -> Self:
