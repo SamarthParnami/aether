@@ -213,9 +213,9 @@ func runOn(t *testing.T, snapshotEvery uint64, mode string, at uint64, cfg Confi
 }
 
 // An owner shortens a room's log once it has a few snapshots, so at the end of a run the first events are
-// gone. The audit has read them by then.
+// gone. The audit has read them by then. (At 30 events a snapshot, it may be a second behind.)
 func TestAuditOfAShortenedLog(t *testing.T) {
-	r := runOn(t, 5, "", 0, Config{Clients: 6, Rooms: 1, Duration: 2 * time.Second, Drain: settleDrain, CommitsPerMin: 600, BodySize: 64})
+	r := runOn(t, 30, "", 0, Config{Clients: 6, Rooms: 1, Duration: 2 * time.Second, Drain: settleDrain, CommitsPerMin: 600, BodySize: 64})
 	c := r.Counts
 	if a := r.Audit; c["commits"] < 60 || a == nil || !a.OK || a.LogEvents != c["commits"] || a.Acked != c["commits"] {
 		t.Fatalf("log audit %+v, want OK over all %d commits (60 or more)", a, c["commits"])

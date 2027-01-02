@@ -3,7 +3,7 @@
 # loopback, random ports) driven by aether-load for DURATION, with a CSV row every SAMPLE_EVERY
 # (node RSS, Go heap, CPU, load average, latency per interval, and with LOCK_FILE whether some process
 # holds a lock on that file: other heavy work on a shared machine), a
-# memory growth fit after WARMUP, and a log audit over the owner RPC at the end.
+# memory growth fit after WARMUP, and a log audit that reads along over the owner RPC.
 #
 #   scripts/soak.sh                                   # 1 room x 30 clients for 2 h at class rates
 #   DURATION=10m ROOMS=50 CLIENTS=1250 scripts/soak.sh
