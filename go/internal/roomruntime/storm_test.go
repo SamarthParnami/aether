@@ -163,7 +163,7 @@ func (c *cursorClass) move(ctx context.Context, rt *roomruntime.Runtime, room st
 
 // TestAStormOfCursorsOnTheLeaseTable: the lease table refuses writes, and every class on the node has ten people who
 // move their cursors. Once the leases are at half their life each cursor needs a Claim. Without a limit that is 200
-// Claims a second and class.
+// Claims a second and class. It may be, until the leases have run out.
 func TestAStormOfCursorsOnTheLeaseTable(t *testing.T) {
 	const rooms, people = 10, 10
 	synctest.Test(t, func(t *testing.T) {
@@ -181,11 +181,15 @@ func TestAStormOfCursorsOnTheLeaseTable(t *testing.T) {
 			}
 		}
 		co.down.Store(true)
-		time.Sleep(3 * time.Second) // half the life of the leases
+		time.Sleep(2900 * time.Millisecond) // almost half the life of the leases
+		if n := co.claims.Load(); n != rooms {
+			t.Errorf("%d Claims in the first half of the leases, want one for each room", n)
+		}
+		time.Sleep(100 * time.Millisecond)
 		for _, phase := range []struct {
 			lasts time.Duration
 			most  float64 // Claims a second and class
-		}{{time.Second, 20}, {29 * time.Second, 5}, {10 * time.Second, 1.5}} {
+		}{{3 * time.Second, 200}, {time.Second, 20}, {29 * time.Second, 5}, {10 * time.Second, 1.5}} {
 			co.claims.Store(0)
 			time.Sleep(phase.lasts)
 			each := float64(co.claims.Load()) / rooms / phase.lasts.Seconds()
@@ -208,14 +212,21 @@ func TestAStormOfCursorsOnTheLeaseTable(t *testing.T) {
 	})
 }
 
-// TestALeaseTableThatRefusesMostCalls: four in five, whatever the adapter has tried itself. There is no storm then: a
-// Claim soon gets through. A class must not stand still for long because the node is careful.
+// TestALeaseTableThatRefusesMostCalls: four in five, or 19 in 20, whatever the adapter has tried itself. There is no
+// storm then: a Claim soon gets through. A class must not stand still for long because the node is careful, and above
+// all not lose its lease for it: on real nodes everybody has to come back then.
 func TestALeaseTableThatRefusesMostCalls(t *testing.T) {
+	t.Run("four in five", func(t *testing.T) { refusesMostCalls(t, 0.8, 0.04, 2000) })
+	// Mostly some 2 s, but a class whose lease does run out may be unlucky. With pauses while it runs: 35% lost at the least.
+	t.Run("19 in 20", func(t *testing.T) { refusesMostCalls(t, 0.95, 0.15, 20000) })
+}
+
+func refusesMostCalls(t *testing.T, refused, mostLost float64, longestStill int64) {
 	const rooms, people = 20, 10
 	synctest.Test(t, func(t *testing.T) {
 		co := &stormCoord{Coordinator: coord.NewMemory()}
 		rng := rand.New(rand.NewPCG(1, 2))
-		co.share = func() bool { return rng.Float64() < 0.8 }
+		co.share = func() bool { return rng.Float64() < refused }
 		rt := roomruntime.New(logstore.NewMemory(), fanout.NewMemory(), roomruntime.WithCoordinator(co), roomruntime.WithNodeID("A"))
 		ctx, stop := context.WithCancel(bg)
 		var all sync.WaitGroup
@@ -242,8 +253,9 @@ func TestALeaseTableThatRefusesMostCalls(t *testing.T) {
 		}
 		share := float64(lost) / float64(moved+lost)
 		t.Logf("%.1f%% of the cursors lost, %d ms the longest any class stood still, %d Claims", 100*share, still, co.claims.Load())
-		if share > 0.15 || still > 8000 {
-			t.Errorf("%.1f%% of the cursors lost, and a class stood still for %d ms; want 15%% and 8 s at the most", 100*share, still)
+		if share > mostLost || still > longestStill {
+			t.Errorf("%.1f%% of the cursors lost, and a class stood still for %d ms; want %.0f%% and %d ms at the most",
+				100*share, still, 100*mostLost, longestStill)
 		}
 		stop()
 		all.Wait()

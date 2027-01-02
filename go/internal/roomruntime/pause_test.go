@@ -410,47 +410,174 @@ func (c *silentLeases) Claim(
 	return c.Coordinator.Claim(ctx, room, owner, addr, now, ttl)
 }
 
-// TestThePauseOfTheLeaseTable: every request that needs a Claim shares it, whatever it is. A Renew that gets
-// through ends it, and leaves a fresh lease besides.
+// TestThePauseOfTheLeaseTable: a room asks for as long as its lease runs, and every request that needs a Claim makes
+// one. Once the lease has run out they share three, whatever they are, and then there is a pause.
 func TestThePauseOfTheLeaseTable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		co := &silentLeases{Coordinator: coord.NewMemory()}
+		rt, _ := pauseRig(t, roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(24*time.Second))
+		nine := func() int64 {
+			t.Helper()
+			before := co.claims.Load()
+			for range 3 {
+				if err := rt.Broadcast(bg, "room", "c", cursor(1)); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
+					t.Fatalf("a cursor = %v, want ErrCoordUnavailable", err)
+				}
+				if _, err := rt.Join(bg, "room"); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
+					t.Fatalf("a join = %v, want ErrCoordUnavailable", err)
+				}
+				if err := commitErr(bg, rt, "room", "student", 1); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
+					t.Fatalf("a write = %v, want ErrCoordUnavailable", err)
+				}
+			}
+			return co.claims.Load() - before
+		}
+		time.Sleep(13 * time.Second) // the lease is past its half
+		co.silent.Store(true)
+		if n := nine(); n != 9 {
+			t.Fatalf("nine requests made %d Claims while the lease runs, want one each", n)
+		}
+		time.Sleep(10*time.Second + 999*time.Millisecond) // it has 1 ms left
+		if n := nine(); n != 9 {
+			t.Fatalf("nine requests made %d Claims just before the lease runs out, want one each", n)
+		}
+		if c := rt.StoreCounters(); c.ClaimPauses != 0 || c.Spared != 0 {
+			t.Fatalf("counted %+v, want no pause yet", c)
+		}
+		time.Sleep(time.Millisecond)
+		if n := nine(); n != 3 {
+			t.Fatalf("nine requests made %d Claims once the lease has run out, want 3 and then a pause", n)
+		}
+		if c := rt.StoreCounters(); c.ClaimPauses != 1 || c.Spared != 6 {
+			t.Fatalf("counted %+v, want one pause and six calls spared", c)
+		}
+		co.silent.Store(false)
+		time.Sleep(time.Second / 4) // a first pause: the failures while the lease ran do not make it longer
+		mustCommit(t, rt, "room", "student", 1)
+	})
+}
+
+// slowRenew is a lease table whose Renews take a while, and that does not answer Claims meanwhile.
+type slowRenew struct {
+	silentLeases
+	takes time.Duration
+}
+
+func (c *slowRenew) Renew(ctx context.Context, room, owner string, now time.Time, ttl time.Duration) (coord.Lease, bool, error) {
+	c.silent.Store(true)
+	time.Sleep(c.takes)
+	c.silent.Store(false)
+	return c.Coordinator.Renew(ctx, room, owner, now, ttl)
+}
+
+// TestARenewalEndsTheCount: the lease runs out while its Renew is on the way, and the Claims meanwhile fail. Then the
+// Renew is answered. When the lease runs out the next time, the count begins anew.
+func TestARenewalEndsTheCount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := &slowRenew{silentLeases: silentLeases{Coordinator: coord.NewMemory()}, takes: time.Second}
 		rt, _ := pauseRig(t, roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(24*time.Second))
 		_, done, err := rt.OpenStream(bg, "room")
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer done()
-		time.Sleep(13 * time.Second) // the lease is past its half
+		five := func() int64 {
+			before := co.claims.Load()
+			for range 5 {
+				_ = rt.Broadcast(bg, "room", "c", cursor(1))
+			}
+			return co.claims.Load() - before
+		}
+		time.Sleep(23*time.Second + 500*time.Millisecond)
+		pass := async(func() error { _ = rt.RenewOwned(bg); return nil })
+		time.Sleep(600 * time.Millisecond)
+		if n := five(); n != 3 {
+			t.Fatalf("%d Claims after the lease ran out, want 3 and then a pause", n)
+		}
+		time.Sleep(time.Second)
+		_ = settled(t, "the pass", pass)
+		if err := rt.Broadcast(bg, "room", "c", cursor(1)); err != nil {
+			t.Fatalf("a cursor after the Renew was answered = %v", err)
+		}
+		time.Sleep(25 * time.Second)
+		co.silent.Store(true)
+		if n := five(); n != 3 {
+			t.Fatalf("%d Claims after the lease ran out again, want 3 before the next pause", n)
+		}
+	})
+}
+
+// TestAWriteAsksAgainWhileTheRoomIsOurs: its Claim is not answered, and the lease still runs. It asks again every TTL/96
+// for TTL/6 in all, so that its client need not come back for it. A cursor does not wait.
+func TestAWriteAsksAgainWhileTheRoomIsOurs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := &silentLeases{Coordinator: coord.NewMemory()}
+		log := logstore.NewMemory()
+		rt := roomruntime.New(log, fanout.NewMemory(), roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(24*time.Second))
+		mustCommit(t, rt, "room", "student", 1)
+		time.Sleep(13 * time.Second)
 		co.silent.Store(true)
 		co.claims.Store(0)
-		for range 3 {
-			if err := rt.Broadcast(bg, "room", "c", cursor(1)); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
-				t.Fatalf("a cursor = %v, want ErrCoordUnavailable", err)
-			}
-			if _, err := rt.Join(bg, "room"); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
-				t.Fatalf("a join = %v, want ErrCoordUnavailable", err)
-			}
-			if err := commitErr(bg, rt, "room", "student", 1); !errors.Is(err, roomruntime.ErrCoordUnavailable) {
-				t.Fatalf("a write = %v, want ErrCoordUnavailable", err)
-			}
+		began := time.Now()
+		if err := rt.Broadcast(bg, "room", "c", cursor(1)); !errors.Is(err, roomruntime.ErrCoordUnavailable) || time.Since(began) != 0 {
+			t.Fatalf("a cursor = %v after %v, want ErrCoordUnavailable at once", err, time.Since(began))
 		}
-		if co.claims.Load() != 3 {
-			t.Fatalf("nine requests made %d Claims, want 3 and then a pause", co.claims.Load())
+		write := async(func() error { return commitErr(bg, rt, "room", "student", 2) })
+		time.Sleep(2100 * time.Millisecond)
+		parked(t, "a write while the room is ours", write)
+		if n := co.claims.Load(); n != 10 { // the cursor's, and the write's at once and after each 250 ms
+			t.Fatalf("%d Claims, want 10", n)
 		}
-		if s := rt.RenewOwned(bg); s.Renewed != 1 {
-			t.Fatalf("the pass = %+v, want the lease renewed", s)
+		co.silent.Store(false)
+		time.Sleep(250 * time.Millisecond)
+		if err := settled(t, "the write", write); err != nil {
+			t.Fatalf("the write = %v", err)
 		}
-		mustCommit(t, rt, "room", "student", 1)
+		if head, err := log.Head(bg, "room"); err != nil || head != 2 {
+			t.Fatalf("the log has %d events, %v; want 2", head, err)
+		}
 
-		// The count began again with it: the next failure is a first one.
+		// It gives up in the end, with the store's error and nothing about a pause.
 		time.Sleep(13 * time.Second)
+		co.silent.Store(true)
+		began = time.Now()
+		err := commitErr(bg, rt, "room", "student", 3)
+		if !errors.Is(err, roomruntime.ErrCoordUnavailable) || time.Since(began) != 4*time.Second || strings.Contains(err.Error(), "not asked") {
+			t.Fatalf("a write = %v after %v, want ErrCoordUnavailable after 4 s", err, time.Since(began))
+		}
+		ctx, leave := context.WithCancel(bg)
+		write = async(func() error { return commitErr(ctx, rt, "room", "student", 3) })
+		parked(t, "a write while the room is ours", write)
+		leave()
+		if err := settled(t, "a write whose caller left", write); !errors.Is(err, context.Canceled) {
+			t.Fatalf("a write whose caller left = %v, want context.Canceled", err)
+		}
+	})
+}
+
+// silentRelease is a lease table that does not answer a Release either.
+type silentRelease struct{ silentLeases }
+
+func (c *silentRelease) Release(context.Context, string, string) error {
+	return errors.New("no answer")
+}
+
+// TestARoomThatIsHandedBackIsNotOurs: its Release was not answered. The lease may still run, but the node does not serve
+// the room any more, and its Claims are paused like those of any other.
+func TestARoomThatIsHandedBackIsNotOurs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		co := &silentRelease{silentLeases{Coordinator: coord.NewMemory()}}
+		rt, _ := pauseRig(t, roomruntime.WithCoordinator(co), roomruntime.WithLeaseTTL(24*time.Second))
+		if err := rt.Release(bg, "room"); err == nil {
+			t.Fatal("the Release was answered")
+		}
+		co.silent.Store(true)
 		co.claims.Store(0)
-		for range 5 {
+		for range 9 {
 			_ = rt.Broadcast(bg, "room", "c", cursor(1))
 		}
-		if co.claims.Load() != 3 {
-			t.Fatalf("%d Claims, want 3 before the next pause", co.claims.Load())
+		if n := co.claims.Load(); n != 3 {
+			t.Fatalf("nine cursors made %d Claims, want 3 and then a pause", n)
 		}
 	})
 }
